@@ -1189,7 +1189,7 @@ and answers no move, for anyone.
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `GET /api/f/{name}/owner` | its members | → `AppOwner {owner, moving?, yourOrg?}`: `owner` is `{kind: "person", id, email?}` or `{kind: "org", id, name?}`; to its owner, the move waiting (`{to, by, at}`), and the org they could move it into (a person's own app or brain) |
+| `GET /api/f/{name}/owner` | its members | → `AppOwner {owner, moving?, yourOrg?}`: `owner` is `{kind: "person", id, email?}` or `{kind: "org", id, name?}`; to its owner, the move waiting (`{to, by, at}`), and the org they could move it into (a person's own app or brain; none while they are alone in it, or it takes no app now) |
 | `POST /api/f/{name}/owner` | its owner, in person | `{kind: "org", id}` (their own org; another's 403) or `{kind: "person", email}` (an org's app; no one signed in as it yet 404) → `AppOwner`. A kind that never moves 400; one waiting already 409; at `MOVES_WAITING_MAX` on its new owner 429 |
 | `DELETE /api/f/{name}/owner/move` | its owner, in person | → `AppOwner`, its offer taken back (none waiting is no fault; one being accepted now 409) |
 | `GET /api/moves` | a person, in person | → `MovesWaiting {moves: [{id, fragment, title, from, to, by, byEmail?, at}]}`: those waiting on them, or on the org whose apps they administer, newest first |
@@ -2327,7 +2327,7 @@ its content: Org content; docs/billing.md, "Seat history").
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `GET /api/seat` | a person | → `SeatStatus {seat: SeatView? {id, org: {id, name}, kind, comped, good, sleeps, admin, trialEnds?}, org?, admin, invoiced, pays, offered: [OfferedSeat {id, org, kind?, admin, comped, from?, email}], guest, offer?: {kind, seatMicros, includedMicros, packMicros}}`: `guest` whether they are one (`fragment_core::permit::guest`); `offer`, what is sold (`fragment_core::stripe::offer`), null where nothing is (no Stripe) |
+| `GET /api/seat` | a person | → `SeatStatus {seat: SeatView? {id, org: {id, name}, kind, comped, good, sleeps, admin, trialEnds?}, org?, admin, invoiced, pays, alone, offered: [OfferedSeat {id, org, kind?, admin, comped, from?, email}], guest, offer?: {kind, seatMicros, includedMicros, packMicros}, cantMove?}`: `guest` whether they are one (`fragment_core::permit::guest`); `offer`, what is sold (`fragment_core::stripe::offer`), null where nothing is (no Stripe); `alone`, no one else in their org and no app waiting to move into it; `cantMove`, why no app of theirs moves into their org now (it takes none: no credit of its own), unset while a move waits into it. A page offers Ownership only into an org neither alone nor `cantMove` |
 | `PUT /api/seat` | a seat's holder | `{sleeps}` → `MySeat`: whether their always-on computer may sleep; no seat 400 |
 | `POST /api/seat/offers/{id}/accept` | whom the offer names (anyone else 404) | `{}` or none → `MySeat`, the offer theirs. From another org, a move: 409 for that org's last admin while others are in it, or its payer while its subscription lives; alone there, it ends. An admin's offer of an org that pays for nothing is 400; of a seat while its org is a trial, 400 `trial_seat_of_one` (it waits until the org pays). Again: the same answer |
 | `POST /api/seat/offers/{id}/decline` | the same | `{}` or none → `MySeat`; answered already 404 |

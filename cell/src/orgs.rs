@@ -84,7 +84,7 @@ pub(crate) async fn seat(mut req: Request, env: &Env, cfg: &Config, url: &Url, r
 async fn seat_itself(env: &Env, cfg: &Config, bytes: &[u8], by: By, method: Method) -> CellResult<Response> {
     match method {
         Method::Get => {
-            let Mined { person, mine } = ask_registry(env, &Mine { by }).await?;
+            let Mined { person, mine, moves_waiting } = ask_registry(env, &Mine { by }).await?;
             // holding one, good or lapsed, they are told of it (pay again);
             // holding none, their ledger says whether they are a guest
             let guest = match mine.seat {
@@ -94,7 +94,14 @@ async fn seat_itself(env: &Env, cfg: &Config, bytes: &[u8], by: By, method: Meth
                     permit::guest(ledger.plan, ledger.seat)
                 }
             };
-            json_answer(&SeatStatus { mine, guest, offer: cfg.stripe().is_ok().then(fragment_core::stripe::offer) })
+            // no app of theirs is offered a move into an org that takes
+            // none: the move's own question (`moves::cant_take`), asked of
+            // an org with someone else in it, and none waiting into it
+            let cant_move = match &mine.org {
+                Some(org) if !mine.alone && !moves_waiting => crate::moves::cant_take(env, &fragment_core::owner::Owner::Org(org.id.clone())).await,
+                _ => None,
+            };
+            json_answer(&SeatStatus { mine, guest, offer: cfg.stripe().is_ok().then(fragment_core::stripe::offer), cant_move })
         }
         Method::Put => {
             let set: SetSleeps = body(bytes)?;

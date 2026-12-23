@@ -647,7 +647,6 @@ out. `GET /api/f/{name}/owner` (its members): who owns it; to its owner (the per
 
 | field | type | | |
 | --- | --- | --- | --- |
-| `cantMove` | `string` or `null` | optional | In place of `your_org`, when their org could not take it now (its ledger takes nothing new: an org pays from credit of its own): why, in words, said before anyone presses Move. |
 | `moving` | [`Moving`](#moving) or `null` | optional |  |
 | `owner` | [`OwnerRef`](#ownerref) | required |  |
 | `yourOrg` | [`OrgRef`](#orgref) or `null` | optional | The asker's own org, when they own it in person and it may move there (an app or a brain): what "Move to" names. |

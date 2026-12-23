@@ -2132,13 +2132,13 @@ fn owner_label(owner: &fragment_proto::owner::OwnerRef) -> &str {
 }
 
 /// Why an app can't move to its owner's org, when the server names none
-/// (`yourOrg`): the server's own reason (their org can't pay yet), or it
-/// is the org's already, or its owner is in none with anyone else in it,
-/// which no retry changes
-fn no_org_move(name: &str, o: &fragment_proto::owner::AppOwner) -> String {
-    match (&o.cant_move, &o.owner) {
+/// (`yourOrg`): their org takes no app now (`GET /api/seat`'s `cantMove`,
+/// in the server's words), or it is the org's already, or its owner is in
+/// none with anyone else in it, which no retry changes
+fn no_org_move(name: &str, o: &fragment_proto::owner::AppOwner, cant_move: Option<&str>) -> String {
+    match (cant_move, &o.owner) {
+        (_, fragment_proto::owner::OwnerRef::Org { .. }) => format!("{name} belongs to {} already.", owner_label(&o.owner)),
         (Some(why), _) => format!("You can’t move {name} to your org yet. {why}"),
-        (None, fragment_proto::owner::OwnerRef::Org { .. }) => format!("{name} belongs to {} already.", owner_label(&o.owner)),
         (None, fragment_proto::owner::OwnerRef::Person { .. }) => format!("You can’t move {name} to an org: only its owner can, into an org with someone else in it."),
     }
 }
@@ -3763,7 +3763,13 @@ fn run(cli: Cli) -> Result<()> {
                         (_, Some(email)) => MoveTo::Person { email: email.trim().to_ascii_lowercase() },
                         (true, None) => {
                             let o: AppOwner = c.call_as(c.get(&format!("/api/f/{name}/owner"))?)?;
-                            let org = o.your_org.clone().ok_or_else(|| usage(no_org_move(&name, &o)))?;
+                            let Some(org) = o.your_org.clone() else {
+                                // asked outright: why, as the seat says it
+                                // (an unread seat says only what the app does)
+                                let seat = c.get("/api/seat").and_then(|r| c.call(r)).ok();
+                                let why = seat.as_ref().and_then(|s| s["cantMove"].as_str());
+                                return Err(usage(no_org_move(&name, &o, why)));
+                            };
                             MoveTo::Org { id: org.id }
                         }
                         (false, None) => return Err(usage("Use --org or --to <email>.")),
@@ -4366,13 +4372,14 @@ mod tests {
     #[test]
     fn a_move_to_no_org_says_why() {
         use fragment_proto::owner::{AppOwner, OwnerRef};
-        let of = |owner: OwnerRef, cant_move: Option<&str>| AppOwner { owner, moving: None, your_org: None, cant_move: cant_move.map(str::to_string) };
+        let of = |owner: OwnerRef| AppOwner { owner, moving: None, your_org: None };
         let org = OwnerRef::Org { id: "org-1".into(), name: Some("Acme".into()) };
-        assert_eq!(no_org_move("wiki", &of(org, None)), "wiki belongs to Acme already.");
+        assert_eq!(no_org_move("wiki", &of(org.clone()), None), "wiki belongs to Acme already.");
+        assert_eq!(no_org_move("wiki", &of(org), Some("Your org can't pay for apps yet.")), "wiki belongs to Acme already.");
         let person = || OwnerRef::Person { id: "npub1x".into(), email: Some("a@x.test".into()) };
-        assert!(no_org_move("wiki", &of(person(), None)).contains("into an org with someone else in it"));
-        // their org can't pay yet: the server's reason, as it said it
-        let poor = no_org_move("wiki", &of(person(), Some("Your org can't pay for apps yet.")));
+        assert!(no_org_move("wiki", &of(person()), None).contains("into an org with someone else in it"));
+        // their org takes no app now: the seat's reason, as it said it
+        let poor = no_org_move("wiki", &of(person()), Some("Your org can't pay for apps yet."));
         assert!(poor.starts_with("You can’t move wiki to your org yet.") && poor.ends_with("Your org can't pay for apps yet."), "{poor}");
     }
 

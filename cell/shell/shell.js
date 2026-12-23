@@ -18,6 +18,7 @@ import { icon } from "./icons.js";
 import { appArt, openIconSheet, readIconsWith } from "./app-icon.js";
 import { addApp, onPhone } from "./phone.js";
 import { createAppsPage, shelfOf, shoots } from "./apps-page.js";
+import { movesInto } from "./app-ownership.js";
 import { createHistoryPage } from "./history-page.js";
 import { createSchedulesPage } from "./schedules-page.js";
 import { createSkillsPage } from "./skills-page.js";
@@ -2079,13 +2080,6 @@ const { telegramSection, slackSection, simplexSection, refreshConnectors, readCo
   doorsRead: () => (forgetDoors(), renderChats()),
   messengers: () => state.me?.messengers,
 });
-// The org an app of theirs could move into (FIN-222): the one they are
-// in, unless they are alone in it (`MySeat.alone`, the registry's one
-// answer, as Billing's): an org of one is nowhere else to put an app.
-function movesInto(mine) {
-  return mine && !mine.alone ? mine.seat?.org ?? mine.org ?? null : null;
-}
-
 // Their seat as an action answered it (Billing's sleep choice, #609's
 // review): Settings' SimpleX follows it at once.
 function seatIs(seat) {

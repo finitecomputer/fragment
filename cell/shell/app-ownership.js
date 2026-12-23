@@ -1,3 +1,12 @@
+// The org a person's apps could move into (FIN-222), from `GET /api/seat`:
+// the one they are in, unless they are alone in it (`alone`, the
+// registry's one answer, as Billing's) or it takes no app now
+// (`cantMove`, the move's own question, unset while a move waits into
+// it). Apps offers Ownership only then: never a Move to be refused.
+export function movesInto(mine) {
+  return mine && !mine.alone && !mine.cantMove ? mine.seat?.org ?? mine.org ?? null : null;
+}
+
 // A person's app in Apps and an admin's app in Settings use the same dialog.
 // Read on open, since someone may have answered an offer since the list loaded.
 export function ownership({ el, api }, app, refresh) {
@@ -24,7 +33,7 @@ export function ownership({ el, api }, app, refresh) {
     document.body.append(dialog);
     dialog.showModal();
 
-    function show({ owner, yourOrg, moving, cantMove }) {
+    function show({ owner, yourOrg, moving }) {
       if (!dialog.open) return;
       const give = owner.kind === "org";
       const email = el("input");
@@ -49,10 +58,7 @@ export function ownership({ el, api }, app, refresh) {
       } else if (yourOrg) {
         heading.textContent = `Move “${title}” to ${yourOrg.name}?`;
       } else {
-        // their org can't take it yet (no credit of its own): why, in
-        // place of a Move that would be refused
-        heading.textContent = cantMove ? `“${title}” can’t move to your org yet` : "This app can’t be moved.";
-        if (cantMove) form.insertBefore(el("p", null, cantMove), error);
+        heading.textContent = "This app can’t be moved.";
         submit.remove();
         cancel.textContent = "Close";
         return;

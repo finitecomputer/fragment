@@ -133,6 +133,13 @@ pub struct SeatStatus {
     pub mine: MySeat,
     pub guest: bool,
     pub offer: Option<Offer>,
+    /// Why no app of theirs moves into their org now: it takes none (no
+    /// credit of its own: docs/billing.md, An org's own credit), asked as
+    /// a move asks it (the cell's `moves::cant_take`). A page offers no
+    /// Ownership then. Unset alone in it, or while a move waits into it
+    /// (its Withdraw stays offered).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cant_move: Option<String>,
 }
 
 /// What is sold (decision 25; `fragment_core::stripe::offer`), in

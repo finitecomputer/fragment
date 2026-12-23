@@ -598,9 +598,9 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "solo seat": solo_seat.body, "admin's alone": admin_seat.body["alone"], "owner": solo_view, "row": solo_row }),
     );
     // ---- an org others are in, with no credit of its own (as a card's
-    // org has: only an operator credits an org, docs/billing.md): its
-    // admin's app offers no move into it, and says why before anything is
-    // pressed, the move's own decider asked first
+    // org has: only an operator credits an org, docs/billing.md): no app
+    // of its admin's is offered a move into it, nor Ownership at all, the
+    // move's own decider asked first (its seat says why, for the CLI)
     let lead = api.person()?;
     let led = comp(api, json!({ "email": Api::email_of(&lead), "kind": "seat" }))?;
     let lead_org = led.body["org"]["id"].as_str().context("the lead's org")?.to_string();
@@ -611,28 +611,26 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     let lead_seat = api.signed(&lead, "GET", "/api/seat", None)?;
     let lead_view = owner(api, &lead, &unpaid);
     let mut lead_chrome = s.browser()?;
-    let lead_dialog = match &mut lead_chrome {
+    let lead_row = match &mut lead_chrome {
         Some(b) => {
             b.set_cookie(&format!("{}/", api.base), "fragment_session", &api.sign_in(&Api::email_of(&lead))?)?;
             let page = b.open(&format!("{}/apps", api.base))?;
-            let drawn = b.until(&page, &format!("!!document.querySelector(\"[data-ownership='{unpaid}']\")"), WAIT);
-            b.eval(&page, &format!("document.querySelector(\"[data-ownership='{unpaid}']\").click()"))?;
-            let opened = b.until(&page, "!!document.querySelector('dialog[open] p:not(.form-error)')", WAIT);
-            let said = b.eval(&page, "(() => { const d = document.querySelector('dialog[open]'); return [d?.querySelector('h2')?.textContent ?? null, d?.querySelector('p:not(.form-error)')?.textContent ?? null, [...(d?.querySelectorAll('button') ?? [])].map((b) => b.textContent)]; })()")?;
+            // its row drawn whole (Sharing beside where Ownership would be)
+            let drawn = b.until(&page, &format!("!!document.querySelector(\"article[data-fragment='{unpaid}'] [data-action=sharing]\")"), WAIT);
+            let offered = b.eval(&page, &format!("!!document.querySelector(\"[data-ownership='{unpaid}']\")"))?;
             b.close(page)?;
-            json!({ "drawn": drawn, "opened": opened, "said": said })
+            json!({ "drawn": drawn, "ownership": offered })
         }
-        None => json!({ "drawn": true, "opened": true, "said": [null, lead_view["cantMove"], ["Close"]] }),
+        None => json!({ "drawn": true, "ownership": false }),
     };
     drop(lead_chrome);
-    let why = lead_view["cantMove"].as_str().unwrap_or_default();
+    let why = lead_seat.body["cantMove"].as_str().unwrap_or_default();
     s.ok(
-        "an org others are in but with no credit of its own offers no move into it: its admin's app says why instead (Ownership shows it, with no Move to press)",
-        led.status == 200 && mated.status == 200 && lead_seat.body["alone"] == false
-            && lead_view.get("yourOrg").is_none() && why.contains("credit of its own")
-            && lead_dialog["drawn"] == true && lead_dialog["opened"] == true
-            && lead_dialog["said"][1] == why && lead_dialog["said"][2] == json!(["Close"]),
-        json!({ "seat": lead_seat.body, "owner": lead_view, "dialog": lead_dialog }),
+        "an org others are in but with no credit of its own offers no move into it: its admin's Apps page shows no Ownership, their app offers no org, and their seat says why",
+        led.status == 200 && mated.status == 200 && lead_seat.body["alone"] == false && why.contains("credit of its own")
+            && lead_view["owner"]["kind"] == "person" && lead_view.get("yourOrg").is_none() && lead_view.get("cantMove").is_none()
+            && lead_row["drawn"] == true && lead_row["ownership"] == false,
+        json!({ "seat": lead_seat.body, "owner": lead_view, "row": lead_row }),
     );
     let poor = api.signed(&solo, "POST", &format!("/api/f/{theirs}/owner"), Some(&json!({ "kind": "org", "id": solo_org })))?;
     let sessions = api.create_with(&admin, json!({ "label": s.name("orgsessions"), "template": "sessions" }))?;

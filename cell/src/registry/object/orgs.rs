@@ -115,8 +115,13 @@ impl RegistryCell {
     /// (offered before the others left) keeps its way back: its Withdraw.
     pub(super) fn alone_in_org(&self, m: &MemberRow) -> CellResult<bool> {
         let others = self.count("SELECT COUNT(*) AS n FROM org_members WHERE org = ? AND id != ?", vec![m.org.as_str().into(), m.id.as_str().into()])?;
-        let waiting = || self.count("SELECT COUNT(*) AS n FROM moves_waiting WHERE to_owner = ?", vec![fragment_core::owner::Owner::Org(m.org.clone()).name().into()]);
-        Ok(others == 0 && waiting()? == 0)
+        Ok(others == 0 && !self.moves_wait_into(&m.org)?)
+    }
+
+    /// Whether an app waits to move into `org` (`moves_waiting_to`): its
+    /// Withdraw stays offered, whether or not the org takes apps now.
+    pub(super) fn moves_wait_into(&self, org: &str) -> CellResult<bool> {
+        Ok(self.count("SELECT COUNT(*) AS n FROM moves_waiting WHERE to_owner = ?", vec![fragment_core::owner::Owner::Org(org.to_string()).name().into()])? > 0)
     }
 
     /// The org whose apps `person` administers (FIN-222): its admins, one
@@ -400,7 +405,12 @@ impl RegistryCell {
 
     fn mine(&self, b: Mine) -> CellResult<Mined> {
         let who = self.person_by(&b.by)?;
-        Ok(Mined { mine: self.my_seat(&who.id)?, person: who.id })
+        let mine = self.my_seat(&who.id)?;
+        let moves_waiting = match &mine.org {
+            Some(org) if !mine.alone => self.moves_wait_into(&org.id)?,
+            _ => false,
+        };
+        Ok(Mined { mine, person: who.id, moves_waiting })
     }
 
     pub(super) fn my_seat(&self, person: &str) -> CellResult<MySeat> {

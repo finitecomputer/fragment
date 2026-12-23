@@ -92,6 +92,10 @@ pub(crate) struct Mine {
 pub(crate) struct Mined {
     pub person: String,
     pub mine: MySeat,
+    /// An app waits to move into their org (its Withdraw stays offered,
+    /// whether or not the org takes apps now: `SeatStatus.cant_move`).
+    #[serde(default)]
+    pub moves_waiting: bool,
 }
 
 impl Call for Mine {

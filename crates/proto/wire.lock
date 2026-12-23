@@ -10,7 +10,6 @@ bound AddSchedule.when default null
 bound AnswerAsk.allow default false
 bound AnswerAsk.replace default false
 bound AnswerAsk.value default null
-bound AppOwner.cantMove default null
 bound AppOwner.moving default null
 bound AppOwner.yourOrg default null
 bound AskSecret.hosts default []
@@ -243,7 +242,6 @@ field AnswerAsk.allow optional boolean
 field AnswerAsk.held required string
 field AnswerAsk.replace optional boolean
 field AnswerAsk.value optional string|null
-field AppOwner.cantMove optional string|null
 field AppOwner.moving optional Moving|null
 field AppOwner.owner required OwnerRef
 field AppOwner.yourOrg optional OrgRef|null

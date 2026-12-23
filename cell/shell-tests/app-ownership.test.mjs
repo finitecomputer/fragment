@@ -1,12 +1,13 @@
 // cell/shell/app-ownership.js, an app's Ownership dialog (FIN-222): a
 // refusal says why in the platform's words, since trying again changes
 // nothing (an org with no credit of its own, say); only a fault or a
-// dropped connection says Try again. The real `ownership`, its page faked.
+// dropped connection says Try again. The real `ownership`, its page faked;
+// and `movesInto`, which decides whether Apps offers Ownership at all.
 // Run by `cargo xtask check` on the pinned Node (xtask/src/js_syntax.rs).
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ownership } from "../shell/app-ownership.js";
+import { movesInto, ownership } from "../shell/app-ownership.js";
 
 class Node {
   constructor(tag, cls, text) {
@@ -81,23 +82,16 @@ test("a fault, a gateway's page or a dropped connection says Try again", async (
   assert.equal((await moveRefused(new TypeError("Failed to fetch"))).said, again);
 });
 
-test("an org that can't pay yet: its reason in place of Move, before anything is pressed", async () => {
-  const body = new Node("body");
-  globalThis.document = { body };
+test("Ownership is offered only into an org with someone else in it that takes apps now (GET /api/seat)", () => {
+  const org = { id: "org-1", name: "Acme" };
+  // someone else in it, and it takes apps: theirs could move there
+  assert.deepEqual(movesInto({ alone: false, org }), org);
+  assert.deepEqual(movesInto({ alone: false, seat: { org }, org: { id: "other" } }), org, "their seat's org first");
+  // alone in it, or no seat answer at all: nowhere to move one
+  assert.equal(movesInto({ alone: true, org }), null);
+  assert.equal(movesInto(null), null);
+  // it takes no app now (no credit of its own): no Ownership, so never a
+  // Move to be refused, nor a dialog to say so
   const why = "An org pays for its apps from credit of its own, which Finite adds, and yours has none right now.";
-  let posted = false;
-  const api = async (method) => {
-    if (method === "GET") return { owner: { kind: "person", id: "npub1me" }, cantMove: why };
-    posted = true;
-    throw new Error("nothing is sent");
-  };
-  const open = ownership({ el: (tag, cls, text) => new Node(tag, cls, text), api }, { name: "trip", title: "Trip planner" }, () => {});
-  await open.onclick();
-  await settle();
-  const form = body.children[0].children[0];
-  assert.equal(walk(form).find((n) => n.tag === "h2").textContent, "“Trip planner” can’t move to your org yet");
-  assert.ok(walk(form).some((n) => n.tag === "p" && n.textContent === why), "its reason shown");
-  // no Move to press: Close alone
-  assert.deepEqual(walk(form).filter((n) => n.tag === "button").map((b) => b.textContent), ["Close"]);
-  assert.equal(posted, false);
+  assert.equal(movesInto({ alone: false, org, cantMove: why }), null);
 });
