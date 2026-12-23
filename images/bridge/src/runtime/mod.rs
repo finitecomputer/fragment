@@ -210,6 +210,14 @@ pub struct Credential {
     pub granted: Vec<String>,
 }
 
+/// What an agent whose runtime reads `AGENTS.md` (Claude Code's, Codex's,
+/// Antigravity's) is told there of its owner's secrets, as our Hermes image
+/// tells its agents on every turn (hermes-boot `SECRETS`): never asked for
+/// in chat, the keys it may use listed first, and each asked for by the
+/// name listed (FIN-1299, 2026-12-23: an agent could not tell which keys
+/// it may use, and a near-miss name showed its person a paste card).
+pub const SECRETS: &str = "Never ask your owner to paste a key or token in chat. Run `fragment vault list` for the keys you may use (name, hosts, whose), then `fragment vault ask <name> --why \"…\" --to <host>` by the exact name it lists: one you hold prints its stand-in at once; for any other your owner gets a card on their screen, and you a stand-in, never the value (`fragment skill`, \"A secret your person has\").";
+
 /// The most credentials one agent is given (the platform's catalog holds
 /// at most 64 providers, and multi-account connections may emit several
 /// credentials for one provider).
