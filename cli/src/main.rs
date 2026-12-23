@@ -2131,6 +2131,16 @@ fn owner_label(owner: &fragment_proto::owner::OwnerRef) -> &str {
     }
 }
 
+/// Why an app can't move to its owner's org, when the server names none
+/// (`yourOrg`): it is the org's already, or its owner is in none with
+/// anyone else in it, which no retry changes
+fn no_org_move(name: &str, owner: &fragment_proto::owner::OwnerRef) -> String {
+    match owner {
+        fragment_proto::owner::OwnerRef::Org { .. } => format!("{name} belongs to {} already.", owner_label(owner)),
+        fragment_proto::owner::OwnerRef::Person { .. } => format!("You can’t move {name} to an org: only its owner can, into an org with someone else in it."),
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     let j = cli.json || json_env_flag();
 
@@ -3751,7 +3761,7 @@ fn run(cli: Cli) -> Result<()> {
                         (_, Some(email)) => MoveTo::Person { email: email.trim().to_ascii_lowercase() },
                         (true, None) => {
                             let o: AppOwner = c.call_as(c.get(&format!("/api/f/{name}/owner"))?)?;
-                            let org = o.your_org.ok_or_else(|| usage(format!("You can’t move {name} to your org.")))?;
+                            let org = o.your_org.ok_or_else(|| usage(no_org_move(&name, &o.owner)))?;
                             MoveTo::Org { id: org.id }
                         }
                         (false, None) => return Err(usage("Use --org or --to <email>.")),
@@ -4347,6 +4357,18 @@ fn scaffold(dir: &Path, tpl_name: &str) -> Result<(Vec<&'static str>, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Goal: `fragment owner move NAME --org` the server offers no org for
+    /// says why, as no retry changes it: the app is the org's already, or
+    /// its owner is alone in theirs (or in none).
+    #[test]
+    fn a_move_to_no_org_says_why() {
+        use fragment_proto::owner::OwnerRef;
+        let org = OwnerRef::Org { id: "org-1".into(), name: Some("Acme".into()) };
+        assert_eq!(no_org_move("wiki", &org), "wiki belongs to Acme already.");
+        let person = OwnerRef::Person { id: "npub1x".into(), email: Some("a@x.test".into()) };
+        assert!(no_org_move("wiki", &person).contains("into an org with someone else in it"));
+    }
 
     /// Goal: login's opener is started, not waited for: one that never
     /// returns (a browser `xdg-open` ran in the foreground) costs nothing.
