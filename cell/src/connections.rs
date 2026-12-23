@@ -951,3 +951,33 @@ async fn finish(req: &Request, env: &Env, cfg: &Config, url: &Url, provider: &st
     Ok(Ok(()))
 }
 
+/// `owner`'s token for the connected account `conn` they lend an app
+/// (`Secret::connection`), for that app's fetch to `host` (jobs.rs
+/// `step_fetch`), asked for each fetch: the account in that slot, as their
+/// agents' swap uses it (computer/object.rs `connection_token`). Only while
+/// it is connected: a disconnect's fence stops it (`connection_states`),
+/// and so does Pipes' own word on the account (`custody::access_token`). A
+/// lend names the slot, not a moment of it, so connecting the same account
+/// again keeps it working.
+pub(crate) async fn lent_token(env: &Env, cfg: &Config, owner: &str, conn: &fragment_proto::vault::ConnectionRef, host: &str) -> CellResult<String> {
+    let provider = cfg.providers.named(&conn.provider, true).ok_or_else(|| CellError::new(ErrorCode::Forbidden, format!("{} is no connection this deployment offers now", conn.provider)))?;
+    let not_connected = || CellError::new(ErrorCode::NotConnected, format!("connect {} first: the account lent is not connected", provider.title()));
+    let user = workos_user(env, cfg, owner).await?.ok_or_else(not_connected)?;
+    let fenced = fenced_at(env, cfg, &user).await?;
+    if fenced.providers.iter().any(|f| f == &conn.provider) {
+        return Err(not_connected());
+    }
+    let whose = crate::custody::Whose { person: owner, user: &user };
+    // of several, only that one of theirs, and not one a disconnect fences
+    if let Some(id) = conn.account.as_deref() {
+        let theirs = accounts::listed(&crate::custody::accounts(env, cfg, &cfg.workos()?.api, whose).await?, &conn.provider).map_err(|e| CellError::new(ErrorCode::UpstreamFailed, e))?;
+        let here: Vec<&str> = fenced.accounts.iter().filter(|f| f.provider == conn.provider).map(|f| f.identifier.as_str()).collect();
+        match accounts::fenced(theirs, false, &here).iter().find(|a| a.id.as_deref() == Some(id)).map(|a| a.state) {
+            Some(ProviderState::Connected) => {}
+            Some(ProviderState::NeedsReauthorization) => return Err(CellError::new(ErrorCode::NotConnected, format!("connect {} again: the account lent needs authorizing again", provider.title()))),
+            _ => return Err(not_connected()),
+        }
+    }
+    let at = provider.account_host.as_ref().map(|a| (a, host));
+    crate::custody::access_token(env, cfg, &conn.provider, whose, conn.account.as_deref(), at, |_| {}).await
+}

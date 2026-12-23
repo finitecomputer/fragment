@@ -963,6 +963,16 @@ impl FragmentCell {
                 self.schedule().await?;
                 json!({ "pollAt": now, "aged": aged })
             }
+            Some("defer-search") => {
+                // Simulate a batch claimed just before its sender stopped.
+                // Wait out existing claims: their replies can undo the hold.
+                let idle = self.search_due_at()?.is_none();
+                if idle {
+                    self.exec("UPDATE search_outbox SET next_at = ?", vec![SqlStorageValue::Integer(js::now_ms() + crate::search::CLAIM_MS)])?;
+                    self.schedule().await?;
+                }
+                json!({ "deferred": idle })
+            }
             Some("hold-rows") => {
                 // while on, the alarm sends no list row (`on_alarm`): a row
                 // a list shows was sent by a request's own flush or its
@@ -977,7 +987,7 @@ impl FragmentCell {
                 json!({ "ok": true })
             }
             _ => return Err(CellError::invalid("op is fail-deliveries, fail-outbox, fail-triggers, drop-effects, fail-meter-acks, fail-after-paid, forget-steps,
- hold-advances, advance-held, hold-woke, woke-held, forget-live, age-live, drop-live, ledger, age, members, code-builds, alarm, age-outside, age-invites, meter-now, meter, forget-standing, receipt-before, cron-now, poll-now, age-blobs, hold-rows, or ended")),
+ hold-advances, advance-held, hold-woke, woke-held, forget-live, age-live, drop-live, ledger, age, members, code-builds, alarm, age-outside, age-invites, meter-now, meter, forget-standing, receipt-before, cron-now, poll-now, age-blobs, defer-search, hold-rows, or ended")),
         })
     }
 }

@@ -148,6 +148,21 @@ their Vault and never move, and an app's own stay with the app).
   code can make it use the key toward its hosts (the binding is its
   owner's grant to that app), so the CLI says so where it binds one. An
   app's inbox-verification keys stay its own.
+- **Connected accounts lent to apps** (FIN-1101): a Vault entry may name a
+  connected account (`connection: {provider, account?}`) instead of a
+  pasted value (`sealed = ""`, no token stored): a grant from that account
+  to the apps it names, nothing more. Its provider's catalog row sets the
+  allowed hosts and placements (`swap::AppPlan` behind `Plan::of`),
+  `permit::may_use(Hand::App, What::Lent)` decides whether a run may use
+  it, and `connections::lent_token` asks for the account's token on each
+  fetch through `custody::access_token`, as a computer's swap does, with
+  the response redacted. The account's own state decides the rest, as it
+  does for agents: a disconnect stops it, and connecting the same account
+  again (whatever its scopes) keeps every lend working. A single-account
+  provider's lend is that provider's account, whichever the person
+  connects; one of several names the account's id, and a disconnect of
+  that account ends its lends, as it ends its nickname and default:
+  connected again, it is a new account, lent to nothing until lent again.
 - **A grant is its life's, not its name's** (FIN-678; Paul, 2026-12-01:
   what is bound to a fragment or agent is bound to its life, its npub).
   Its person names agents and apps by their fragments' names; as a secret
@@ -350,7 +365,13 @@ they give.
 FIN-1299: an org is an owner, so it keeps a Vault of its own. It is the
 same `Vault` object and the same rules, named for the org
 (`org:<org id>`, `fragment_core::vault::org_vault`). An org's id is never a
-person's identity, and no later org takes it.
+person's identity, and no later org takes it. Every row of either is one
+`Secret`: a value it seals or a connected account it lends
+(`connection`), and the grant list of who may use it (`agents`, `apps`,
+`people`), checked by one `fragment_core::vault::check_for`. A person's
+rows name their agents and apps. An org's rows name its people and seal
+a pasted key. A connected account is its person's to lend to their own
+apps, so an org's put of one is refused.
 
 - **Its admins alone write it, in person** (`GET|PUT|DELETE
   /api/vault/org[/{secret}]`). They list, put and remove its secrets; an

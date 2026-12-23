@@ -148,22 +148,38 @@ where that frame can't sign in, in a tab.
   and anything else that is neither words, a file nor one of the kinds
   above (a poll, a game); none of it goes on.
 - **Replies and files out:** `mirror` sends each reply an agent posts
-  here (not its interim words) via Telegram's native Markdown
-  (`sendRichMessage`, falling back once to plain `sendMessage` if
-  Telegram rejects the rich payload), and what of its turns on `work`
+  here (not its interim words), and what of its turns on `work`
   its owner hears, as `applib/turn-status.mjs` (the SimpleX connector's,
   every door's) takes and words it: each question it asks them (worded
   literally by `applib/question.mjs`), a turn that failed (as the chat's
   page says it: "Your agent could not finish: …"), and the platform's own
   card asking them (their credit, their accounts, a delete or a cap),
   which says to answer it in Finite, to the paired chat, while the door
-  is open. A
-  reply's files follow its words, each from this chat's blobs (its agent
+  is open. A reply and a question in words go in Telegram's native
+  Markdown (`sendRichMessage`); a question with buttons, a turn that
+  failed and the platform's card go as plain text. A reply and a
+  question answer the message their turn answers, as Telegram shows one
+  (`reply_parameters`: `intake` keeps each relayed message's id under
+  its turn's, the id `applib/turn-status.mjs` gives it; one from a chat
+  no longer paired answers none). A reply goes whole: past a message's
+  length, in marked parts cut where a reader would, a code block closed
+  and opened again across a cut (`applib/parts.mjs`, Slack's too); a part
+  Telegram refuses as formatted goes as plain text (`sendMessage`), in
+  parts of its own. A `#` that starts a line's words (`#89`) goes
+  escaped, since Telegram would show it as a heading, and a part with an
+  email-shaped token goes with Telegram's link detection off, which would
+  otherwise refuse the whole message (Hermes sends both so). A reply's
+  files follow its words, each from this chat's blobs (its agent
   uploads them here) as the file of a Bot API upload (`job.fetch`'s
   `form`: the platform streams the blob to Telegram): a JPEG, PNG or WebP
   image up to 10 MB as a photo (`sendPhoto`, which Telegram compresses
-  as it shows it), anything else, or an image Telegram will not take as
-  a photo, as a document with its name and type (`sendDocument`). At most
+  as it shows it), an Ogg Opus file as a voice message (`sendVoice`,
+  played in the chat), an MP3 or M4A as an audio file (`sendAudio`,
+  which takes those alone), as Hermes' own Telegram adapter sends them,
+  and anything else (other audio too: a WAV or a FLAC), or a
+  file Telegram will not take as its kind (an image too wide for a
+  photo, a voice message from an account that takes none from bots), as
+  a document with its name and type (`sendDocument`). At most
   8 go, as many as one message carries. A file past what a bot may send
   (50 MB), or one Telegram refuses, is named in a line after them, which
   says it is in the agent's chat in Finite. Their next message answers a
@@ -193,7 +209,9 @@ where that frame can't sign in, in a tab.
   won't take (one with a `-`, which still runs typed); until its agent
   has run once here there is no menu, and a `/` line is words.
 - **Buttons:** a question's options go as Telegram buttons under its
-  words (an inline keyboard; `ask`), and a tap on one by the paired
+  words (an inline keyboard; `ask`), one plain `sendMessage` answering
+  the message its turn answers (its words past 4,096 cut, said so: its
+  buttons need the one message), and a tap on one by the paired
   account answers it as tapping it in the chat does (a `prompt_response`,
   relayed), Telegram showing "Sent: <its label>"; choices too long for a
   button are numbered, each in full in the question; a question that also

@@ -8,7 +8,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createSecrets, parseHosts, placeLabel } from "../shell/secrets.js";
+import { createSecrets, parseHosts, placeLabel, availableConnections, connectionStatus } from "../shell/secrets.js";
 
 class Node {
   constructor(tag, cls, text) {
@@ -73,7 +73,7 @@ const sheetSays = (sheet) => walk(sheet).find((x) => x.className.includes("secre
 
 // `vault`: what `GET /api/vault` answers (the secret as it is now); `vaultApi`,
 // in its place, a Vault of the test's own
-function setup(vault = { secrets: [] }, agents = [{ fragment: "ada--k3x9" }, { fragment: "bea--k3x9" }], vaultApi = null, onReopen = null, asks = { now: () => 1, current: () => true }, embedded = false, me = null) {
+function setup(vault = { secrets: [] }, agents = [{ fragment: "ada--k3x9" }, { fragment: "bea--k3x9" }], vaultApi = null, onReopen = null, asks = { now: () => 1, current: () => true }, embedded = false, apps = [], me = null) {
   globalThis.MutationObserver ??= class {
     observe() {}
     disconnect() {}
@@ -111,6 +111,7 @@ function setup(vault = { secrets: [] }, agents = [{ fragment: "ada--k3x9" }, { f
       return node;
     },
     computerAgents: () => agents,
+    apps: () => apps,
     asks,
     isOpen: () => true,
     embedded,
@@ -794,10 +795,10 @@ test("an org's admin named on its key is told why an edit is refused in the shee
     if (method === "GET") return { secrets: [] };
     throw Object.assign(new Error("at most 8 hosts"), { status: 400 });
   };
-  const { orgKeys, secretsSection } = setup(null, undefined, vaultApi, null, undefined, false, { id: ADA });
+  const { orgKeys, secretsSection } = setup(null, undefined, vaultApi, null, undefined, false, [], { id: ADA });
   const keys = orgKeys(orgVault([mailchimp()]), acme);
   // Settings draws its Secrets too, where the same key is theirs to read
-  secretsSection({ secrets: [] }, orgVault([mailchimp()]));
+  secretsSection({ secrets: [] }, null, orgVault([mailchimp()]));
   const card = walk(keys).find((n) => n.dataset?.secret === "mailchimp");
   walk(card).find((n) => n.dataset?.action === "open").onclick();
   const sheet = walk(card).find((n) => n.tag === "dialog");
@@ -809,13 +810,167 @@ test("an org's admin named on its key is told why an edit is refused in the shee
 });
 
 test("a person an org's key names sees it under Secrets as their org's, with nothing to press; one naming others not at all", () => {
-  const { secretsSection } = setup(undefined, undefined, null, null, undefined, false, { id: ADA });
+  const { secretsSection } = setup(undefined, undefined, null, null, undefined, false, [], { id: ADA });
   const other = { ...mailchimp(), name: "sendgrid", people: [BEA] };
-  const s = secretsSection({ secrets: [github()] }, orgVault([mailchimp(), other]));
+  const s = secretsSection({ secrets: [github()] }, null, orgVault([mailchimp(), other]));
   const card = walk(s).find((n) => n.dataset?.secret === "mailchimp");
   assert.equal(card.dataset.org, "Acme");
   assert.ok(walk(card).some((n) => n.className === "provider-foot" && n.textContent === "From Acme"));
   assert.deepEqual(walk(card).filter((n) => n.tag === "button" || n.tag === "dialog" || n.tag === "input"), [], "no value, no edit");
   assert.equal(walk(s).find((n) => n.dataset?.secret === "sendgrid"), undefined);
   assert.ok(walk(s).find((n) => n.dataset?.secret === "github" && !n.dataset.org), "their own beside it");
+});
+
+const linkedAccounts = () => ({
+  providers: [
+    {
+      provider: "google",
+      name: "Google",
+      kind: "connection",
+      state: "connected",
+      accounts: [
+        { id: "acct_1", account: "alice@work.test", nickname: "Work", state: "connected", granted: ["gmail.readonly"] },
+        { id: "acct_2", account: "alice@home.test", state: "needs_reauthorization", granted: ["gmail.readonly"] },
+        { id: "acct_3", account: "alice@old.test", state: "not_connected" },
+      ],
+    },
+    { provider: "linear", name: "Linear", kind: "connection", state: "connected", account: "alice@linear.test", granted: ["read"] },
+    { provider: "openrouter", name: "OpenRouter", kind: "own", state: "set" },
+  ],
+});
+
+test("availableConnections and connectionStatus read the account's state from the connections listing alone", () => {
+  const avail = availableConnections(linkedAccounts());
+  assert.deepEqual(avail.map((c) => [c.provider, c.account, c.label]), [
+    ["google", "acct_1", "Google · Work"],
+    ["linear", null, "Linear · alice@linear.test"],
+  ]);
+  const active = connectionStatus({ connection: { provider: "google", account: "acct_1" } }, linkedAccounts());
+  assert.equal(active.active, true);
+  assert.equal(active.accountLabel, "Work");
+  assert.equal(active.stateLabel, "Connected");
+
+  // a single-account lend is its provider's slot: connected again, it is the one used
+  const single = connectionStatus({ connection: { provider: "linear" } }, linkedAccounts());
+  assert.equal(single.active, true);
+
+  const reauth = connectionStatus({ connection: { provider: "google", account: "acct_2" } }, linkedAccounts());
+  assert.equal(reauth.needsConnect, true);
+  assert.equal(reauth.stateLabel, "Reconnect required");
+
+  // listed but not connected (its disconnect under way, or fenced): connecting it again revives it
+  const fenced = connectionStatus({ connection: { provider: "google", account: "acct_3" } }, linkedAccounts());
+  assert.equal(fenced.needsConnect, true);
+  assert.equal(fenced.stateLabel, "Not connected");
+  const off = linkedAccounts();
+  off.providers[1].state = "not_connected";
+  assert.equal(connectionStatus({ connection: { provider: "linear" } }, off).needsConnect, true, "a single-account lend waits for its provider's account");
+
+  // one of several no longer listed: its disconnect ended it; connected again, it is a new account
+  const gone = connectionStatus({ connection: { provider: "google", account: "acct_9" } }, linkedAccounts());
+  assert.equal(gone.needsConnect, false);
+  assert.equal(gone.gone, true);
+  assert.equal(gone.stateLabel, "Account disconnected");
+
+  assert.equal(connectionStatus({ connection: { provider: "gone" } }, linkedAccounts()).stateLabel, "Provider unavailable");
+  assert.equal(connectionStatus({ connection: { provider: "linear" } }, null).stateLabel, "Couldn't check account");
+});
+
+test("Vault connected account card: an account of several disconnected says its lend ended with it", () => {
+  const entry = {
+    name: "google-old",
+    hosts: [],
+    place: {},
+    agents: [],
+    apps: [{ app: "cal--k3x9", key: "GOOGLE_TOKEN" }],
+    connection: { provider: "google", account: "acct_9" },
+    lives: { agents: {}, apps: { "cal--k3x9": "npub-cal" } },
+    setAt: 1700000000000,
+    revision: "rev-conn-9",
+  };
+  const { secretsSection } = setup({ secrets: [entry] }, undefined, null, null, undefined, false, [{ name: "cal--k3x9", title: "Calendar" }]);
+  const card = walk(secretsSection({ secrets: [entry] }, linkedAccounts())).find((n) => n.dataset?.secret === "google-old");
+  assert.ok(card, "card rendered");
+  assert.ok(walk(card).some((n) => n.className === "provider-light warn"), "warned");
+  assert.ok(walk(card).some((n) => n.textContent.includes("Account disconnected")), "says so");
+  const sheet = walk(card).find((n) => n.dataset?.secretSheet === "google-old");
+  assert.ok(walk(sheet).some((n) => n.textContent.includes("adds it as a new account")), "and that connecting it again is a new account");
+  assert.ok(!walk(sheet).some((n) => n.textContent.includes("its apps use the account as soon as it is")), "never promises it comes back");
+});
+
+test("Vault connected account card: lend dialog (no preselected app), app removal, per-app renewal, embedded read-only", async () => {
+  const apps = [
+    { name: "cal--k3x9", title: "Calendar" },
+    { name: "chute--k3x9", title: "Chute" },
+    { name: "extra--k3x9", title: "Extra" },
+  ];
+  const entry = {
+    name: "google-cal",
+    hosts: [],
+    place: {},
+    agents: [],
+    apps: [
+      { app: "cal--k3x9", key: "GOOGLE_TOKEN" },
+      { app: "chute--k3x9", key: "GOOGLE_TOKEN" },
+    ],
+    connection: { provider: "google", account: "acct_1" },
+    lives: { agents: {}, apps: { "cal--k3x9": "npub-cal", "chute--k3x9": null } },
+    setAt: 1700000000000,
+    revision: "rev-conn-1",
+  };
+
+  // Embedded frame is strictly read-only for connected accounts too
+  const emb = setup({ secrets: [entry] }, undefined, null, null, undefined, true, apps);
+  const embSec = emb.secretsSection({ secrets: [entry] }, linkedAccounts());
+  assert.ok(walk(embSec).some((n) => n.dataset?.secret === "google-cal"));
+  assert.deepEqual(walk(embSec).filter((n) => n.tag === "button" || n.tag === "dialog" || n.tag === "select"), []);
+
+  const { secretsSection, calls } = setup({ secrets: [entry] }, undefined, null, null, undefined, false, apps);
+  const page = secretsSection({ secrets: [entry] }, linkedAccounts());
+  const card = walk(page).find((n) => n.dataset?.secret === "google-cal");
+  assert.ok(card, "connection card rendered");
+  assert.ok(walk(card).some((n) => n.className === "provider-light on"), "lit while its account is connected");
+  assert.ok(walk(card).some((n) => n.textContent.includes("Anyone you share an app with")), "sharing notice shown");
+  assert.ok(!walk(card).some((n) => n.dataset?.action === "approve-connection"), "nothing to approve again");
+
+  // Remove one app
+  const rmApp = walk(card).find((n) => n.dataset?.action === "remove-app" && n.dataset?.app === "chute--k3x9");
+  await rmApp.onclick();
+  assert.deepEqual(calls[0].body, { connection: { provider: "google", account: "acct_1" }, apps: [{ app: "cal--k3x9", key: "GOOGLE_TOKEN" }], held: "rev-conn-1" });
+
+  // Grant again: an app made again since, as it is now
+  const renew = walk(card).find((n) => n.dataset?.action === "renew-app" && n.dataset?.app === "chute--k3x9");
+  assert.equal(renew.disabled, false);
+  await renew.onclick();
+  assert.deepEqual(calls[1].body.renew, ["chute--k3x9"]);
+
+  // Its account not connected: amber, told where to connect it, and its apps still editable
+  const lapsed = setup({ secrets: [entry] }, undefined, null, null, undefined, false, apps);
+  const lapsedLinked = linkedAccounts();
+  lapsedLinked.providers[0].accounts[0].state = "needs_reauthorization";
+  const lapsedCard = walk(lapsed.secretsSection({ secrets: [entry] }, lapsedLinked)).find((n) => n.dataset?.secret === "google-cal");
+  assert.ok(walk(lapsedCard).some((n) => n.className === "provider-light warn"));
+  assert.ok(walk(lapsedCard).some((n) => n.textContent.includes("Connect Google again in Settings → Connections")));
+  const addSelect = walk(walk(lapsedCard).find((n) => n.className === "secret-app-form")).find((n) => n.dataset?.field === "app");
+  assert.equal(addSelect.disabled, false);
+
+  // Lend connected account dialog never preselects an app
+  const dialog = walk(page).find((n) => n.dataset?.addConnection === "1");
+  assert.ok(dialog, "lend connected account dialog rendered");
+  const appSel = walk(dialog).find((n) => n.dataset?.field === "app");
+  const submit = walk(dialog).find((n) => n.tag === "button" && n.type === "submit");
+  assert.equal(appSel.value, "", "no app preselected");
+  assert.equal(submit.disabled, true, "submit disabled until app chosen");
+  appSel.value = "cal--k3x9";
+  appSel.onchange();
+  assert.equal(submit.disabled, false);
+  const form = walk(dialog).find((n) => n.tag === "form");
+  await form.onsubmit({ preventDefault() {} });
+  assert.equal(calls[2].method, "PUT");
+  assert.equal(calls[2].path, "/api/vault/google-cal-2");
+  assert.deepEqual(calls[2].body, {
+    connection: { provider: "google", account: "acct_1" },
+    apps: [{ app: "cal--k3x9", key: "GOOGLE_TOKEN" }],
+    held: "none",
+  });
 });

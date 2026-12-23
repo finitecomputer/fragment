@@ -57,7 +57,7 @@ use fragment_core::catalog::Kind;
 use fragment_core::own_signin;
 use fragment_core::vault::{self as rules, LifeUse, Placing};
 use fragment_proto::computer::ProviderState;
-use fragment_proto::vault::{AnswerAsk, AppUse, AskSecret, AskState, LendSecret, Lives, OrgSecretList, Place, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
+use fragment_proto::vault::{AnswerAsk, AppUse, AskSecret, AskState, ConnectionRef, LendSecret, Lives, OrgSecretList, Place, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use fragment_proto::{ErrorCode, IdentityKind};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -121,10 +121,10 @@ pub(crate) struct FillAsk {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Filled(pub String, pub Place, pub bool);
 
-/// What a use reads of a kept `Secret`: its hosts, its place, its agents
-/// and its apps (none, in a row from before apps), the life each was
-/// granted in (none, in a row from before lives), and its people (an
-/// org's: FIN-1299).
+/// What a use reads of a kept `Secret`: its hosts, its place, its agents,
+/// its apps (none, in a row from before apps), its optional connected account
+/// reference, the life each was granted in (none, in a row from before
+/// lives), and its people (an org's: FIN-1299).
 #[derive(Deserialize)]
 struct Bound {
     hosts: Vec<String>,
@@ -132,6 +132,8 @@ struct Bound {
     agents: Vec<String>,
     #[serde(default)]
     apps: Vec<AppUse>,
+    #[serde(default)]
+    connection: Option<ConnectionRef>,
     #[serde(default)]
     lives: Lives,
     #[serde(default)]
@@ -171,11 +173,15 @@ struct LendAsk(String, String, String, String);
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Ended(pub String, pub String);
 
-/// `vault/lent`'s answer: the value, and the hosts its person set it
+/// `vault/lent`'s answer: a secret's value and the hosts its person set it
 /// toward (the app checks its fetch against them as against its own
-/// secret's). A tuple on the wire.
+/// secret's), or the connected account they lent (its provider's catalog
+/// row says where it goes: `swap::AppPlan`).
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Lent(pub String, pub Vec<String>);
+pub(crate) enum Lent {
+    Secret(String, Vec<String>),
+    Connection(ConnectionRef),
+}
 
 /// `vault/fill`'s answer, in the order asked.
 #[derive(Serialize, Deserialize)]
@@ -849,6 +855,12 @@ impl VaultCell {
             return Ok("{}".into());
         }
         self.still_held(name, put.held.as_deref())?;
+        if put.connection.is_some() {
+            if receipt.is_some() {
+                return Err(CellError::invalid("a hand-off carries a value, not a connected account"));
+            }
+            return self.put_connection(whose, name, put).await;
+        }
         let Some(value) = put.value.as_deref() else {
             if receipt.is_some() {
                 return Err(CellError::invalid("a hand-off carries its value"));
@@ -857,15 +869,16 @@ impl VaultCell {
         };
         // as the rules check it and it is kept: its ends' whitespace trimmed
         let value = rules::trimmed(value);
-        // with a value, what is held is not read by the rules
-        let checked = rules::check_for(whose, name, put, None, &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
+        // check against any kept entry so a saved secret and a connected account
+        // entry never silently switch kinds without removing first
+        let kept: Option<Secret> = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?.first().map(stored).transpose()?;
+        let checked = rules::check_for(whose, name, put, kept.as_ref(), &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
         if checked.placing == Placing::Nip98 && fragment_nip98::Keys::from_secret_hex(value).is_none() {
             return Err(CellError::invalid(format!("a secret's value: {}", rules::NOSTR_KEY)));
         }
         // the lives it grants, and its seal, first (each may yield): the
         // checks and the write below share one turn, and a wipe that ended
         // meanwhile stops it
-        let kept: Option<Secret> = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?.first().map(stored).transpose()?;
         let lives = self.lives_granted(kept.as_ref(), &checked, put, given).await?;
         let sealed = crate::keys::seal(&self.env, &self.scope(), value.as_bytes()).await?;
         if self.wiped.get() {
@@ -877,6 +890,12 @@ impl VaultCell {
             still()?;
         }
         let existing = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?;
+        if let Some(row) = existing.first() {
+            let held_now: Secret = stored(row)?;
+            if held_now.connection.is_some() {
+                return Err(CellError::invalid(format!("a secret's connection: {name} lends a connected account: remove it first to save a secret under this name")));
+            }
+        }
         if let Some(r) = receipt {
             // a hand-off beside this one put it while this one sealed
             if received(r)? {
@@ -894,7 +913,7 @@ impl VaultCell {
         }
         self.room(name, &checked.hosts)?;
         self.binds_alone(name, &checked.apps)?;
-        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, people: checked.people, lives, set_at: js::now_ms(), revision: None };
+        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, people: checked.people, connection: None, lives, set_at: js::now_ms(), revision: None };
         let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         self.sql().exec(
             "INSERT INTO secrets (name, sealed, secret) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET sealed = excluded.sealed, secret = excluded.secret",
@@ -932,7 +951,7 @@ impl VaultCell {
             let rows = self.rows("SELECT sealed, secret FROM secrets WHERE name = ?", vec![name.into()])?;
             let held: Option<Secret> = rows.first().map(stored).transpose()?;
             let sealed = rows.first().and_then(|r| r["sealed"].as_str()).unwrap_or_default().to_string();
-            let checked = rules::check_for(whose, name, put, held.as_ref().map(|s| &s.place), &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
+            let checked = rules::check_for(whose, name, put, held.as_ref(), &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
             Ok((held.ok_or_else(|| CellError::host("the rules kept a value for a secret not held"))?, checked, sealed))
         };
         let lives = {
@@ -946,10 +965,44 @@ impl VaultCell {
         let (held, checked, sealed) = checked()?;
         self.room(name, &checked.hosts)?;
         self.binds_alone(name, &checked.apps)?;
-        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, people: checked.people, lives, set_at: held.set_at, revision: None };
+        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, people: checked.people, connection: None, lives, set_at: held.set_at, revision: None };
         let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", vec![text.as_str().into(), name.into()])?;
         answered(&sealed, &text)
+    }
+
+    /// `put` of a connected account lent to apps (`PutSecret::connection`):
+    /// kept with no value (`sealed` empty) and no token, its provider's
+    /// catalog row where it goes (`lent`). As `place`: checked once to name
+    /// its apps, and again in one turn with its write, after their lives are
+    /// read; its `setAt` the first lend's.
+    async fn put_connection(&self, whose: rules::Whose, name: &str, put: &PutSecret) -> CellResult<String> {
+        let checked = || -> CellResult<(Option<Secret>, rules::Checked)> {
+            let held: Option<Secret> = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?.first().map(stored).transpose()?;
+            let checked = rules::check_for(whose, name, put, held.as_ref(), &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
+            Ok((held, checked))
+        };
+        let lives = {
+            let (held, checked) = checked()?;
+            self.lives_granted(held.as_ref(), &checked, put, None).await?
+        };
+        if self.wiped.get() {
+            return Err(CellError::new(ErrorCode::Forbidden, "this person was wiped: their vault keeps nothing"));
+        }
+        self.still_held(name, put.held.as_deref())?;
+        let (held, checked) = checked()?;
+        if held.is_none() {
+            self.room_for_one_more()?;
+        }
+        self.binds_alone(name, &checked.apps)?;
+        let set_at = held.map_or_else(js::now_ms, |h| h.set_at);
+        let secret = Secret { name: name.to_string(), hosts: vec![], place: Place::default(), agents: vec![], apps: checked.apps, people: checked.people, connection: checked.connection, lives, set_at, revision: None };
+        let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
+        self.sql().exec(
+            "INSERT INTO secrets (name, sealed, secret) VALUES (?, '', ?) ON CONFLICT (name) DO UPDATE SET sealed = '', secret = excluded.secret",
+            vec![name.into(), text.as_str().into()],
+        )?;
+        answered("", &text)
     }
 
     /// Whether the Vault has room for one more secret (`rules::SECRETS_MAX`).
@@ -1036,7 +1089,7 @@ impl VaultCell {
         let mut usable = vec![];
         for r in self.rows("SELECT name, secret FROM secrets ORDER BY name", vec![])? {
             let s: Bound = stored(&r)?;
-            if s.hosts.is_empty() {
+            if s.connection.is_some() || s.hosts.is_empty() {
                 continue;
             }
             let name = r["name"].as_str().unwrap_or_default();
@@ -1220,6 +1273,10 @@ impl VaultCell {
         let not_its = || CellError::new(ErrorCode::NotConnected, format!("{name} is no secret of {}'s: its person keeps it in their vault, for this agent (PUT /api/vault/{name})", b.agent));
         let Some(row) = rows.first() else { return refused(false, not_its()) };
         let s: Bound = stored(row)?;
+        // a connected account is lent to apps alone, never filled for an agent
+        if s.connection.is_some() {
+            return refused(false, not_its());
+        }
         match rules::grants(&s.agents, &s.lives, &s.people, &b.agent, &b.life, &b.person) {
             LifeUse::Its => {}
             _ if s.agents.contains(&b.agent) => return refused(false, not_lifes(name, &b.agent)),
@@ -1279,17 +1336,26 @@ impl VaultCell {
             return Err(lends_none());
         }
         let name = name.as_str();
+        if let Some(conn) = s.connection {
+            if !self.cfg.providers.named(&conn.provider, true).is_some_and(|p| p.takes(&host).is_some()) {
+                return Err(CellError::new(ErrorCode::Forbidden, format!("{} is lent toward other hosts than this fetch's", want.key)));
+            }
+            return serde_json::to_string(&Lent::Connection(conn)).map_err(|e| CellError::host(e.to_string()));
+        }
         if s.hosts.is_empty() || !s.hosts.contains(&host) || s.place.sign.is_some() {
             return Err(CellError::new(ErrorCode::Forbidden, format!("{} is lent toward other hosts than this fetch's", want.key)));
         }
         let sealed = row["sealed"].as_str().unwrap_or_default().to_string();
+        if sealed.is_empty() {
+            return Err(CellError::host("a secret row has no sealed value"));
+        }
         let opened = crate::keys::open(&self.env, &self.scope(), &sealed).await?;
         if let Some(resealed) = opened.resealed {
             // only over the value opened: its person may have set another meanwhile
             self.sql().exec("UPDATE secrets SET sealed = ? WHERE name = ? AND sealed = ?", vec![resealed.into(), name.into(), sealed.into()])?;
         }
         let value = String::from_utf8(opened.plaintext).map_err(|_| CellError::host("a secret that is not text"))?;
-        serde_json::to_string(&Lent(value, s.hosts)).map_err(|e| CellError::host(e.to_string()))
+        serde_json::to_string(&Lent::Secret(value, s.hosts)).map_err(|e| CellError::host(e.to_string()))
     }
 
     /// The life each of `named` (fragments' names) holds now (fragment/

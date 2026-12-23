@@ -224,10 +224,22 @@ test("connected by this release, its webhook takes taps, and a question's choice
   // choices and words: the choices as buttons, the words their next message
   await w.mirror(card({ prompt: "c-1", text: "What should I plant?", options: [{ id: "c0", label: "Basil" }, { id: "other", label: "Something else", words: true }] }));
   assert.deepEqual(w.calls("sendMessage")[1], { method: "sendMessage", chat_id: OWNER, text: "What should I plant?\n\n(Tap one, or answer in your own words.)", reply_markup: { inline_keyboard: [[{ text: "Basil", callback_data: "q:2:0" }]] } });
-  // words alone, or a code for the computer: words, as every door words them
+  // words alone, or a code for the computer: words, as every door words
+  // them, in Telegram's Markdown as a reply's are (no buttons to carry)
   await w.mirror(card({ prompt: "w-1", text: "What should I call it?", options: [{ id: "other", label: "Other", words: true }] }));
   await w.mirror(card({ prompt: "k-1", text: "Paste the code here.", options: [{ id: "code", label: "Code", words: true, computer: true }] }));
-  assert.deepEqual(w.calls("sendMessage").slice(2).map((m) => [m.text, m.reply_markup]), [["What should I call it?", undefined], ["I need something from you on a card in our chat. Type it there, not here: from there it goes to your computer alone.", undefined]]);
+  assert.equal(w.calls("sendMessage").length, 2, "no buttons, no sendMessage");
+  assert.deepEqual(w.calls("sendRichMessage").map((m) => [m.rich_message.markdown, m.reply_markup]), [["What should I call it?", undefined], ["I need something from you on a card in our chat. Type it there, not here: from there it goes to your computer alone.", undefined]]);
+});
+
+test("a question with buttons answers the message its turn came from, as a reply does; one from a turn Telegram didn't start answers none (FIN-1294)", async () => {
+  const w = await paired({ menu: MENU });
+  w.app.took({ turn: "t1", chat: OWNER, message: 77, bot: w.app.get("bot").id });
+  await w.mirror(card());
+  assert.deepEqual(w.calls("sendMessage")[0].reply_parameters, { message_id: 77, allow_sending_without_reply: true });
+  await w.mirror(card({ turn: "t2", prompt: "p-2" }));
+  assert.equal(w.calls("sendMessage")[1].reply_parameters, undefined);
+  assert.ok(w.calls("sendMessage").every((m) => m.reply_markup.inline_keyboard.length === 2), "its buttons still go");
 });
 
 test("a tap from the account paired answers its question as a press in the chat does, relayed as its owner's, and is answered", async () => {
@@ -391,7 +403,7 @@ test("a webhook Telegram has elsewhere (another connector of the same bot, a ser
   for (const hook of [{ url: "https://elsewhere.example/hook", allowed_updates: ["message"] }, { url: "" }]) {
     const w = await paired({ hook, menu: MENU });
     assert.deepEqual(await w.mirror(card()), { sent: 1 });
-    assert.deepEqual(w.calls("sendMessage")[0], { method: "sendMessage", chat_id: OWNER, text: "Run `rm -rf ./scratch`?\n\n(This one needs a button: answer it in our chat.)" });
+    assert.deepEqual(w.calls("sendRichMessage")[0], { method: "sendRichMessage", chat_id: OWNER, rich_message: { markdown: "Run `rm -rf ./scratch`?\n\n(This one needs a button: answer it in our chat.)" } }, "in Markdown, as a reply's words are");
     await w.deliver(says("hi"));
     w.restart();
     await w.mirror(card({ prompt: "p-2" }));
@@ -411,7 +423,7 @@ test("Telegram refusing to say its webhook, or to set it, is asked again at the 
     const refuse = new Set([method]);
     const w = await paired({ hook: OLD_HOOK, menu: MENU, refuse });
     assert.deepEqual(await w.mirror(card()), { sent: 1 });
-    assert.equal(w.calls("sendMessage")[0].reply_markup, undefined, "words meanwhile");
+    assert.deepEqual([w.calls("sendMessage").length, w.calls("sendRichMessage").length], [0, 1], "words meanwhile, in Markdown");
     refuse.clear();
     assert.deepEqual(await w.mirror(card({ prompt: "p-2" })), { sent: 1 });
     assert.ok(w.calls("sendMessage").at(-1).reply_markup, "then with buttons");
@@ -446,7 +458,7 @@ test("its agent's bridge from before (its menu says nothing it takes through a d
   assert.deepEqual(await w.deliver(says("/usage")), { relayed: true, file: false, typing: 9 });
   assert.deepEqual(w.published.map((p) => [p.kind, p.body.text]), [["message", "/usage"]], "words, as before");
   assert.deepEqual(await w.mirror(card()), { sent: 1 });
-  assert.deepEqual(w.calls("sendMessage").at(-1), { method: "sendMessage", chat_id: OWNER, text: "Run `rm -rf ./scratch`?\n\n(This one needs a button: answer it in our chat.)" });
+  assert.deepEqual(w.calls("sendRichMessage").at(-1), { method: "sendRichMessage", chat_id: OWNER, rich_message: { markdown: "Run `rm -rf ./scratch`?\n\n(This one needs a button: answer it in our chat.)" } }, "in Markdown, as a reply's words are");
   // a button sent before (its computer on the bridge before since): no answer is said sent
   assert.deepEqual(await w.deliver(taps("q:1:0")), { ignored: "its agent takes no taps yet" });
   assert.equal(w.calls("answerCallbackQuery").at(-1).text, "Answer this one in your agent's chat in Finite.");
@@ -487,7 +499,7 @@ test("Telegram not answering at all as its webhook is set again (the platform's 
     assert.deepEqual(await w.deliver(says("/usage")), { relayed: true, command: "usage" });
     assert.deepEqual(w.published.map((p) => p.kind), ["message", "command"]);
     assert.deepEqual(await w.mirror(card()), { sent: 1 });
-    assert.equal(w.calls("sendMessage").at(-1).reply_markup, undefined, "words meanwhile");
+    assert.deepEqual([w.calls("sendMessage").length, w.calls("sendRichMessage").length], [0, 1], "words meanwhile, in Markdown");
     raise.clear();
     assert.deepEqual(await w.mirror(card({ prompt: "p-2" })), { sent: 1 });
     assert.ok(w.calls("sendMessage").at(-1).reply_markup, "then with buttons");
@@ -510,7 +522,7 @@ test("an update's run and its reply's at once set its webhook once: the one that
   assert.deepEqual(await w.deliver(says("/usage")), { relayed: true, command: "usage" });
   assert.deepEqual(reply, { sent: 1 }, "its reply's run, meanwhile, as its update's sets it");
   assert.deepEqual([w.calls("getWebhookInfo").length, w.calls("setWebhook").length], [1, 1], "once");
-  assert.equal(w.calls("sendMessage")[0].reply_markup, undefined, "that question in words: it was not set yet");
+  assert.deepEqual([w.calls("sendMessage").length, w.calls("sendRichMessage").length], [0, 1], "that question in words, in Markdown: it was not set yet");
   assert.deepEqual(await w.mirror(card({ prompt: "p-2" })), { sent: 1 });
   assert.ok(w.calls("sendMessage").at(-1).reply_markup, "the next with buttons");
 });

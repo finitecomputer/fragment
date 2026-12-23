@@ -747,6 +747,15 @@ out, open. What a command asks. Open (`x-fragment-open`, docs/wire): the mover l
 
 Values: `stop_and_stage`, `retire`, `restart`.
 
+### `ConnectionRef`
+
+both, closed. A connected account of its person's (`GET /api/connections`) lent to apps through their Vault (`PutSecret::connection`, `Secret::connection`), with no token kept here. Single-account providers omit `account`; multi-account providers (`accounts_max`) name the chosen connected account id.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `account` | `string` or `null` | optional |  |
+| `provider` | `string` | required |  |
+
 ### `Counts`
 
 out. 
@@ -1167,6 +1176,7 @@ out. One record whose text matched: where it is, when it was written, and a snip
 | `at` | `integer` | required | When it was written (ms). |
 | `channel` | `string` | required |  |
 | `fragment` | `string` | required |  |
+| `retained` | `boolean` | optional | A received copy with no current membership. Show the snippet without a link. |
 | `seq` | `integer` | required | The record's place in its channel. |
 | `snippet` | `string` | required |  |
 
@@ -1510,13 +1520,14 @@ in, closed. `PUT /api/vault/{secret}`: a secret set (or set again), whole. Only 
 
 | field | type | | |
 | --- | --- | --- | --- |
-| `agents` | `array` of `string` | optional | The agents that may use it, each by its fragment's name (Paul, 2026-11-09: per agent). With `apps`, at least one between them; an org's names none (`people`). |
+| `agents` | `array` of `string` | optional | The agents that may use it, each by its fragment's name (Paul, 2026-11-09: per agent). With `apps`, at least one between them; an org's names none (`people`). Omitted for a connected account (`connection`), which lends to apps. |
 | `apps` | `array` of [`AppUse`](#appuse) | optional | The apps that may use it, each under the name its code fills (FIN-615, PR 12: per app, as per agent). |
+| `connection` | [`ConnectionRef`](#connectionref) or `null` | optional | A connected account of its person's (`GET /api/connections`) lent to apps through their Vault, with no token kept here (FIN-1101). Its provider's catalog row sets the allowed hosts and placements; `value`, `hosts`, `agents` and custom `place` are refused with it. |
 | `held` | `string` or `null` | optional | The secret as its writer last read it (`Secret::revision`), or `none` for a name not kept: one that changed since is refused (409) and nothing is written. None, it is set whatever is held. |
-| `hosts` | `array` of `string` | required | The only hosts it is ever sent to (exact DNS names); none, it is parked and fills nothing. |
+| `hosts` | `array` of `string` | optional | The only hosts it is ever sent to (exact DNS names); none, it is parked and fills nothing. Omitted for a connected account (`connection`), whose provider's catalog row sets its hosts. |
 | `people` | `array` of `string` | optional | An org's secret alone (`PUT /api/vault/org/{secret}`, FIN-1299): the people of the org whose agents may use it, each by their npub, as a person's own secret names its agents. A person's secret names none. |
 | `place` | [`Place`](#place) | optional | Where it goes on a request; none, `Authorization: Bearer {}`. |
-| `renew` | `array` of `string` | optional | With `held`, agents of `agents` it grants as they are now though it names them already: an agent made again since, which its person turns on again (Settings). Every other agent and app it grants already keeps the life it was granted, and each it adds is granted the life it holds now (docs/secrets.md, "A person's Vault"). |
+| `renew` | `array` of `string` | optional | With `held`, agents of `agents` or apps of `apps` it grants as they are now though it names them already: a fragment made again since, which its person turns on again (Settings). Every other agent and app it grants already keeps the life it was granted, and each it adds is granted the life it holds now (docs/secrets.md, "A person's Vault"). |
 | `value` | `string` or `null` | optional | The value: a printable token, or, for `place.sign`, a Nostr secret key as 64 hex. None, the value it holds is kept: a secret it does not hold yet, or one that would go from signing to filling or back, is refused (400). |
 
 ### `Reason`
@@ -1691,7 +1702,7 @@ both, closed. Optional generic pre-fire guard on a scheduled record (`AddSchedul
 
 ### `SearchAnswer`
 
-out. `GET /api/search?q=` (any signer): the signer's fragments whose title or name match every word of the query, then the messages that do, newest first, from the fragments they hold a role on now.
+out. `GET /api/search?q=` (any signer): the signer's fragments whose title or name match every word of the query, then the messages that do, newest first, including chat messages kept after leaving.
 
 | field | type | | |
 | --- | --- | --- | --- |
@@ -1706,6 +1717,7 @@ out. A secret as its person reads it: everything but its value.
 | --- | --- | --- | --- |
 | `agents` | `array` of `string` | required |  |
 | `apps` | `array` of [`AppUse`](#appuse) | optional |  |
+| `connection` | [`ConnectionRef`](#connectionref) or `null` | optional | The connected account this entry lends to its `apps` (no token is stored here); none for a pasted or signing secret. |
 | `hosts` | `array` of `string` | required |  |
 | `lives` | [`Lives`](#lives) | required | The life each agent and app it names was granted in (FIN-678); none in a secret kept before lives were. |
 | `name` | `string` | required |  |

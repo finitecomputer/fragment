@@ -127,6 +127,7 @@ impl PlatformEgress {
             "model" => crate::computer::egress::egress_model(req, &env, &ctx, host::PLATFORM).await,
             "vendor" => crate::computer::egress::egress_vendor(req, &env, &ctx).await,
             "tools" => declared_tools(&req, &env).await,
+            "messages" => personal_messages(req, &env).await,
             r => Err(CellError::new(ErrorCode::NotFound, format!("no egress route {r}"))),
         };
         // a refusal keeps its words for the runtime that asked, as a
@@ -149,6 +150,27 @@ pub(crate) async fn whose(env: &Env, agent: &str) -> CellResult<(String, String)
         (Some(identity), Some(owner)) => Ok((identity.to_string(), fragment_core::npub::display(owner))),
         _ => Err(CellError::host(format!("{agent} named no identity and owner"))),
     }
+}
+
+/// Runtime-only egress, never an agent's delegated HTTP search. The host
+/// supplies the chat and the cause. The agent fragment names the owner and
+/// the chat verifies that person's own post and its current readers.
+async fn personal_messages(mut req: Request, env: &Env) -> CellResult<Response> {
+    let agent = calling_agent(&req)?;
+    let (identity, owner) = whose(env, &agent).await?;
+    let body: serde_json::Value = req.json().await?;
+    let chat = body["chat"].as_str().filter(|s| valid_fragment_name(s)).ok_or_else(|| CellError::invalid("missing chat"))?;
+    let q = body["q"].as_str().ok_or_else(|| CellError::invalid("missing query"))?;
+    if body["identity"] != identity {
+        return Err(CellError::new(ErrorCode::Forbidden, "the agent changed"));
+    }
+    let cause = json!({"identity":identity, "owner":owner, "seq":body["seq"], "at":body["at"]});
+    let post = crate::fragment::ask(env, chat, "computer/private-chat", &cause).await?;
+    let seq = body["seq"].as_i64().ok_or_else(|| CellError::invalid("missing sequence"))?;
+    let search = crate::principal::calls::PrivateMessages { q: q.to_string(), chat: chat.to_string(), seq,
+        context: body["context"] == true, subject: post["subject"].as_str().map(str::to_string) };
+    let quotes = crate::principal::ask(env, &owner, &search).await?;
+    crate::json_answer(&quotes)
 }
 
 /// `tools`: what its agent's owner's skills declare
