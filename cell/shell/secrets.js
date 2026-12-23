@@ -246,19 +246,22 @@ export function createSecrets({ api, el, section, named, computerAgents, apps = 
     } else {
       s.append(el("p", "muted", embedded ? "No secrets saved yet." : "No secrets saved yet. Add one here, lend a connected account to an app, or let an agent ask when it needs one."));
     }
+    // the add sheets go last, so the row stays the group head's sibling
+    // (the space above a head is set by what it follows, shell.css)
+    const dialogs = [];
     if (!embedded) {
       const kept = new Set(list.map((sec) => sec.name));
       const add = addSecretControl(agents, kept);
       const row = el("div", "add-row");
       row.append(add.button);
       const connectables = availableConnections(linked);
-      const dialogs = [add.dialog];
+      dialogs.push(add.dialog);
       if (connectables.length) {
         const lend = addConnectionControl(connectables, ownApps, kept);
         row.append(lend.button);
         dialogs.push(lend.dialog);
       }
-      s.append(row, ...dialogs);
+      s.append(row);
     }
     // the org's keys that name them: theirs to use, its admins' to change
     if (from.length) {
@@ -269,6 +272,7 @@ export function createSecrets({ api, el, section, named, computerAgents, apps = 
       grid.append(...from.map((sec) => secretCard(sec, agents, true, { name: orgVault.org })));
       s.append(head, grid);
     }
+    s.append(...dialogs);
     tell();
     return s;
   }
@@ -355,7 +359,7 @@ export function createSecrets({ api, el, section, named, computerAgents, apps = 
     const whoParts = [];
     if (count || !appCount) whoParts.push(`${count} ${count === 1 ? "agent" : "agents"}`);
     if (appCount) whoParts.push(`${appCount} ${appCount === 1 ? "app" : "apps"}`);
-    const whoText = !org ? whoParts.join(" · ") : !org.members ? "Your agents can use it" : people ? `${people} ${people === 1 ? "person" : "people"}` : "No one selected";
+    const whoText = !org ? whoParts.join(" · ") : !org.members ? (hosted ? "Your agents can use it" : "Your agents can't use it yet") : people ? `${people} ${people === 1 ? "person" : "people"}` : "No one selected";
     const footText = place === "Authorization: Bearer" ? whoText : `${whoText} · ${place}`;
     const foot = el("span", "provider-foot", footText);
 
@@ -616,7 +620,7 @@ export function createSecrets({ api, el, section, named, computerAgents, apps = 
       if (!rows.length) who.append(el("p", "muted provider-detail", "No one is in your org yet."));
       for (const [person, email] of rows) {
         const allowed = (sec.people ?? []).includes(person);
-        const row = el("div", "provider-agent");
+        const row = el("div", email ? "provider-agent" : "provider-agent gone");
         row.append(el("span", "settings-agent-name", email ?? `${person.slice(0, 12)}…`));
         const flip = email ? el("button", "provider-switch") : el("button", "quiet", "Remove");
         flip.type = "button";

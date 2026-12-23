@@ -824,15 +824,21 @@ test("an org's admin named on its key is told why an edit is refused in the shee
 test("a person an org's key names sees it under Secrets, apart, as their org's, with nothing to press; one naming others not at all", () => {
   const { secretsSection } = setup(undefined, undefined, null, null, undefined, false, [], { id: ADA });
   const other = { ...mailchimp(), name: "sendgrid", people: [BEA] };
-  const s = secretsSection({ secrets: [github()] }, null, orgVault([mailchimp(), other]));
+  const hostless = { ...mailchimp(), name: "linear", hosts: [] };
+  const s = secretsSection({ secrets: [github()] }, null, orgVault([mailchimp(), other, hostless]));
   const card = walk(s).find((n) => n.dataset?.secret === "mailchimp");
   assert.equal(card.dataset.org, "Acme");
   assert.ok(walk(card).some((n) => n.className === "provider-foot" && n.textContent === "Your agents can use it"));
+  // one with no host yet goes nowhere, so it says so rather than "can use it"
+  const idle = walk(s).find((n) => n.dataset?.secret === "linear");
+  assert.equal(walk(idle).find((n) => n.className === "provider-foot").textContent, "Your agents can't use it yet");
   // under a head of its own, after their own secrets and the row that adds one
   const kids = s.children.map((n) => n.className);
   const head = s.children.find((n) => n.id === "settings-org-keys-yours");
   assert.equal(walk(head).find((n) => n.tag === "h3").textContent, "From your org");
   assert.ok(kids.indexOf("add-row") < s.children.indexOf(head) && s.children.indexOf(head) < s.children.indexOf(walk(s).find((n) => n.className === "provider-grid" && n.children.includes(card))));
+  // straight after the row, so the space above a group's head applies (its sheets go last)
+  assert.equal(s.children[s.children.indexOf(head) - 1].className, "add-row");
   assert.deepEqual(walk(card).filter((n) => n.tag === "button" || n.tag === "dialog" || n.tag === "input"), [], "no value, no edit");
   assert.equal(walk(s).find((n) => n.dataset?.secret === "sendgrid"), undefined);
   assert.ok(walk(s).find((n) => n.dataset?.secret === "github" && !n.dataset.org), "their own beside it");

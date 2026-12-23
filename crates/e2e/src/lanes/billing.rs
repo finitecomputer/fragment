@@ -2558,16 +2558,16 @@ fn org_keys_page(s: &mut Suite, b: &mut Lease, api: &Api, shots: &std::path::Pat
     let opened = b.until(&page, &format!("!!document.querySelector('{sheet}')?.open"), wait);
     let rows = b.eval(
         &page,
-        &format!("[...document.querySelectorAll('{sheet} .provider-agent')].map((r) => [r.querySelector('button')?.dataset.person, r.querySelector('button')?.getAttribute('aria-pressed'), r.querySelector('.use')?.textContent ?? null])"),
+        &format!("[...document.querySelectorAll('{sheet} .provider-agent')].map((r) => [r.querySelector('button')?.dataset.person, r.querySelector('button')?.getAttribute('aria-pressed'), r.querySelector('.use')?.textContent ?? null, r.querySelector('.use') ? r.querySelector('.use').getBoundingClientRect().top >= r.querySelector('.settings-agent-name').getBoundingClientRect().bottom - 1 : null])"),
     )?;
-    let has = |person: &str, pressed: &str, note: Value| rows.as_array().is_some_and(|l| l.contains(&json!([person, pressed, note])));
+    let has = |person: &str, pressed: &str, note: Value| rows.as_array().is_some_and(|l| l.contains(&json!([person, pressed, note, Value::Null])));
     s.ok(
-        "its sheet lists whose agents can use it: each of the org's people, switched on where named, and one named who has left the org, with no access and no switch left on (a button that takes them off)",
+        "its sheet lists whose agents can use it: each of the org's people, switched on where named, and one named who has left the org, with no access and no switch left on (a button that takes them off), why on a line of its own under their name",
         opened
             && rows.as_array().is_some_and(|l| l.len() == 3)
             && has(&admin_id, "true", Value::Null)
             && has(&mate_id, "true", Value::Null)
-            && rows.as_array().is_some_and(|l| l.contains(&json!([gone_id, Value::Null, "No longer in your org: their agents can't use it"]))),
+            && rows.as_array().is_some_and(|l| l.contains(&json!([gone_id, Value::Null, "No longer in your org: their agents can't use it", true]))),
         &rows,
     );
     shoot(b, &page, "org-keys-sheet", &sheet)?;
@@ -2591,11 +2591,11 @@ fn org_keys_page(s: &mut Suite, b: &mut Lease, api: &Api, shots: &std::path::Pat
     let shown = view(b, &page, &format!("location.pathname === '/settings' && !!document.querySelector('{theirs}')"), wait);
     let row = b.eval(
         &page,
-        &format!("(() => {{ const c = document.querySelector('{theirs}'); return [c?.dataset.org, c?.querySelector('.provider-foot')?.textContent, c?.querySelectorAll('button').length, !!document.querySelector('.secret-card[data-secret=\"team-notion\"]'), !!document.getElementById('settings-org-keys'), document.querySelector('#settings-org-keys-yours h3')?.textContent ?? null]; }})()"),
+        &format!("(() => {{ const c = document.querySelector('{theirs}'); return [c?.dataset.org, c?.querySelector('.provider-foot')?.textContent, c?.querySelectorAll('button').length, !!document.querySelector('.secret-card[data-secret=\"team-notion\"]'), !!document.getElementById('settings-org-keys'), document.querySelector('#settings-org-keys-yours h3')?.textContent ?? null, Math.round(document.getElementById('settings-org-keys-yours').getBoundingClientRect().top - document.querySelector('#settings-secrets .add-row').getBoundingClientRect().bottom) >= 24]; }})()"),
     )?;
     s.ok(
-        "a person an org's key names sees it under Secrets, From your org, that their agents can use it, with nothing to press; a key naming others not at all, and no Keys of the org's",
-        shown && row == json!([org_name, "Your agents can use it", 0, false, false, "From your org"]),
+        "a person an org's key names sees it under Secrets, From your org, that their agents can use it, with nothing to press, under a group head spaced off the row that adds one; a key naming others not at all, and no Keys of the org's",
+        shown && row == json!([org_name, "Your agents can use it", 0, false, false, "From your org", true]),
         &row,
     );
     shoot(b, &page, "org-keys-person", theirs)?;
