@@ -2542,12 +2542,15 @@ fn org_keys_page(s: &mut Suite, b: &mut Lease, api: &Api, shots: &std::path::Pat
          const below = (b) => { const g = b && by(b); return g ? Math.round(b.getBoundingClientRect().top - g.getBoundingClientRect().bottom) : null; }; \
          const icon = (b) => b ? Math.round(b.querySelector('span').getBoundingClientRect().left - b.querySelector('svg').getBoundingClientRect().right) : null; \
          const key = document.querySelector('[data-action=add-org-key]'), secret = document.querySelector('#settings-secrets [data-action=add-secret]'); \
-         return { below_keys: below(key), add_secret_row: secret ? parseFloat(getComputedStyle(secret.parentElement).marginTop) : null, key_icon: icon(key), secret_icon: icon(secret) }; })()",
+         const cells = [...document.querySelectorAll('.billing-seats td')]; \
+         return { below_keys: below(key), add_secret_row: secret ? parseFloat(getComputedStyle(secret.parentElement).marginTop) : null, key_icon: icon(key), secret_icon: icon(secret), \
+           seat_cells: cells.length, seat_cells_not_cells: cells.filter((td) => getComputedStyle(td).display !== 'table-cell').length }; })()",
     )?;
     let at_least = |k: &str, px: f64| apart[k].as_f64().is_some_and(|v| v >= px);
     s.ok(
-        "the row that adds a key, or a secret, stands apart from the cards above it, its icon apart from its words",
-        at_least("below_keys", 12.0) && at_least("add_secret_row", 12.0) && at_least("key_icon", 4.0) && at_least("secret_icon", 4.0),
+        "the row that adds a key, or a secret, stands apart from the cards above it, its icon apart from its words; the org's seats table above draws each row's rule whole (every cell a table cell, none a stray dash)",
+        at_least("below_keys", 12.0) && at_least("add_secret_row", 12.0) && at_least("key_icon", 4.0) && at_least("secret_icon", 4.0)
+            && at_least("seat_cells", 3.0) && apart["seat_cells_not_cells"] == 0,
         &apart,
     );
     shoot(b, &page, "org-keys-admin", keys)?;

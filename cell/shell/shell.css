@@ -1557,7 +1557,10 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
 /* Settings' Billing: an org's seats (billing.js) */
 .billing-seats { font: var(--type-body); border-collapse: collapse; width: 100%; }
 .billing-seats td { padding: 6px 8px 6px 0; border-bottom: 1px solid var(--border-strong); vertical-align: middle; }
-.billing-seats td:last-child { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+/* its actions a table cell still (a flex one drew its rule apart, a short
+   dash, on a row with nothing to press), each button beside the next */
+.billing-seats td:last-child { text-align: right; padding-right: 0; }
+.billing-seats td:last-child > button + button { margin-left: 6px; }
 /* an org's offer to the person, to accept or decline (billing.js `offers`) */
 .billing-offer { padding: 8px 0 10px; border-bottom: 1px solid var(--border-strong); }
 .billing-offer p { margin: 0 0 6px; }
