@@ -79,8 +79,8 @@ no audit: don't use it.
   Cloudflare gives 128.
 - A trap (a broken assert, an index past the end) ends the whole program or
   object it is in.
-- Reading JSON is slower: 128 µs for a chat page of 100 messages, where the
-  Rust takes 28.
+- Reading JSON is slower: 97 µs for a chat page of 100 messages, where the
+  Rust takes 74 (both native, on a Mac).
 - The compiler is pre-alpha, and this repo's tooling is Rust (AGENTS.md).
 
 **Known differences from the Rust.** TLS 1.3 only, and no proxies. Other words
