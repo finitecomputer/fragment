@@ -17,7 +17,7 @@ admin route is.
 | Actor | Owns | Does |
 |---|---|---|
 | `Migrations` (one object, `migrations`) | The roster's rows, each old agent's state, its attempts and deadlines, the mover's mailbox | Decides every transition. Its alarm is the only clock. |
-| The mover (finite-mono's `finite-mover`) | Nothing here | Pushes the roster, pulls its mailbox, does what a command says (a stage it uploads through the platform), reports. Never acts unasked. Holds no bucket credential, and reads no stage. |
+| The mover (finite-mono's `finite-mover`; on a self-hosted box, `finite-mover box`, from its IT's list and the files Finite staged for it: docs/self-host/move-agents.md) | Nothing here | Pushes the roster, pulls its mailbox, does what a command says (a stage it uploads through the platform), reports. Never acts unasked. Holds no bucket credential, and reads no stage. |
 | The new agent | Its own fragment | Opens its stage, reads the zip by ranges, imports with the `import-agent-home` skill, says it is done. |
 | Operators | Nothing | List moves; retry, restart the old agent, retire, withdraw (the will-not-move list), include. |
 
