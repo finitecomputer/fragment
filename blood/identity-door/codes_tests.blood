@@ -1,0 +1,72 @@
+namespace fragment.identity_door.codes
+
+priv fn ada() -> fragment.identity_door.person.Person {
+    fragment.identity_door.person.Person { subject: "user_ada", email: "ada@example.com" }
+}
+
+/// Goal: a code is good once, for its client, before its time.
+/// Method: issue, take (valid); take again (replay); take with a
+/// malformed code (invalid).
+test "a code is taken once" {
+    provide { task.Host } {
+        let codes = Codes.new()
+        let now = clock.now()
+        let code = codes.issue(random_code(), "cell", ada(), now)
+        assert code.len() == 2 * CODE_BYTES
+        assert (try codes.take(code, "cell", now)) == .Ok(ada())
+        assert (try codes.take(code, "cell", now)) == .Err(CodeRefusal.Unknown) // a replay finds nothing
+        assert (try codes.take("not-a-code", "cell", now)) == .Err(CodeRefusal.Unknown)
+        assert (try codes.take(std.text.repeat("z", 64), "cell", now)) == .Err(CodeRefusal.Unknown) // not hex
+        assert codes.held() == 0
+    }
+}
+
+/// Goal: a code past its time is refused, and taken (no second try).
+/// Method: take it one tick before and at its deadline.
+test "a code expires" {
+    provide { task.Host } {
+        let codes = Codes.new()
+        let now = clock.now()
+        let early = codes.issue(random_code(), "cell", ada(), now)
+        let late = codes.issue(random_code(), "cell", ada(), now)
+        assert (try codes.take(early, "cell", now + CODE_TTL - os.ms(1))) == .Ok(ada())
+        assert (try codes.take(late, "cell", now + CODE_TTL)) == .Err(CodeRefusal.Expired)
+        assert (try codes.take(late, "cell", now)) == .Err(CodeRefusal.Unknown) // an expired code is gone, not waiting
+    }
+}
+
+/// Goal: a code is its client's: another client's exchange burns it.
+/// Method: take it as another client, then as its own.
+test "a code is bound to its client" {
+    provide { task.Host } {
+        let codes = Codes.new()
+        let now = clock.now()
+        let code = codes.issue(random_code(), "cell", ada(), now)
+        assert (try codes.take(code, "other", now)) == .Err(CodeRefusal.OtherClient)
+        assert (try codes.take(code, "cell", now)) == .Err(CodeRefusal.Unknown) // burnt by the other client's try
+    }
+}
+
+/// Goal: at most CODES_MAX codes are held; the oldest goes first, and
+/// expired ones are swept as new ones come.
+/// Method: issue CODES_MAX + 1; the first is gone, the second good.
+/// Then, past their time, one more issue sweeps them all.
+test "codes are bounded" {
+    provide { task.Host } {
+        let codes = Codes.new()
+        let now = clock.now()
+        let first = codes.issue(random_code(), "cell", ada(), now)
+        let second = codes.issue(random_code(), "cell", ada(), now)
+        for _ in 2..CODES_MAX {
+            let _ = codes.issue(random_code(), "cell", ada(), now)
+        }
+        assert codes.held() == CODES_MAX
+        codes.issue(random_code(), "cell", ada(), now)
+        assert codes.held() == CODES_MAX // still at the cap
+        assert (try codes.take(first, "cell", now)) == .Err(CodeRefusal.Unknown) // the oldest was pushed out
+        assert (try codes.take(second, "cell", now)) == .Ok(ada())
+        let fresh = codes.issue(random_code(), "cell", ada(), now + CODE_TTL)
+        assert codes.held() == 1 // every older code was past its time
+        assert (try codes.take(fresh, "cell", now + CODE_TTL)) == .Ok(ada())
+    }
+}

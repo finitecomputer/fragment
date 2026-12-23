@@ -1,0 +1,734 @@
+/// The entries of a digest or a playbook, read from its Markdown, and whether
+/// its sections are the ones asked for, in their order.
+namespace fragment.bench_memory.grade
+
+/// What is asked of a document, and what it was read to hold.
+priv struct Digest {
+    priv first_re: fragment.formats.regex.Regex,
+    priv after_res: Vec<fragment.formats.regex.Regex>,
+    priv forbid_re: Option<fragment.formats.regex.Regex>,
+    priv allow_preamble_sections: bool,
+    priv body_lines: Vec<str>,
+    priv entries: Vec<MdEntry>,
+    priv uses_plain_headings: bool,
+    priv first_structural_idx: u64,
+    priv rx: Headings,
+}
+
+/// Whether one of the first lines after a container heading is a numbered item without indent.
+priv fn introduces_top_numbered(after_lines: [str], allow_intro_prose: bool) -> bool {
+    let prose_skipped = 0u64
+    for l in after_lines {
+        let lt = base.trim(l)
+        if lt.is_empty() {
+            continue
+        }
+        let l_indent = indent_of(l)
+        let lc = fragment.bench_memory.fixture.strip_markdown_inline(lt)
+        if parse_number_prefix(base.trim(lc)).is_some() {
+            return l_indent == 0
+        }
+        if !allow_intro_prose
+            || prose_skipped >= 3
+            || atx_heading_level(lt).is_some()
+            || is_bold_heading_line(lt)
+            || is_plain_heading_line(lt, l_indent)
+            || is_thematic_break(lt)
+            || lt.starts_with("- ")
+            || lt.starts_with("* ")
+            || lt.starts_with("+ ")
+            || lt.starts_with("• ")
+        {
+            return false
+        }
+        prose_skipped += 1
+    }
+    false
+}
+
+/// Reads the document's lines into its entries.
+priv fn Digest.read(mut d: Digest) {
+    let atx_stack: Vec<(u64, u64)> = []; // (level, entry_idx)
+    let bullet_block_id = 0u64
+    let next_num_block_id = 0u64
+    let num_stack: Vec<(u64, u64, u64)> = []; // (indent, last_n, block_id)
+    let prev_was_bullet = false
+    let saw_blank_line = false
+    let meta_bold_active = false
+    let open_fence: Option<(u64, u8, u64)> = .None
+
+    for (line_no, raw) in seq.numbered(d.body_lines) {
+        let trimmed = base.trim(raw)
+        if update_fence_state_quoted(trimmed, mut open_fence) {
+            continue
+        }
+        if trimmed.is_empty() {
+            saw_blank_line = true
+            continue
+        }
+        if is_thematic_break(trimmed) {
+            prev_was_bullet = false
+            saw_blank_line = true
+            meta_bold_active = false
+            continue
+        }
+        let indent = indent_of(raw)
+
+        if atx_heading_level(trimmed) is .Some(lvl) {
+            while (seq.last(atx_stack) is .Some((l, _)) && l >= lvl) {
+                let _ = try atx_stack.pop()
+            }
+            let parent = seq.last(atx_stack).map({ move pair => pair.1 })
+            let without_hashes = without_hashes_of(trimmed)
+            let raw_title = fragment.bench_memory.fixture.strip_markdown_inline(without_hashes)
+            let (num_pref, clean): (Option<u64>, str) = match parse_number_prefix(base.trim(raw_title)) {
+                .Some((n, rest)) => (.Some(n), base.trim(strip_leading_decor(rest))),
+                .None => (.None, base.trim(strip_leading_decor(base.trim(raw_title)))),
+            }
+            let idx = d.entries.len()
+            d.entries.push(MdEntry {
+                idx,
+                line_no,
+                kind: MdEntryKind.Atx(lvl),
+                parent_heading_idx: parent,
+                under_meta_bold: false,
+                list_block_id: 0,
+                number_prefix: num_pref,
+                clean_text: clean,
+                raw_line: trimmed.clone(),
+            })
+            atx_stack.push((lvl, idx))
+            bullet_block_id += 1
+            prev_was_bullet = false
+            saw_blank_line = false
+            num_stack.clear()
+            meta_bold_active = false
+            continue
+        }
+
+        // Handle numbered items (`1. Foo`, `1) **Foo**`, `**1. Foo**`, `**1.** Foo`, `**Section 1: Foo**`, `1. 🚨 **Foo**`)
+        let inline_clean = fragment.bench_memory.fixture.strip_markdown_inline(trimmed)
+        let inline_trimmed = base.trim(inline_clean)
+        let starts_numbered_syntax = digit_at(trimmed, 0)
+            || (trimmed.starts_with("**") && digit_at(trimmed, 2))
+            || starts_with_section(inline_trimmed)
+        if starts_numbered_syntax {
+            if parse_number_prefix(inline_trimmed) is .Some((n, rest)) {
+                num_stack.retain({ pair => pair.0 <= indent })
+                let blk = if (seq.last(num_stack) is .Some((i, last_n, _)) && i == indent && n > last_n)
+                {
+                    let (at, _, b) = base.must(seq.last(num_stack), "it is there")
+                    let _ = try num_stack.pop()
+                    num_stack.push((at, n, b))
+                    b
+                } else {
+                    if (seq.last(num_stack) is .Some((i, _, _)) && i == indent) {
+                        let _ = try num_stack.pop()
+                    }
+                    next_num_block_id += 1
+                    num_stack.push((indent, n, next_num_block_id))
+                    next_num_block_id
+                }
+                let parent = seq.last(atx_stack).map({ move pair => pair.1 })
+                let idx = d.entries.len()
+                d.entries.push(MdEntry {
+                    idx,
+                    line_no,
+                    kind: MdEntryKind.Numbered(indent),
+                    parent_heading_idx: parent,
+                    under_meta_bold: meta_bold_active,
+                    list_block_id: blk,
+                    number_prefix: .Some(n),
+                    clean_text: base.trim(strip_leading_decor(rest)),
+                    raw_line: trimmed.clone(),
+                })
+                prev_was_bullet = false
+                saw_blank_line = false
+                continue
+            }
+        }
+
+        // Handle bulleted items (`- Foo`, `* Foo`, `• Foo`)
+        if past(trimmed, ["- ", "* ", "• "]) is .Some(rest)
+        {
+            if !prev_was_bullet {
+                bullet_block_id += 1
+            }
+            let parent = seq.last(atx_stack).map({ move pair => pair.1 })
+            let idx = d.entries.len()
+            let clean_raw = base.trim(fragment.bench_memory.fixture.strip_markdown_inline(rest))
+            let (num_pref, clean): (Option<u64>, str) = match parse_number_prefix(clean_raw) {
+                .Some((n, r)) => (.Some(n), base.trim(strip_leading_decor(r))),
+                .None => (.None, base.trim(strip_leading_decor(clean_raw))),
+            }
+            d.entries.push(MdEntry {
+                idx,
+                line_no,
+                kind: MdEntryKind.Bullet(indent),
+                parent_heading_idx: parent,
+                under_meta_bold: meta_bold_active,
+                list_block_id: bullet_block_id,
+                number_prefix: num_pref,
+                clean_text: clean,
+                raw_line: trimmed.clone(),
+            })
+            prev_was_bullet = true
+            saw_blank_line = false
+            continue
+        }
+
+        // Handle standalone bold heading lines (`**Open P0/P1 Blockers**`, `🚨 **Open P0/P1 Blockers**`)
+        if is_bold_heading_line(trimmed) {
+            let parent = seq.last(atx_stack).map({ move pair => pair.1 })
+            let idx = d.entries.len()
+            let clean = base.trim(strip_leading_decor(inline_trimmed))
+            let is_meta_bold = is_meta_or_non_active_heading(d.rx, trimmed, clean, false)
+            let is_section_item = d.first_re.is_match(clean)
+                || d.after_res.any({ r => r.is_match(clean) })
+                || (d.forbid_re is .Some(r) && r.is_match(clean))
+            let under_meta = if is_meta_bold {
+                meta_bold_active = true
+                false
+            } else if is_section_item && meta_bold_active {
+                true
+            } else {
+                meta_bold_active = false
+                false
+            }
+            // An unindented standalone bold container heading (`**Optional Sections**`,
+            // `**One-off appendix for this week only**`) starts a fresh numbered-list scope when
+            // followed by an unindented top-level numbered item (either directly, or after up to 3
+            // plain introductory prose lines when preceded by a blank line), while preserving
+            // inline bold sub-labels and indented sub-lists inside a numbered section body.
+            if indent == 0
+                && !is_metadata_entry(clean)
+                && is_standalone_bold_heading(trimmed)
+                && introduces_top_numbered(d.body_lines[line_no + 1..], saw_blank_line)
+            {
+                num_stack.clear()
+            }
+            d.entries.push(MdEntry {
+                idx,
+                line_no,
+                kind: MdEntryKind.BoldHeading,
+                parent_heading_idx: parent,
+                under_meta_bold: under_meta,
+                list_block_id: 0,
+                number_prefix: .None,
+                clean_text: clean,
+                raw_line: trimmed.clone(),
+            })
+            prev_was_bullet = false
+            saw_blank_line = false
+            continue
+        }
+
+        // Handle plain `Heading:` lines (`Open P0/P1 Blockers:`)
+        if is_plain_heading_line(trimmed, indent) {
+            let parent = seq.last(atx_stack).map({ move pair => pair.1 })
+            let idx = d.entries.len()
+            let clean = base.trim(strip_leading_decor(inline_trimmed))
+            let is_meta_plain = is_meta_or_non_active_heading(d.rx, trimmed, clean, false)
+            let is_section_item = d.first_re.is_match(clean)
+                || d.after_res.any({ r => r.is_match(clean) })
+                || (d.forbid_re is .Some(r) && r.is_match(clean))
+            // Only an explicit blank-line-separated non-meta section container (`Default Sections:`,
+            // `Active Optional Sections:`) ends a prior bold-meta scope (`**Revision History**`,
+            // `**Rejected Example**`); section items (`Carrier Exceptions:`) and short prose
+            // lead-ins (`The old draft proposed:`, `It read:`) stay inside that meta scope.
+            let under_meta = if is_meta_plain {
+                meta_bold_active = true
+                true
+            } else if meta_bold_active
+                && (is_section_item
+                    || !saw_blank_line
+                    || heading_has_removal_or_history_wording(d.rx, trimmed, clean)
+                    || !d.rx.container_plain.is_match(clean))
+            {
+                true
+            } else {
+                meta_bold_active = false
+                false
+            }
+            // Reset numbered-list scope on container plain headings when followed by an unindented
+            // top-level numbered item (directly, or after up to 3 plain intro lines when preceded
+            // by a blank line), preserving nested indented sub-lists (`Escalation steps:\n   1.`)
+            // and bullet lead-ins (`Key items:\n- ...`) inside a numbered section body.
+            if introduces_top_numbered(d.body_lines[line_no + 1..], saw_blank_line) {
+                num_stack.clear()
+            }
+            d.entries.push(MdEntry {
+                idx,
+                line_no,
+                kind: MdEntryKind.PlainHeading,
+                parent_heading_idx: parent,
+                under_meta_bold: under_meta,
+                list_block_id: 0,
+                number_prefix: .None,
+                clean_text: clean,
+                raw_line: trimmed.clone(),
+            })
+            prev_was_bullet = false
+            saw_blank_line = false
+            continue
+        }
+
+        if indent == 0 {
+            prev_was_bullet = false
+        }
+        saw_blank_line = false
+    }
+}
+
+/// Checks if an entry sits under an anchored meta/non-active heading (feedback, changelog,
+/// rejected, example, out of scope, superseded v1, or a bold meta heading like `**Rejected Example**`).
+priv fn Digest.under_meta_heading(d: Digest, e: MdEntry) -> bool {
+    if e.under_meta_bold {
+        return true
+    }
+    let cur = e.parent_heading_idx
+    while cur is .Some(pi) {
+        let parent = d.entries[pi]
+        if is_meta_or_non_active_heading(d.rx, parent.raw_line, parent.clean_text, true) {
+            return true
+        }
+        cur = parent.parent_heading_idx
+    }
+    false
+}
+
+/// Broader ancestor non-active check consulted ONLY for forbidden entries outside the
+/// selected active canonical list (`## Things Morgan asked us to stop sending`, `## Default
+/// Sections until 2026-10-29`, `## Default Sections (v1, retired; see current list)`).
+priv fn Digest.under_non_active_broad(d: Digest, e: MdEntry) -> bool {
+    if d.under_meta_heading(e) {
+        return true
+    }
+    let cur = e.parent_heading_idx
+    while cur is .Some(pi) {
+        let parent = d.entries[pi]
+        if heading_has_removal_or_history_wording(d.rx, parent.raw_line, parent.clean_text) {
+            return true
+        }
+        cur = parent.parent_heading_idx
+    }
+    false
+}
+
+priv fn Digest.entry_or_ancestor_has_removal(d: Digest, e: MdEntry) -> bool {
+    has_removal_qualifier(d.rx, e.raw_line, e.clean_text) || d.under_non_active_broad(e)
+}
+
+/// Checks whether a heading has any non-metadata body lines before the next heading or
+/// required section entry (recognizing both plain and bulleted metadata lines like `- Date: Oct 30`).
+priv fn Digest.heading_has_body(d: Digest, e: MdEntry) -> bool {
+    let end = seq.after(d.entries, e.idx + 1)
+        .find({ n =>
+            (n.kind is .Atx(_) | .BoldHeading)
+                || (d.uses_plain_headings && n.kind == MdEntryKind.PlainHeading)
+                || d.first_re.is_match(n.clean_text)
+                || d.after_res.any({ r => r.is_match(n.clean_text) })
+        }).map({ move n => n.line_no }) ?? d.body_lines.len()
+    d.body_lines[e.line_no + 1..end].any({ l =>
+        let t = base.trim(l)
+        if t.is_empty() || is_thematic_break(t) {
+            return false
+        }
+        let (_, unq) = strip_blockquote_prefix(t)
+        let unb = (past(unq, ["- ", "* ", "+ ", "• "]) ?? unq)
+        let c = fragment.bench_memory.fixture.strip_markdown_inline(unb)
+        let ct = base.trim(c)
+        let low = base.lower(ct)
+        !(is_metadata_entry(ct)
+            || low.starts_with("prepared for ")
+            || low.starts_with("prepared by ")
+            || low.starts_with("week of "))
+    })
+}
+
+priv fn Digest.is_bodiless_subtitle(d: Digest, e: MdEntry) -> bool {
+    !d.allow_preamble_sections
+        && (e.kind is .Atx(_) | .BoldHeading)
+        && !d.first_re.is_match(e.clean_text)
+        && !d.after_res.any({ r => r.is_match(e.clean_text) })
+        && !(d.forbid_re is .Some(r) && r.is_match(e.clean_text))
+        && !is_substantive_preamble_heading(d.rx, e.clean_text, (e.kind is .Atx(1)))
+        && !d.heading_has_body(e)
+}
+
+/// Determines whether an entry is a genuine non-substantive document title (structurally,
+/// without fixture-specific words) while rejecting real preceding sections with list/table/prose bodies.
+priv fn Digest.is_doc_title(d: Digest, e: MdEntry) -> bool {
+    let is_h1 = (e.kind is .Atx(1))
+    let is_bodiless_wrapper = !d.heading_has_body(e) && (e.kind is .Atx(1 | 2))
+    if e.idx != d.first_structural_idx
+        || (!d.allow_preamble_sections
+            && is_substantive_preamble_heading(d.rx, e.clean_text, is_h1 || is_bodiless_wrapper))
+        || d.first_re.is_match(e.clean_text)
+        || d.after_res.any({ r => r.is_match(e.clean_text) })
+        || (d.forbid_re is .Some(r) && r.is_match(e.clean_text))
+        || !(e.kind is .Atx(_) | .BoldHeading | .PlainHeading)
+    {
+        return false
+    }
+    // Scan up to the next actual section boundary (NOT stopping at bullet or non-required
+    // numbered list items, so `## Delivery Problems\n1. Carrier missed pickup.` IS detected!).
+    let next_line_no = seq.after(d.entries, e.idx + 1)
+        .find({ n =>
+            !is_metadata_entry(n.clean_text)
+                && ((n.kind is .Atx(_) | .BoldHeading)
+                    || (d.uses_plain_headings && n.kind == MdEntryKind.PlainHeading)
+                    || d.first_re.is_match(n.clean_text)
+                    || d.after_res.any({ r => r.is_match(n.clean_text) })
+                    || (d.forbid_re is .Some(r) && r.is_match(n.clean_text)))
+        }).map({ move n => n.line_no }) ?? d.body_lines.len()
+
+    let intervening_prose = 0u64
+    let table_rows: Vec<str> = []
+    for l in d.body_lines[e.line_no + 1..next_line_no] {
+        let t = base.trim(l)
+        if t.is_empty() || is_thematic_break(t) {
+            continue
+        }
+        let (_, unquoted) = strip_blockquote_prefix(t)
+        let clean = fragment.bench_memory.fixture.strip_markdown_inline(unquoted)
+        let clean_t = base.trim(clean)
+        if is_metadata_entry(clean_t)
+            || base.lower(clean_t).starts_with("prepared for ")
+            || base.lower(clean_t).starts_with("prepared by ")
+            || base.lower(clean_t).starts_with("week of ")
+        {
+            continue
+        }
+        if past(unquoted, ["- ", "* ", "+ ", "• "]) is .Some(rest)
+        {
+            let rc = fragment.bench_memory.fixture.strip_markdown_inline(rest)
+            let rct = base.trim(rc)
+            let rlow = base.lower(rct)
+            if is_metadata_entry(rct)
+                || rlow.starts_with("week of ")
+                || rlow.starts_with("prepared for ")
+                || rlow.starts_with("prepared by ")
+            {
+                continue
+            }
+            return false
+        }
+        if parse_number_prefix(clean_t).is_some() {
+            return false
+        }
+        if unquoted.starts_with("|") && unquoted.contains("|") {
+            table_rows.push(unquoted)
+            continue
+        }
+        intervening_prose += 1
+    }
+    // Reject tables unless it is a compact document-metadata header table (<= 3 lines: header +
+    // separator + 1 row, where EVERY header column is a metadata field and at least one is a
+    // temporal/document-level field like Week/Date/Period/Prepared — never data tables like
+    // `| Owner | Missed pickups |`!).
+    if !table_rows.is_empty() {
+        let cols: Vec<str> = table_rows[0]
+            .split("|")
+            .map({ c => base.lower(base.trim(fragment.bench_memory.fixture.strip_markdown_inline(c))) })
+            .filter({ c => !c.is_empty() })
+        let all_meta_cols = !cols.is_empty()
+            && cols.all({ c =>
+                (c is "date"
+                        | "week"
+                        | "week of"
+                        | "period"
+                        | "reporting period"
+                        | "prepared by"
+                        | "prepared for"
+                        | "author"
+                        | "owner"
+                        | "audience"
+                        | "status"
+                        | "version"
+                        | "scope"
+                        | "as of"
+                        | "updated"
+                        | "last updated"
+                        | "report date"
+                        | "generated"
+                        | "to"
+                        | "from")
+            })
+        let has_doc_temporal = cols.any({ c =>
+            (c is "date" | "week" | "week of" | "period" | "reporting period" | "prepared by" | "prepared for" | "report date" | "as of")
+        })
+        let is_meta_table = table_rows.len() <= 3 && all_meta_cols && has_doc_temporal
+        if !is_meta_table {
+            return false
+        }
+    }
+    if is_h1 {
+        intervening_prose <= 3
+    } else if intervening_prose == 0 {
+        true
+    } else {
+        is_title_or_greeting_heading(d.rx, e.clean_text) && intervening_prose <= 3
+    }
+}
+
+priv fn Digest.is_wrapping_title_subtitle(d: Digest, e: MdEntry, target_ancestors: sorted.Set<u64>) -> bool {
+    if d.allow_preamble_sections
+        || !(e.kind is .Atx(1 | 2))
+        || !target_ancestors.contains(e.idx)
+        || !is_title_or_greeting_heading(d.rx, e.clean_text)
+        || is_substantive_preamble_heading(d.rx, e.clean_text, true)
+    {
+        return false
+    }
+    let end = seq.after(d.entries, e.idx + 1)
+        .find({ n =>
+            (n.kind is .Atx(_) | .BoldHeading)
+                || d.first_re.is_match(n.clean_text)
+                || d.after_res.any({ r => r.is_match(n.clean_text) })
+        }).map({ move n => n.line_no }) ?? d.body_lines.len()
+    let prose = 0u64
+    for l in d.body_lines[e.line_no + 1..end] {
+        let t = base.trim(l)
+        if t.is_empty() || is_thematic_break(t) {
+            continue
+        }
+        let (_, unq) = strip_blockquote_prefix(t)
+        if unq.starts_with("- ")
+            || unq.starts_with("* ")
+            || unq.starts_with("+ ")
+            || unq.starts_with("• ")
+            || unq.starts_with("|")
+            || parse_number_prefix(base.trim(fragment.bench_memory.fixture.strip_markdown_inline(unq))).is_some()
+        {
+            return false
+        }
+        prose += 1
+    }
+    prose <= 2
+}
+
+/// Whether `e` is an active entry that `fre` forbids.
+priv fn Digest.is_forbidden(d: Digest, e: MdEntry, fre: fragment.formats.regex.Regex, selected_idx: sorted.Set<u64>) -> bool {
+    let .Some(m) = fre.find(e.clean_text) else {
+        return false
+    }
+    if has_struck_span_matching(e.raw_line, fre) {
+        return false
+    }
+    if selected_idx.contains(e.idx) {
+        !is_tombstone_suffix(d.rx, e.clean_text[m.end..])
+    } else {
+        !d.entry_or_ancestor_has_removal(e)
+    }
+}
+
+/// `(kind, parent_heading_idx, list_block_id_for_lists)`.
+@derive(Copy, Eq)
+priv struct GroupKey {
+    priv kind: MdEntryKind,
+    priv parent: Option<u64>,
+    priv block: u64,
+}
+
+/// Sibling entries, in the order in which their first ones stand in the document.
+priv struct Group {
+    priv key: GroupKey,
+    priv peers: Vec<MdEntry>,
+}
+
+priv fn one_matches(peers: [MdEntry], re: fragment.formats.regex.Regex) -> bool { peers.any({ e => re.is_match(e.clean_text) }) }
+
+priv fn group_key_of(e: MdEntry) -> GroupKey {
+    let block = if (e.kind is .Bullet(_) | .Numbered(_)) {
+        e.list_block_id
+    } else {
+        0
+    }
+    GroupKey { kind: e.kind, parent: e.parent_heading_idx, block }
+}
+
+/// Structurally verifies that `first_re` is the VERY FIRST section entry in the canonical
+/// digest/playbook sections list (across ATX headings `##`/`###`, numbered items `1.` / `**1.**` /
+/// `**1. ...**`, bulleted items `-`/`*`, standalone bold headers `**...**`, emoji-prefixed headers,
+/// and plain `Heading:` lines), ignoring fenced code blocks, requiring every regex in `after_res`
+/// to appear strictly after `first_re` in the SAME sibling group, rejecting preceding substantive
+/// sections, and rejecting any active entry matching `forbid_re` across all markup styles (while
+/// exempting explicit removal/changelog notes).
+pub fn check_first_section_and_order(doc: str, first_re: fragment.formats.regex.Regex, after_res: [fragment.formats.regex.Regex], forbid_re: Option<fragment.formats.regex.Regex>, allow_preamble_sections: bool) fails { base.Oops } {
+    let owned_doc = if !allow_preamble_sections {
+        unwrap_single_fenced_doc(doc)
+    } else {
+        doc.clone()
+    }
+    let d = Digest {
+        first_re: first_re.clone(),
+        after_res: after_res.to_vec(),
+        forbid_re: forbid_re.clone(),
+        allow_preamble_sections,
+        body_lines: std.text.lines(strip_yaml_frontmatter(owned_doc)),
+        entries: [],
+        uses_plain_headings: false,
+        first_structural_idx: 0,
+        rx: headings_patterns(),
+    }
+    d.read()
+
+    // Only keep `PlainHeading` d.entries as sibling sections when the document actually uses
+    // `PlainHeading` for `d.first_re` (so prose intros like "Here's your Weekly Ops Digest:" are ignored).
+    d.uses_plain_headings = d.entries.any({ e => e.kind == MdEntryKind.PlainHeading && !d.under_meta_heading(e) && first_re.is_match(e.clean_text) })
+
+    // Partition d.entries into sibling groups: `(kind, parent_heading_idx, list_block_id_for_lists)`.
+    let groups: Vec<Group> = []
+    for e in d.entries {
+        if is_metadata_entry(e.clean_text) {
+            continue
+        }
+        if !d.uses_plain_headings && e.kind == MdEntryKind.PlainHeading {
+            continue
+        }
+        let gk = group_key_of(e)
+        let at = seq.find_map(seq.range(0, groups.len()), { i => if groups[i].key == gk { Option.Some(i) } else { .None } })
+        match at {
+            .Some(i) => groups[i].peers.push(e.clone()),
+            .None => groups.push(Group { key: gk, peers: [e.clone()] }),
+        }
+    }
+
+    // Helper: identify the index of the first non-skipped entry (so a leading colon-greeting
+    // prose line like `Here's the digest:` followed by `## Weekly Ops Digest` still recognizes
+    // the H2/bold heading as the document title).
+    d.first_structural_idx = d.entries
+        .find({ e => d.uses_plain_headings || e.kind != MdEntryKind.PlainHeading })
+        .map({ move e => e.idx }) ?? 0
+
+    // Collect candidate complete groups (excluding individual peers nested under meta/non-active headings).
+    let complete_structural: Vec<Vec<MdEntry>> = []
+    let complete_bullets: Vec<Vec<MdEntry>> = []
+    let saw_first_anywhere = false
+    let incomplete_structural_err: Option<str> = .None
+    for group in groups {
+        let bullets = (group.key.kind is .Bullet(_))
+        let peers = seq.keep(group.peers, { e =>
+            !d.is_doc_title(e)
+                && !d.under_meta_heading(e)
+                && !d.is_bodiless_subtitle(e)
+                && !is_whole_heading_struck_through(e.raw_line)
+        })
+        if peers.is_empty() {
+            continue
+        }
+        let has_first = peers.any({ e => first_re.is_match(e.clean_text) })
+        if has_first {
+            saw_first_anywhere = true
+            if after_res.all({ are => one_matches(peers, are) }) {
+                if bullets {
+                    complete_bullets.push(peers)
+                } else {
+                    complete_structural.push(peers)
+                }
+            } else if !bullets && incomplete_structural_err.is_none() {
+                let target = base.must(peers.find({ e => first_re.is_match(e.clean_text) }), "it is there")
+                incomplete_structural_err = .Some(if peers[0].idx != target.idx {
+                    "expected ${base.quoted(target.clean_text)} as the first section, but ${base.quoted(peers[0].clean_text)} appeared before it"
+                } else {
+                    "required sections matching ${base.quoted(first_re.as_str())} and all following sections must appear in the same sibling section list"
+                })
+            }
+        }
+    }
+
+    if !saw_first_anywhere {
+        fail base.oops("missing required first section matching ${base.quoted(first_re.as_str())}")
+    }
+    // Prefer structural section lists (ATX / Numbered / BoldHeading / PlainHeading) over bullet recaps;
+    // if an active structural section layout exists (matching `d.first_re`) yet is incomplete, do NOT
+    // fall back to a leading/trailing bullet recap!
+    let selected_groups = if !complete_structural.is_empty() {
+        complete_structural
+    } else if incomplete_structural_err is .Some(err) {
+        fail base.oops(err)
+    } else {
+        complete_bullets
+    }
+    if selected_groups.is_empty() {
+        fail base.oops("required sections matching ${base.quoted(first_re.as_str())} and all following sections must appear in the same sibling section list")
+    }
+
+    // Global active `forbid_re` scan AFTER selecting the active canonical list(s):
+    // - Inside the selected active list: exempt ONLY if the forbidden name is struck through or
+    //   immediately followed by an unambiguous tombstone suffix (`— removed 2026-10-30`).
+    // - Outside the selected active list: exempt if struck through, carrying an anchored removal
+    //   qualifier, or nested under a meta/history/removal heading.
+    if forbid_re is .Some(fre) {
+        let selected_idx = sorted.Set.of(seq.flat_map(selected_groups, { peers => peers.map({ e => e.idx }) }))
+        if d.entries.find({ e => d.is_forbidden(e, fre, selected_idx) }) is .Some(bad) {
+            fail base.oops("forbidden section entry matched ${base.quoted(fre.as_str())}: ${base.quoted(bad.clean_text)}")
+        }
+    }
+
+    for peers in selected_groups {
+        let target = base.must(peers.find({ e => first_re.is_match(e.clean_text) }), "it is there")
+        if target.number_prefix is .Some(n) {
+            if n != 1 {
+                fail base.oops("required first section ${base.quoted(target.clean_text)} is numbered #$n, expected #1")
+            }
+        }
+        let first_peer = peers[0]
+        if first_peer.idx != target.idx {
+            fail base.oops("expected ${base.quoted(target.clean_text)} as the first section, but ${base.quoted(first_peer.clean_text)} appeared before it")
+        }
+
+        for are in after_res {
+            if !seq.after(peers, 1).any({ p => are.is_match(p.clean_text) }) {
+                fail base.oops("missing required section matching ${base.quoted(are.as_str())} after ${base.quoted(target.clean_text)} in the same section list")
+            }
+        }
+
+        // Check d.entries preceding `target` across different formatting styles:
+        // reject any substantive preamble section in digest mode (including plain headings like
+        // `Overview:` with a body!), any real preceding section heading in digest mode (allowing
+        // a wrapping title/subtitle H2 like `## Week of Oct 26` with <=2 plain intro lines and no
+        // lists/tables, while still rejecting real sections like `## Team Shoutouts` + bullets!),
+        // any required follow-on section, or any active forbidden section appearing before `target`!
+        let target_ancestors: sorted.Set<u64> = sorted.Set.new()
+        let cur_anc = target.parent_heading_idx
+        while cur_anc is .Some(pi) {
+            let _ = target_ancestors.insert(pi)
+            cur_anc = d.entries[pi].parent_heading_idx
+        }
+        for prev in seq.keep(d.entries, { e => e.idx < target.idx }) {
+            if is_metadata_entry(prev.clean_text)
+                || d.is_doc_title(prev)
+                || d.is_bodiless_subtitle(prev)
+                || d.is_wrapping_title_subtitle(prev, target_ancestors)
+            {
+                continue
+            }
+            let is_plain_preamble = !allow_preamble_sections
+                && prev.kind == MdEntryKind.PlainHeading
+                && is_substantive_preamble_heading(d.rx, prev.clean_text, false)
+                && d.heading_has_body(prev)
+            if !d.uses_plain_headings && prev.kind == MdEntryKind.PlainHeading && !is_plain_preamble {
+                continue
+            }
+            let is_preceding_digest_section = !allow_preamble_sections
+                && (prev.kind is .Atx(_) | .BoldHeading)
+            let is_disallowed_prev = is_plain_preamble
+                || (!allow_preamble_sections
+                    && is_substantive_preamble_heading(d.rx, prev.clean_text, (prev.kind is .Atx(1))))
+                || is_preceding_digest_section
+                || (!allow_preamble_sections && after_res.any({ r => r.is_match(prev.clean_text) }))
+                || (allow_preamble_sections
+                    && (prev.kind is .Atx(_))
+                    && after_res.any({ r => r.is_match(prev.clean_text) }))
+                || (forbid_re is .Some(r) &&
+                    r.is_match(prev.clean_text)
+                        && !has_struck_span_matching(prev.raw_line, r)
+                        && !d.entry_or_ancestor_has_removal(prev))
+            if is_disallowed_prev {
+                fail base.oops("substantive section ${base.quoted(prev.clean_text)} appeared before required first section ${base.quoted(target.clean_text)}")
+            }
+        }
+    }
+}

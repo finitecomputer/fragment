@@ -1,0 +1,207 @@
+namespace fragment.box.config
+
+pub const MODELS: str = r#"{
+  "cheap": { "provider": "openai", "base_url": "https://models.example.net/v1", "key": "box-model-key", "model": "m", "price": { "input": 0, "output": 0 } },
+  "medium": { "provider": "openai", "base_url": "https://models.example.net/v1", "key": "box-model-key", "model": "m", "price": { "input": 0, "output": 0 } },
+  "fallback": { "provider": "openai", "base_url": "https://models.example.net/v1", "key": "box-model-key", "model": "m", "price": { "input": 0, "output": 0 } },
+  "vision": { "provider": "openai", "base_url": "https://models.example.net/v1", "key": "box-model-key", "model": "m", "price": { "input": 0, "output": 0 } },
+  "transcription": { "provider": "openai", "base_url": "https://models.example.net/v1", "key": "box-model-key", "model": "whisper", "price": { "request": 0 } },
+  "embeddings": { "provider": "openai", "base_url": "https://models.example.net/v1", "key": "box-model-key", "model": "bge-m3", "dimensions": 1024, "version": "1", "max_input_tokens": 8192, "price": { "input": 0, "output": 0 } }
+}"#
+
+pub fn config_text(models: str) -> str {
+    "{ // a box\n              \"state_dir\": \"/var/lib/fragment-box\",\n              \"platform_url\": \"https://chat.example.net\",\n              \"fragments\": \"apps.example.net\",\n              \"door\": { \"public_url\": \"https://door.example.net\",\n                         \"provider\": { \"issuer\": \"https://idp.example.ts.net\", \"client_id\": \"c\", \"client_secret_file\": \"/etc/fragment-box/provider-secret\" },\n                         \"vouched_domains\": [\"example.com\"] },\n              \"engine\": \"/var/lib/sandcastle/engine.sock\",\n              \"models\": $models,\n              \"model_keys\": { \"box-model-key\": \"/etc/fragment-box/model-key\" },\n              \"codestore\": { \"url\": \"http://127.0.0.1:8792\", \"org\": \"fragment-box\", \"key_file\": \"/etc/fragment-box/codestore-key.pem\" }\n            }"
+}
+
+/// That config refused, its whole error holding `says`.
+priv fn refused(text: str, says: str) {
+    match (try Config.parse(text)) {
+        .Ok(_) => base.broken("taken: $text"),
+        .Err(e) => if !e.says.contains(says) { base.broken("$says: $e") },
+    }
+}
+
+/// `text` with `block` before its engine.
+priv fn with(text: str, block: str) -> str {
+    text.replace("\"engine\"", "$block, \"engine\"")
+}
+
+priv fn with_inbox(url: str) -> str {
+    with(config_text(MODELS), "\"public_inbox\": { \"url\": \"$url\" }")
+}
+
+priv fn with_connections(block: str) -> str {
+    with(config_text(MODELS), "\"connections\": $block")
+}
+
+priv fn with_messengers(text: str, list: str) -> str {
+    with(text, "\"messengers\": $list")
+}
+
+priv fn lines(text: str) -> Vec<str> {
+    text.split("\n")
+}
+
+/// The public inbox a config names.
+priv fn inbox_url(text: str) -> str fails { base.Oops } {
+    match Config.parse(text)?.public_inbox {
+        .Some(p) => p.url.clone(),
+        .None => fail base.oops("no public inbox"),
+    }
+}
+
+/// Goal: a box's config is read whole, its models rendered as a deploy
+/// renders them, each slot's key by its file, and nothing left on
+/// Workers AI said. Replay: parsed again, the same.
+test "a boxs config reads whole" {
+    for _ in 0..2 {
+        let c = Config.parse(config_text(MODELS))?
+        assert (c.platform_url, c.fragments, c.door_url) == ("https://chat.example.net", "apps.example.net", "https://door.example.net")
+        assert c.ports == Ports.default()
+        let slots: Vec<str> = c.model_keys.map({ k => k.slot.clone() })
+        assert slots == ["cheap", "embeddings", "fallback", "medium", "transcription", "vision"]
+        assert c.model_keys.all({ k => k.name == "box-model-key" && k.file == "/etc/fragment-box/model-key" })
+        assert !c.models.contains("box-model-key") // the cell's models name no key
+        assert c.workers_ai_slots.is_empty()
+        assert (c.codestore.url, c.codestore.org) == ("http://127.0.0.1:8792", "fragment-box")
+        assert c.computer_image.is_none()
+    }
+    // a slot left unnamed, or on Workers AI, is said, never faked
+    let unnamed: str = std.text.join(lines(MODELS).filter({ l => !l.contains("\"fallback\"") && !l.contains("\"vision\"") && !l.contains("\"embeddings\"") }), "\n").replace("\"request\": 0 } },", "\"request\": 0 } }")
+    let c = Config.parse(config_text(unnamed))?
+    assert c.workers_ai_slots == ["fallback", "vision", "embeddings"]
+    // a transcription slot named nowhere transcribes nothing: none is
+    // left on Workers AI; one named on it is said
+    let none: str = std.text.join(lines(MODELS).filter({ l => !l.contains("\"transcription\"") }), "\n")
+    let c = Config.parse(config_text(none))?
+    assert c.workers_ai_slots.is_empty()
+    assert workers_ai_slots(js.obj([
+        ("embeddings", js.obj([("provider", js.text("openai"))])),
+        ("transcription", js.obj([("provider", js.text("workers_ai"))])),
+    ])) == ["transcription"]
+}
+
+/// Goal: what a box can't serve, or would serve wrong, is refused before
+/// anything starts, saying what to change.
+test "what a box cannot serve is refused" {
+    let ok = config_text(MODELS)
+    refused(ok.replace("https://chat.example.net", "http://chat.example.net"), "platform_url")
+    refused(ok.replace("https://chat.example.net", "https://chat.example.net/app"), "platform_url")
+    refused(ok.replace("https://door.example.net", "https://chat.example.net"), "two names")
+    refused(ok.replace("https://door.example.net", "https://door.apps.example.net"), "an app's address")
+    refused(ok.replace("/var/lib/fragment-box", "fragment-box"), "state_dir")
+    refused(ok.replace("/var/lib/sandcastle/engine.sock", "engine.sock"), "engine")
+    refused(ok.replace("\"box-model-key\": \"/etc", "\"other-key\": \"/etc"), "model_keys")
+    refused(ok.replace("https://models.example.net", "http://127.0.0.1:8080"), "models")
+    refused(ok.replace("\"vouched_domains\": [\"example.com\"]", "\"vouched_domains\": [\"github\"]"), "vouched_domains")
+    refused(ok.replace("\"engine\"", "\"computer_image\": \"ghcr.io/x/hermes:latest\", \"engine\""), "computer_image")
+    refused(ok.replace("\"engine\"", "\"ports\": { \"door\": 8790 }, \"engine\""), "named twice")
+    refused(ok.replace("\"engine\"", "\"operators\": [\"alice\"], \"engine\""), "npub")
+    refused(ok.replace("\"engine\"", "\"surprise\": 1, \"engine\""), "surprise")
+    refused(ok.replace("box-model-key", "provider.prod"), "secret's name")
+    // a box runs no stand-in store: no codestore, no box
+    let start = base.must((try ok.find(",\n              \"codestore\"")).ok(), "its codestore")
+    let end = base.must((try ok[start..].find("}\n")).ok(), "its end") + start + 1
+    refused("${ok[..start]}${ok[end..]}", "codestore")
+    refused(ok.replace("\"org\": \"fragment-box\"", "\"org\": \"a b\""), "codestore.org")
+    refused(ok.replace("http://127.0.0.1:8792", "http://store.example.net"), "codestore.url")
+    // the public inbox: a name of its own, an origin, nothing else
+    refused(with_inbox("https://chat.example.net"), "public_inbox.url")
+    refused(with_inbox("https://door.example.net"), "public_inbox.url")
+    refused(with_inbox("https://hooks.apps.example.net"), "public_inbox.url")
+    refused(with_inbox("http://inbox.tailnet.ts.net"), "public_inbox.url")
+    refused(with_inbox("https://inbox.tailnet.ts.net/api"), "public_inbox.url")
+    refused(ok.replace("\"engine\"", "\"public_inbox\": { \"url\": \"https://inbox.tailnet.ts.net\", \"open\": true }, \"engine\""), "open")
+    refused(with_inbox("https://inbox.tailnet.ts.net").replace("/var/lib/fragment-box", "/${std.text.repeat("s", 100)}"), "public_inbox")
+    assert Config.parse(ok)?.public_inbox.is_none() // off unless named
+    assert Config.parse(with_inbox("https://inbox.tailnet.ts.net/"))?.public_inbox == .Some(PublicInbox { url: "https://inbox.tailnet.ts.net" })
+    // other spellings of that origin are taken as a browser writes it,
+    // which is how the cell takes it (fragment_core::frames::is_origin)
+    for spelled in ["https://Inbox.Tailnet.ts.net", "https://inbox.tailnet.ts.net:443", "https://INBOX.tailnet.ts.net:443/"] {
+        let url = inbox_url(with_inbox(spelled))?
+        assert url == "https://inbox.tailnet.ts.net"
+        assert fragment.core.frames.is_origin(url)
+    }
+    assert inbox_url(with_inbox("https://inbox.tailnet.ts.net:8443"))? == "https://inbox.tailnet.ts.net:8443" // a port of its own is kept
+    // on one machine, http on its own names
+    let local = ok.replace("https://chat.example.net", "http://chat.localhost:9790").replace("https://door.example.net", "http://door.localhost:9804")
+    assert Config.parse(local)?.platform_url == "http://chat.localhost:9790"
+    let pinned = ok.replace("\"engine\"", "\"computer_image\": \"ghcr.io/x/hermes@sha256:${std.text.repeat("a", 64)}\", \"engine\"")
+    assert Config.parse(pinned)?.computer_image.is_some()
+    let held = ok.replace("\"engine\"", "\"computer_image\": \"celld-image:${std.text.repeat("b", 64)}\", \"engine\"")
+    assert Config.parse(held)?.computer_image.is_some()
+    refused(ok.replace("\"engine\"", "\"computer_image\": \"celld-image:abc\", \"engine\""), "computer_image")
+}
+
+/// Goal: a config's connections are read as named (FIN-883), and a
+/// name no row's file could have, a client id with a space, a relative
+/// secret file, an `accounts_max` past the catalog's, or a field it
+/// does not know is refused, saying which.
+test "connections are read and their mistakes refused" {
+    let c = Config.parse(with_connections(r#"{ "google": { "client_id": "123-abc.apps.googleusercontent.com", "client_secret_file": "/etc/fragment-box/google-oauth-secret", "accounts_max": 2 },
+                                     "slack-user": { "client_id": "1234.5678", "client_secret_file": "/etc/fragment-box/slack", "note": "Ask IT first." } }"#))?
+    let rows: Vec<str> = c.connections.map({ c => c.row.clone() })
+    assert rows == ["google", "slack-user"]
+    assert c.connections[0].reference() == js.obj([
+        ("row", js.text("google")),
+        ("key", js.text("fragment-google-oauth-secret")),
+        ("client_id", js.text("123-abc.apps.googleusercontent.com")),
+        ("accounts_max", js.of(2i64)),
+    ])
+    assert js.at(c.connections[1].reference(), "note") == js.of("Ask IT first.")
+    assert Config.parse(config_text(MODELS))?.connections.is_empty() // none named: none
+    refused(with_connections(r#"{ "Google": { "client_id": "x", "client_secret_file": "/s" } }"#), "connections.Google")
+    refused(with_connections(r#"{ "../google": { "client_id": "x", "client_secret_file": "/s" } }"#), "row's file")
+    refused(with_connections(r#"{ "google": { "client_id": "x y", "client_secret_file": "/s" } }"#), "client_id")
+    refused(with_connections(r#"{ "google": { "client_id": "", "client_secret_file": "/s" } }"#), "client_id")
+    refused(with_connections(r#"{ "google": { "client_id": "x", "client_secret_file": "secrets/g" } }"#), "absolute path")
+    refused(with_connections(r#"{ "google": { "client_id": "x", "client_secret_file": "/s", "accounts_max": 0 } }"#), "accounts_max")
+    refused(with_connections(r#"{ "google": { "client_id": "x", "client_secret_file": "/s", "accounts_max": 26 } }"#), "accounts_max")
+    refused(with_connections(r#"{ "google": { "client_id": "x", "client_secret": "inline" } }"#), "client_secret")
+    // a model key may not take a connection's secret's store name
+    let clash = with_connections(r#"{ "google": { "client_id": "x", "client_secret_file": "/s" } }"#).replace("box-model-key", "fragment-google-oauth-secret")
+    let e = base.refusal(try Config.parse(clash)).says
+    assert e.contains("fragment-google-oauth-secret") && e.contains("another name")
+}
+
+/// Goal (FIN-1289): the org's admin says which messengers its people
+/// may use. Valid: no `messengers`, as on every box before it, is
+/// today's (SimpleX, and Slack with the public inbox), so nothing a
+/// client uses disappears on an upgrade; named, those alone, `[]` none.
+/// Invalid: a name no messenger has, one named twice, Telegram, and
+/// Slack without the public inbox, each refused saying what to change.
+/// Replay: parsed again, the same.
+test "messengers are the admins to name" {
+    let ok = config_text(MODELS)
+    let inboxed = with_inbox("https://inbox.tailnet.ts.net")
+    for _ in 0..2 {
+        assert Config.parse(ok)?.messengers == ["simplex"] // unnamed, no public inbox: SimpleX alone
+        assert Config.parse(inboxed)?.messengers == ["simplex", "slack"] // unnamed, with it: Slack too
+        assert Config.parse(with_messengers(inboxed, r#"["slack"]"#))?.messengers == ["slack"] // SimpleX turned off
+        assert Config.parse(with_messengers(ok, r#"["simplex"]"#))?.messengers == ["simplex"]
+        assert Config.parse(with_messengers(ok, "[]"))?.messengers.is_empty() // none
+    }
+    refused(with_messengers(ok, r#"["signal"]"#), "messengers: \"signal\" is none of simplex, telegram, slack")
+    refused(with_messengers(ok, r#"["simplex", "simplex"]"#), "messengers: simplex is named twice")
+    refused(with_messengers(inboxed, r#"["telegram"]"#), "messengers: Telegram doesn't run on a box yet")
+    refused(with_messengers(ok, r#"["slack"]"#), "messengers: slack needs public_inbox, since its events come in through it")
+    refused(with_messengers(ok, r#""simplex""#), "JSON")
+}
+
+/// Goal: a secret file others may read is refused; one of the owner's
+/// alone is read, trimmed.
+test "secret files are the owners alone" {
+    provide { task.Host } {
+        let dir = paths.join(os.temp_dir(), "box-secret-${fragment.devstack.random_hex(6)}")
+        files.create_dir_all(dir)?
+        let f = paths.join(dir, "key")
+        files.write_text(f, "sk-test\n")?
+        files.set_mode(f, 0o644)?
+        assert base.refusal(try read_secret(f)).says.contains("chmod 600")
+        files.set_mode(f, 0o600)?
+        assert read_secret(f)? == "sk-test"
+        files.write_text(f, " \n")?
+        assert base.refusal(try read_secret(f)).says.contains("empty")
+        files.remove_dir_all(dir)?
+    }
+}

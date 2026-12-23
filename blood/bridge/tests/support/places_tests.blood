@@ -1,0 +1,107 @@
+/// Where the tests find what cargo gives the Rust's (`env!("CARGO_MANIFEST_DIR")`,
+/// `CARGO_TARGET_TMPDIR`), the images built from what Blood builds, and the
+/// tests Rust marks `#[ignore]`.
+///
+/// Such a test is `@tag("docker")` here, or `@tag("tools")` where it needs
+/// only the host's programs, and begins with `asked`: Blood has no test it
+/// passes over by itself, so one not asked for fails, saying how to ask, and
+/// never starts Docker. `blood test bridge --skip-tag docker --skip-tag tools`
+/// is `cargo test`'s own choice.
+namespace fragment.bridge.tests.support
+
+/// Fails the test, saying why on stderr first: a trap prints no reason of
+/// its own, where a Rust panic does.
+pub fn broken<T: ?Discard>(why: str) -> T needs { bridge.All } {
+    os.warn(why)
+    base.broken(why)
+}
+
+/// Set (to anything) where these tests may start Docker.
+const ASKED: str = "FRAGMENT_DOCKER_TESTS"
+
+/// A test the Rust ignores: it goes on only where the run asks for it.
+pub fn asked() needs { bridge.All } {
+    if os.env(ASKED).is_none() {
+        fragment.bridge.tests.support.broken<()>("ignored: it needs Docker, or a program of the host's. Run it as `$ASKED=1 blood test <its file> --tag docker` (or its own tag), on Linux")
+    }
+}
+
+/// Set (to anything) where a test may reach the internet's own servers.
+const ONLINE: str = "FRAGMENT_INTERNET_TESTS"
+
+/// A test the Rust ignores that needs Docker and the internet's real
+/// servers too: asked for by its own name, so that a run of the Docker
+/// tests reaches none of them.
+pub fn asked_online() needs { bridge.All } {
+    asked()
+    if os.env(ONLINE).is_none() {
+        fragment.bridge.tests.support.broken<()>("ignored: it reaches the internet's own servers. Run it as `$ASKED=1 $ONLINE=1 blood test <its file> --tag internet`, on Linux")
+    }
+}
+
+/// images/, of the repo beside blood/ (a test runs in blood/).
+pub fn images_dir() -> str needs { bridge.All } {
+    base.sure((try files.canonicalize("../images")), "images/ beside blood/")
+}
+
+/// images/bridge, the crate of these tests (`CARGO_MANIFEST_DIR`).
+pub fn crate_dir() -> str needs { bridge.All } {
+    paths.join(images_dir(), "bridge")
+}
+
+/// A folder of the tests' own that outlasts them (`CARGO_TARGET_TMPDIR`):
+/// their logs and scratch.
+pub fn target_tmp() -> str needs { bridge.All } {
+    let d = paths.join(os.temp_dir(), "bridge-tests")
+    base.sure((try files.create_dir_all(d)), "the tests' folder")
+    d
+}
+
+/// Runs `f` once a run, whoever asks for `what` first; the others wait for
+/// it (Rust's `OnceLock`). What it left: `f`'s word. A run is one `blood
+/// test`: each test is a process of its own, and that one the parent of all.
+pub fn once(what: str, f: () -> str) -> str needs { bridge.All } {
+    let at = paths.join(target_tmp(), "once-${of_process(system.parent().to_u64())}-$what")
+    let file = base.sure((try files.Open { read: true, append: true, create: true, ..files.how() }.open(at)), "a lock")
+    base.sure((try file.lock()), "locked")
+    let left = base.sure((try files.read_to_string(at)), "its word")
+    let word = if left.is_empty() { f() } else { left }
+    if left.is_empty() {
+        base.sure((try file.write_all(std.bytes.of_str("$word\n"))), "kept")
+    }
+    file.close()
+    "${base.trim_end(word, "\n")}"
+}
+
+/// What `image`'s Dockerfile has its `build` stage make, made by Blood in
+/// place of cargo: a folder that `docker build --build-context build=<it>`
+/// puts in that stage's place, so the Dockerfiles stay the Rust's. `image`:
+/// `stub`, `hermes`, `door` or `lab` (`bridge/tools/programs.sh` says what
+/// each holds, and builds them, once a run). `FRAGMENT_BLOOD_BIN` names a
+/// folder that holds them built already, each image's by its name.
+pub fn programs(image: str) -> str needs { bridge.All } {
+    if os.env("FRAGMENT_BLOOD_BIN") is .Some(dir) {
+        return paths.join(dir, image)
+    }
+    once("programs-$image", { =>
+        let dir = paths.join(paths.join(target_tmp(), "programs"), image)
+        let made = base.sure((try proc.Command.new("bridge/tools/programs.sh").args([dir.clone(), image.clone(), platform()]).status()), "programs.sh runs")
+        if !made.success() {
+            fragment.bridge.tests.support.broken<()>("bridge/tools/programs.sh builds what $image runs")
+        }
+        dir
+    })
+}
+
+/// Waits for `done`, looked at every `every`, for at most `within`; else
+/// fails, saying `why` (Rust: a `while` with its `assert!`).
+pub fn waits(within: u64, every: u64, done: () -> bool, why: () -> str) needs { bridge.All } {
+    let t0 = clock.now()
+    // bounded by `within`
+    while !done() {
+        if clock.now() - t0 >= within {
+            fragment.bridge.tests.support.broken<()>(why())
+        }
+        let _ = task.sleep(every)
+    }
+}

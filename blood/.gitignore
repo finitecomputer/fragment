@@ -1,0 +1,5 @@
+.blood/
+.b2-link-*/
+out/
+*.wasm
+workspace.blood

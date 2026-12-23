@@ -1,0 +1,92 @@
+/// The comments on an app's pages.
+namespace fragment.cli
+
+fn run_comment(c: fragment.cli.api.Client, j: bool, sub: commands.CommentCmd) needs { fcli.All } fails { fcli.Error } {
+    match sub {
+        .List { app, all } => {
+            let v: fragment.proto.CommentList = c.call_as(c.get("/api/f/$app/comments")?)?
+            json_exit(j, v)?
+            print_comments(v, all)
+        }
+        .Add { app, text, on, page } => {
+            let page = if page.starts_with("/") { page.clone() } else { "/$page" }
+            let target = fragment.proto.CommentTarget { path: page, selector: on.clone(), tag: "", text: "", html: "", width: 0, height: 0, viewport: 0, at_x: .None, at_y: .None, at_w: .None, at_h: .None }
+            let body = fragment.proto.AddComment { text: text.clone(), target: .Some(target), reply_to: .None }
+            let v: fragment.proto.Comment = c.call_as(c.post_json("/api/f/$app/comments", body)?)?
+            json_exit(j, v)?
+            os.line("commented on $app: #${v.id}")
+        }
+        .Reply { app, id, text } => {
+            let body = fragment.proto.AddComment { text: text.clone(), target: .None, reply_to: .Some(id) }
+            let v: fragment.proto.Comment = c.call_as(c.post_json("/api/f/$app/comments", body)?)?
+            json_exit(j, v)?
+            os.line("replied to #$id on $app: #${v.id}")
+        }
+        .Resolve { app, id } => set_comment(c, j, app, id, true)?,
+        .Reopen { app, id } => set_comment(c, j, app, id, false)?,
+        .Rm { app, id } => {
+            let v = c.call(c.delete("/api/f/$app/comments/$id")?)?
+            json_exit(j, v)?
+            os.line("deleted comment #$id from $app")
+        }
+    }
+}
+
+/// The name a comment list gives someone: an email, an agent's title, or
+/// the start of their npub.
+pub fn comment_author(list: fragment.proto.CommentList, id: str) -> str {
+    match list.authors.get(id) {
+        .Some(a) => a.email ?? a.title ?? base.first_chars(id, 16),
+        .None => base.first_chars(id, 16),
+    }
+}
+
+/// `fragment comment list`: each thread, its element and its replies.
+pub fn print_comments(list: fragment.proto.CommentList, all: bool) needs { fcli.All } {
+    let firsts: Vec<fragment.proto.Comment> = list.comments.filter({ c => c.reply_to.is_none() })
+    let shown = 0u64
+    for i in 0..firsts.len() {
+        let c = firsts[i].clone()
+        if c.resolved_at.is_some() && !all {
+            continue
+        }
+        shown += 1
+        let state = if c.resolved_at.is_some() { "resolved" } else { "open" }
+        os.line("#${c.id} (pin ${i + 1}) $state · by ${comment_author(list, c.author)} · ${chrono_like(std.num.max(c.created_at, 0).to_u64() / 1000)}")
+        if c.target is .Some(t) {
+            os.line("  page:     ${t.path}")
+            if t.viewport > 0 {
+                os.line("  element:  <${t.tag}> ${t.width}×${t.height} on a page ${t.viewport} wide")
+            }
+            if t.at_x is .Some(x) && t.at_y is .Some(y) && t.at_w is .Some(w) && t.at_h is .Some(h) {
+                os.line("  area:     within it, from ${x / 10}% across and ${y / 10}% down, ${w / 10}% wide and ${h / 10}% tall")
+            }
+            os.line("  selector: ${t.selector}")
+            if !t.text.is_empty() {
+                os.line("  text:     ${base.quoted(t.text)}")
+            }
+            if !t.html.is_empty() {
+                os.line("  html:     ${t.html}")
+            }
+        }
+        if c.live is .Some(live) {
+            os.line("  left on deploy ${base.first_chars(live, 12)}")
+        }
+        os.line("  ${c.text.replace("\n", "\n  ")}")
+        for r in list.comments.filter({ r => r.reply_to == .Some(c.id) }) {
+            os.line("  ↳ #${r.id} ${comment_author(list, r.author)}: ${r.text.replace("\n", "\n    ")}")
+        }
+        os.line("")
+    }
+    if shown == 0 {
+        os.line("${if all || firsts.is_empty() { "(no comments)" } else { "(no open comments; --all lists resolved ones)" }}")
+    }
+}
+
+/// `fragment comment resolve|reopen APP ID`.
+pub fn set_comment(c: fragment.cli.api.Client, j: bool, app: str, id: i64, resolved: bool) needs { fcli.All } fails { fcli.Error } {
+    let v: fragment.proto.Comment = c.call_as(c.put_json("/api/f/$app/comments/$id", fragment.proto.SetComment { resolved })?)?
+    json_exit(j, v)?
+    os.line("${if resolved { "resolved" } else { "reopened" }} comment #${v.id} on $app")
+
+}

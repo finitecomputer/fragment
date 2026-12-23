@@ -1,0 +1,317 @@
+/// The runner's files, both ways, by files.rs.
+namespace fragment.simplex_door
+
+/// The file of the message at the front, begun: one its door holds
+/// already (an earlier life gave it) carried as it is; one past
+/// SimpleX's bound here noted at once; one received whole already (a
+/// catch-up's) given to its door; else asked of the core.
+pub fn Runner.receive(mut me: Runner, i: fragment.bridge.simplex.link.Inbound, f: fragment.bridge.simplex.wire.FileRef) needs { bridge.All } {
+    let here = paths.join(me.dir, "files")
+    let state = if me.kept.given is .Some(g) && g.0 == i.item {
+        fragment.simplex_door.files.Got.Carried { path: paths.join(here, f.path ?? ""), file: g.1.clone() }
+    } else if f.size > fragment.bridge.simplex.run.FILE_BYTES_MAX {
+        fragment.simplex_door.files.Got.Noted(fragment.bridge.simplex.run.file_note(i.kind, "was too large to carry here (${f.size / 1_000_000} MB)"))
+    } else if f.path is .Some(path) {
+        fragment.simplex_door.files.Got.Whole { path: paths.join(here, path), since: me.now() }
+    } else {
+        me.ask(fragment.bridge.simplex.wire.Cmd.Receive { file: f.id })
+        fragment.simplex_door.files.Got.Receiving { since: me.now() }
+    }
+    fragment.bridge.log.event("door.file_receiving", js.obj([("item", js.of(i.item)), ("file", js.of(f.id)), ("size", js.of(f.size))]))
+    me.receipt = .Some(fragment.simplex_door.files.Receipt { item: i.item, file: f.id, state })
+}
+
+/// The kind of the message at the front.
+priv fn Runner.front_kind(me: Runner) -> str {
+    if me.page.is_empty() { "" } else { me.page[0].kind.clone() }
+}
+
+/// The front message's file moved on.
+priv fn Runner.moved_on(mut me: Runner, r: fragment.simplex_door.files.Receipt, state: fragment.simplex_door.files.Got) {
+    me.receipt = .Some(fragment.simplex_door.files.Receipt { item: r.item, file: r.file, state: state.clone() })
+}
+
+/// A file's event at the core: its description ready (asked again), it
+/// whole (given to its door), or failed (noted); a reply's file
+/// uploaded, or not.
+pub fn Runner.file_event(mut me: Runner, resp: fragment.bridge.simplex.wire.Resp) needs { bridge.All } {
+    match resp {
+        .FileSent { file } => return me.send_ended(file, true),
+        .FileUnsent { file } => return me.send_ended(file, false),
+        _ => {}
+    }
+    let r = me.receipt.clone() ?? return
+    let receiving = r.state is .Receiving { .. }
+    match resp {
+        .FileReady { file } if file == r.file && receiving => me.ask(fragment.bridge.simplex.wire.Cmd.Receive { file }),
+        .FileDone { file, path } if file == r.file && receiving => me.moved_on(r, fragment.simplex_door.files.Got.Whole { path: paths.join(paths.join(me.dir, "files"), path), since: me.now() }),
+        .FileFailed { file } if file == r.file && receiving => me.moved_on(r, fragment.simplex_door.files.Got.Noted(fragment.bridge.simplex.run.file_note(me.front_kind(), "did not arrive"))),
+        .FileDone { file, .. } => fragment.bridge.log.event("door.file_unclaimed", js.obj([("file", js.of(file))])),
+        _ => {}
+    }
+}
+
+/// The front message's file, given to its door, or not: one its door
+/// did not take now is given again later, until `run::FILE_WAIT_MS`
+/// after it was whole; one it refused, or still not taken then, is
+/// noted, so the messages after it go on.
+pub fn Runner.given(mut me: Runner, item: i64, result: Result<fragment.simplex_door.door.File, fragment.simplex_door.files.NotGiven>) needs { bridge.All } {
+    let r = me.receipt.clone().filter({ r => r.item == item }) ?? return
+    let (path, since) = match r.state {
+        .Giving { path, since } => (path.clone(), since),
+        _ => return,
+    }
+    let now = me.now()
+    let waited = now - std.num.min(since, now)
+    match result {
+        .Ok(file) => {
+            // held by its door: so a later life knows, whatever its disk holds
+            me.kept.given = .Some((item, file.clone()))
+            me.due.changed(now)
+            me.moved_on(r, fragment.simplex_door.files.Got.Carried { path, file: file.clone() })
+        }
+        .Err(.Later(why)) if waited < fragment.bridge.simplex.run.FILE_WAIT_MS => {
+            fragment.bridge.log.event("door.file_not_given", js.obj([("item", js.of(item)), ("why", js.text(why))]))
+            me.delivery_at = .Some(clock.after(os.ms(me.delivery_wait.next_ms())))
+            me.moved_on(r, fragment.simplex_door.files.Got.Whole { path, since })
+        }
+        .Err(e) => {
+            let why = match e {
+                .Later(why) => why,
+                .Refused(why) => why,
+            }
+            fragment.bridge.log.event("door.file_refused", js.obj([("item", js.of(item)), ("why", js.text(why))]))
+            let _ = try files.remove_file(path)
+            me.moved_on(r, fragment.simplex_door.files.Got.Noted(fragment.bridge.simplex.run.file_note(me.front_kind(), "did not arrive")))
+        }
+    }
+}
+
+/// The front message's file, when it waits on it: true while it does
+/// (asked of the core, waited for, given to its door).
+pub fn Runner.awaiting_file(mut me: Runner, i: fragment.bridge.simplex.link.Inbound) -> bool needs { bridge.All } {
+    let f = i.file ?? return false
+    if !(me.receipt is .Some(r) && r.item == i.item) {
+        // never begun while a save copies the databases: one that
+        // copied the core's receipt before its door held the file
+        // would lose it on a new disk (`Receipt::unheld`)
+        if me.saving {
+            return true
+        }
+        me.receive(i, f)
+    }
+    me.give_whole()
+    !(me.receipt is .Some(r) && r.settled())
+}
+
+/// The front message's file, whole, given to its door (a planned stop
+/// gives it too, before its core ends).
+pub fn Runner.give_whole(mut me: Runner) needs { bridge.All } {
+    if me.page.is_empty() {
+        return
+    }
+    let r = me.receipt.clone() ?? return
+    if r.item != me.page[0].item {
+        return
+    }
+    if r.state is .Whole { path, since } {
+        me.moved_on(r, fragment.simplex_door.files.Got.Giving { path: path.clone(), since })
+        me.jobs.go(Job.Gives { door: me.door.share(), to: me.to.share(), item: r.item, path: path.clone(), kind: me.front_kind() })
+    }
+}
+
+/// A file waited for past `run::FILE_WAIT_MS`: its receiving cancelled
+/// at the core (asked once: its answer settles nothing), its message
+/// delivered with its note.
+pub fn Runner.receive_overdue(mut me: Runner) needs { bridge.All } {
+    let now = me.now()
+    let r = me.receipt.clone() ?? return
+    let since = match r.state {
+        .Receiving { since } => since,
+        _ => return,
+    }
+    if now - std.num.min(since, now) < fragment.bridge.simplex.run.FILE_WAIT_MS {
+        return
+    }
+    fragment.bridge.log.event("door.file_overdue", js.obj([("item", js.of(r.item)), ("file", js.of(r.file)), ("waitMs", js.of(fragment.bridge.simplex.run.FILE_WAIT_MS))]))
+    me.moved_on(r, fragment.simplex_door.files.Got.Noted(fragment.bridge.simplex.run.file_note(me.front_kind(), "did not arrive")))
+    me.ask(fragment.bridge.simplex.wire.Cmd.CancelFile { file: r.file })
+}
+
+/// The oldest reply's files, its text said: read from its door (one
+/// read at a time, again later when its door did not answer), then
+/// each asked of the core while the link is in step and fewer than
+/// `SENDING_MAX` uploads are under way.
+pub fn Runner.send_files(mut me: Runner, r: Reply) needs { bridge.All } {
+    if r.files.is_empty() {
+        return me.reply_done()
+    }
+    if me.outgoing is .Some(o) && o.key != r.key {
+        me.drop_outgoing()
+    }
+    if me.outgoing is .Some(o) {
+        // read, or being read, or asked: its answers end it
+        let later = match o.at {
+            .None => true,
+            .Some(t) => clock.now() < t,
+        }
+        if o.asked.is_some() || later {
+            return
+        }
+    }
+    if me.kept.sending.len() + r.files.len() > SENDING_MAX {
+        return
+    }
+    me.outgoing = .Some(Outgoing { key: r.key.clone(), at: .None, asked: .None })
+    let next = me.copies
+    me.copies += r.files.len()
+    me.jobs.go(Job.Fetches { door: me.door.share(), to: me.to.share(), key: r.key.clone(), out: paths.join(me.dir, fragment.bridge.simplex.run.OUT_DIR), life: me.generation, next, files: r.files.clone() })
+}
+
+/// Reply `key`'s files read: each that goes asked of the core, a note
+/// in place of each that does not (no longer the reply's, so a restart
+/// sends neither again); none asked, the reply is done. Its door
+/// unanswering, or its link out of step meanwhile (a ratchet's sync):
+/// read again later, nothing let go but the copies.
+pub fn Runner.fetched(mut me: Runner, key: str, result: Result<Vec<fragment.simplex_door.files.Fetched>, str>) needs { bridge.All } {
+    let ours = (me.outgoing is .Some(o) && o.key == key && o.asked.is_none()) && !me.kept.replies.is_empty() && me.kept.replies[0].key == key
+    let got = match result {
+        .Ok(got) => got,
+        .Err(e) => {
+            fragment.bridge.log.event("door.files_unread", js.obj([("key", js.text(key)), ("error", js.text(e))]))
+            if me.outgoing is .Some(o) && o.key == key {
+                let at = clock.after(os.ms(me.delivery_wait.next_ms()))
+                base.edit(mut me.outgoing, { mut o => o.at = .Some(at) })
+            }
+            return
+        }
+    }
+    if !ours {
+        return let_go(got)
+    }
+    let in_step = !me.kept.link.syncing && !me.kept.link.forced && !me.core_gone
+    let contact = me.kept.link.contact().filter({ _ => in_step }) ?? {
+        // its link ended meanwhile (its reply ends with it), or is out of step: read again once it is in step
+        me.outgoing = .None
+        return let_go(got)
+    }
+    let sent = me.kept.replies[0].files.clone()
+    let asked: sorted.Map<u64, (str, fragment.bridge.simplex.wire.Kind, fragment.simplex_door.door.File)> = sorted.Map.new()
+    for n in 0..std.num.min(got.len(), sent.len()) {
+        let file = sent[n].clone()
+        match got[n] {
+            .Copied { path, kind } => {
+                me.ask(fragment.bridge.simplex.wire.Cmd.SendFile { contact, path: path.clone(), kind })
+                if me.pending.get(me.corr) is .Some(.SendFile { .. }) {
+                    let _ = asked.insert(me.corr, (path.clone(), kind, file))
+                } else {
+                    me.kept_file(path, kind.words(), file)
+                }
+            }
+            .Kept(words) => me.kept_file("", words, file),
+        }
+    }
+    if asked.is_empty() {
+        return me.reply_done()
+    }
+    base.edit(mut me.outgoing, { mut o => o.asked = .Some(asked.clone()) })
+}
+
+priv fn let_go(got: [fragment.simplex_door.files.Fetched]) needs { bridge.All } {
+    for g in got {
+        if g is .Copied { path, .. } {
+            fragment.simplex_door.files.let_go(path)
+        }
+    }
+}
+
+/// Reply's file `file` taken by the core, or one that does not go: no
+/// longer its reply's to send (the entry itself: two files of the same
+/// bytes may go under two names).
+pub fn Runner.file_done(mut me: Runner, file: fragment.simplex_door.door.File) needs { bridge.All } {
+    if me.kept.replies.is_empty() {
+        return
+    }
+    if me.kept.replies[0].files.find_index({ f => f == file }) is .Some(i) {
+        let _ = try me.kept.replies[0].files.remove(i)
+        me.due.changed(me.now())
+    }
+}
+
+/// A reply's file that does not go: its copy let go, its note sent.
+pub fn Runner.kept_file(mut me: Runner, path: str, words: str, file: fragment.simplex_door.door.File) needs { bridge.All } {
+    fragment.simplex_door.files.let_go(path)
+    me.file_done(file)
+    me.apply(fragment.bridge.simplex.link.Input.Reply(fragment.bridge.simplex.run.kept_note(words)))
+}
+
+/// The core's answer to a reply's file's send (`corr`): the file it
+/// made of it, watched until its upload ends; or, refused, its note.
+/// Its reply is done once each is answered.
+pub fn Runner.file_sent(mut me: Runner, corr: u64, resp: fragment.bridge.simplex.wire.Resp) needs { bridge.All } {
+    let o = std.mem.replace(mut me.outgoing, .None) ?? return
+    let asked = o.asked.clone() ?? {
+        me.outgoing = .Some(o)
+        return
+    }
+    let one = asked.remove(corr)
+    me.outgoing = .Some(Outgoing { key: o.key, at: o.at, asked: .Some(asked) })
+    let (path, kind, file) = one ?? return
+    let id: Option<i64> = .None
+    if resp is .Items(items) {
+        id = base.flat(items.find({ i => !i.received }).map({ move i => i.file })).map({ move f => f.id })
+    }
+    let folder = base.flat(paths.parent(path).map({ move p => paths.file_name(p) }))
+    if id is .Some(id) && folder is .Some(folder) && !me.kept.replies.is_empty() {
+        let contact = me.kept.replies[0].contact
+        fragment.bridge.log.event("door.file_sending", js.obj([("file", js.of(id)), ("kind", js.text(kind.words()))]))
+        let _ = me.kept.sending.insert(id, Upload { folder, kind, contact })
+        let _ = me.sends.insert(id, me.now())
+        me.file_done(file)
+    } else {
+        let said = resp_said(resp)
+        fragment.bridge.log.event("door.file_unsendable", js.obj([("answer", js.text(fragment.bridge.simplex.wire.cut(said, 200).clone()))]))
+        me.kept_file(path, kind.words(), file)
+    }
+    if me.outgoing is .Some(o) && o.asked is .Some(a) && a.is_empty() {
+        me.reply_done()
+    }
+}
+
+/// An upload under way, ended: sent (`ok`), failed, or given up on.
+/// Its copy let go and it is forgotten; one that did not arrive is
+/// said so. One it does not name (ended already) is nothing.
+pub fn Runner.send_ended(mut me: Runner, id: i64, ok: bool) needs { bridge.All } {
+    let _ = me.sends.remove(id)
+    let upload = me.kept.sending.remove(id) ?? return
+    fragment.bridge.simplex.run.remove_copy(me.dir, upload.folder)
+    me.due.changed(me.now())
+    fragment.bridge.log.event("door.file_sent", js.obj([("file", js.of(id)), ("ok", js.of(ok))]))
+    if !ok && me.kept.link.contact() == .Some(upload.contact) {
+        me.apply(fragment.bridge.simplex.link.Input.Reply(fragment.bridge.simplex.run.unsent_note(upload.kind.words())))
+    }
+}
+
+/// Each upload under way past `run::SEND_WAIT_MS`: cancelled at the
+/// core (asked once: its answer settles nothing), its note sent.
+pub fn Runner.sends_overdue(mut me: Runner) needs { bridge.All } {
+    let now = me.now()
+    for (id, since) in me.sends.pairs() {
+        if now - std.num.min(since, now) < fragment.bridge.simplex.run.SEND_WAIT_MS {
+            continue
+        }
+        fragment.bridge.log.event("door.send_overdue", js.obj([("file", js.of(id)), ("waitMs", js.of(fragment.bridge.simplex.run.SEND_WAIT_MS))]))
+        me.ask(fragment.bridge.simplex.wire.Cmd.CancelSend { file: id })
+        me.send_ended(id, false)
+    }
+}
+
+/// The files of a reply let go of (its link ended): their copies too.
+pub fn Runner.drop_outgoing(mut me: Runner) needs { bridge.All } {
+    let o = std.mem.replace(mut me.outgoing, .None) ?? return
+    if o.asked is .Some(asked) {
+        for (path, _, _) in asked.values() {
+            fragment.simplex_door.files.let_go(path)
+        }
+    }
+}

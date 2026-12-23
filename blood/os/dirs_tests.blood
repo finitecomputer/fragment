@@ -1,0 +1,93 @@
+namespace files_tests
+
+/// A path walked one name at a time: a link in it is refused, and what is
+/// done by a name is done in the directory held open, wherever it moved.
+test "a directory held open answers for its names" {
+    provide { os.Host } {
+        let dir = scratch("dirs")
+        files.create_dir_all(paths.join(dir, "a/b"))?
+        files.write_text(paths.join(dir, "a/b/f"), "x")?
+        files.symlink("b", paths.join(dir, "a/l"))?
+        let top = files.open_dir_at(.None, dir)?
+        let a = files.open_dir_at(.Some(top), "a")?
+        assert a.read_link("l")? == "b"
+        assert (try files.open_dir_at(.Some(a), "l")).is_err() // a link is not walked
+        assert says(try a.read_link("b")) == "Invalid argument (os error 22)"
+        let b = files.open_dir_at(.Some(a), "b")?
+        assert b.metadata()?.is_dir()
+        assert b.metadata()?.ino == files.metadata(paths.join(dir, "a/b"))?.ino
+        assert says(try files.open_dir_at(.Some(b), "f")) == "Not a directory (os error 20)"
+        files.rename(paths.join(dir, "a/b"), paths.join(dir, "moved"))?
+        b.unlink("f")?
+        assert !files.exists(paths.join(dir, "moved/f"))
+        assert says(try b.unlink("f")) == "No such file or directory (os error 2)"
+        a.unlink("l")?
+        assert !files.is_symlink(paths.join(dir, "a/l"))
+        for d in [top, a, b] {
+            d.close()
+        }
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// A file, a directory and a rename by name in a directory held open: never
+/// through a link, and one made to be new never over what is there.
+test "a directory held open makes files and directories" {
+    provide { os.Host } {
+        let dir = scratch("make")
+        let top = files.open_dir_at(.None, dir)?
+        let new = files.Open { write: true, create_new: true, mode: 0x1a4, ..files.how() }
+        let f = top.open_file("t", new)?
+        let wrote = try f.write_all(std.bytes.of_str("hi"))
+        f.close()
+        wrote?
+        match (try top.open_file("t", new)) {
+            .Ok(g) => { g.close(); assert false },
+            .Err(e) => assert e.kind == os.Kind.AlreadyExists,
+        }
+        top.rename("t", "u")?
+        assert !files.exists(paths.join(dir, "t")) && files.read_to_string(paths.join(dir, "u"))? == "hi"
+        files.symlink("u", paths.join(dir, "l"))?
+        match (try top.open_file("l", files.Open { read: true, ..files.how() })) {
+            .Ok(g) => { g.close(); assert false },
+            .Err(e) => assert e.code == .Some(std.os.ELOOP),
+        }
+        top.create_dir_mode("d", 0x1ed)?
+        assert says(try top.create_dir_mode("d", 0x1ed)) == "File exists (os error 17)"
+        assert files.is_dir(paths.join(dir, "d"))
+        top.lchown("d", os.uid(), 0xffffffffu32)? // no change, by its own user
+        top.lchown("l", os.uid(), 0xffffffffu32)?
+        assert says(try top.lchown("none", os.uid(), 0xffffffffu32)) == "No such file or directory (os error 2)"
+        top.close()
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// Locks `at`, and says whether `mark` is there while it holds it.
+priv fn locked_beside(at: str, mark: str) -> bool needs { os.All } fails { os.Error } {
+    let f = files.open(at)?
+    defer f.close()
+    f.lock()?
+    f.chown(os.uid(), 0xffffffffu32)? // no change, by its own user
+    files.exists(mark)
+}
+
+/// A lock is one holder's at a time, across processes: the second waits
+/// until the first lets go.
+test "a lock waits for its holder" {
+    provide { os.Host } {
+        let dir = scratch("lock")
+        let at = paths.join(dir, "lock")
+        let held = paths.join(dir, "held")
+        files.write_text(at, "")?
+        assert !locked_beside(at, held)?
+        files.chown(at, os.uid(), 0xffffffffu32)?
+        let child = proc.Command.new("perl").args(["-e", "open F, '>>', $$ARGV[0]; flock F, 2; open H, '>', $$ARGV[1]; close H; select undef, undef, undef, 0.4; unlink $$ARGV[1]", at.clone(), held.clone()]).spawn()?
+        while !files.exists(held) {
+            os.sleep_ms(5)
+        }
+        assert !locked_beside(at, held)? // the child was done with it
+        assert child.wait()?.success()
+        files.remove_dir_all(dir)?
+    }
+}

@@ -1,0 +1,790 @@
+/// The deterministic simulator (docs/design.md, Testing). The store runs
+/// against a remote that loses answers, is unavailable for a while, and
+/// answers ranged gets with the right length and the wrong bytes (as
+/// Cloudflare did, docs/spike.md); against a cache that may lie; and it
+/// crashes at every step. A model, kept apart from the store, says what
+/// the disk must hold:
+///
+/// - every read equals what was last written (never wrong bytes; an
+///   error only where the remote kept lying past the store's tries);
+/// - after a crash, the next life opens to exactly the disk as of the
+///   last flush whose segments, and every earlier flush's, all reached
+///   the store; and that is never before the last flush the store
+///   acknowledged (nothing flushed is lost).
+///
+/// Every random choice comes from one seeded generator, so a failure names
+/// its seed and replays exactly.
+namespace fpac_store.sim
+
+pub const EXT: u64 = fpac_format.limits.EXTENT_BYTES.to_u64()
+pub const VOLUME: u64 = 4 * 4096 * EXT // 16,384 extents: four map pages
+
+pub struct Rng { v: u64 }
+
+pub fn Rng.next(mut me: Rng) -> u64 {
+    me.v ^= me.v << 13
+    me.v ^= me.v >> 7
+    me.v ^= me.v << 17
+    me.v
+}
+pub fn Rng.below(mut me: Rng, n: u64) -> u64 {
+    me.next() % n
+}
+/// True `per_mille` times in 1,000.
+pub fn Rng.chance(mut me: Rng, per_mille: u64) -> bool {
+    me.below(1000) < per_mille
+}
+
+/// Faults the remote injects, each in 1,000 calls.
+@derive(Copy)
+pub struct Faults {
+    pub unavailable: u64,
+    pub lost_answer: u64,
+    pub wrong_bytes: u64,
+}
+
+pub struct SimRemote {
+    pub objects: sorted.Map<str, Vec<u8>>,
+    /// Reads the store answered, and those it answered with an error.
+    pub reads: u64,
+    pub read_errors: u64,
+    pub rng: Rng,
+    pub faults: Faults,
+    /// Objects whose every ranged read is wrong.
+    pub always_wrong: sorted.Set<str>,
+    pub gets: u64,
+    pub wrong_served: u64,
+    /// The disk's data key when its lives run sealed (docs/encryption.md).
+    pub seal: Option<fpac_format.seal.Sealer>,
+}
+
+pub fn SimRemote.new(seed: u64, faults: Faults) -> SimRemote {
+    SimRemote { objects: sorted.Map.new(), reads: 0, read_errors: 0, rng: Rng { v: seed | 1 }, faults, always_wrong: sorted.Set.new(), gets: 0, wrong_served: 0, seal: .None }
+}
+
+impl fpac_store.RemoteGate for SimRemote {
+    fn get_range(mut me: SimRemote, name: str, offset: u64, mut buf: [u8]) -> Option<u64> fails { fpac_remote.RemoteError } {
+        me.gets += 1
+        if me.rng.chance(me.faults.unavailable) {
+            fail fpac_remote.RemoteError.Unavailable("sim: down")
+        }
+        let .Some(obj) = me.objects.get_view(name) else { return .None }
+        let o = offset
+        if o >= obj.len() {
+            fail fpac_remote.RemoteError.Refused { status: 416, detail: "sim" }
+        }
+        let n = std.num.min(buf.len(), obj.len() - o)
+        let _ = std.slice.copy_bytes(mut buf[..n], obj[o..o + n])
+        if me.always_wrong.contains(name) || me.rng.chance(me.faults.wrong_bytes) {
+            // Cloudflare's shape: right for 8 KiB, then the object's bytes
+            // from 28 KiB further on (or garbled where there are none).
+            me.wrong_served += 1
+            for i in 8192..n {
+                let b = if o + i + 28672 < obj.len() { obj[o + i + 28672] } else { buf[i] ^ 0x5a }
+                buf[i] = if i == 8192 { b ^ 1 } else { b }
+            }
+            if n <= 8192 {
+                buf[0] ^= 1
+            }
+        }
+        .Some(n)
+    }
+
+    fn get(mut me: SimRemote, name: str, sink: ([u8]) -> ()) -> Option<u64> fails { fpac_remote.RemoteError } {
+        me.gets += 1
+        if me.rng.chance(me.faults.unavailable) {
+            fail fpac_remote.RemoteError.Unavailable("sim: down")
+        }
+        // A whole get is checked by the real client against the stored
+        // SHA-256: a wrong one arrives as Corrupt, never as bytes.
+        if me.rng.chance(me.faults.wrong_bytes) {
+            fail fpac_remote.RemoteError.Corrupt("sim: a whole get failed its checksum")
+        }
+        match me.objects.get_view(name) {
+            .Some(o) => {
+                sink(o[..])
+                .Some(o.len())
+            }
+            .None => .None,
+        }
+    }
+
+    fn put(mut me: SimRemote, name: str, body: [u8]) -> fpac_remote.Put fails { fpac_remote.RemoteError } {
+        // The route's own limit (docs/contract.md): refused, never retried.
+        if body.len() > fpac_remote.limits.OBJECT_BYTES_MAX {
+            fail fpac_remote.RemoteError.Refused { status: 413, detail: "sim: ${body.len()} bytes" }
+        }
+        if me.rng.chance(me.faults.unavailable) {
+            fail fpac_remote.RemoteError.Unavailable("sim: down")
+        }
+        let answer = match me.objects.get_view(name) {
+            .Some(o) => if o[..] == body { fpac_remote.Put.Same } else { fpac_remote.Put.Conflict { sha256: fpac_format.sha256(o[..]) } },
+            .None => fpac_remote.Put.Created,
+        }
+        if answer == fpac_remote.Put.Created {
+            let _ = me.objects.insert(name.clone(), std.slice.to_vec(body))
+        }
+        if me.rng.chance(me.faults.lost_answer) {
+            fail fpac_remote.RemoteError.Unavailable("sim: the answer was lost")
+        }
+        answer
+    }
+}
+
+/// The platform's part: the head, moved only by `decide`.
+pub struct Platform {
+    pub head: Option<fpac_remote.Head>,
+    pub running: u64,
+}
+
+pub fn Platform.post(mut me: Platform, h: fpac_remote.Head) -> bool {
+    match fpac_store.head.decide(me.head, me.running, h) {
+        .Take => {
+            me.head = .Some(h)
+            true
+        }
+        .Same => true,
+        .Refuse(why) => base.broken("the platform refused a head: $why"),
+    }
+}
+
+pub fn content(seed: u64) -> Vec<u8> {
+    let r = Rng { v: seed | 1 }
+    let v: Vec<u8> = Vec.with_capacity(EXT)
+    for _ in 0..EXT / 8 {
+        v.push_u64_le(r.next())
+    }
+    v
+}
+
+/// A flush, as the model keeps it: its segments' names, and the extents
+/// it shipped with the bytes they had at the cut.
+pub struct Cut { names: Vec<str>, shipped: sorted.Map<u64, Vec<u8>> }
+
+/// The model: what each extent holds now, and per life what it opened
+/// with and what each of its flushes shipped.
+pub struct Model {
+    pub live: sorted.Map<u64, Vec<u8>>,
+    pub opened: sorted.Map<u64, Vec<u8>>,
+    pub head_posted: bool,
+    /// Each flush: its segments' names, and the extents it shipped with
+    /// the bytes they had at the cut.
+    pub cuts: Vec<Cut>,
+    /// Segments the store was told landed.
+    pub landed: sorted.Set<str>,
+}
+
+pub fn Model.get(me: Model, e: u64) -> Vec<u8> {
+    me.live.get(e) ?? Vec.zeroed_u8(EXT)
+}
+
+/// What the next life must open to.
+pub fn Model.after_crash(me: Model, remote: SimRemote) -> sorted.Map<u64, Vec<u8>> {
+    let s = me.opened.clone()
+    if !me.head_posted {
+        return s
+    }
+    let complete = 0u64
+    for c in me.cuts {
+        if !c.names.all({ n => remote.objects.contains(n) }) {
+            break
+        }
+        for (e, b) in c.shipped.entries_view() {
+            let _ = s.insert(e, b.clone())
+        }
+        complete += 1
+    }
+    assert complete >= me.acked() // a flush the store acknowledged is not in the store: nothing flushed may be lost
+    s
+}
+
+/// Flushes acknowledged: the longest run of the first ones whose every
+/// segment the store was told landed.
+pub fn Model.acked(me: Model) -> u64 {
+    let n = 0u64
+    for c in me.cuts {
+        if !c.names.all({ n => me.landed.contains(n) }) {
+            break
+        }
+        n += 1
+    }
+    n
+}
+
+/// An object the remote holds.
+pub fn object(remote: SimRemote, name: str) -> Vec<u8> {
+    base.must(remote.objects.get(name), "the object")
+}
+
+/// The checkpoint the platform's head names.
+pub fn checkpoint_of(w: World) -> fpac_remote.CheckpointRef {
+    base.must(base.must(w.platform.head, "a head").checkpoint, "its checkpoint")
+}
+
+/// What outlives a life: the remote and the platform. The Rust's life
+/// borrows both; here each step of a life is handed them.
+pub struct World {
+    pub remote: SimRemote,
+    pub platform: Platform,
+}
+
+pub fn World.new(move remote: SimRemote) -> World {
+    World { remote, platform: Platform { head: .None, running: 0 } }
+}
+
+/// One life of the disk, from its open to a crash or a sleep.
+pub struct Life {
+    pub store: fpac_store.Store,
+    pub cache: fpac_store.MemCache,
+    pub model: Model,
+    pub steps: u64,
+    pub crash_at: u64,
+    /// Segments cut and not yet landed, from any number of flushes: they
+    /// land in any order, as parallel puts do.
+    pub in_flight: Vec<fpac_store.Outgoing>,
+    /// A segment taken to be built and not yet read: a disk reads its
+    /// extents outside the lock while writes go on, so the read here comes
+    /// steps later and sees whatever they wrote since.
+    pub building: Option<fpac_store.Building>,
+    /// In its last turn: its checkpoint is a sleep's.
+    pub sleeping: bool,
+}
+
+@derive(Eq)
+pub struct Crash {}
+
+impl Show for Crash {
+    fn show(_: Crash, mut out: str) { out.push("a crash") }
+}
+
+
+/// One step; crashes when the step count reaches `crash_at`.
+pub fn Life.step(mut me: Life) fails { Crash } {
+    me.steps += 1
+    if me.steps == me.crash_at {
+        fail Crash {}
+    }
+}
+
+/// Puts objects in order, each retried until it lands; a step before
+/// and after every put, so a crash can fall between any two.
+pub fn Life.ship_all(mut me: Life, mut w: World, out: [fpac_store.Outgoing]) fails { Crash } {
+    for o in out {
+        me.step()?
+        // Bounded: an unavailable remote is retried; the faults are
+        // a few in a thousand, so this ends.
+        for _ in 0..1000 {
+            match (try fpac_store.ship(mut w.remote, o, 1)) {
+                .Ok(_) => break,
+                .Err(.Unavailable(_)) => continue,
+                .Err(e) => base.broken<()>("shipping ${o.name}: $e"),
+            }
+        }
+        me.step()?
+    }
+}
+
+pub fn Life.post_head(mut me: Life, mut w: World) fails { Crash } {
+    let (out, head) = me.store.prepare_head()
+    me.ship_all(mut w, out)?
+    if !out.is_empty() {
+        me.store.checkpoint_landed(out)
+    }
+    me.step()?
+    assert w.platform.post(head)
+    me.store.head_posted()
+    me.model.head_posted = true
+}
+
+pub fn Life.read_check(mut me: Life, mut w: World, e: u64) fails { Crash } {
+    me.step()?
+    let buf = Vec.zeroed_u8(EXT)
+    w.remote.reads += 1
+    let r = try me.store.read(mut w.remote, mut me.cache, e, mut buf)
+    if r.is_err() {
+        w.remote.read_errors += 1
+    }
+    match r {
+        .Ok(_) => {
+            assert buf == me.model.get(e) // extent {e}: the store handed out wrong bytes
+        }
+        // only where the remote kept lying past every try, or was down
+        .Err(.Corrupt(why)) => {
+            assert why.contains("after ${fpac_format.limits.FETCH_TRIES_MAX} tries") // {why}
+        }
+        .Err(.Unavailable(_)) => {}
+        .Err(other) => base.broken<()>("a read failed: $other"),
+    }
+}
+
+pub fn Life.write(mut me: Life, mut w: World, e: u64, mut rng: Rng) fails { Crash } {
+    me.step()?
+    let whole = rng.chance(500)
+    let (off, len) = if whole { (0u64, EXT) } else { (rng.below(EXT - 100), 1 + rng.below(99)) }
+    let data: Vec<u8> = std.slice.to_vec(content(rng.next())[..len])
+    match (try me.store.write(mut w.remote, mut me.cache, e, off.to_u32(), data)) {
+        .Ok(_) => {
+            let b = me.model.get(e)
+            let _ = std.slice.copy_bytes(mut b[off..off + len], data[..])
+            let _ = me.model.live.insert(e, b)
+        }
+        // a partial write reads first, and that read may fail
+        .Err(.Corrupt(_)) | .Err(.Unavailable(_)) => {}
+        .Err(other) => base.broken<()>("a write failed: $other"),
+    }
+}
+
+pub fn Life.punch(mut me: Life, e: u64) fails { Crash } {
+    me.step()?
+    base.sure(try me.store.punch(mut me.cache, e), "a punch")
+    let _ = me.model.live.insert(e, Vec.zeroed_u8(EXT))
+}
+
+/// Writes many whole extents at once: a cut of several segments.
+pub fn Life.burst(mut me: Life, mut w: World, wide: [u64], mut rng: Rng) fails { Crash } {
+    let n = 130 + rng.below(140)
+    for _ in 0..n {
+        let e = wide[rng.below(wide.len())]
+        me.steps += 1
+        if me.steps == me.crash_at {
+            fail Crash {}
+        }
+        let data = content(rng.next())
+        base.sure(try me.store.write(mut w.remote, mut me.cache, e, 0, data), "a whole write")
+        let _ = me.model.live.insert(e, data)
+    }
+}
+
+/// A cut: it only names its segments; they are built later, in
+/// order, while writes go on (`build_one`), and the model keeps what
+/// each extent held at this instant.
+pub fn Life.flush(mut me: Life) fails { Crash } {
+    me.step()?
+    let planned = base.sure(try me.store.cut(), "a cut")
+    if planned.is_empty() {
+        return
+    }
+    let shipped: sorted.Map<u64, Vec<u8>> = sorted.Map.new()
+    let names: Vec<str> = []
+    for (seq, extents) in planned {
+        names.push(fpac_format.segment_name(fpac_format.SegId { epoch: me.store.epoch(), seq }))
+        for e in extents {
+            let _ = shipped.insert(e, me.model.get(e))
+        }
+    }
+    me.model.cuts.push(Cut { names, shipped })
+}
+
+/// The next planned segment is taken to be built; its extents are read
+/// at a later step (`build_one`), as a disk reads them outside its lock.
+pub fn Life.build_start(mut me: Life) fails { Crash } {
+    me.step()?
+    if me.building.is_none() {
+        me.building = base.sure(try me.store.build_take(), "a take")
+    }
+}
+
+/// The segment taken (or else the next planned one) is built from the
+/// bytes its extents had at its cut, whatever was written since its
+/// take, and joins those in flight.
+pub fn Life.build_one(mut me: Life) -> bool fails { Crash } {
+    me.step()?
+    let taken = me.building.take()
+    if taken.is_none() {
+        taken = base.sure(try me.store.build_take(), "a take")
+    }
+    let b = taken ?? return false
+    // the cache as it is now: newer than the cut wherever a write came
+    // in since the take
+    let bytes: Vec<Vec<u8>> = []
+    for e in b.extents() {
+        let buf = Vec.zeroed_u8(EXT)
+        base.sure(try me.cache.read(e, mut buf), "a cache read")
+        bytes.push(buf)
+    }
+    let _ = base.sure(try me.store.build_resolve(mut me.cache, b, mut bytes), "a resolve")
+    let body = b.encode(move bytes)
+    me.in_flight.push(me.store.build_done(b, body))
+    true
+}
+
+/// One segment in flight, chosen at random, lands: the map must still
+/// move in segment order.
+pub fn Life.land_one(mut me: Life, mut w: World, mut rng: Rng) fails { Crash } {
+    if me.in_flight.is_empty() && !me.build_one()? {
+        return
+    }
+    let o = base.sure(try me.in_flight.remove(rng.below(me.in_flight.len())), "one in flight")
+    me.ship_all(mut w, [o.clone()])?
+    let seq = match o.kind { .Segment(seq) => seq, _ => base.broken("unreachable") }
+    let _ = me.store.landed(seq)
+    let _ = me.model.landed.insert(o.name)
+}
+
+pub fn Life.land_all(mut me: Life, mut w: World, mut rng: Rng) fails { Crash } {
+    // Bounded by the segments planned and in flight.
+    while me.build_one()? {}
+    while !me.in_flight.is_empty() {
+        me.land_one(mut w, mut rng)?
+    }
+}
+
+/// A checkpoint of what has landed so far, whatever is still in
+/// flight, then the head.
+pub fn Life.checkpoint(mut me: Life, mut w: World) fails { Crash } {
+    me.step()?
+    if !me.store.checkpoint_due() {
+        return
+    }
+    // a periodic checkpoint's crash pack first (a sleep's pack has
+    // already landed, and it drops the crash pack)
+    if !me.sleeping {
+        let packed = base.sure(try me.store.crash_pack(mut me.cache), "a crash pack")
+        if packed is .Some(p) {
+            me.ship_all(mut w, [p.clone()])?
+            let pr = match p.kind { .CrashPack(pr) => pr, _ => base.broken("unreachable") }
+            me.store.crash_pack_landed(pr)
+        }
+    }
+    // the pages it rewrites that are not loaded yet
+    for pr in me.store.checkpoint_needs(me.sleeping) {
+        me.step()?
+        let body: Vec<u8> = []
+        // Bounded: the faults are a few in a thousand calls.
+        for _ in 0..1000 {
+            body.clear()
+            match (try w.remote.get(fpac_store.page_name(pr), { b => body.push_bytes(b) })) {
+                .Ok(.Some(_)) => break,
+                .Ok(.None) => base.broken<()>("a page the checkpoint names is gone"),
+                .Err(_) => continue,
+            }
+        }
+        base.sure(try me.store.install_page(pr, body), "the page")
+    }
+    let out = me.store.checkpoint()
+    me.ship_all(mut w, out)?
+    me.store.checkpoint_landed(out)
+    let cr = match out[out.len() - 1].kind { .Checkpoint(cr) => cr, _ => base.broken("unreachable") }
+    me.step()?
+    assert w.platform.post(fpac_remote.Head { epoch: me.store.epoch(), checkpoint: .Some(cr), clean: false })
+}
+
+/// A sleep: everything in flight lands, the last flush, the pack, a
+/// checkpoint naming it, the head.
+pub fn Life.sleep(mut me: Life, mut w: World, mut rng: Rng) fails { Crash } {
+    me.sleeping = true
+    me.flush()?
+    me.land_all(mut w, mut rng)?
+    me.store.stop_boot()
+    let packed = base.sure(try me.store.pack(mut me.cache), "a pack")
+    if packed is .Some(p) {
+        me.ship_all(mut w, [p.clone()])?
+        let pr = match p.kind { .Pack(pr) => pr, _ => base.broken("unreachable") }
+        me.store.pack_landed(pr)
+    }
+    me.checkpoint(mut w)?
+    // the head marked clean: the next open replays nothing
+    me.step()?
+    assert w.platform.post(me.store.clean_head())
+}
+
+/// Opens a life, retrying an unavailable or lying remote; checks it opened
+/// to what the model says.
+pub fn open(mut w: World, epoch: u64, move expected: sorted.Map<u64, Vec<u8>>, crash_at: u64) -> Life {
+    open_sized(mut w, epoch, move expected, crash_at, VOLUME)
+}
+
+pub fn open_sized(mut w: World, epoch: u64, move expected: sorted.Map<u64, Vec<u8>>, crash_at: u64, volume_bytes: u64) -> Life {
+    w.platform.running = epoch
+    let info = fpac_store.OpenInfo { epoch, volume_bytes, head: w.platform.head, seal: w.remote.seal.clone() }
+    let store: Option<fpac_store.Store> = .None
+    // Bounded: faults are a few in a thousand calls.
+    for _ in 0..1000 {
+        match (try fpac_store.Store.open(mut w.remote, info)) {
+            .Ok(s) => {
+                store = .Some(s)
+                break
+            }
+            .Err(.Unavailable(_)) => continue,
+            .Err(.Corrupt(why)) if why.contains("checksum") => continue,
+            .Err(e) => base.broken<()>("open, life $epoch: $e"),
+        }
+    }
+    let store = base.must(store, "opened")
+    store.record_boot()
+    let model = Model { live: expected.clone(), opened: expected, head_posted: false, cuts: [], landed: sorted.Set.new() }
+    Life { store, cache: fpac_store.MemCache.default(), model, steps: 0, crash_at, in_flight: [], building: .None, sleeping: false }
+}
+
+/// `n` extents of the volume, chosen by `rng`.
+pub fn some_extents(mut rng: Rng, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..n {
+        out.push(rng.below(VOLUME / EXT))
+    }
+    out
+}
+
+/// The turns of one life of `run`, up to its crash or its sleep.
+priv fn lived(mut me: Life, mut w: World, mut rng: Rng, hot: [u64], wide: [u64], ops: u64, boot_ops: u64) fails { Crash } {
+    me.post_head(mut w)?
+    for op in 0..ops {
+        if op == boot_ops {
+            me.store.stop_boot()
+        }
+        let e = hot[rng.below(hot.len())]
+        match rng.below(100) {
+            n if n <= 29 => me.write(mut w, e, mut rng)?,
+            n if n <= 32 => me.burst(mut w, wide, mut rng)?,
+            n if n <= 36 => me.punch(e)?,
+            n if n <= 64 => me.read_check(mut w, e)?,
+            n if n <= 72 => me.flush()?,
+            n if n <= 76 => {
+                let _ = me.build_one()?
+            }
+            n if n <= 79 => me.build_start()?,
+            n if n <= 93 => me.land_one(mut w, mut rng)?,
+            _ => me.checkpoint(mut w)?,
+        }
+    }
+    me.sleep(mut w, mut rng)?
+}
+
+/// One whole run: `lives` lives of random work, each crashing at a random
+/// step (or sleeping cleanly), checked on every reopen.
+pub fn run(seed: u64, lives: u64, ops: u64, faults: Faults, sealed: bool) -> (u64, u64, u64, u64) {
+    let rng = Rng { v: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1 }
+    let w = World.new(SimRemote.new(seed ^ 0xabcd, faults))
+    if sealed {
+        w.remote.seal = .Some(fpac_format.seal.Sealer.new([seed.to_u8(); 32], "sim"))
+    }
+    let expected: sorted.Map<u64, Vec<u8>> = sorted.Map.new()
+    let hot = some_extents(mut rng, 48)
+    let wide = some_extents(mut rng, 400)
+    let crashes = 0u64
+    for epoch in 1..lives + 1 {
+        let crash_at = if rng.chance(700) { 1 + rng.below(ops * 4) } else { u64.MAX }
+        let life = open(mut w, epoch, expected.clone(), crash_at)
+        // as a mount does: the packs the checkpoint names, before any read
+        // (FIN-933: a stale pack entry must never reach a reader)
+        let _ = install_packs(mut w, mut life)
+        // the boot is short and ends early in the life, so later writes
+        // touch pages the next open does not load (the check below reads
+        // everything: it is no boot's)
+        let boot_ops = rng.below(12)
+        life.store.stop_boot()
+        // the life opened to exactly what the model says, everywhere it
+        // was ever written
+        let check = sorted.Set.of(seq.joined(hot, expected.keys()))
+        for e in check.items_view() {
+            let buf = Vec.zeroed_u8(EXT)
+            if (try life.store.read(mut w.remote, mut life.cache, e, mut buf)).is_ok() {
+                assert buf == life.model.get(e) // seed {seed}, life {epoch}: opened with wrong bytes at {e}
+            }
+        }
+        life.store.record_boot()
+        let outcome = try lived(mut life, mut w, mut rng, hot, wide, ops, boot_ops)
+        expected = match outcome {
+            .Ok(_) => {
+                // a clean sleep: everything written was flushed
+                assert life.store.dirty_extents() == 0
+                life.model.after_crash(w.remote)
+            }
+            .Err(_) => {
+                crashes += 1
+                life.model.after_crash(w.remote)
+            }
+        }
+    }
+    let of = "RUN $seed ${if sealed { "1" } else { "0" }} ${if faults.unavailable > 0 { "1" } else { "0" }}"
+    let known = as_the_rust(of, "$crashes ${w.remote.wrong_served} ${w.remote.reads} ${w.remote.read_errors} ${digest_of(w)}")
+    assert known || seed > 6 // the table has seeds 1 to 6
+    (crashes, w.remote.wrong_served, w.remote.reads, w.remote.read_errors)
+}
+
+/// Seeds per run: the full sweep in a release build (`cargo test
+/// --release`, the evidence's run) is 60, a debug build's 6, since it is
+/// about thirty times slower there. A Blood test cannot tell its build, so
+/// this is the debug build's; set 60 by hand for the full sweep.
+pub const SEEDS: u64 = 6
+
+pub const CALM: Faults = Faults { unavailable: 0, lost_answer: 0, wrong_bytes: 0 }
+pub const STORMY: Faults = Faults { unavailable: 30, lost_answer: 30, wrong_bytes: 100 }
+
+// Goal: with a well-behaved remote, lives that crash anywhere reopen to
+// the last flush that fully landed, and no acknowledged flush is lost.
+// Method: 60 seeds (6 in a debug build) of 12 lives of 150 operations.
+@timeout(ms: 600000)
+test "calm remote crashes anywhere" {
+    for seed in 1..SEEDS + 1 {
+        let _ = run(seed, 12, 150, CALM, false)
+    }
+}
+
+// Goal: the same with a remote that is down a few times in a hundred,
+// loses put answers, and answers one ranged get in ten with the right
+// length and the wrong bytes: no wrong bytes ever reach a reader.
+// Method: 60 seeds (6 in a debug build) of 12 lives of 150 operations.
+@timeout(ms: 600000)
+test "stormy remote never hands out wrong bytes" {
+    let (wrong, crashes, reads, errors) = (0u64, 0u64, 0u64, 0u64)
+    for seed in 1..SEEDS + 1 {
+        let (c, w, r, e) = run(seed, 12, 150, STORMY, false)
+        crashes += c
+        wrong += w
+        reads += r
+        errors += e
+    }
+    assert wrong > 10 * SEEDS // the faults were exercised: {wrong} wrong answers
+    assert crashes > SEEDS * 5 // the crashes were exercised: {crashes}
+    // A fetch that comes back wrong is fetched again: with one wrong get
+    // in ten and one down in thirty-three, a read fails only when every
+    // try did, well under one in a hundred. Without the refetch it would
+    // be about one in eight.
+    assert errors * 100 < reads // {errors} of {reads} reads failed: the refetch is not working
+}
+
+// Goal: the calm and the stormy runs again, every object and image
+// sealed: the lives open to what the model says, and a wrong ranged get
+// (one in ten) fails its seal and is fetched again, never handed out.
+// Method: half the seeds of each, sealed.
+@timeout(ms: 600000)
+test "sealed lives crash anywhere and never hand out wrong bytes" {
+    let (wrong, reads, errors) = (0u64, 0u64, 0u64)
+    for seed in 1..SEEDS / 2 + 1 {
+        let _ = run(seed, 12, 150, CALM, true)
+        let (_, w, r, e) = run(seed, 12, 150, STORMY, true)
+        wrong += w
+        reads += r
+        errors += e
+    }
+    assert wrong > 5 * SEEDS // the faults were exercised: {wrong} wrong answers
+    assert errors * 100 < reads // {errors} of {reads} reads failed: a wrong sealed extent is not fetched again
+}
+
+// Goal: a sealed disk whose map page is full (4,096 entries) opens again:
+// the seal's magic and tag do not push the page past what an open takes
+// (a sealed 1 GB fill on krun could not open: a page 20 bytes over).
+// Method: every extent of page 1 punched (a zeroed extent still has an
+// entry), sealed, slept; then opened and read.
+@timeout(ms: 600000)
+test "a sealed disk with a full page opens" {
+    let w = World.new(SimRemote.new(16, CALM))
+    w.remote.seal = .Some(fpac_format.seal.Sealer.new([6u8; 32], "sim"))
+    let life = open(mut w, 1, sorted.Map.new(), u64.MAX)
+    life.post_head(mut w)?
+    for e in 4096..8192 {
+        life.punch(e)?
+        if e % 1024 == 0 {
+            life.flush()?
+            life.land_all(mut w, mut Rng { v: 7 })?
+        }
+    }
+    let b = content(900)
+    life.store.write(mut w.remote, mut life.cache, 4100, 0, b)?
+    let _ = life.model.live.insert(4100, b)
+    life.sleep(mut w, mut Rng { v: 7 })?
+    let exp = life.model.after_crash(w.remote)
+    let life = open(mut w, 2, exp, u64.MAX)
+    life.read_check(mut w, 4100)?
+    life.read_check(mut w, 5000)?
+}
+
+/// The turns of one life of `scenario`, up to its crash or its sleep.
+priv fn stepped(mut me: Life, mut w: World, mut rng: Rng, hot: [u64], wide: [u64], epoch: u64) fails { Crash } {
+    me.post_head(mut w)?
+    for _ in 0..150 {
+        let e = hot[rng.below(hot.len())]
+        match rng.below(13) {
+            12 if epoch == 2 => me.burst(mut w, wide, mut rng)?,
+            n if n <= 4 => me.write(mut w, e, mut rng)?,
+            n if n <= 6 => me.read_check(mut w, e)?,
+            7 => me.flush()?,
+            n if n <= 9 => me.land_one(mut w, mut rng)?,
+            _ => me.checkpoint(mut w)?,
+        }
+    }
+    me.sleep(mut w, mut rng)?
+}
+
+/// Two lives, the second crashing at `crash_at`, and a third that opens to
+/// what the model says. Answers the second's steps, or 0 when it crashed.
+priv fn scenario(crash_at: u64) -> u64 {
+    let rng = Rng { v: 7 }
+    let w = World.new(SimRemote.new(77, Faults { unavailable: 20, lost_answer: 20, wrong_bytes: 50 }))
+    let hot = some_extents(mut rng, 16)
+    let wide = some_extents(mut rng, 300)
+    let expected: sorted.Map<u64, Vec<u8>> = sorted.Map.new()
+    let steps = 0u64
+    for epoch in 1..3 {
+        let at = if epoch == 2 { crash_at } else { u64.MAX }
+        let life = open(mut w, epoch, expected.clone(), at)
+        let out = try stepped(mut life, mut w, mut rng, hot, wide, epoch)
+        steps = if out.is_ok() { life.steps } else { 0 }
+        expected = life.model.after_crash(w.remote)
+    }
+    // the third life opens to what the model says
+    let third = open(mut w, 3, expected.clone(), u64.MAX)
+    let check = sorted.Set.of(hot)
+    for e in check.items_view() {
+        let buf = Vec.zeroed_u8(EXT)
+        if (try third.store.read(mut w.remote, mut third.cache, e, mut buf)).is_ok() {
+            assert buf == third.model.get(e) // crash at step {crash_at}: extent {e}
+        }
+    }
+    let known = as_the_rust("STEP $crash_at", "$steps ${digest_of(w)}")
+    assert known || (crash_at - 1) % 97 != 0 // the table has every 97th step
+    steps
+}
+
+/// Between the steps crashed at: every step (1) in the Rust's release
+/// build (`cargo test --release`, the evidence's run), every 97th in a
+/// debug build, which is slower. This is the debug build's (see SEEDS).
+priv const STRIDE: u64 = 97
+
+// Goal: a crash at every single step of one fixed run is recovered,
+// with flushes of several segments in flight and landing in any order.
+// Method: run seed 7's first two lives once to count the steps of life
+// 2, then once per step with a crash there, checking each reopen.
+@timeout(ms: 600000)
+test "a crash at every step" {
+    let total = scenario(u64.MAX)
+    assert total > 100 // the run has steps to crash at: {total}
+    let at = 1u64
+    while at <= total {
+        let _ = scenario(at)
+        at += STRIDE
+    }
+}
+
+/// What a wake's mount does with the packs its checkpoint names
+/// (crates/fpac/src/daemon.rs): each pack's head (its header and first
+/// extents) installed at once, the boot pack's before the crash pack's,
+/// then the rest of each in ranges. Answers the extents installed.
+pub fn install_packs(mut w: World, mut life: Life) -> u32 {
+    let sealed = life.store.sealed()
+    let installed = 0u32
+    let packs = seq.joined(seq.some(life.store.pack_to_fetch()), seq.some(life.store.crash_pack_to_fetch()))
+    for (name, pr) in packs {
+        let head = Vec.zeroed_u8(fpac_store.pack_head_fetch_bytes(sealed))
+        let got = (try w.remote.get_range(name, 0, mut head)).ok() ?? continue
+        let n = got ?? continue
+        let v = (try life.store.pack_header(name, pr, head[..n])).ok() ?? continue
+        let (at, stride) = (v.images_at, v.stride)
+        let held = std.num.min((if n > at { n - at } else { 0 }) / stride, v.header.entries.len())
+        installed += base.sure(try life.store.pack_install(mut life.cache, v, v.images_at, head[at..at + held * stride]), "the pack's head")
+        for (off, len) in fpac_store.Store.pack_ranges(v, held, 4 * EXT) {
+            let b = Vec.zeroed_u8(len)
+            // a range the remote does not answer is left out, as the
+            // daemon leaves it
+            let answer = (try w.remote.get_range(name, off, mut b)).ok() ?? continue
+            let got = answer ?? continue
+            installed += base.sure(try life.store.pack_install(mut life.cache, v, off, b[..got - got % stride]), "a pack range")
+        }
+    }
+    installed
+}
+
+// NOT PORTED: one_seed: ignored in the Rust, a debugging aid run by hand
+// with SIM_SEED, SIM_TRACE and SIM_NO_INFLIGHT_CKPT, whose prints are left
+// out too: a test here reads no environment.

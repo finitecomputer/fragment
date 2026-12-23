@@ -1,0 +1,259 @@
+/// `cargo xtask check`'s HTML-sink pass: no first-party JavaScript turns a
+/// string into markup. A page's text (a file, a message, a model's
+/// words) becomes DOM through the DOM's constructors and setters only
+/// (cell/markdown.mjs renders markdown so; an icon is built of its shapes),
+/// so no text can add an element, an attribute or a script to a fragment's
+/// origin. The notes viewer once put `marked`'s output in `innerHTML`, and
+/// every note's `<img onerror>` ran as its viewers (the 2026-10-16 audit's
+/// H2); this pass makes the sink itself the error, wherever it is written.
+/// A string run as code outright (`eval`, `Function`, a timer's string) is
+/// eval_sinks.rs's, in runtime code.
+///
+/// Which source: every file `js_syntax` checks (first-party `.js`, `.mjs`
+/// and `.cjs`, less its `VENDORED`), and each inline `<script>` of a `.html`
+/// git tracks or would add. A refused name (`REFUSED`) found anywhere in
+/// one fails the check, its file and line named: in code, in a string (so
+/// `el["innerHTML"]` is found too) and in a comment (so no exception hides
+/// in one, and the words never appear). A name is found where it starts a
+/// word, and ends one when it ends in a letter (`innerHTMLish` is no
+/// `innerHTML`).
+///
+/// Besides the names, a few shapes are sinks only by what follows them
+/// (`SHAPED`): an `on…` attribute set by `setAttribute`, a `<script>` the
+/// page makes, and a `style` attribute set from a string, which the
+/// shell's CSP refuses (`style-src` has no 'unsafe-inline': the style
+/// never applies, and each try is a violation in the console), where the
+/// CSSOM (`el.style.setProperty`) is allowed. `srcdoc` is found in any case.
+///
+/// An exception is a place that must turn a string into markup:
+/// `ALLOWED`, each with why. Like `js_syntax`'s lists, an entry that no
+/// longer matches fails the check, so a stale one never waves a new use
+/// through.
+///
+/// What a text scan cannot see, and review must: a name built at run time
+/// (`el["inner" + "HTML"]`, `Reflect.set`, `document[name]`), a sink taken
+/// into a variable first (`const write = document.write`), a URL of
+/// `javascript:` set on a link or `location` (the renderer's links are held
+/// to safe schemes, and a page's own must be), and the text of a `<script>`
+/// the page did not make here.
+namespace fragment.xtask.html_sinks
+
+/// The names that turn a string into markup, each with what it does. One
+/// in lower case (an attribute's) is found in any case.
+pub const REFUSED: [(str, str); 10] = [
+    ("innerHTML", "parses a string as markup"),
+    ("outerHTML", "parses a string as markup"),
+    ("insertAdjacentHTML", "parses a string as markup"),
+    ("document.write", "parses a string into the document"),
+    ("document.writeln", "parses a string into the document"),
+    ("srcdoc", "makes a frame's document of a string"),
+    ("DOMParser", "parses a string as markup (its event handlers run once inserted)"),
+    ("createContextualFragment", "parses a string as markup"),
+    ("setHTMLUnsafe", "parses a string as markup"),
+    ("parseHTMLUnsafe", "parses a string as markup"),
+]
+
+
+/// The shapes that are sinks by what follows a name: `(name, what)`, and
+/// what must follow is `follows`'s.
+pub const SHAPED: [(str, str); 3] = [
+    ("setAttribute", "sets an event handler (on…) from a string"),
+    ("setAttribute", "sets an inline style from a string, which the shell's CSP refuses: set it by the CSSOM (el.style.setProperty)"),
+    ("createElement", "makes a <script>, whose text runs"),
+]
+
+/// Whether `after` makes the `n`th of `SHAPED` a sink (a constant holds no
+/// function here).
+priv fn follows(n: u64, after: str) -> bool {
+    match n {
+        0 => event_attribute(after),
+        1 => style_attribute(after),
+        _ => script_element(after),
+    }
+}
+
+// `"on…` or `'on…`: an attribute that is an event handler.
+priv fn event_attribute(after: str) -> bool {
+    quote_at(after, 0) && base.part(after, 1, 3) is .Some(on) && std.text.eq_ignore_ascii_case(on, "on")
+}
+
+priv fn quote_at(text: str, i: u64) -> bool {
+    sh.one_of(text, i, "\"'`")
+}
+
+// `"style"`, in any case and quote
+priv fn style_attribute(after: str) -> bool {
+    quoted_word(after, "style")
+}
+
+// `"script"`, in any case and quote
+priv fn script_element(after: str) -> bool {
+    quoted_word(after, "script")
+}
+
+// `word` whole in quotes, in any case: `"style"`, `'STYLE'`, never `"styles"`
+priv fn quoted_word(after: str, word: str) -> bool {
+    quote_at(after, 0) && base.part(after, 1, 1 + word.len()) is .Some(w) && std.text.eq_ignore_ascii_case(w, word) && quote_at(after, 1 + word.len())
+}
+
+/// The places that must, each `(path, name, why)`.
+pub const ALLOWED: [(str, str, str); 1] = [(
+    "templates/board/site/board.js",
+    "srcdoc",
+    "a board's frame: the agent's own page, shown in an iframe sandboxed without allow-same-origin, so an opaque origin and never this fragment's; how the board shows a page of any size with its scripts while the platform serves the file itself inert (FIN-428)",
+)]
+
+/// More inline scripts than this in one page means the scan is reading
+/// something that is not one.
+priv const SCRIPTS_PER_PAGE_MAX: u64 = 64
+
+/// A refused name found: where, which, and what it does.
+@derive(Eq)
+pub struct Sink {
+    pub path: str,
+    pub line: u64,
+    pub name: str,
+    pub why: str,
+}
+
+/// A piece of first-party JavaScript: a file, or a page's inline script,
+/// with the line of its file it starts on.
+pub struct Source {
+    pub path: str,
+    pub text: str,
+    pub first_line: u64,
+}
+
+/// The repo's first-party JavaScript: each file `js_syntax` checks, and
+/// each inline script of its pages.
+pub fn sources(root: str) -> Vec<Source> needs { task.All } fails { base.Oops } {
+    let listed = fragment.xtask.js_syntax.listed(root)?.list()
+    let out: Vec<Source> = []
+    for (path, _) in fragment.xtask.js_syntax.select(listed)? {
+        let text = sh.read_text(paths.join(root, path)) catch { e => fail base.within(e, "read $path") }
+        out.push(Source { path: path.clone(), text, first_line: 1 })
+    }
+    // TypeScript (the shell's `*.ts`), which js_syntax leaves to tsc
+    for path in listed.filter({ p => p.ends_with(".ts") && !p.ends_with(".d.ts") && !fragment.xtask.js_syntax.vendored(p) }) {
+        let text = sh.read_text(paths.join(root, path)) catch { e => fail base.within(e, "read $path") }
+        out.push(Source { path: path.clone(), text, first_line: 1 })
+    }
+    for path in listed.filter({ p => p.ends_with(".html") && !fragment.xtask.js_syntax.vendored(p) }) {
+        let text = sh.read_text(paths.join(root, path)) catch { e => fail base.within(e, "read $path") }
+        out.append_cloned(inline_scripts(path, text)?)
+    }
+    if !(out.any({ s => s.path == "cell/markdown.mjs" })) { fail base.oops("the sources hold no cell/markdown.mjs: the walk is broken") }
+    out
+}
+
+/// A page's inline scripts (a `<script>` with no `src`), each with the line
+/// it starts on.
+pub fn inline_scripts(path: str, html: str) -> Vec<Source> fails { base.Oops } {
+    // ASCII lowercase keeps byte offsets: they index `html` as they index `lower`
+    let lower = std.text.ascii_lower_str(html)
+    let out = []
+    let at = 0u64
+    // each pass moves `at` past a script's end, or stops
+    while (try lower[at..].find("<script")).ok() is .Some(i) {
+        let open = at + i
+        let tag_end = open + 1 + ((try lower[open..].find(">")).ok() ?? fail base.oops("$path: a <script> tag that never closes"))
+        let body_end = tag_end + ((try lower[tag_end..].find("</script")).ok() ?? fail base.oops("$path: a <script> with no </script>"))
+        if !has_attribute(lower[open..tag_end], "src") {
+            let first_line = sh.indices(html[..tag_end], "\n").len() + 1
+            out.push(Source { path: "$path", text: html[tag_end..body_end].clone(), first_line })
+        }
+        if !(out.len() <= SCRIPTS_PER_PAGE_MAX) { fail base.oops("$path: more than $SCRIPTS_PER_PAGE_MAX inline scripts") }
+        at = body_end
+    }
+    out
+}
+
+// Whether a tag (lower case) has the attribute `name`: preceded by space,
+// followed by `=` or the tag's end (so `data-src` is no `src`).
+priv fn has_attribute(tag: str, name: str) -> bool {
+    let from = 0u64
+    while (try tag[from..].find(name)).ok() is .Some(at) {
+        let i = from + at
+        let before = i > 0 && std.text.is_ascii_space(tag.byte(i - 1))
+        let after = after_space(tag[i + name.len()..])
+        if before && (after.starts_with("=") || after.starts_with(">") || after.starts_with("/")) { return true }
+        from = i + name.len()
+    }
+    false
+}
+
+/// Every refused name and shape in `source`, by line.
+pub fn sinks(source: Source) -> Vec<Sink> {
+    let found = []
+    for (n, line) in seq.numbered(source.text.lines()) {
+        let lower = std.text.ascii_lower_str(line)
+        for (name, why) in REFUSED {
+            // a lower-case name is an attribute's, which HTML reads in any case
+            let hay = if std.bytes.of_str(name).all({ b => !std.text.is_ascii_upper(b) }) { lower.clone() } else { line.clone() }
+            if !words(hay, name).is_empty() {
+                found.push(Sink { path: source.path.clone(), line: source.first_line + n, name: name.clone(), why: why.clone() })
+            }
+        }
+        for (shape, (name, why)) in seq.numbered(SHAPED) {
+            let shaped = words(line, name).any({ i =>
+                let rest = after_space(line[i + name.len()..])
+                rest.starts_with("(") && follows(shape, after_space(rest[1..]))
+            })
+            if shaped {
+                found.push(Sink { path: source.path.clone(), line: source.first_line + n, name: name.clone(), why: why.clone() })
+            }
+        }
+    }
+    found
+}
+
+// Where `word` stands as a word in `line`: no identifier character before
+// it, nor after it when it ends in one. Bounded by the line: each match
+// moves past the one before.
+priv fn words(line: str, word: str) -> Vec<u64> {
+    let found = []
+    let from = 0u64
+    while (try line[from..].find(word)).ok() is .Some(at) {
+        let i = from + at
+        let end = i + word.len()
+        let starts = i == 0 || !ident(line.byte(i - 1))
+        let ends = !ident(word.byte(word.len() - 1)) || end == line.len() || !ident(line.byte(end))
+        if starts && ends { found.push(i) }
+        from = end
+    }
+    found
+}
+
+// an identifier's character; no byte of one past ASCII is
+priv fn ident(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '_' || c == '$'
+}
+
+priv fn after_space(text: str) -> str {
+    let at = 0u64
+    while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t') { at += 1 }
+    text[at..].clone()
+}
+
+/// Fails on every refused name `allowed` does not name, and on an
+/// `allowed` entry that names nothing found.
+pub fn check(sources: [Source], allowed: [(str, str, str)]) fails { base.Oops } {
+    let used = seq.repeat(false, allowed.len())
+    let refused: Vec<Sink> = []
+    for source in sources {
+        for sink in sinks(source) {
+            match allowed.find_index({ a => a.0 == sink.path && a.1 == sink.name }) {
+                .Some(i) => { used[i] = true },
+                .None => refused.push(sink.clone()),
+            }
+        }
+    }
+    let listed: Vec<str> = refused.map({ s => "${s.path}:${s.line}: ${s.name} (${s.why})" })
+    if !(listed.is_empty()) { fail base.oops("first-party JavaScript turns a string into markup or an inline style (xtask/src/html_sinks.rs), ${listed.len()} place(s); build the DOM instead (cell/markdown.mjs for markdown, an icon's shapes for an icon, el.style for a style):\n${std.text.join(listed, "\n")}") }
+    for i in 0..allowed.len() {
+        let (path, name, why) = allowed[i]
+        if !(used[i]) { fail base.oops("html_sinks::ALLOWED names $name in $path ($why), and it is not there: remove the entry") }
+    }
+
+}
+

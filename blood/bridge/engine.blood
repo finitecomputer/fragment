@@ -1,0 +1,3727 @@
+/// The bridge's core, as a pure state machine: records and runtime events
+/// in, posts and runtime commands out. Nothing here does I/O or reads the
+/// clock; the driver (driver.rs) feeds it, persists its state whenever a
+/// step says so, and only then carries out the step's effects ("validate,
+/// persist, then interpret", docs/engineering-style.md).
+///
+/// What it keeps (lesson 1, authority): a cursor per followed channel and
+/// the turns it admitted that have not ended. The chat channel owns what was
+/// said; the chat's `work` channel owns which turns have started (the
+/// journal); the runtime owns the in-flight turn; the bridge only
+/// translates. Its state is a cache: lost, or restored from any earlier
+/// save, it costs reads, never a second run (docs/computers.md,
+/// Durability, P1).
+///
+/// Its rules, in one place:
+/// - A record is admitted once in a life: the cursor of its `(agent,
+///   fragment, channel)` passes it before anything it causes is done, so a
+///   catch-up after a reconnect starts nothing twice (lesson 2).
+/// - A turn runs only in the life that claimed it. Each bridge process is a
+///   life, with 128 random bits of its own that are never written to
+///   `/data`. A turn's claim is its `turn.start` on `work`, naming the
+///   life; the runtime is given the turn only once the platform answers
+///   the claim as this life's (appended, or a replay of this life's own
+///   retry). A 409 is another life's claim: never run here, the turn is
+///   ended as lost (a 409 itself when that life ended it) and forgotten. No
+///   answer starts nothing: the turn stays queued and is claimed again. So
+///   a cursor a rollback sent back reads a record again and runs nothing
+///   twice (one life per turn, at most once).
+/// - A life's first step ends every turn its state holds that is not
+///   queued: an earlier life claimed it, and that life is gone. The agent's
+///   next turn in that chat is told what was cut (P5): its note is built
+///   from the chat's journal alone, before its claim (note.rs), so it is
+///   said once, and the same in any life.
+/// - Whether a runtime remembers a chat is its memory's to say, not this
+///   state's: the driver compares the marker beside it with the journal's
+///   newest turn of the agent's there (crate::seen), and a turn whose
+///   runtime is behind is told the chat (note.rs `recap`).
+/// - A turn is claimed only while the runtime can take it (`Connected`),
+///   so a turn waits, unclaimed, for a runtime that is still starting.
+/// - Every turn gets both records: a turn refused, or stopped while it
+///   waited, posts its `turn.start` and then its `turn.end`.
+/// - A turn leaves the state only once its last records are answered: an
+///   ended turn keeps the records it owes `work` (its end; and its start,
+///   when it never ran) until the lane is done with them, and a life that
+///   ends first leaves them to the next, which posts them again under the
+///   same ids and bodies (a replay when they had landed). So a crash
+///   between the state and the platform leaves no turn open.
+/// - One turn of an agent runs in a chat at a time; the rest wait in order.
+/// - In a chat with several agents, a message is for the agents it names
+///   (`to`, else `@mentions` of this computer's agents), else for the lead,
+///   the first agent added (decision 8). An agent's reply is for another
+///   agent only when it names it, at most `HOPS_MAX` hand-offs deep.
+/// - The hop is the answering bridge's to count (`hop_of`), never fewer
+///   than the record claims: a record by an agent of this computer is one
+///   hop past the turn that agent is in (here, or the one just ended here
+///   that its reply names; and its deepest elsewhere; in none, the last hop
+///   allowed), so a post made
+///   around the bridge (the CLI, the API) resets nothing. A person's agents
+///   all run on one computer (decision 13), so every hand-off between them
+///   is counted here; another computer's agent is held by its claim.
+/// - A chat's agents start at most `AGENT_TURNS_PER_CHAT_MAX` turns of each
+///   other in `AGENT_TURNS_WINDOW_MS` (the causing records' times, kept in
+///   the state); past it a hand-off is refused, its end saying why.
+/// - An agent's `tasks` hears only its own fragment (its cron, the
+///   platform's `joined`) and its owner: another agent acting for the owner
+///   starts no routine there.
+/// - Only a turn's asker stops it; only an agent's owner answers its
+///   prompts, the first answer wins, and an unanswered prompt expires
+///   (decision 42).
+/// - Only an agent's owner commands its runtime, and only with its menu
+///   (`MenuItem`), each carried as the menu says (`How`): a turn of its
+///   own, the chat's turns stopped, a message, or said beside the running
+///   turn (`Command::Aside`, no turn). The menu is posted in a chat as the
+///   agent first runs there in a life.
+/// - A turn that asks its asker something in words (`Asked`) says so
+///   (`turn.asked`) and takes their next message in the chat as its answer
+///   (`Tell`), never as a turn behind it; a turn waiting on a card that
+///   takes words (a clarify's "Other") takes its owner's next message as
+///   that option answered in those words, the card closed. Words, files or
+///   both: an answer's files go with it. It is a running turn of this
+///   life: a restart ends it as lost, and that message, read by the next
+///   life, is a turn of its own.
+/// - Wakefulness follows docs/bridge.md, including runtime activity.
+namespace fragment.bridge.engine
+
+/// The state file's formats. 2: one life per turn (no `handed` phase). 3:
+/// a turn holding an ask's return (`Turn::ret`) and the answer it owes,
+/// which a bridge before asks cannot read: it sets such a state aside
+/// (driver.rs, `load`), as it does any format not its own, and the journal
+/// says which turns ran. A state holding no return is written as 2, so a
+/// rollback past asks keeps every other state. 4: a turn that continues
+/// a cut one, or one to be continued (`Turn::continues`,
+/// `Turn::continue_after`), which a bridge before continuations would
+/// refuse (a continuation's id is not its cause's): it sets such a state
+/// aside the same way.
+pub const STATE_VERSION: u32 = 4
+pub const STATE_VERSIONS: [u32; 3] = [2, 3, STATE_VERSION]
+
+/// The format a state is written as (`STATE_VERSION`'s).
+priv fn version_of(state: State) -> u32 {
+    if state.turns.entries_view().any({ pair => let (_, t) = pair; t.continues.is_some() || t.continue_after }) {
+        STATE_VERSION
+    } else if state.turns.entries_view().any({ pair => let (_, t) = pair; t.ret.is_some() }) {
+        3
+    } else {
+        2
+    }
+}
+
+/// A turn a restart cut may be continued (`Engine::continue_turn`): never
+/// a continuation (one continuation, ending visibly), one its asker stopped
+/// (a Stop this life accepted: the work is cancelled, never picked up
+/// again), an ask's turn (its asker is answered `lost`), a command, or one
+/// that `waited` on its person (a card, a question in words): their answer
+/// is its next turn. One rule for both ways a life ends a cut turn: what
+/// its own state holds (`recover`), and what the journal holds of one
+/// another life ran after the `/data` it restored (`claimed`; read once
+/// its lost end is this life's: `Effect::ReadCut`).
+priv fn continued(t: Turn, waited: bool) -> bool {
+    t.continues.is_none() && !t.stop_requested && t.ret.is_none() && !t.command && !waited
+}
+
+/// Why an asked turn of an agent that left this computer never answered:
+/// its asker is told so (`set_agents`).
+pub const LEFT: str = "it was taken off this computer before it finished"
+
+/// Why an agent's hand-off is refused a turn past the hops (an ask, which
+/// is answered so; any other is let go).
+pub fn refused_deep() -> str {
+    "agents handed this on ${fragment.bridge.limits.HOPS_MAX} times without a person, the most they may"
+}
+
+/// What an ask's turn that asks back in words is told at once: its asker
+/// is an agent, which cannot answer it (`Event::Asked`). Its `seq` names
+/// no record (the bridge's own words): Relay's message id for it is the
+/// turn's and this.
+pub const ASKED_BACK: str = "No answer is coming: you were asked by another agent, which cannot answer questions here. Answer as best you can with what you have, and say what you would need."
+pub const ASKED_BACK_SEQ: u64 = std.u64.MAX
+
+/// Why a turn an earlier life claimed is ended.
+pub const LOST: str = "lost when the computer restarted"
+
+/// What a card answered by a voice memo alone says it was answered with:
+/// its runtime hears the words, which the bridge never has.
+pub const VOICE_ANSWER: str = "Voice message"
+
+/// Why a message is refused a turn: too many wait for its agent in its chat,
+/// or the computer holds as many turns as it may. A refused turn posts its
+/// start and its end and never runs (the note's rule passes over it:
+/// note.rs).
+pub const REFUSED_QUEUED: str = "too many messages are waiting for this agent; send it again once it answers"
+pub const REFUSED_BUSY: str = "this computer is too busy right now"
+
+/// Who says a cut turn's continuation (`Engine::continue_turn`): the
+/// computer, never its asker, whose words it is not.
+pub const CONTINUE_ASKER: str = "your computer"
+
+/// What a cut turn's continuation says, after its note (what was cut, and
+/// each call that may or may not have run).
+pub const CONTINUE_TEXT: str = "I restarted while you were working on the turn above, so it stopped partway. Pick it up again now. First check what it already did; don't redo anything that may already have taken effect. If it was finished, say so briefly."
+
+/// What the chat is shown as a cut turn's continuation starts.
+pub const CONTINUE_NOTICE: str = "Picking up where it left off after a restart"
+
+/// Why an agent's turn is refused: its `agent.json` names a runtime this
+/// computer's bridge does not run (its image carries none by that name).
+pub fn refused_runtime(runtime: str) -> str {
+    if fragment.bridge.runtime.valid_name(runtime) {
+        "$REFUSED_RUNTIME$runtime agents"
+    } else {
+        "${REFUSED_RUNTIME}this agent's runtime"
+    }
+}
+priv const REFUSED_RUNTIME: str = "this computer doesn't run "
+
+/// Whether a turn's end's error is a refusal: the turn never reached a
+/// runtime (note.rs passes over it).
+pub fn refusal(error: str) -> bool {
+    error == REFUSED_QUEUED || error == REFUSED_BUSY || error.starts_with(REFUSED_RUNTIME) || error == refused_deep() || error == refused_budget()
+}
+
+/// Why an agent's hand-off is refused a turn: the chat's agents started as
+/// many turns of each other as they may in the window
+/// (`limits::AGENT_TURNS_PER_CHAT_MAX`).
+pub fn refused_budget() -> str {
+    "agents in this chat started ${fragment.bridge.limits.AGENT_TURNS_PER_CHAT_MAX} turns of each other in ${fragment.bridge.limits.AGENT_TURNS_WINDOW_MS / 60_000} minutes, the most they may; ask again in a few minutes"
+}
+
+/// What the bridge keeps across restarts (`/data/bridge`, store.rs): a
+/// cache of where to read from and what it has in hand, never the
+/// authority on which turns have run (the journal is).
+@derive(Eq)
+pub struct State {
+    pub version: u32,
+    /// How many times this state was loaded (a restored one counts from its
+    /// save's number again): for the log.
+    pub boot: u64,
+    /// The last seq handled, per `agent|fragment|channel`.
+    pub cursors: sorted.Map<str, u64>,
+    /// The turns admitted and not over, by id: queued, running, waiting,
+    /// or ended and still owing `work` their last records.
+    pub turns: sorted.Map<str, Turn>,
+    /// Admissions so far: a turn's place in its chat's queue.
+    pub admitted: u64,
+    /// Messages the runtime said on its own so far (their turns' ids, with
+    /// the life).
+    pub said: u64,
+    /// Per chat, the times (the causing records' `at`, ms, ascending) of
+    /// the turns its agents started of each other here lately: its budget
+    /// (`limits::AGENT_TURNS_PER_CHAT_MAX` in `AGENT_TURNS_WINDOW_MS`).
+    /// Kept, so a restart spends none of it again. A state without it (an
+    /// earlier bridge's) starts each chat's count afresh.
+    pub agent_turns: sorted.Map<str, Vec<i64>>,
+    /// The helpers its turns started (`Event::Child`) running now, oldest
+    /// first: the owner of each chat's set (`turn.helpers`, posted whole at
+    /// each change). A new life finds only an earlier life's, which died
+    /// with its runtime: their chats are told none run, and they go
+    /// (`recover`). A state without it (an earlier bridge's) holds none; an
+    /// earlier bridge reading one drops it, and its sets lapse at their
+    /// `until` (`limits::HELPERS_LEASE_MS`).
+    pub children: Vec<Helper>,
+}
+
+impl std.Json for State {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("version", x.version)
+        o.field("boot", x.boot)
+        o.field("cursors", x.cursors)
+        o.field("turns", x.turns)
+        o.field("admitted", x.admitted)
+        o.field("said", x.said)
+        o.field_if(!x.agent_turns.is_empty(), "agent_turns", x.agent_turns)
+        o.field_if(!x.children.is_empty(), "children", x.children)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        State.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = State {
+            version: f.need("version")?,
+            boot: f.need("boot")?,
+            cursors: f.need("cursors")?,
+            turns: f.need("turns")?,
+            admitted: f.need("admitted")?,
+            said: f.need("said")?,
+            agent_turns: f.or("agent_turns", std.Default.default())?,
+            children: f.or("children", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("State")
+    }
+}
+
+/// A helper running (`State::children`): the chat its set goes to (its
+/// agent's there), the turn that started it, and what its set says of it.
+@derive(Eq, std.Json)
+pub struct Helper {
+    pub agent: str,
+    pub fragment: str,
+    pub turn: str,
+    /// Its id in the set (`records::child_id`).
+    pub child: str,
+    /// Its task, one line (`records::child_goal`).
+    pub goal: str,
+    /// When this bridge saw it start (ms).
+    pub since: u64,
+}
+
+impl std.Default for State {
+    fn default() -> State {
+        State { version: 2, boot: 0, cursors: sorted.Map.new(), turns: sorted.Map.new(), admitted: 0, said: 0, agent_turns: sorted.Map.new(), children: [] }
+    }
+}
+
+/// Where a turn is.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Phase {
+    /// Admitted, and not claimed as this life's: another turn of its agent
+    /// runs in its chat, its runtime cannot take it yet, or its claim is
+    /// unanswered (in flight, held, or lost). Any life may claim it.
+    Queued,
+    /// Its claim was answered as this life's, and the runtime has it (a
+    /// restart ends it: one life per turn).
+    Running,
+    /// Waiting on a prompt's answer, or its expiry; eligible for idle sleep.
+    Waiting,
+    /// Over (run and ended, or ended without running: refused, stopped
+    /// while it waited, or another life's), and its last records are owed
+    /// to `work` until the platform answers them (`Turn::owed`).
+    Ended,
+}
+
+/// As Rust's `{:?}` writes it.
+impl Show for Phase {
+    fn show(p: Phase, mut out: str) {
+        out.push(match p { .Queued => "Queued", .Running => "Running", .Waiting => "Waiting", .Ended => "Ended" })
+    }
+}
+
+/// One of a turn's last records, kept with the turn until the lane is done
+/// with it: its `turn.end`, and for a turn that never ran its `turn.start`
+/// too. A life that ends first leaves it to the next, which posts it again
+/// at its start under the same id and body (a replay when it had landed).
+@derive(Eq, std.Json)
+pub struct Owed {
+    pub id: str,
+    pub body: std.json.Value,
+    /// Posted as this agent on its own fragment's `tasks`, not on the turn's
+    /// chat's `work`: the answer to an ask (`Return`), which wakes it.
+    @std.Json(omit_empty: true)
+    pub to: Option<str>,
+}
+
+/// Where an asked turn's answer goes (`Message::return_to`): the asking
+/// agent of this computer, whose own `tasks` it is posted on, and the chat
+/// its answer's turn runs in; what the asked agent is called (its name as
+/// its chat showed it when asked: its agent fragment's title) and who it is
+/// (`by`); and what the turn said so far, which it carries (its replies but
+/// interim ones, at most `ANSWER_TEXT_MAX_BYTES`), with how many files it
+/// sent.
+@derive(Eq)
+pub struct Return {
+    pub agent: str,
+    pub chat: str,
+    pub name: str,
+    /// The asked agent's identity, who its answer is by: kept, as its agent
+    /// may leave this computer before it answers, unknown to the next life
+    /// (`set_agents`). A state from before holds none, and its agent's is
+    /// read from the roster (`owe_answer`).
+    pub by: str,
+    pub said: str,
+    pub files: u32,
+    /// Its interim words (narration), the answer's when it said nothing
+    /// else. A state from before holds none.
+    pub narrated: str,
+}
+
+impl std.Json for Return {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("agent", x.agent)
+        o.field("chat", x.chat)
+        o.field("name", x.name)
+        o.field_if(!x.by.is_empty(), "by", x.by)
+        o.field_if(!x.said.is_empty(), "said", x.said)
+        o.field_if(!u32_is_zero(x.files), "files", x.files)
+        o.field_if(!x.narrated.is_empty(), "narrated", x.narrated)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Return.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Return {
+            agent: f.need("agent")?,
+            chat: f.need("chat")?,
+            name: f.need("name")?,
+            by: f.or("by", std.Default.default())?,
+            said: f.or("said", std.Default.default())?,
+            files: f.or("files", std.Default.default())?,
+            narrated: f.or("narrated", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Return")
+    }
+}
+
+/// `text` added to what an answer carries (`into`), a paragraph of its
+/// own, with no control characters (an answer's body stays within the
+/// platform's bound once its text is escaped), within its bound.
+priv fn said_more(mut into: str, text: str) {
+    if base.trim(text).is_empty() || into.len() >= fragment.bridge.limits.ANSWER_TEXT_MAX_BYTES {
+        return
+    }
+    if !into.is_empty() {
+        into.push("\n\n")
+    }
+    into.push(seq.text(seq.chars(base.trim(text)).filter({ c => !base.is_control(c) || c == '\n' || c == '\t' })))
+    into = fragment.bridge.records.cut_bytes(into, fragment.bridge.limits.ANSWER_TEXT_MAX_BYTES)
+}
+
+/// The platform's answer to a claim (`Effect::Claim`).
+@derive(Copy, Eq)
+pub enum ClaimAnswer {
+    /// Appended, or a replay of this life's own retry: this life runs it.
+    /// `seq` is the claim's place on the chat's `work`, as the platform's
+    /// answer names it: the journal before it says what the turn is told of
+    /// the agent's turn before it there (note.rs).
+    Ours { seq: Option<u64> },
+    /// 409: another life's claim holds the id.
+    Theirs,
+    /// 403 or 404: the agent may not post on the chat's `work` (it left
+    /// the chat, or its owner holds it below editor). Nothing runs, nothing
+    /// can be recorded there, and the turn is dropped, as a fragment the
+    /// agent is gone from drops its turns.
+    Refused,
+    /// No answer after the lane's tries, or never sent (the computer is
+    /// held): nothing is known, so nothing starts.
+    Unanswered,
+}
+
+/// As Rust's `{:?}` writes it.
+impl Show for ClaimAnswer {
+    fn show(a: ClaimAnswer, mut out: str) {
+        match a {
+            .Ours { seq: .Some(n) } => out.push("Ours { seq: Some($n) }"),
+            .Ours { seq: .None } => out.push("Ours { seq: None }"),
+            .Theirs => out.push("Theirs"),
+            .Refused => out.push("Refused"),
+            .Unanswered => out.push("Unanswered"),
+        }
+    }
+}
+
+/// A prompt a turn asked.
+@derive(Eq)
+pub struct Prompt {
+    pub id: str,
+    pub options: Vec<str>,
+    /// Its options answered in words.
+    pub words: Vec<str>,
+    /// Its options answered on the agent's computer alone, never in a
+    /// record (`PromptOption::computer`: `computer_answer`): none of
+    /// `words`, so no message, which a record is, answers one.
+    pub computer: Vec<str>,
+    pub expires_at: u64,
+    pub closed: bool,
+    /// Until when it holds the computer (0, never): an option for the
+    /// computer is this life's alone (`COMPUTER_CARD_HOLD_MS`). Never kept.
+    pub holds_until: u64,
+    /// Its owner's answer, held from the runtime until its closure is on
+    /// `work` (`Effect::Fence`). A restart ends its turn, so never kept.
+    pub held: Option<Held>,
+}
+
+impl std.Json for Prompt {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field("options", x.options)
+        o.field_if(!x.words.is_empty(), "words", x.words)
+        o.field_if(!x.computer.is_empty(), "computer", x.computer)
+        o.field("expires_at", x.expires_at)
+        o.field("closed", x.closed)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Prompt.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        Prompt {
+            id: f.need("id")?,
+            options: f.need("options")?,
+            words: f.or("words", std.Default.default())?,
+            computer: f.or("computer", std.Default.default())?,
+            expires_at: f.need("expires_at")?,
+            closed: f.need("closed")?,
+            holds_until: 0,
+            held: .None,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Prompt")
+    }
+}
+
+/// A live answer held from the runtime (`Prompt::held`): its card's
+/// closure, posted again until the platform answers it, and the answer.
+@derive(Eq)
+pub struct Held {
+    pub closed: std.json.Value,
+    pub answer: fragment.bridge.runtime.Command,
+}
+
+/// The reply a turn is writing: shown as the chat's draft, posted once a
+/// later part, a step, a prompt, or the end comes. Not kept across a
+/// restart, which ends the turn.
+@derive(Eq, Default)
+pub struct OpenReply {
+    pub part: u32,
+    pub text: str,
+    pub files: Vec<fragment.bridge.runtime.LocalFile>,
+    /// Said before a call that only updates memory (housekeeping): the
+    /// turn's answer if the turn ends next (Hermes sends nothing after
+    /// one), else interim, whatever seals it (more words, a step, a card),
+    /// so a turn never answers twice (#729).
+    pub held: bool,
+}
+
+/// A turn the bridge admitted.
+@derive(Eq)
+pub struct Turn {
+    pub id: str,
+    /// The agent fragment whose turn it is.
+    pub agent: str,
+    /// The chat it answers in.
+    pub fragment: str,
+    /// The record that started it.
+    pub cause: fragment.bridge.records.Cause,
+    pub asker: str,
+    pub asker_name: str,
+    /// App code wrote what started it (`Ask::Code`): its asker is no one,
+    /// whoever its principal names. A state from before holds none.
+    pub by_code: bool,
+    /// The proof of whose ask it is, as its cause's record carried it
+    /// (`Record::mandate`). A state from before holds none.
+    pub mandate: Option<str>,
+    /// Started by another agent of this computer's words in its chat (a
+    /// hand-off): its start names the ask they carried on, as the mandate
+    /// its place gave beside them says (`carried`). A state from before
+    /// holds none.
+    pub handed: bool,
+    pub text: str,
+    pub attachments: Vec<fragment.bridge.records.AttachmentRef>,
+    /// Where its attachments' blobs are, when not its chat's: an answer's
+    /// are the asked chat's (`Message::attachments_in`). A state from
+    /// before holds none.
+    pub attachments_in: Option<str>,
+    pub routine: bool,
+    /// Agent hand-offs that led to it.
+    pub hop: u32,
+    /// Its admission's number: the order turns of a chat run in when their
+    /// causes were said at once, or at a time unknown (`pump`).
+    pub order: u64,
+    pub phase: Phase,
+    /// When the runtime was last heard about it (or it was handed).
+    pub last_ms: u64,
+    pub steps: u32,
+    /// Replies posted so far (their ids' numbers), and the highest part
+    /// among them.
+    pub replies: u32,
+    pub last_part: u32,
+    /// Of those, the interim ones (words before a tool call), which spend
+    /// no part of `REPLIES_PER_TURN_MAX`. A state from before holds none.
+    pub interim: u32,
+    /// Tool calls it asked for (`turn.call`), recorded or not: they share
+    /// `STEPS_PER_TURN_MAX`'s bound. A state from before holds none.
+    pub calls: u32,
+    /// When its cause was said (the platform's time, ms; a continuation's,
+    /// its cut turn's): the order turns of a chat are claimed in (`pump`),
+    /// and, handed long after, it is told its age (note.rs, `age`). A state
+    /// from before holds none, and tells none.
+    pub said_at: i64,
+    pub prompts: Vec<Prompt>,
+    pub stop_requested: bool,
+    /// What an ended turn still owes `work`, in the order posted.
+    pub owed: Vec<Owed>,
+    /// It asked its asker something to answer in words (`Event::Asked`):
+    /// their next message in the chat is its answer, not a turn. Only a
+    /// turn this life runs asks: a restart ends it as lost, as it ends every
+    /// turn not queued, and a turn's end clears this.
+    pub asking: bool,
+    /// Its question was answered by a voice memo alone (`Command::Tell`'s
+    /// `voice`), which its runtime hears or not: one it hears nothing in
+    /// leaves its question open, and says nothing (Hermes' clarify keeps
+    /// waiting). So it is `asking` still until the turn goes on (its next
+    /// event: a draft, a reply, a step, a card, a question, its end), and
+    /// its asker's next message meanwhile answers it again.
+    pub hearing: bool,
+    /// Who answered its card by that voice memo (its agent's owner, whose
+    /// card it was), while it is heard: its question is theirs to answer
+    /// again, not its asker's (the review of #1937, 2026-12-21: on a
+    /// teammate's turn, the teammate's words answered the owner's card).
+    /// `None`: a question in words answered by voice, its asker's.
+    pub hearing_from: Option<str>,
+    /// Its text is a command of the runtime's menu, said to it as it is
+    /// (`TurnStart::command`). A state from before commands holds none.
+    pub command: bool,
+    /// The seq on `chat` of the message its message quotes.
+    pub reply_to: Option<u64>,
+    /// What it is told before its message, for a late card answer's turn:
+    /// the card's turn (cards.rs, `Fresh::note`; `TurnStart::note`).
+    pub note: Option<str>,
+    /// The card answer it is the fresh turn of (`runtime::LateCard`), for a
+    /// runtime that acts on its own cards. A state from before holds none.
+    pub late: Option<fragment.bridge.runtime.LateCard>,
+    /// It answers an ask: its end owes the answer too (`Return`).
+    pub ret: Option<Return>,
+    /// It continues the turn named, which a restart cut (`continue_turn`):
+    /// one continuation, and one that is cut itself is never continued.
+    pub continues: Option<str>,
+    /// A life's start ended it as lost, and it is continued once its end
+    /// lands as that life's own (`posted`).
+    pub continue_after: bool,
+    /// Said in a room of the agent's door (docs/chat-records.md, "A message
+    /// heard in a room"): the room's id, its runtime's conversation there
+    /// (`TurnStart::room`), and what it is told of it (`place`). A state
+    /// from before rooms holds none.
+    pub room: Option<str>,
+    pub place: Option<str>,
+    /// What was said in its room just before its message (note.rs,
+    /// `said_before`), told after `place`: in memory alone, as each is up
+    /// to `PLACE_NOTE_MAX_BYTES` and a state holds `TURNS_OPEN_MAX` turns. A
+    /// turn queued across a restart runs told its room and asker, not this.
+    pub before: Option<str>,
+    pub open: Option<OpenReply>,
+}
+
+impl std.Json for Turn {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field("agent", x.agent)
+        o.field("fragment", x.fragment)
+        o.field("cause", x.cause)
+        o.field("asker", x.asker)
+        o.field("asker_name", x.asker_name)
+        o.field_if(x.by_code, "by_code", x.by_code)
+        o.field_if(x.mandate.is_some(), "mandate", x.mandate)
+        o.field_if(x.handed, "handed", x.handed)
+        o.field("text", x.text)
+        o.field("attachments", x.attachments)
+        o.field_if(x.attachments_in.is_some(), "attachments_in", x.attachments_in)
+        o.field("routine", x.routine)
+        o.field("hop", x.hop)
+        o.field("order", x.order)
+        o.field("phase", x.phase)
+        o.field("last_ms", x.last_ms)
+        o.field("steps", x.steps)
+        o.field("replies", x.replies)
+        o.field("last_part", x.last_part)
+        o.field_if(!u32_is_zero(x.interim), "interim", x.interim)
+        o.field_if(!u32_is_zero(x.calls), "calls", x.calls)
+        o.field_if(!i64_is_zero(x.said_at), "said_at", x.said_at)
+        o.field("prompts", x.prompts)
+        o.field("stop_requested", x.stop_requested)
+        o.field("owed", x.owed)
+        o.field_if(x.asking, "asking", x.asking)
+        o.field_if(x.hearing, "hearing", x.hearing)
+        o.field_if(x.hearing_from.is_some(), "hearing_from", x.hearing_from)
+        o.field_if(x.command, "command", x.command)
+        o.field_if(x.reply_to.is_some(), "reply_to", x.reply_to)
+        o.field_if(x.note.is_some(), "note", x.note)
+        o.field_if(x.late.is_some(), "late", x.late)
+        o.field_if(x.ret.is_some(), "ret", x.ret)
+        o.field_if(x.continues.is_some(), "continues", x.continues)
+        o.field_if(x.continue_after, "continue_after", x.continue_after)
+        o.field_if(x.room.is_some(), "room", x.room)
+        o.field_if(x.place.is_some(), "place", x.place)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Turn.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Turn {
+            id: f.need("id")?,
+            agent: f.need("agent")?,
+            fragment: f.need("fragment")?,
+            cause: f.need("cause")?,
+            asker: f.need("asker")?,
+            asker_name: f.need("asker_name")?,
+            by_code: f.or("by_code", std.Default.default())?,
+            mandate: f.or("mandate", std.Default.default())?,
+            handed: f.or("handed", std.Default.default())?,
+            text: f.need("text")?,
+            attachments: f.need("attachments")?,
+            attachments_in: f.or("attachments_in", std.Default.default())?,
+            routine: f.need("routine")?,
+            hop: f.need("hop")?,
+            order: f.need("order")?,
+            phase: f.need("phase")?,
+            last_ms: f.need("last_ms")?,
+            steps: f.need("steps")?,
+            replies: f.need("replies")?,
+            last_part: f.need("last_part")?,
+            interim: f.or("interim", std.Default.default())?,
+            calls: f.or("calls", std.Default.default())?,
+            said_at: f.or("said_at", std.Default.default())?,
+            prompts: f.need("prompts")?,
+            stop_requested: f.need("stop_requested")?,
+            owed: f.need("owed")?,
+            asking: f.or("asking", std.Default.default())?,
+            hearing: f.or("hearing", std.Default.default())?,
+            hearing_from: f.or("hearing_from", std.Default.default())?,
+            command: f.or("command", std.Default.default())?,
+            reply_to: f.or("reply_to", std.Default.default())?,
+            note: f.or("note", std.Default.default())?,
+            late: f.or("late", std.Default.default())?,
+            ret: f.or("ret", std.Default.default())?,
+            continues: f.or("continues", std.Default.default())?,
+            continue_after: f.or("continue_after", std.Default.default())?,
+            room: f.or("room", std.Default.default())?,
+            place: f.or("place", std.Default.default())?,
+            before: std.Default.default(),
+            open: std.Default.default(),
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Turn")
+    }
+}
+
+/// What a turn is asked (`Engine::admit`).
+@derive(Eq)
+priv enum Ask {
+    /// A message (a person's, or an agent's hand-off).
+    Message,
+    /// A message app code wrote (`Record::by_code`): heard as one, asked by
+    /// no one, and so said on its turn's start (`turn.start`'s `code`).
+    Code,
+    /// A routine (its agent's cron), asked as its owner.
+    Routine,
+    /// A command of the runtime's menu, its text said as it is.
+    Command,
+    /// A command its menu refuses with these words: both its records, and
+    /// the end says why; the runtime never hears it.
+    Refused(str),
+}
+
+/// A hand-off's: whose ask its words were on, as its start names it
+/// (`records::carrying`): the asker the mandate its place gave says
+/// (the place's word alone); none for any other turn.
+priv fn Turn.carried(me: Turn) -> Option<str> {
+    if !me.handed {
+        return .None
+    }
+    match me.mandate {
+        .Some(proof) => fragment.bridge.records.mandate_asker(proof),
+        .None => .None,
+    }
+}
+
+/// This life's claim was answered, and the runtime has it.
+fn Turn.active(me: Turn) -> bool {
+    (me.phase is .Running | .Waiting)
+}
+
+/// Whether a prompt of its id is among its prompts.
+priv fn Turn.asks(me: Turn, prompt: str) -> bool {
+    me.prompts.any({ p => p.id == prompt })
+}
+
+/// Its first open prompt that takes words, with its id and the option
+/// they answer.
+priv fn Turn.in_words(me: Turn) -> Option<(str, str, str)> {
+    for p in me.prompts {
+        if !p.closed && !p.words.is_empty() {
+            return .Some((me.id.clone(), p.id.clone(), p.words[0].clone()))
+        }
+    }
+    .None
+}
+
+/// Whether an open prompt of its holds the computer at `now`.
+priv fn Turn.holds(me: Turn, now: u64) -> bool {
+    me.prompts.any({ p => !p.closed && now < p.holds_until })
+}
+
+/// Who is in a chat, as the driver read it (members and `__people`).
+@derive(Eq, Default)
+pub struct ChatView {
+    /// The agents among its members, in the order they were added: the
+    /// first is the lead.
+    pub agents: Vec<str>,
+    /// The people among its members.
+    pub people: Vec<str>,
+    /// What to call its writers, by identity.
+    pub names: sorted.Map<str, str>,
+    /// The door this chat is of the agent reading it, as the agent's own row
+    /// of its members says (`door`: a connector bound as the agent's door,
+    /// while open: docs/api.md, "An agent's doors"): `telegram`, …. None for
+    /// any other chat, and from a platform before the row said it.
+    pub door: Option<str>,
+}
+
+pub fn ChatView.lead(me: ChatView) -> Option<str> {
+    if me.agents.is_empty() { .None } else { .Some(me.agents[0].clone()) }
+}
+
+/// Whether `identity` is the lead's.
+priv fn ChatView.leads(me: ChatView, identity: str) -> bool {
+    !me.agents.is_empty() && me.agents[0] == identity
+}
+
+/// Whether `record` relays `agent`'s owner through `agent`'s own door,
+/// carried by that door (docs/api.md, "An agent's doors"): their words,
+/// their Stop, a command, or their answer to a card (`records::relayed`).
+///
+/// - **the agent itself**: its SimpleX door's, which the platform took
+///   only signed by the door key its owner's ticket registered;
+/// - **a hosted door**: a key none of the chat's members (a connector
+///   publishes as its own fragment), in a chat whose members mark the
+///   agent's row as that door (`door`), whose `via` it is.
+///
+/// Any other key that is none of the chat's members (the chat's own,
+/// firing a record one of its editors scheduled, which the platform
+/// took until it refused relaying schedules; or one no one holds)
+/// speaks for no one: the record is its carrier's, without the mark.
+pub fn ChatView.relays(me: ChatView, agent: fragment.bridge.runtime.Agent, record: fragment.bridge.records.Record) -> bool {
+    let .Some(r) = fragment.bridge.records.relayed(record.body).filter({ r => r.for_ == agent.owner && r.agent == agent.fragment }) else { return false }
+    if record.principal == agent.identity {
+        return true
+    }
+    let member = me.agents.contains(record.principal) || me.people.contains(record.principal)
+    !member && (me.door is .Some(d) && d == r.via)
+}
+
+/// Whether `record` is `agent`'s owner's own act: theirs, as they
+/// posted it, or relayed through one of the agent's doors (`relays`);
+/// never app code's, whoever it names.
+pub fn ChatView.owners(me: ChatView, agent: fragment.bridge.runtime.Agent, record: fragment.bridge.records.Record) -> bool {
+    !record.by_code() && (record.principal == agent.owner || me.relays(agent, record))
+}
+
+/// What the engine is told.
+@derive(Eq)
+pub enum Input {
+    /// The computer's agents, as `GET /api/computer` lists them now.
+    Agents(Vec<fragment.bridge.runtime.Agent>),
+    /// Its disk, as a view of `GET /api/computer` says it (none: not read
+    /// yet): the read's time, its room, and whether it is told filling. A
+    /// read older than the newest it was told changes nothing: a view read
+    /// before another may answer after it (Codex on #1425).
+    Disk(Option<fragment.bridge.api.Disk>),
+    /// A record of a followed channel, read as `agent`, with the chat's view
+    /// (a `chat` record's admission needs it; a `tasks` record's does not).
+    /// A record from before `since` (ms; when the agent joined the chat) is
+    /// history: its cursor passes it, and it starts nothing.
+    Record { agent: str, fragment: str, record: fragment.bridge.records.Record, view: Option<ChatView>, since: i64 },
+    /// An owner's answer to a card of the agent's that no running turn
+    /// held, with the chat's journal read for it (`work` back to the card's
+    /// turn, `chat` back to the card, the turn's cause), or why it could
+    /// not be, finally (`Engine::card_record`).
+    CardRecord { agent: str, fragment: str, record: fragment.bridge.records.Record, view: Option<ChatView>, since: i64, history: Result<fragment.bridge.history.Journal, fragment.bridge.history.Unavailable> },
+    /// What a runtime said, by its name (`with_runtime`).
+    Runtime { runtime: str, event: fragment.bridge.runtime.Event },
+    /// The platform's answer to a live answer's closure (`Effect::Fence`).
+    Fenced { turn: str, prompt: str, answer: ClaimAnswer },
+    /// The platform's answer to a turn's claim.
+    Claimed { turn: str, answer: ClaimAnswer },
+    /// What the journal says of a cut turn another life ran
+    /// (`Effect::ReadCut`): whether it waited on its person; `false` too
+    /// when the read failed or ran past its bound.
+    CutRead { turn: str, waited: bool },
+    /// The lane is done with an owed record (`Effect::Owed`): answered
+    /// (appended, a replay, or refused), or given up after its tries.
+    /// `kept`: the platform holds its body as this life's (appended, or a
+    /// replay of this body), not another life's (409) nor refused.
+    Posted { turn: str, id: str, kept: bool },
+    /// Time passed: expiries, quiet turns, and claims to try again.
+    Tick,
+    /// A slice of the computer's counters from `from` (ms) to now, over a
+    /// floor or not; none under the platform's hold (load.rs).
+    Slice { from: u64, over: Option<bool> },
+    /// The agent is no longer in the fragment (403 or 404 there).
+    Gone { agent: str, fragment: str },
+    /// The agents whose SimpleX link is bound now (simplex/run.rs), each
+    /// with its SimpleX chat once found: what each says in that chat goes to
+    /// its owner's phone (`mirror`). Their relayed records are honored with
+    /// or without it.
+    Relaying(sorted.Map<str, Option<str>>),
+    /// The computer's agents not ready yet for the runtime their
+    /// `agent.json` names now (ready.rs, `unready`): theirs, their turns
+    /// wait, none claimed, until they are ready.
+    Unready(sorted.Set<str>),
+    /// An open card's option answered on the agent's computer (its `/answer`
+    /// page: screen.rs), never in a record: `reply` names the request the
+    /// answer goes back to (`Effect::ComputerAnswered`).
+    ComputerAnswer { agent: str, turn: str, prompt: str, option: str, words: str, reply: u64 },
+}
+
+/// What the engine asks the driver to do, in order.
+@derive(Eq)
+pub enum Effect {
+    /// A record, as `agent`; `files` are uploaded as the fragment's blobs and
+    /// listed in the body's `attachments` first.
+    Post { agent: str, fragment: str, channel: str, id: str, body: std.json.Value, files: Vec<fragment.bridge.runtime.LocalFile> },
+    /// A turn's claim: its `turn.start` on `work` as this life, posted in
+    /// its fragment's order unless the computer is held, and answered back
+    /// as `Input::Claimed`. The runtime hears of the turn only after.
+    Claim { agent: str, fragment: str, turn: str, id: str, body: std.json.Value },
+    /// A live card answer's closure on `work`, posted in its fragment's
+    /// order and answered back as `Input::Fenced`: the runtime has the
+    /// answer only once the journal holds it, so a life rolled back to
+    /// before the answer finds it answered live, and rebuilds nothing
+    /// (cards.rs).
+    Fence { agent: str, fragment: str, turn: str, prompt: str, id: str, body: std.json.Value },
+    /// One of a turn's last records (on `work`: its end, and its start for a
+    /// turn that never ran; on its asking agent's own `tasks`: its answer),
+    /// kept in the state until the lane is done with it and says so
+    /// (`Input::Posted`).
+    Owed { agent: str, fragment: str, channel: str, turn: str, id: str, body: std.json.Value },
+    /// The chat's draft for a turn (`None` stops it).
+    Draft { agent: str, fragment: str, turn: str, text: Option<str> },
+    /// A command for the runtime named (`with_runtime`): the one its turn
+    /// was handed to, or, beside any turn, its agent's.
+    Runtime { runtime: str, command: fragment.bridge.runtime.Command },
+    /// Hold the keepalive socket (true) or drop it.
+    Keepalive(bool),
+    /// Whether a computer's answer (`Input::ComputerAnswer`, by `reply`) was
+    /// taken, or why not, in words its person reads.
+    ComputerAnswered { reply: u64, taken: Result<bool, str> },
+    /// The agent joined `fragment` (its `joined` on `tasks`): follow it,
+    /// every view of it read before stale (its members changed). None
+    /// names no fragment: list the agent's again.
+    Joined { agent: str, fragment: Option<str> },
+    /// Read whether a cut turn another life ran waited on its person
+    /// (`note::waited`), from its chat's `work`, and answer
+    /// `Input::CutRead`: in a task of its own, never a lane's, bounded by
+    /// `NOTE_READ_MS_MAX`. No lane waits on it, and only its own chat's
+    /// claims do, that long at most (`settling`).
+    ReadCut { agent: str, identity: str, fragment: str, turn: str },
+}
+
+/// One step's result.
+@derive(Default, Eq)
+pub struct Step {
+    pub effects: Vec<Effect>,
+    /// The state changed: persist it before carrying out the effects.
+    pub dirty: bool,
+}
+
+/// A state file that contradicts itself: refused, never repaired in place.
+@derive(Eq)
+pub struct Corrupt { pub v0: str }
+
+/// The engine's settings.
+@derive(Copy, Eq)
+pub struct Settings {
+    pub prompt_ttl_ms: u64,
+    pub turn_idle_ms: u64,
+}
+
+impl std.Default for Settings {
+    fn default() -> Settings {
+        Settings { prompt_ttl_ms: fragment.bridge.limits.PROMPT_TTL_MS_DEFAULT, turn_idle_ms: fragment.bridge.limits.TURN_IDLE_MS_MAX }
+    }
+}
+
+pub struct Engine {
+    priv state: State,
+    priv settings: Settings,
+    /// This bridge process's life: never written to the state, so no save
+    /// carries it into another life.
+    priv life: str,
+    /// The runtimes the bridge runs, by the name agents give them
+    /// (`with_runtime`), with each one's menu and what it says of itself.
+    priv runtimes: sorted.Map<str, RuntimeOf>,
+    /// The runtime each turn this life handed went to: its later commands go
+    /// there, and its events come only from there. Never written to `/data`:
+    /// a restart ends every turn an earlier life handed. At most the turns
+    /// running (let go of at each tick).
+    priv handed: sorted.Map<str, str>,
+    /// Turns whose claim is posted and not answered yet: queued in the
+    /// state, so a crash leaves them for the next life to claim.
+    priv claiming: sorted.Set<str>,
+    /// Live answers' closures posted and not answered yet, by turn and
+    /// prompt (`Effect::Fence`): one not answered is posted again at a tick.
+    priv fencing: sorted.Set<(str, str)>,
+    priv agents: Vec<fragment.bridge.runtime.Agent>,
+    /// Its disk as the newest read it was told says it (`Input::Disk`),
+    /// and the read each agent was last told of: an agent is told at its
+    /// next turn after each read that finds it filling, once (docs/bridge.md,
+    /// "An agent is told to make room"). Never saved: a new life tells each
+    /// again.
+    priv disk: Option<fragment.bridge.api.Disk>,
+    priv disk_told: sorted.Map<str, i64>,
+    priv views: sorted.Map<str, ChatView>,
+    priv keepalive: bool,
+    /// Its agents' work held the computer at the last step: a turn queued
+    /// or running, or a runtime's own work.
+    priv busy: bool,
+    /// Work left running (docs/bridge.md): the last `LOAD_SLICES` slices
+    /// (start, `Input::Slice`'s `over`); when this life's agents' work last
+    /// stopped holding the computer; whether it holds it now. Never saved:
+    /// a wake's own start never holds a computer woken for a look.
+    priv slices: Vec<(u64, Option<bool>)>,
+    priv left_from: Option<u64>,
+    priv left: bool,
+    /// Turns that ran here and ended lately, oldest first (at most
+    /// `ENDED_HOPS_MAX`, each for `ENDED_HOPS_MS`): a reply of one read after
+    /// it was let go is one hop past it (`hop_of`). Never written to `/data`.
+    priv ended: Vec<EndedTurn>,
+    /// Cut turns another life ran (claims answered 409) that may be
+    /// continued once their lost end is this life's, which the journal
+    /// decides then (`Effect::ReadCut`). Never written to `/data`: a life
+    /// that never posted the end continues such a turn without the read,
+    /// as before the rule read the journal.
+    priv unread_cuts: sorted.Set<str>,
+    /// Those whose read is out, each with the turn to continue: at most the
+    /// turns a computer holds. Its chat claims nothing meanwhile
+    /// (`settling`). A Stop naming one ends it (`stop`).
+    priv reading_cuts: sorted.Map<str, Turn>,
+    /// Those of them whose card this life closed for a late answer
+    /// (`card_record`): open as that life left it, so not continued,
+    /// whatever a read finds after the closure.
+    priv closed_late: sorted.Set<str>,
+    /// Per agent and chat, its menu posted there in this life (at its first
+    /// turn there: `records::menu_id`). Never written to `/data`; at most
+    /// one entry per followed chat of each agent.
+    priv published: sorted.Set<(str, str)>,
+    /// The agents whose SimpleX link is bound (`Input::Relaying`), each with
+    /// its SimpleX chat once found: that chat is their owner's phone
+    /// (`mirror`).
+    /// Never written to `/data`: the bridge reads it from each link's file
+    /// as it starts.
+    priv relaying: sorted.Map<str, Option<str>>,
+    /// The agents not ready for their runtime yet (`Input::Unready`): no turn
+    /// of theirs is claimed. Never written to `/data`: the driver says it
+    /// with each read of the computer.
+    priv unready: sorted.Set<str>,
+    /// Turns claimed as this life's while their agent was not ready (its
+    /// claim was in flight as it became so), each with its claim's seq:
+    /// handed once it is (`Input::Unready`). Never written to `/data`: a
+    /// life that ends meanwhile leaves them cut, as any claimed turn.
+    priv parked: sorted.Map<str, Option<u64>>,
+    /// Per agent and chat, its turn there the runtime's notices belong to
+    /// (the one running, else the last this life handed there) and how many
+    /// it posted, the one used last at the back (at most
+    /// `NOTICE_CHATS_MAX`). Never written to `/data`: a turn runs in one
+    /// life, and a notice no turn of this life's is there for goes unposted.
+    priv noticed: Vec<Noticed>,
+    /// Each chat's helpers set this life posted last that names any, by
+    /// (agent, chat): its `until`, posted again before it lapses (`tick`).
+    /// One that names none goes. Never written to `/data`: a new life tells
+    /// each chat none run. At most `CHILDREN_OPEN_MAX`.
+    priv helpers_said: sorted.Map<(str, str), u64>,
+    /// The helpers sets this life posted, in any chat: the next one's id
+    /// is this life's and its number (`records::helpers_id`), so no two
+    /// sets share one, however a chat's set comes and goes, and whatever
+    /// the clock does across a restart.
+    priv helpers_n: u64,
+    // A step's scratch, cleared at each step's start.
+    priv out: Vec<Effect>,
+    priv dirty: bool,
+    priv now: u64,
+}
+
+/// A runtime the bridge runs: the commands it takes from its agents' owners
+/// (its menu), and what it says of itself. Never saved: a new life hears it
+/// again.
+@derive(Eq)
+priv struct RuntimeOf {
+    priv menu: Vec<fragment.bridge.runtime.MenuItem>,
+    /// It can take turns now.
+    priv connected: bool,
+    /// Work it still owns outside its parent chat turns. A restart runs
+    /// none of that process's children.
+    priv working: bool,
+    /// It hears a voice memo given as an answer (`Runtime::hears`).
+    priv hears: bool,
+}
+
+/// The turn an agent's notices in a chat belong to, and how many it posted.
+@derive(Eq)
+priv struct Noticed {
+    priv agent: str,
+    priv fragment: str,
+    priv turn: str,
+    priv notices: u32,
+}
+
+/// A turn that ran here and ended: whose, where, how deep, and when (the
+/// engine's clock).
+@derive(Eq)
+priv struct EndedTurn {
+    priv id: str,
+    priv agent: str,
+    priv fragment: str,
+    priv hop: u32,
+    priv at: u64,
+}
+
+pub fn cursor_key(agent: str, frag: str, channel: str) -> str {
+    "$agent|$frag|$channel"
+}
+
+/// A count that is nothing, kept out of the state file (so a state with
+/// none reads as an older bridge's did).
+priv fn u32_is_zero(n: u32) -> bool {
+    n == 0
+}
+
+priv fn i64_is_zero(n: i64) -> bool {
+    n == 0
+}
+
+priv fn label(frag: str) -> str {
+    match base.split_once(frag, ".") {
+        .Some((first, _)) => first,
+        .None => "$frag",
+    }
+}
+
+/// An engine over a loaded state, in the life `life` (this process's,
+/// 32 lowercase hex). It checks the state agrees with itself; then its
+/// agents (`Input::Agents`) and `recover` come before any other step.
+pub fn Engine.new(move state: State, settings: Settings, life: str) -> Engine fails { Corrupt } {
+    assert fragment.bridge.records.valid_life(life) // a life is 32 lowercase hex: {life}
+    check(state)?
+    Engine {
+        state,
+        settings,
+        life: "$life",
+        runtimes: sorted.Map.new(),
+        handed: sorted.Map.new(),
+        claiming: sorted.Set.new(),
+        fencing: sorted.Set.new(),
+        agents: [],
+        disk: .None,
+        disk_told: sorted.Map.new(),
+        views: sorted.Map.new(),
+        keepalive: false,
+        busy: false,
+        slices: [],
+        left_from: .None,
+        left: false,
+        ended: [],
+        unread_cuts: sorted.Set.new(),
+        reading_cuts: sorted.Map.new(),
+        closed_late: sorted.Set.new(),
+        published: sorted.Set.new(),
+        relaying: sorted.Map.new(),
+        unready: sorted.Set.new(),
+        parked: sorted.Map.new(),
+        noticed: [],
+        helpers_said: sorted.Map.new(),
+        helpers_n: 0,
+        out: [],
+        dirty: false,
+        now: 0,
+    }
+}
+
+/// A runtime the bridge runs, by the name agents give it
+/// (`runtime::DEFAULT` for those that name none), and the commands it
+/// takes from its agents' owners (`Runtime::menu`): the only ones a
+/// `{kind: "command"}` record carries to it, and the menu its agents'
+/// chats are offered. It takes no turn until it says it can
+/// (`Event::Connected`).
+pub fn Engine.with_runtime(move me: Engine, name: str, menu: [fragment.bridge.runtime.MenuItem]) -> Engine {
+    assert fragment.bridge.runtime.valid_name(name) // a runtime's name: {name:?}
+    assert menu.all({ m => fragment.bridge.records.valid_command(m.name) }) // a menu names its commands
+    assert me.runtimes.len() < fragment.bridge.limits.RUNTIMES_MAX // a bridge runs at most {} runtimes
+    let had = me.runtimes.insert("$name", RuntimeOf { menu: menu.to_vec(), connected: false, working: false, hears: false })
+    assert had.is_none() // a runtime is run once: {name}
+    me
+}
+
+/// The runtime `name` (run already: `with_runtime`) hears a voice memo
+/// given as an answer (`Runtime::hears`), so one is told it as a voice
+/// answer, its question open while it is heard.
+pub fn Engine.hearing(move me: Engine, name: str) -> Engine {
+    let spot = me.runtimes.held(name, "a runtime it runs")
+    spot[0].1.hears = true
+    me
+}
+
+pub fn Engine.state(me: Engine) -> view State from { me } {
+    me.state
+}
+
+pub fn Engine.life(me: Engine) -> str {
+    me.life.clone()
+}
+
+pub fn Engine.agents(me: Engine) -> [fragment.bridge.runtime.Agent] from { me } {
+    me.agents
+}
+
+/// The chat that is `agent`'s owner's phone: its SimpleX chat, while its
+/// link is bound and the chat found (`Input::Relaying`). What the agent
+/// says there goes to their SimpleX app too, whatever started its turn
+/// (docs/bridge.md, "SimpleX").
+pub fn Engine.mirror(me: Engine, agent: str) -> Option<str> {
+    match me.relaying.get(agent) {
+        .Some(chat) => chat,
+        .None => .None,
+    }
+}
+
+/// The turns held that `keep` takes, in their ids' order.
+fn Engine.which(me: Engine, keep: (Turn) -> bool) -> Vec<Turn> {
+    let out: Vec<Turn> = []
+    for (_, t) in me.state.turns.entries_view() {
+        if keep(t) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// A turn held, written back as `t` has it now.
+fn Engine.keep(mut me: Engine, move t: Turn) {
+    let _ = me.state.turns.insert(t.id.clone(), t)
+}
+
+/// A turn held, as it is now.
+fn Engine.turn(me: Engine, id: str) -> Turn {
+    base.must(me.state.turns.get(id), "a held turn")
+}
+
+/// What `agent` works on in its owner's phone's chat (`mirror`) now: the
+/// `chat` seqs of the messages there its running turns answer, which
+/// their SimpleX app shows working (simplex/link.rs, `Link::react`).
+/// Its own turns' phase, runtime-neutral: a turn waiting on its owner
+/// (`Waiting`), or queued behind another, is no work of its.
+pub fn Engine.working(me: Engine, agent: str) -> sorted.Set<u64> {
+    let .Some(chat) = me.mirror(agent) else { return sorted.Set.new() }
+    sorted.Set.of(me.which({ t => t.agent == agent && t.phase == Phase.Running && t.fragment == chat && t.cause.fragment == chat && t.cause.channel == fragment.bridge.records.CHAT }).map({ t => t.cause.seq }))
+}
+
+pub fn Engine.cursor(me: Engine, agent: str, frag: str, channel: str) -> u64 {
+    (me.state.cursors.get(cursor_key(agent, frag, channel)) ?? 0)
+}
+
+pub fn Engine.keepalive(me: Engine) -> bool {
+    me.keepalive
+}
+
+/// The first step of a life: a new boot number; every record an ended
+/// turn still owes is posted again, under the same id and body (a
+/// replay when the life before had landed it, so the turn is let go);
+/// and every turn running or waiting is ended as lost. An earlier life
+/// claimed it (its claim was answered, or the state would hold it
+/// queued), and the runtime that had it died with that life: one life
+/// per turn, never handed again. Queued turns stay queued, for this
+/// life to claim once its runtime can take them.
+pub fn Engine.recover(mut me: Engine, now: u64) -> Step needs { bridge.All } {
+    me.begin(now)
+    assert me.claiming.is_empty() // a life recovers before it claims
+    me.state.boot += 1
+    me.dirty = true
+    let owed: Vec<(str, str, str, Owed)> = []
+    for (_, t) in me.state.turns.entries_view() {
+        for o in t.owed {
+            owed.push((t.agent.clone(), t.fragment.clone(), t.id.clone(), o.clone()))
+        }
+    }
+    for (agent, frag, turn, o) in owed {
+        fragment.bridge.log.event("owed.again", js.obj([("turn", js.of(turn)), ("id", js.of(o.id))]))
+        me.owe(agent, frag, turn, o)
+    }
+    // the helpers an earlier life knew of died with its runtime: each
+    // chat they ran in is told none run there now
+    let lost: sorted.Set<(str, str)> = sorted.Set.of(std.mem.take(mut me.state.children).map({ h => (h.agent.clone(), h.fragment.clone()) }))
+    for (agent, frag) in lost.list() {
+        fragment.bridge.log.event("helpers.lost", js.obj([("agent", js.of(agent)), ("fragment", js.of(frag))]))
+        me.dirty = true
+        me.post_helpers(agent, frag)
+    }
+    let earlier: Vec<str> = me.which({ t => t.active() }).map({ t => t.id.clone() })
+    for id in earlier {
+        // continued once its lost end lands as this life's (`posted`),
+        // unless it waited on its person: their answer is its next turn
+        let t = me.state.turns.held(id, "listed")
+        let again = continued(t[0].1, t[0].1.asking || t[0].1.phase == Phase.Waiting)
+        t[0].1.continue_after = again
+        me.end(id, fragment.bridge.records.Outcome.Error("$LOST"), fragment.bridge.records.Closed.Expired)
+    }
+    assert me.state.turns.entries_view().all({ pair => let (_, t) = pair; (t.phase is .Queued | .Ended) }) // a recovered life holds only queued and ended turns
+    // an earlier life's turns, ended here, are no work of this life's
+    me.busy = false
+    me.left_from = .None
+    me.pump_all()
+    me.finish()
+}
+
+/// One input, its effects, and whether to persist first.
+pub fn Engine.step(mut me: Engine, move input: Input, now: u64) -> Step needs { bridge.All } {
+    me.begin(now)
+    match move input {
+        .Agents(agents) => {
+            // what each agent was told of its disk, for agents still here
+            let here: Vec<str> = agents.map({ a => a.fragment.clone() })
+            me.disk_told.retain({ told, _ => here.contains(told) })
+            me.set_agents(agents)
+        }
+        .Disk(.Some(read)) => {
+            let older = (me.disk is .Some(newest) && read.at < newest.at)
+            if !older {
+                me.disk = .Some(read)
+            }
+        }
+        .Disk(.None) => {}
+        .Record { agent, fragment: frag, record, view, since } => me.record(agent, frag, record, view, since),
+        .CardRecord { agent, fragment: frag, record, view, since, history } => me.card_record(agent, frag, record, view, since, history),
+        .Runtime { runtime, event } => me.runtime(runtime, event),
+        .Claimed { turn, answer } => me.claimed(turn, answer),
+        .CutRead { turn, waited } => me.cut_read(turn, waited),
+        .Fenced { turn, prompt, answer } => me.fenced(turn, prompt, answer),
+        .Posted { turn, id, kept } => me.posted(turn, id, kept),
+        .Tick => me.tick(),
+        .Gone { agent, fragment: frag } => me.gone(agent, frag),
+        .ComputerAnswer { agent, turn, prompt, option, words, reply } => me.computer_answer(agent, turn, prompt, option, words, reply),
+        .Slice { from, over } => {
+            if me.slices.len() == fragment.bridge.limits.LOAD_SLICES {
+                let _ = me.slices.try_remove(0)
+            }
+            me.slices.push((from, over))
+        }
+        .Relaying(agents) => {
+            assert agents.len() <= fragment.bridge.limits.AGENTS_MAX // the bridge runs at most so many agents
+            me.relaying = agents
+        }
+        .Unready(agents) => me.set_unready(agents),
+    }
+    me.finish()
+}
+
+priv fn Engine.begin(mut me: Engine, now: u64) needs { bridge.All } {
+    assert me.out.is_empty() // a step's effects were taken
+    me.dirty = false
+    // The clock may step back (the guest's); the engine never does.
+    me.now = std.num.max(me.now, now)
+}
+
+/// Whether a slice from `from` on was over the floor, and is of the last
+/// `window` still.
+priv fn Engine.over_since(me: Engine, from: u64, window: u64) -> bool {
+    me.slices.any({ pair => let (start, over) = pair; over == .Some(true) && start >= from && start + window + fragment.bridge.limits.LOAD_SLICE_MS > me.now })
+}
+
+priv fn Engine.finish(mut me: Engine) -> Step needs { bridge.All } {
+    let working = me.runtimes.entries_view().any({ pair => let (_, r) = pair; r.working })
+    let busy = working || me.state.turns.entries_view().any({ pair => let (_, t) = pair; t.phase == Phase.Queued || (t.phase == Phase.Running && !t.asking) })
+    // a card only this life can take holds it too; it waits on a
+    // person, so work left running counts from its start
+    let card = me.state.turns.entries_view().any({ pair => let (_, t) = pair; t.active() && t.holds(me.now) })
+    if me.busy && !busy {
+        me.left_from = .Some(me.now)
+    }
+    me.busy = busy
+    // only slices wholly after the agents' work count, and a save's
+    // (none) keep a hold as it was
+    let window = fragment.bridge.limits.LOAD_SLICES * fragment.bridge.limits.LOAD_SLICE_MS
+    let saving = (seq.last(me.slices) is .Some((start, over)) && over.is_none() && start + 2 * fragment.bridge.limits.LOAD_SLICE_MS > me.now)
+    let left = !busy && (me.left_from is .Some(from) && me.now < from + fragment.bridge.limits.LEFT_RUNNING_HOLD_MS && (me.over_since(from, window) || (saving && me.left)))
+    if left != me.left {
+        me.left = left
+        fragment.bridge.log.event("keepalive.left", js.obj([("hold", js.of(left)), ("from", js.of(me.left_from))]))
+    }
+    let hold = busy || card || left
+    if hold != me.keepalive {
+        me.keepalive = hold
+        me.out.push(Effect.Keepalive(hold))
+    }
+    assert me.state.turns.len() <= fragment.bridge.limits.TURNS_OPEN_MAX // admission bounds the open turns
+    // the format it holds: 3 only while a turn holds a return
+    let version = version_of(me.state)
+    if version != me.state.version {
+        me.state.version = version
+        me.dirty = true
+    }
+    for id in me.claiming.items_view() {
+        assert (me.state.turns.get_view(id) is .Some(t) && t.phase == Phase.Queued) // a turn being claimed is held, queued: {id}
+    }
+    assert (try check(me.state)).is_ok() // a step keeps the state whole
+    Step { effects: std.mem.take(mut me.out), dirty: me.dirty }
+}
+
+priv fn Engine.agent(me: Engine, frag: str) -> Option<fragment.bridge.runtime.Agent> {
+    me.agents.find({ a => a.fragment == frag })
+}
+
+/// The runtime an agent runs on: the one its `agent.json` names, else
+/// `runtime::DEFAULT`. One this bridge does not run is still its name:
+/// its turns are refused (`pump`), never handed to another.
+priv fn Engine.runtime_of(me: Engine, agent: str) -> str {
+    (me.agent(agent).and_then({ move a => a.runtime.clone() }) ?? "${fragment.bridge.runtime.DEFAULT}")
+}
+
+/// The commands an agent's runtime takes (none: a runtime this bridge
+/// does not run).
+priv fn Engine.menu_of(me: Engine, agent: str) -> Vec<fragment.bridge.runtime.MenuItem> {
+    match me.runtimes.get(me.runtime_of(agent)) {
+        .Some(r) => r.menu,
+        .None => [],
+    }
+}
+
+/// A command about a turn, for the runtime this life handed it to. One
+/// it never handed (an earlier life's, ended at this one's start) has
+/// no runtime that knows it: nothing is said.
+priv fn Engine.tell_runtime(mut me: Engine, turn: str, move command: fragment.bridge.runtime.Command) needs { bridge.All } {
+    match me.handed.get(turn) {
+        .Some(runtime) => me.out.push(Effect.Runtime { runtime, command }),
+        .None => fragment.bridge.log.event("command.unsaid", js.obj([("turn", js.of(turn)), ("why", js.text("no runtime of this life holds it"))])),
+    }
+}
+
+priv fn Engine.post(mut me: Engine, agent: str, frag: str, channel: str, move id: str, move body: std.json.Value, move files: Vec<fragment.bridge.runtime.LocalFile>) needs { bridge.All } {
+    me.out.push(Effect.Post { agent: "$agent", fragment: "$frag", channel: channel.clone(), id, body, files })
+}
+
+/// Posts a record the turn keeps owing until the lane is done with it:
+/// on its chat's `work` as its agent, or an answer as the agent it is for.
+priv fn Engine.owe(mut me: Engine, agent: str, frag: str, turn: str, o: Owed) needs { bridge.All } {
+    let (by, place, channel) = match o.to {
+        .Some(to) => ("$to", "$to", "${fragment.bridge.records.TASKS}"),
+        .None => ("$agent", "$frag", "${fragment.bridge.records.WORK}"),
+    }
+    me.out.push(Effect.Owed { agent: by, fragment: place, channel, turn: "$turn", id: o.id.clone(), body: o.body.clone() })
+}
+
+priv fn Engine.draft(mut me: Engine, agent: str, frag: str, turn: str, text: Option<str>) needs { bridge.All } {
+    me.out.push(Effect.Draft { agent: "$agent", fragment: "$frag", turn: "$turn", text: text.clone() })
+}
+
+// ---- agents ----
+
+priv fn Engine.set_agents(mut me: Engine, move agents: Vec<fragment.bridge.runtime.Agent>) needs { bridge.All } {
+    assert agents.len() <= fragment.bridge.limits.AGENTS_MAX // the driver bounds the agents it reads
+    let leaving = std.mem.replace(mut me.agents, agents)
+    // an asked turn of an agent gone from this computer (leaving now, or
+    // first seen gone by a life's start, before which it knows no one)
+    // still answers its asker, when the asker stays (#722): one not over
+    // ends here, its answer saying why, by the agent its return names
+    // (`Return::by`); its chat's records go with it (its key does), and
+    // its answer, the asker's to post, is kept
+    let answering: Vec<str> = me.which({ t => me.agent(t.agent).is_none() && (t.ret is .Some(r) && me.agent(r.agent).is_some()) }).map({ t => t.id.clone() })
+    for id in answering {
+        let _ = me.claiming.remove(id)
+        me.dirty = true
+        if me.turn(id).active() {
+            me.tell_runtime(id, fragment.bridge.runtime.Command.Forget { turn: id.clone() })
+        }
+        let t = me.turn(id)
+        // a turn held from before its return kept who it is by learns it
+        // from the roster its agent leaves (a start's is none)
+        if t.ret is .Some(r) && r.by.is_empty() {
+            let known: Return = r.clone()
+            known.by = (seq.find(leaving, { a => a.fragment == t.agent }).map({ move a => a.identity }) ?? "")
+            t.ret = .Some(known)
+        }
+        let over = t.phase == Phase.Ended
+        if !over {
+            t.phase = Phase.Ended
+            t.owed.clear()
+            t.prompts.clear()
+            t.asking = false
+        }
+        me.keep(t)
+        if !over {
+            me.owe_answer(id, fragment.bridge.records.Outcome.Error("$LEFT"), false)
+        }
+        let t = me.turn(id)
+        t.owed = t.owed.filter({ o => o.to.is_some() })
+        me.keep(t)
+        fragment.bridge.log.event("turn.answer_kept", js.obj([("turn", js.of(id)), ("why", js.text("its agent left this computer; its asker stays"))]))
+    }
+    let gone: Vec<str> = me.which({ t => me.agent(t.agent).is_none() }).map({ t => t.id.clone() })
+    for id in gone {
+        if me.turn(id).owed.any({ o => o.to.is_some() }) {
+            continue // its answer, kept until posted (`posted`)
+        }
+        let t = base.must(me.state.turns.remove(id), "listed")
+        let _ = me.claiming.remove(id)
+        me.dirty = true
+        fragment.bridge.log.event("turn.dropped", js.obj([("turn", js.of(id)), ("agent", js.of(t.agent)), ("why", js.text("the agent left this computer"))]))
+        if t.active() {
+            me.tell_runtime(id, fragment.bridge.runtime.Command.Forget { turn: id.clone() })
+        }
+    }
+}
+
+// ---- records ----
+
+priv fn Engine.record(mut me: Engine, agent_fragment: str, frag: str, record: fragment.bridge.records.Record, view: Option<ChatView>, since: i64) needs { bridge.All } {
+    let .Some(agent) = me.agent(agent_fragment) else {
+        fragment.bridge.log.event("record.skipped", js.obj([
+            ("agent", js.of(agent_fragment)),
+            ("fragment", js.of(frag)),
+            ("seq", js.of(record.seq)),
+            ("why", js.text("not an agent of this computer")),
+        ]))
+        return
+    }
+    let key = cursor_key(agent_fragment, frag, record.channel)
+    let cursor = (me.state.cursors.get(key) ?? 0)
+    if record.seq <= cursor {
+        // A catch-up, a reconnect, or a socket's page read again: done.
+        return
+    }
+    // The cursor passes the record before anything it causes is done.
+    let _ = me.state.cursors.insert(key, record.seq)
+    me.dirty = true
+    if view is .Some(v) {
+        let _ = me.views.insert("$frag", v.clone())
+    }
+    if record.at < since {
+        // Said before the agent joined: not for it.
+        return
+    }
+    if record.principal.starts_with("anon:") {
+        return
+    }
+    if record.channel == fragment.bridge.records.CHAT {
+        // what the platform wrote for someone (a schedule's fire,
+        // for its maker) is their words, as theirs: its turn is
+        // their ask, and they answer and stop it (FIN-720)
+        let theirs = record.clone()
+        if record.written_for() is .Some(principal) && principal != agent.identity {
+            theirs.principal = "$principal"
+        }
+        // the agent's own words are not for it
+        if me.whose(agent, frag, theirs) is .Some(heard) && heard.principal != agent.identity {
+            me.said(agent, frag, heard)
+        }
+    } else if record.channel == fragment.bridge.records.TASKS && frag == agent.fragment {
+        // Only the agent's own fragment (its cron, the platform's
+        // `joined`: by the fragment's key, whose npub is the agent's
+        // identity) and its owner ask it anything here. Another
+        // agent, though it acts for the owner and may post here,
+        // starts no routine: it would start a turn no hop counts.
+        // Nor does app code, whoever it names: it speaks for no one.
+        if record.by_code() || (record.principal != agent.owner && record.principal != agent.identity) {
+            fragment.bridge.log.event("task.ignored", js.obj([
+                ("agent", js.of(agent.fragment)),
+                ("seq", js.of(record.seq)),
+                ("principal", js.of(record.principal)),
+                ("why", js.text("only the agent's owner, or its own fragment, asks it on tasks")),
+            ]))
+            return
+        }
+        me.task(agent, record)
+    }
+}
+
+/// An owner's answer to a card of the agent's that no running turn of
+/// this life held when its follower read it (driver.rs `feed`), with
+/// the journal read for it, or why it could not be (final: never a
+/// failed read, which its follower reads again). The card's first answer starts a
+/// fresh turn, caused by the answer itself, told the card's turn as
+/// its note (cards.rs); a card that cannot be rebuilt is closed
+/// `history_unavailable` and starts nothing. Either way the cursor
+/// passes the answer, as it passes any record.
+priv fn Engine.card_record(mut me: Engine, agent: str, frag: str, record: fragment.bridge.records.Record, view: Option<ChatView>, since: i64, history: Result<fragment.bridge.history.Journal, fragment.bridge.history.Unavailable>) needs { bridge.All } {
+    let .Some(a) = me.agent(agent) else { return }
+    if record.seq <= (me.state.cursors.get(cursor_key(agent, frag, record.channel)) ?? 0) {
+        return
+    }
+    let .PromptResponse { prompt, card, .. } = fragment.bridge.records.said(record.body) else { return base.broken("the driver sends a card's answer alone") }
+    // a turn of this life holds it after all (it was read as the turn
+    // asked): the card's answer, as any is
+    let held = me.state.turns.entries_view().any({ pair => let (_, t) = pair; t.active() && t.agent == agent && t.fragment == frag && !(card is .Some(c) && !(c.agent == a.identity && c.turn == t.id)) && t.asks(prompt) })
+    if held || record.at < since {
+        me.record(agent, frag, record, view, since)
+        return
+    }
+    if view is .Some(v) {
+        let _ = me.views.insert("$frag", v.clone())
+    }
+    let chat = (me.views.get(frag) ?? ChatView.default())
+    // (its owner's acts: posted as them, or relayed through the agent's door)
+    let resolved: Result<Option<fragment.bridge.cards.Resolved>, fragment.bridge.history.Unavailable> = match history {
+        .Ok(j) => try fragment.bridge.cards.resolve(a, record, j.work, j.chat, j.cause, { p => (chat.names.get(p) ?? "someone") }, { r => chat.owners(a, r) }, me.now),
+        .Err(why) => .Err(why.clone()),
+    }
+    // a fresh turn is its owner's ask (`resolve` takes none but theirs)
+    let (seq, at, asker, mandate) = (record.seq, record.at, a.owner.clone(), record.mandate.clone())
+    me.record(agent, frag, record, view, since)
+    match resolved {
+        .Ok(.None) => {}
+        .Ok(.Some(r)) => {
+            let turn = "${base.must(js.at(r.closed, "turn").as_str(), "a closure names its turn")}"
+            fragment.bridge.log.event("card.late", js.obj([
+                ("agent", js.of(agent)),
+                ("fragment", js.of(frag)),
+                ("seq", js.of(seq)),
+                ("turn", js.of(turn)),
+                ("outcome", js.of(js.at(r.closed, "outcome"))),
+                ("fresh", js.of(r.fresh.is_some())),
+            ]))
+            // a cut turn another life ran, its continuation still to be
+            // judged: its card was open as that life left it
+            if me.unread_cuts.contains(turn) || me.reading_cuts.contains(turn) {
+                let _ = me.closed_late.insert(turn.clone())
+            }
+            me.post(agent, frag, fragment.bridge.records.WORK, fragment.bridge.records.work_id(turn, "pc:$prompt"), r.closed.clone(), [])
+            let .Some(fresh) = r.fresh else { return }
+            // admitted as the answer's own turn, never Tell or Other for
+            // a question another turn asks meanwhile
+            let cause = fragment.bridge.records.Cause { fragment: "$frag", channel: "${fragment.bridge.records.CHAT}", seq }
+            let id = fragment.bridge.records.turn_id(agent, frag, fragment.bridge.records.CHAT, seq)
+            // in its card's room (`Fresh::room`): that room's conversation
+            let room: Option<fragment.bridge.records.Room> = match fresh.room {
+                .Some(id) => .Some(fragment.bridge.records.Room { id: id.clone(), name: "", context: [] }),
+                .None => .None,
+            }
+            let m = fragment.bridge.records.Message { text: fresh.text.clone(), to: [a.identity.clone()], room, ..fragment.bridge.records.Message.default() }
+            let asker_name = (chat.names.get(asker) ?? "someone")
+            me.admit(a, frag, cause, at, (asker, mandate), asker_name, m, 0, Ask.Message)
+            if me.state.turns.get_mut(id) is .Some(t) && t[0].1.phase == Phase.Queued {
+                t[0].1.note = .Some(fresh.note.clone())
+                t[0].1.late = .Some(fresh.late.clone())
+            }
+        }
+        .Err(why) => {
+            fragment.bridge.log.event("card.unavailable", js.obj([("agent", js.of(agent)), ("fragment", js.of(frag)), ("seq", js.of(seq)), ("why", js.of(why.why()))]))
+            // closed on the card's own turn; an answer that names no
+            // card has no turn to close
+            if card is .Some(c) {
+                me.post(agent, frag, fragment.bridge.records.WORK, fragment.bridge.records.work_id(c.turn, "pc:$prompt"), fragment.bridge.records.turn_prompt_closed(c.turn, prompt, fragment.bridge.records.Closed.Unavailable, .None), [])
+            }
+        }
+    }
+}
+
+/// A turn's open prompts, with its agent and its chat.
+priv fn open_prompts(t: Turn) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for p in t.prompts {
+        if !p.closed {
+            out.push((t.agent.clone(), t.fragment.clone(), p.id.clone()))
+        }
+    }
+    out
+}
+
+/// The prompts this life's running turns hold open, by agent and chat:
+/// their answers are theirs, read with no journal (driver.rs `feed`).
+pub fn Engine.held(me: Engine) -> sorted.Set<(str, str, str)> {
+    sorted.Set.of(seq.flat_map(me.which({ t => t.active() }), { t => open_prompts(t) }))
+}
+
+/// Whether `record` relays `agent`'s owner through `agent`'s own door,
+/// carried by that door, as this chat's view says (`ChatView::relays`);
+/// one carried by any other key is logged as its carrier's.
+priv fn Engine.relayed_for(me: Engine, agent: fragment.bridge.runtime.Agent, frag: str, record: fragment.bridge.records.Record) -> bool needs { bridge.All } {
+    let .Some(r) = fragment.bridge.records.relayed(record.body).filter({ r => r.for_ == agent.owner && r.agent == agent.fragment }) else { return false }
+    let door = (me.views.get(frag) ?? ChatView.default()).relays(agent, record)
+    if !door {
+        fragment.bridge.log.event("relayed.untrusted", js.obj([
+            ("agent", js.of(agent.fragment)),
+            ("fragment", js.of(frag)),
+            ("seq", js.of(record.seq)),
+            ("principal", js.of(record.principal)),
+            ("via", js.of(r.via)),
+            ("why", js.text("carried by a key none of the chat's members, in a chat whose members mark no such door on its agent's row: its carrier's, never its owner's")),
+        ]))
+    }
+    door
+}
+
+/// Whether this chat is the agent's door `via`, as its members list
+/// marks the agent's row (`ChatView::door`).
+priv fn Engine.door_here(me: Engine, frag: str, via: str) -> bool {
+    (me.views.get_view(frag) is .Some(v) && (v.door is .Some(d) && d == via))
+}
+
+/// Whose words a `chat` record is, as the agent's door says
+/// (docs/chat-records.md):
+///
+/// - **its owner's**, relayed through one of its doors ("A relayed
+///   message"), whichever door: the platform takes such a record only
+///   through a door its owner opened, so no door need be linked on this
+///   computer. Only a carrier that is that door counts (`relayed_for`);
+///   another agent of the chat carrying them is a hand-off from that
+///   agent at most, never its owner.
+/// - **someone outside the platform**, heard in a room of its hosted
+///   door ("A message heard in a room"): asked as them
+///   (`Heard::asker`), never as the door's key.
+///
+/// Who spoke, and in which room, is honored by one rule: the platform
+/// stamped the record a door's (`Record::by_door`: what an open hosted
+/// door's own release publishes, never app code, a schedule or a
+/// person's post), relaying no one, in a chat that is the agent's door
+/// `heard.via` names. A relayed message keeps its room only when so
+/// stamped too. From anyone else, a record is read without them: its
+/// carrier's own words. One a door wrote naming someone heard, but in
+/// no room it can read, is none: never run in the chat's own
+/// conversation, which is its owner's.
+priv fn Engine.whose(me: Engine, agent: fragment.bridge.runtime.Agent, frag: str, record: fragment.bridge.records.Record) -> Option<fragment.bridge.records.Record> needs { bridge.All } {
+    let record = record.clone()
+    let relayed = me.relayed_for(agent, frag, record)
+    // (the agent's own words are never someone it heard: it carries
+    // its owner's alone, as their door: `relayed_for`)
+    let door = record.by_door() && record.principal != agent.identity
+    let heard = fragment.bridge.records.heard(record.body).filter({ h => door && fragment.bridge.records.relayed(record.body).is_none() && me.door_here(frag, h.via) })
+    if door && record.body.get_view("heard").is_some() && (heard.is_none() || fragment.bridge.records.room(record.body).is_none()) {
+        fragment.bridge.log.event("heard.dropped", js.obj([
+            ("agent", js.of(agent.fragment)),
+            ("fragment", js.of(frag)),
+            ("seq", js.of(record.seq)),
+            ("why", js.text("a door's message naming someone heard, in no room the bridge can read: never its owner's conversation")),
+        ]))
+        return .None
+    }
+    if record.body is .Object { .. } {
+        // Only a stamped relay for this owner and agent can attest to
+        // private delivery. A room, even an unreadable one, rules it out.
+        if !(door && relayed) || record.body.get_view("room").is_some() {
+            let _ = js.drop(mut record.body, "ownerDm")
+        }
+        if !(door && (relayed || heard.is_some())) {
+            let _ = js.drop(mut record.body, "room")
+            let _ = js.drop(mut record.body, "context")
+        }
+        if heard.is_none() {
+            let _ = js.drop(mut record.body, "heard")
+        }
+    }
+    if relayed {
+        let via = (fragment.bridge.records.relayed(record.body).map({ move r => r.via }) ?? "")
+        fragment.bridge.log.event("relayed", js.obj([
+            ("agent", js.of(agent.fragment)),
+            ("fragment", js.of(frag)),
+            ("seq", js.of(record.seq)),
+            ("via", js.of(via)),
+        ]))
+        record.principal = agent.owner.clone()
+    }
+    if heard is .Some(h) {
+        fragment.bridge.log.event("heard", js.obj([
+            ("agent", js.of(agent.fragment)),
+            ("fragment", js.of(frag)),
+            ("seq", js.of(record.seq)),
+            ("via", js.of(h.via)),
+        ]))
+        record.principal = h.asker()
+        // someone heard is no one on the platform: no mandate is theirs
+        // (FIN-720), whatever came beside the record
+        record.mandate = .None
+    }
+    .Some(record)
+}
+
+priv fn Engine.said(mut me: Engine, agent: fragment.bridge.runtime.Agent, frag: str, record: fragment.bridge.records.Record) needs { bridge.All } {
+    let said = fragment.bridge.records.said(record.body)
+    // App code's words (docs/chat-records.md, "Who wrote a record") are
+    // heard as a message alone, and as no one's: they answer no
+    // question, and stop and command nothing, under whoever's name.
+    let code = record.by_code()
+    if code && !(said is .Message(_) | .Other) {
+        fragment.bridge.log.event("said.ignored", js.obj([
+            ("agent", js.of(agent.fragment)),
+            ("fragment", js.of(frag)),
+            ("seq", js.of(record.seq)),
+            ("why", js.text("app code wrote it: it answers, stops and commands nothing")),
+        ]))
+        return
+    }
+    match said {
+        .Message(m) => {
+            let view = (me.views.get(frag) ?? ChatView.default())
+            let hop = me.addressed(agent, frag, view, record.principal, m)
+            if hop == .Some(0) && !code && me.told(agent, frag, record.principal, view, m, record.seq) {
+                return
+            }
+            if hop is .Some(hop) {
+                let (asker_name, place) = me.speaker(agent, view, record, m)
+                let cause = fragment.bridge.records.Cause { fragment: "$frag", channel: record.channel.clone(), seq: record.seq }
+                let id = fragment.bridge.records.turn_id(agent.fragment, cause.fragment, cause.channel, cause.seq)
+                me.admit(agent, frag, cause, record.at, (record.principal.clone(), record.mandate.clone()), asker_name, m, hop, if code { Ask.Code } else { Ask.Message })
+                // The door's audience note follows the turn through the queue.
+                if place is .Some((line, before)) && me.state.turns.get_mut(id) is .Some(t) {
+                    t[0].1.place = .Some("$line")
+                    t[0].1.before = before.clone()
+                }
+            }
+        }
+        .Stop { turn } => me.stop(agent, frag, record.principal, turn),
+        .PromptResponse { prompt, option, text, card } => me.answer(agent, frag, record.principal, prompt, option, text, card, record.seq),
+        .Command(c) => me.command(agent, frag, record, c),
+        .Other => {}
+    }
+}
+
+/// What a message's asker is called (`whose` said whose it is), and,
+/// through a door, what its turn is told about the audience.
+/// App code's words are no one's, and in no room.
+priv fn Engine.speaker(me: Engine, agent: fragment.bridge.runtime.Agent, view: ChatView, record: fragment.bridge.records.Record, m: fragment.bridge.records.Message) -> (str, Option<(str, Option<str>)>) {
+    if record.by_code() {
+        return ("${fragment.bridge.records.CODE_SAYS}", .None)
+    }
+    let name = match m.heard {
+        .Some(h) => "${h.name}",
+        .None => (view.names.get(record.principal) ?? "someone"),
+    }
+    let via: Option<str> = match m.heard {
+        .Some(h) => .Some("${h.via}"),
+        .None => fragment.bridge.records.relayed(record.body).map({ move r => r.via }),
+    }
+    match (m.room, via) {
+        (.Some(room), .Some(via)) => {
+            let place = fragment.bridge.note.place(name, record.principal == agent.owner, via, room)
+            (fragment.bridge.note.speaker(name, via, room), .Some((place, fragment.bridge.note.said_before(room))))
+        }
+        (.None, .Some(via)) if js.at(record.body, "ownerDm") == js.of(true) => (name, .Some((fragment.bridge.note.owner_dm(via), .None))),
+        _ => (name, .None),
+    }
+}
+
+/// A command of the runtime's menu (`How`), from the agent's owner alone,
+/// for the agents its `to` names, else the lead. Anyone else's, and one
+/// not on the menu, is passed over: nothing outside the menu reaches the
+/// runtime as a command.
+priv fn Engine.command(mut me: Engine, agent: fragment.bridge.runtime.Agent, frag: str, record: fragment.bridge.records.Record, c: fragment.bridge.records.CommandSaid) needs { bridge.All } {
+    let view = (me.views.get(frag) ?? ChatView.default())
+    let for_it = if c.to.is_empty() { view.leads(agent.identity) } else { c.to.any({ t => t == agent.identity }) }
+    if !for_it {
+        return
+    }
+    if record.principal != agent.owner {
+        fragment.bridge.log.event("command.ignored", js.obj([
+            ("agent", js.of(agent.fragment)),
+            ("fragment", js.of(frag)),
+            ("seq", js.of(record.seq)),
+            ("command", js.of(c.name)),
+            ("why", js.text("only the agent's owner sends it commands")),
+        ]))
+        return
+    }
+    let .Some(item) = me.menu_of(agent.fragment).find({ m => m.name == c.name }) else {
+        fragment.bridge.log.event("command.ignored", js.obj([
+            ("agent", js.of(agent.fragment)),
+            ("fragment", js.of(frag)),
+            ("seq", js.of(record.seq)),
+            ("command", js.of(c.name)),
+            ("why", js.text("not one of its runtime's commands")),
+        ]))
+        return
+    }
+    let asker_name = (view.names.get(record.principal) ?? "someone")
+    let cause = fragment.bridge.records.Cause { fragment: "$frag", channel: record.channel.clone(), seq: record.seq }
+    let text = if c.args.is_empty() { "/${c.name}" } else { "/${c.name} ${c.args}" }
+    let as_command = fragment.bridge.records.Message { text: text.clone(), ..fragment.bridge.records.Message.default() }
+    let as_message = fragment.bridge.records.Message { text: c.args.clone(), ..fragment.bridge.records.Message.default() }
+    let refused = item.refuse.find({ pair => let (word, _) = pair; base.words(c.args).any({ w => std.text.eq_ignore_ascii_case(w, word) }) }).map({ move pair => let (_, why) = move pair; why })
+    fragment.bridge.log.event("command", js.obj([
+        ("agent", js.of(agent.fragment)),
+        ("fragment", js.of(frag)),
+        ("seq", js.of(record.seq)),
+        ("command", js.of(c.name)),
+        ("refused", js.of(refused.is_some())),
+    ]))
+    let has_args = !c.args.is_empty()
+    let running = me.which({ t => t.agent == agent.fragment && t.fragment == frag && t.active() }).find({ _ => true }).map({ move t => t.id })
+    match item.how {
+        _ if refused.is_some() => me.admit(agent, frag, cause, record.at, (record.principal.clone(), record.mandate.clone()), asker_name, as_command, 0, Ask.Refused((refused ?? std.Default.default()))),
+        .Stop => me.stop_all(agent.fragment, frag, false),
+        .Restart => {
+            // a reset is of the chat's own conversation, where a
+            // command runs (in no room): a room's turns, each in its
+            // own conversation, run on
+            me.stop_all(agent.fragment, frag, true)
+            me.admit(agent, frag, cause, record.at, (record.principal.clone(), record.mandate.clone()), asker_name, as_command, 0, Ask.Command)
+        }
+        .Message if has_args => me.admit(agent, frag, cause, record.at, (record.principal.clone(), record.mandate.clone()), asker_name, as_message, 0, Ask.Message),
+        .Steer if has_args && running.is_none() => me.admit(agent, frag, cause, record.at, (record.principal.clone(), record.mandate.clone()), asker_name, as_message, 0, Ask.Message),
+        .Steer | .Aside if has_args => {
+            let id = fragment.bridge.records.turn_id(agent.fragment, cause.fragment, cause.channel, cause.seq)
+            let turn: Option<str> = if item.how == fragment.bridge.runtime.How.Steer { running } else { .None }
+            fragment.bridge.log.event("command.aside", js.obj([
+                ("agent", js.of(agent.fragment)),
+                ("fragment", js.of(frag)),
+                ("seq", js.of(record.seq)),
+                ("turn", js.of(turn)),
+            ]))
+            let simplex = (me.mirror(agent.fragment) is .Some(chat) && chat == frag)
+            // its agent's runtime, whose menu it is on
+            let runtime = me.runtime_of(agent.fragment)
+            me.out.push(Effect.Runtime { runtime, command: fragment.bridge.runtime.Command.Aside { agent: agent.fragment.clone(), fragment: "$frag", chat_name: "${label(frag)}", simplex, turn, id, by: record.principal.clone(), by_name: asker_name, text } })
+        }
+        _ => me.admit(agent, frag, cause, record.at, (record.principal.clone(), record.mandate.clone()), asker_name, as_command, 0, Ask.Command),
+    }
+}
+
+/// The agent's owner stopped it in this chat (`How::Stop`): its turn
+/// running there is stopped, whoever asked it, and its waiting ones end
+/// stopped, never run.
+/// The agent's unfinished turns in the chat stopped, oldest first: every
+/// one (`/stop`), or `root_only` those of the chat's own conversation,
+/// in no room (`/new`).
+priv fn Engine.stop_all(mut me: Engine, agent: str, frag: str, root_only: bool) needs { bridge.All } {
+    let mine: Vec<(u64, str, Phase)> = me
+        .which({ t => t.agent == agent && t.fragment == frag && t.phase != Phase.Ended && (!root_only || t.room.is_none()) })
+        .map({ t => (t.order, t.id.clone(), t.phase) })
+    mine.sort_by_key({ pair => let (order, _, _) = pair; order })
+    for (_, id, phase) in mine {
+        fragment.bridge.log.event("turn.stopped", js.obj([("turn", js.of(id)), ("phase", js.of(std.text.lower("${phase}"))), ("by", js.text("command"))]))
+        match phase {
+            .Queued => me.end_unrun(id, fragment.bridge.records.Outcome.Stopped, false),
+            _ => me.stop_running(agent, frag, id),
+        }
+    }
+}
+
+priv fn Engine.task(mut me: Engine, agent: fragment.bridge.runtime.Agent, record: fragment.bridge.records.Record) needs { bridge.All } {
+    match fragment.bridge.records.task(record.body) {
+        .Routine { text, chat } => {
+            // Only the agent's owner (or the agent acting for them) may
+            // start a routine on `tasks`; a non-owner editor's schedule
+            // carries their own `asker` and must never execute as owner.
+            if (record.written_for() is .Some(w) && w != agent.owner && w != agent.identity) {
+                fragment.bridge.log.event("task.ignored", js.obj([
+                    ("agent", js.of(agent.fragment)),
+                    ("seq", js.of(record.seq)),
+                    ("asker", js.of(record.written_for())),
+                    ("why", js.text("only the agent's owner may schedule routines")),
+                ]))
+                return
+            }
+            let cause = fragment.bridge.records.Cause { fragment: agent.fragment.clone(), channel: record.channel.clone(), seq: record.seq }
+            let m = fragment.bridge.records.Message { text, ..fragment.bridge.records.Message.default() }
+            let owner = agent.owner.clone()
+            let label = match record.schedule {
+                .Some(id) => "your routine (#$id)",
+                .None => "your routine",
+            }
+            me.admit(agent, chat, cause, record.at, (owner, record.mandate.clone()), label, m, 0, Ask.Routine)
+        }
+        .Joined { fragment: frag } => me.out.push(Effect.Joined { agent: agent.fragment.clone(), fragment: frag }),
+        // Only its own bridge answers it (as itself, `owe_answer`): a
+        // turn asked as the agent that answered (its identity and name,
+        // which the runtime is told it is from: Paul, 2026-10-30), its
+        // owner's business in that chat still (`who_answers`: their
+        // Stop, their words to a question it asks), and no fewer hops
+        // deep than the turn that answered, so a callback resets no
+        // depth and spends that chat's budget. Its bridge posts it
+        // signed as the agent; what the platform appends under the
+        // fragment's key (a schedule firing) names the agent too, but
+        // no bridge wrote it, so it answers nothing.
+        .Answer { chat, text, by, name, hop, refused, files, asked } if record.principal == agent.identity && !record.by_platform() => {
+            let cause = fragment.bridge.records.Cause { fragment: agent.fragment.clone(), channel: record.channel.clone(), seq: record.seq }
+            // what the asked agent sent: blobs of the chat it was asked
+            // in, which this agent, its asker, reads as itself (#721)
+            let m = fragment.bridge.records.Message { text: text.clone(), attachments: files, attachments_in: asked, ..fragment.bridge.records.Message.default() }
+            // a refused question's answer is a turn that never runs, its
+            // end saying why: no runtime hears it, so nothing asks again
+            let ask = if refused { Ask.Refused(text) } else { Ask.Message }
+            let hop = if refused { 0 } else { std.num.max(1, std.num.min(hop, fragment.bridge.limits.HOPS_MAX)) }
+            me.admit(agent, chat, cause, record.at, (by, .None), name, m, hop, ask)
+        }
+        .Answer { .. } => fragment.bridge.log.event("task.ignored", js.obj([
+            ("agent", js.of(agent.fragment)),
+            ("seq", js.of(record.seq)),
+            ("why", js.text("only the agent's own bridge posts its answers")),
+        ])),
+        .Other => {}
+    }
+}
+
+/// Whether a message is for `agent`, and the hop its turn is at.
+priv fn Engine.addressed(me: Engine, agent: fragment.bridge.runtime.Agent, frag: str, view: ChatView, principal: str, m: fragment.bridge.records.Message) -> Option<u32> needs { bridge.All } {
+    let from_agent = view.agents.any({ a => a == principal }) || me.agents.any({ a => a.identity == principal })
+    if from_agent {
+        if !m.to.any({ t => t == agent.identity }) {
+            return .None
+        }
+        let hop = me.hop_of(frag, principal, m.turn, m.hop)
+        // an ask past the cap is still a turn, refused (`admit`), so its
+        // answer says why; any other hand-off past it is let go
+        let asks = m.return_to.is_some() && me.agents.any({ a => a.identity == principal })
+        if hop > fragment.bridge.limits.HOPS_MAX && !asks {
+            fragment.bridge.log.event("handoff.too_deep", js.obj([
+                ("agent", js.of(agent.fragment)),
+                ("fragment", js.of(frag)),
+                ("from", js.of(principal)),
+                ("hop", js.of(hop)),
+                ("claimed", js.of(m.hop)),
+            ]))
+            return .None
+        }
+        return .Some(hop)
+    }
+    if !m.to.is_empty() {
+        return (if m.to.any({ t => t == agent.identity }) { .Some(0) } else { .None })
+    }
+    let words = fragment.bridge.records.mentions(m.text)
+    let named: Vec<fragment.bridge.runtime.Agent> = me.agents.filter({ a => view.agents.contains(a.identity) && words.any({ w => answers_to(a, w) }) })
+    if !named.is_empty() {
+        return (if named.any({ a => a.identity == agent.identity }) { .Some(0) } else { .None })
+    }
+    (if (view.leads(agent.identity)) { .Some(0) } else { .None })
+}
+
+/// How many hand-offs led to a record an agent posted in `fragment`:
+/// this bridge's count, never fewer than the record `claimed`. For an
+/// agent of this computer it is one past the turn the agent is in: its
+/// turn running in this chat, or the turn here the record names (`turn`)
+/// when that ended within `ENDED_HOPS_MS` (a reply read after its turn
+/// was let go); and its deepest turn running elsewhere (a post from a
+/// turn into another chat, as `fragment ask` makes), the deeper of the
+/// two; in no turn at all, the last hop allowed: answered once, handing
+/// on nothing. So a post made around the bridge (the CLI, the API: no
+/// `hop`, or `hop: 0`, and no `turn`) counts as the reply would. Another
+/// computer's agent, whose turns this bridge cannot see, is one hop at
+/// least, as it claims; the chat's budget holds it too.
+priv fn Engine.hop_of(me: Engine, frag: str, principal: str, named: Option<str>, claimed: u32) -> u32 {
+    let .Some(poster) = me.agents.find({ a => a.identity == principal }) else {
+        return std.num.max(claimed, 1)
+    }
+    let running = me.which({ t => t.agent == poster.fragment && t.active() })
+    let here: Option<u32> = match running.find({ t => t.fragment == frag }) {
+        .Some(t) => .Some(t.hop),
+        .None => match named {
+            .Some(named) => seq.reversed(me.ended).find({ e => me.now.saturating_sub(e.at) <= fragment.bridge.limits.ENDED_HOPS_MS && e.id == named && e.agent == poster.fragment && e.fragment == frag }).map({ move e => e.hop }),
+            .None => .None,
+        },
+    }
+    let elsewhere = seq.most(running.filter({ t => t.fragment != frag }).map({ t => t.hop }))
+    let from = (seq.most(seq.joined<u32>(seq.some(here), seq.some(elsewhere))) ?? fragment.bridge.limits.HOPS_MAX - 1)
+    std.num.max(from.saturating_add(1), claimed)
+}
+
+/// Whether the chat's agents may start another turn of each other at
+/// `at` (a causing record's time): fewer than
+/// `AGENT_TURNS_PER_CHAT_MAX` in the window before it. Times older than
+/// the window are let go; a later one (another follower's, ahead of
+/// this one) still counts.
+priv fn Engine.agent_turn_allowed(mut me: Engine, chat: str, at: i64) -> bool needs { bridge.All } {
+    let .Some(times) = me.state.agent_turns.get(chat) else { return true }
+    let kept = times.filter({ t => t > at.saturating_sub(fragment.bridge.limits.AGENT_TURNS_WINDOW_MS) })
+    let left = kept.len()
+    if left != times.len() {
+        let _ = me.state.agent_turns.insert("$chat", kept)
+        me.dirty = true
+    }
+    if left == 0 {
+        let _ = me.state.agent_turns.remove(chat)
+        return true
+    }
+    left < fragment.bridge.limits.AGENT_TURNS_PER_CHAT_MAX
+}
+
+/// Counts a turn the chat's agents started of each other at `at`.
+priv fn Engine.spend_agent_turn(mut me: Engine, chat: str, at: i64) needs { bridge.All } {
+    let times = me.state.agent_turns.entry("$chat", std.Default.default())
+    let all = times[0].1.clone()
+    let place = (all.find_index({ t => t > at }) ?? all.len())
+    base.sure((try all.insert(place, at)), "a place among them")
+    // the newest only: the oldest past the cap could never refuse one
+    if all.len() > fragment.bridge.limits.AGENT_TURNS_PER_CHAT_MAX {
+        let over = all.len() - fragment.bridge.limits.AGENT_TURNS_PER_CHAT_MAX
+        all.drop_front(over)
+    }
+    times[0].1 = all
+    me.dirty = true
+    // bounded: the chat counted least lately goes
+    while me.state.agent_turns.len() > fragment.bridge.limits.AGENT_TURN_CHATS_MAX {
+        let (stalest, _) = base.must(seq.least_by(me.state.agent_turns.entries_view(), { pair => let (_, t) = pair; (seq.last(t) ?? std.i64.MIN) }), "over the cap, so not empty")
+        let _ = me.state.agent_turns.remove(stalest)
+    }
+}
+
+/// A turn for `agent` in `fragment`, caused by a record at `at` (the
+/// platform's time); `hop` past zero is a hand-off from another agent,
+/// which the chat's budget counts.
+priv fn Engine.admit(mut me: Engine, agent: fragment.bridge.runtime.Agent, frag: str, move cause: fragment.bridge.records.Cause, at: i64, move pair5: (str, Option<str>), move asker_name: str, m: fragment.bridge.records.Message, hop: u32, ask: Ask) needs { bridge.All } {
+    let (asker, mandate) = move pair5
+    let id = fragment.bridge.records.turn_id(agent.fragment, cause.fragment, cause.channel, cause.seq)
+    if me.state.turns.contains(id) {
+        // The cursor makes this impossible; a state that says otherwise
+        // is not trusted to go on.
+        base.broken<()>("turn $id admitted twice: the cursor of ${cursor_key(agent.fragment, cause.fragment, cause.channel)} is behind its turns")
+    }
+    let routine = ask == Ask.Routine
+    assert (ask is .Message | .Code) || hop == 0 // a routine or a command is its owner's ask, no hand-off
+    let waiting = me.which({ t => t.agent == agent.fragment && t.fragment == frag && t.phase == Phase.Queued }).len()
+    let refusal: Option<str> = if ask is .Refused(why) {
+        .Some("$why")
+    } else if hop > fragment.bridge.limits.HOPS_MAX {
+        .Some(refused_deep())
+    } else if hop > 0 && !me.agent_turn_allowed(frag, at) {
+        .Some(refused_budget())
+    } else if waiting >= fragment.bridge.limits.QUEUED_PER_CHAT_MAX {
+        .Some("$REFUSED_QUEUED")
+    } else if me.state.turns.len() >= fragment.bridge.limits.TURNS_OPEN_MAX {
+        .Some("$REFUSED_BUSY")
+    } else {
+        .None
+    }
+    // an ask's answer goes back only to another agent of this computer,
+    // whose own `tasks` its bridge posts it on; a refused one's too,
+    // which says why and wakes no one (`owe_answer`)
+    let ret: Option<Return> = match m.return_to {
+        .Some(chat) => match seq.find(me.agents, { a => a.identity == asker && a.fragment != agent.fragment }) {
+            .Some(asking) => {
+                // as its chat shows it, else its label while that is unread
+                let name = ((me.views.get(frag) ?? ChatView.default()).names.get(agent.identity) ?? agent.name.clone())
+                .Some(Return { agent: asking.fragment.clone(), chat: "$chat", name, by: agent.identity.clone(), said: "", files: 0, narrated: "" })
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+    me.state.admitted += 1
+    // another agent of this computer's words in a chat: a hand-off,
+    // whose start names the ask they carried on (`Turn::carried`)
+    let handed = ask == Ask.Message && cause.channel == fragment.bridge.records.CHAT && me.agents.any({ a => a.identity == asker })
+    let turn = Turn {
+        id: id.clone(),
+        agent: agent.fragment.clone(),
+        fragment: "$frag",
+        cause,
+        asker: "$asker",
+        asker_name,
+        by_code: ask == Ask.Code,
+        mandate,
+        handed,
+        text: fragment.bridge.records.cut_bytes(m.text, fragment.bridge.limits.MESSAGE_TEXT_MAX_BYTES),
+        attachments: m.attachments.clone(),
+        attachments_in: m.attachments_in.clone(),
+        routine,
+        hop,
+        order: me.state.admitted,
+        phase: Phase.Queued,
+        last_ms: me.now,
+        steps: 0,
+        replies: 0,
+        interim: 0,
+        calls: 0,
+        said_at: at,
+        last_part: 0,
+        prompts: [],
+        stop_requested: false,
+        owed: [],
+        asking: false,
+        hearing: false,
+        hearing_from: .None,
+        command: (ask is .Command | .Refused(_)),
+        reply_to: m.reply_to,
+        note: .None,
+        late: .None,
+        ret,
+        continues: .None,
+        continue_after: false,
+        // said in a room of its door (`whose` kept it): its own
+        // conversation there
+        room: (if m.room is .Some(r) { .Some("${r.id}") } else { .None }),
+        place: .None,
+        before: .None,
+        open: .None,
+    }
+    me.dirty = true
+    if refusal is .Some(why) {
+        fragment.bridge.log.event("turn.refused", js.obj([("turn", js.of(id)), ("agent", js.of(agent.fragment)), ("fragment", js.of(frag)), ("why", js.of(why))]))
+        let outcome = fragment.bridge.records.Outcome.Error(why)
+        if me.state.turns.len() < fragment.bridge.limits.TURNS_OPEN_MAX {
+            let _ = me.state.turns.insert(id.clone(), turn)
+            // refused at admission: its answer runs nothing
+            me.end_unrun(id, outcome, true)
+        } else {
+            // Past the bound of turns held, its records (its start and
+            // end, and a question's answer, so the asker hears it was
+            // refused) are posted and not kept: a crash before they land
+            // loses them.
+            fragment.bridge.log.event("owed.unkept", js.obj([("turn", js.of(id)), ("why", js.text("the computer holds as many turns as it may"))]))
+            let start = fragment.bridge.records.carrying(fragment.bridge.records.turn_start_in(id, asker, turn.by_code, agent.identity, turn.cause, me.life, turn.room), turn.carried())
+            me.post(agent.fragment, frag, fragment.bridge.records.WORK, fragment.bridge.records.work_id(id, "start"), start, [])
+            me.post(agent.fragment, frag, fragment.bridge.records.WORK, fragment.bridge.records.work_id(id, "end"), fragment.bridge.records.turn_end(id, outcome), [])
+            if me.answer_of(id, turn, outcome, true) is .Some(answer) {
+                let asker = base.must(answer.to.clone(), "an answer's asker")
+                me.post(asker, asker, fragment.bridge.records.TASKS, answer.id.clone(), answer.body.clone(), [])
+            }
+        }
+        return
+    }
+    fragment.bridge.log.event("turn.admitted", js.obj([
+        ("turn", js.of(id)),
+        ("agent", js.of(agent.fragment)),
+        ("fragment", js.of(frag)),
+        ("seq", js.of(turn.cause.seq)),
+        ("hop", js.of(hop)),
+    ]))
+    if hop > 0 {
+        me.spend_agent_turn(frag, at)
+    }
+    let _ = me.state.turns.insert("$id", turn)
+    me.pump(agent.fragment, frag)
+}
+
+/// A held turn ends without running here (refused, or stopped while it
+/// waited): it owes its claim, then its end, so it has both records as
+/// every turn does, and it is kept until both are answered. When
+/// another life claimed it, the first is a 409, and so is the second if
+/// that life ended it.
+priv fn Engine.end_unrun(mut me: Engine, id: str, outcome: fragment.bridge.records.Outcome, refused: bool) needs { bridge.All } {
+    let _ = me.claiming.remove(id)
+    let agent = me.turn(id).agent.clone()
+    let identity = (base.must(me.agent(agent), "a held turn's agent is on this computer").identity).clone()
+    let life = me.life.clone()
+    let t = me.state.turns.held(id, "held")
+    assert t[0].1.phase == Phase.Queued // a turn ends unrun only from the queue
+    let start = Owed { id: fragment.bridge.records.work_id(id, "start"), body: fragment.bridge.records.carrying(fragment.bridge.records.turn_start_in(id, t[0].1.asker, t[0].1.by_code, identity, t[0].1.cause, life, t[0].1.room), t[0].1.carried()), to: .None }
+    let end = Owed { id: fragment.bridge.records.work_id(id, "end"), body: fragment.bridge.records.turn_end(id, outcome), to: .None }
+    t[0].1.phase = Phase.Ended
+    t[0].1.owed = [start.clone(), end.clone()]
+    let frag = t[0].1.fragment.clone()
+    me.dirty = true
+    me.owe(agent, frag, id, start)
+    me.owe(agent, frag, id, end)
+    me.owe_answer(id, outcome, refused)
+}
+
+/// An ended turn that answers an ask owes its answer too: posted as its
+/// asking agent on that agent's own `tasks` (`records::answer`, under
+/// `answer_id`, so any life's is the one record), which starts that
+/// agent's turn in the chat it asked from. Its outcome is its end's: a
+/// cut turn is answered `lost`, never run again for a better answer. A
+/// question refused at admission (past the hops or the chat's budget,
+/// its queue full) is answered `refused`: a turn there that never runs,
+/// so its asker's owner sees why, and no answer asks again.
+priv fn Engine.owe_answer(mut me: Engine, id: str, outcome: fragment.bridge.records.Outcome, refused: bool) needs { bridge.All } {
+    let t = me.turn(id)
+    assert t.phase == Phase.Ended // only an ended turn answers
+    let .Some(o) = me.answer_of(id, t, outcome, refused) else { return }
+    let r = base.must(t.ret.clone(), "an answer's turn returns")
+    let (agent, frag) = (t.agent.clone(), t.fragment.clone())
+    let spot = me.state.turns.held(id, "held")
+    spot[0].1.owed.push(o.clone())
+    me.dirty = true
+    fragment.bridge.log.event("answer.owed", js.obj([("turn", js.of(id)), ("to", js.of(r.agent)), ("chat", js.of(r.chat))]))
+    me.owe(agent, frag, id, o)
+}
+
+/// The answer a question's turn (`t`, its id `id`) owes its asking
+/// agent, on that agent's own `tasks`, by the agent its return names
+/// (`Return::by`): what it said, or why it was refused; none for no
+/// question, an asker no longer on this computer, or an agent no one
+/// names any more (a turn from before `by`, its agent gone).
+priv fn Engine.answer_of(me: Engine, id: str, t: Turn, outcome: fragment.bridge.records.Outcome, refused: bool) -> Option<Owed> needs { bridge.All } {
+    let .Some(r) = t.ret else { return .None }
+    if me.agent(r.agent).is_none() {
+        fragment.bridge.log.event("answer.dropped", js.obj([("turn", js.of(id)), ("why", js.text("its asking agent left this computer"))]))
+        return .None
+    }
+    let known: Option<str> = if !r.by.is_empty() { .Some(r.by.clone()) } else { me.agent(t.agent).map({ move a => a.identity }) }
+    let .Some(by) = known else {
+        fragment.bridge.log.event("answer.dropped", js.obj([("turn", js.of(id)), ("why", js.text("its agent left this computer before its return kept who it is"))]))
+        return .None
+    }
+    let text = match outcome {
+        .Error(why) if refused => fragment.bridge.records.refused_text(r.name, t.fragment, t.text, why),
+        // what it said, else its narration (it answered, then worked)
+        _ => fragment.bridge.records.answer_text(r.name, t.fragment, t.text, if base.trim(r.said).is_empty() { r.narrated } else { r.said }, r.files, outcome),
+    }
+    let hop = std.num.min(t.hop.saturating_add(1), fragment.bridge.limits.HOPS_MAX)
+    let body = fragment.bridge.records.answer(r.chat, text, by, r.name, t.cause, id, outcome, hop, refused)
+    .Some(Owed { id: fragment.bridge.records.answer_id(id), body, to: .Some(r.agent.clone()) })
+}
+
+/// A turn that may not run here (refused its claim, or its agent gone
+/// from its chat) is let go, unless it answers an ask: then it ends,
+/// owing that answer (`why`), so the asking agent hears it never ran.
+priv fn Engine.let_go(mut me: Engine, id: str, why: str) needs { bridge.All } {
+    let _ = me.claiming.remove(id)
+    let t = me.turn(id)
+    me.dirty = true
+    if t.phase == Phase.Ended {
+        // what it owes its chat goes; its answer goes elsewhere
+        t.owed = t.owed.filter({ o => o.to.is_some() })
+    }
+    if t.phase == Phase.Ended || t.ret.is_none() {
+        if t.owed.is_empty() {
+            let _ = me.state.turns.remove(id)
+        } else {
+            me.keep(t)
+        }
+        return
+    }
+    t.phase = Phase.Ended
+    t.owed.clear()
+    t.prompts.clear()
+    t.asking = false
+    me.keep(t)
+    me.owe_answer(id, fragment.bridge.records.Outcome.Error("$why"), false)
+    if me.turn(id).owed.is_empty() {
+        let _ = me.state.turns.remove(id)
+    }
+}
+
+/// The lane is done with one of a turn's owed records; a turn that owes
+/// none is let go. Done means answered (appended, a replay, or refused:
+/// a 409 is another life's end of the turn, a 403/404 a chat it may no
+/// longer post in) or given up after the lane's tries
+/// (`limits::POST_TRIES_MAX`, with jitter, on a transport error, 429 or
+/// 5xx), so a record that keeps failing holds its turn for one life's
+/// tries at most, then goes.
+priv fn Engine.posted(mut me: Engine, id: str, post: str, kept: bool) needs { bridge.All } {
+    let .Some(t) = me.state.turns.get(id) else {
+        fragment.bridge.log.event("owed.stale", js.obj([("turn", js.of(id)), ("id", js.of(post)), ("why", js.text("no turn held by that id"))]))
+        return
+    }
+    if t.phase != Phase.Ended || !t.owed.any({ o => o.id == post }) {
+        fragment.bridge.log.event("owed.stale", js.obj([("turn", js.of(id)), ("id", js.of(post)), ("why", js.text("the turn does not owe it"))]))
+        return
+    }
+    // its lost end is this life's on the journal (not another life's,
+    // which ran or ended it after this `/data` was saved): continued once
+    // continued or not, its chat holds no more (`settling`)
+    let settled = t.continue_after && post == fragment.bridge.records.work_id(id, "end")
+    if settled {
+        t.continue_after = false
+    }
+    let chat = (t.agent.clone(), t.fragment.clone())
+    let cut: Option<Turn> = (if (kept && settled) { .Some(t.clone()) } else { .None })
+    t.owed = t.owed.filter({ o => o.id != post })
+    me.dirty = true
+    if !t.owed.is_empty() {
+        me.keep(t)
+    } else {
+        let _ = me.state.turns.remove(id)
+        fragment.bridge.log.event("turn.closed", js.obj([("turn", js.of(id))]))
+    }
+    // another life's cut turn: its read is due now, or never (that life
+    // ended it, or its asker stopped it first)
+    let unread = post == fragment.bridge.records.work_id(id, "end") && me.unread_cuts.remove(id)
+    let late = unread && me.closed_late.remove(id)
+    if cut is .Some(cut) {
+        if late {
+            fragment.bridge.log.event("turn.uncontinued", js.obj([("turn", js.of(id)), ("why", js.text("it waited on its card, which this life closed for a late answer"))]))
+        } else if unread {
+            // whether it waited on its person is the journal's to say,
+            // read off the claims' way (`ReadCut`)
+            let identity = (me.agent(cut.agent).map({ move a => a.identity }) ?? "")
+            assert me.reading_cuts.len() < fragment.bridge.limits.TURNS_OPEN_MAX // cuts being read are bounded by the turns a computer holds
+            me.out.push(Effect.ReadCut { agent: cut.agent.clone(), identity, fragment: cut.fragment.clone(), turn: "$id" })
+            let _ = me.reading_cuts.insert("$id", cut.clone())
+        } else {
+            me.continue_turn(cut.clone())
+        }
+    }
+    // its chat held its claims until this end was answered (`settling`)
+    if settled {
+        me.pump(chat.0, chat.1)
+    }
+}
+
+/// What the journal says of a cut turn another life ran
+/// (`Effect::ReadCut`): continued once unless it waited on its person.
+/// A read that failed, or ran past its bound, says `waited: false`:
+/// continued, as before the rule read the journal.
+priv fn Engine.cut_read(mut me: Engine, turn: str, waited: bool) needs { bridge.All } {
+    let .Some(cut) = me.reading_cuts.remove(turn) else {
+        // its asker stopped it meanwhile (`stop`), or its life is another's
+        fragment.bridge.log.event("cut.stale", js.obj([("turn", js.of(turn)), ("why", js.text("no cut turn being read by that id"))]))
+        return
+    }
+    // a card of its this life closed for a late answer was open as that
+    // life left it, whatever the read found: the answer is its next turn
+    let waited = me.closed_late.remove(turn) || waited
+    let (agent, frag) = (cut.agent.clone(), cut.fragment.clone())
+    if waited {
+        fragment.bridge.log.event("turn.uncontinued", js.obj([("turn", js.of(turn)), ("why", js.text("it waited on its person: their answer is its next turn"))]))
+    } else {
+        me.continue_turn(cut.clone())
+    }
+    // its chat held its claims until the read answered (`settling`)
+    me.pump(agent, frag)
+}
+
+/// One automatic continuation of a turn a restart cut (durability phase
+/// 4: nobody types "continue"), queued in its place: the same agent,
+/// chat, cause, asker and depth, said by the computer, never as its
+/// asker's words (`CONTINUE_ASKER`, `CONTINUE_TEXT`), and told what was
+/// cut (its note: driver.rs, `cut_note`, from the cut turn by its id).
+/// Its id is the cut turn's continuation's (`records::continuation_id`),
+/// so its claim makes it one run whatever lives admit it; it never reruns
+/// what the cut turn did, and one that is cut in its turn is never
+/// continued (Pi's restart limit, ending visibly). Past the bounds of a
+/// chat's queue or the computer's turns it is not admitted.
+priv fn Engine.continue_turn(mut me: Engine, cut: Turn) needs { bridge.All } {
+    let id = fragment.bridge.records.continuation_id(cut.id)
+    let waiting = me.which({ t => t.agent == cut.agent && t.fragment == cut.fragment && t.phase == Phase.Queued }).len()
+    if me.state.turns.contains(id) || me.agent(cut.agent).is_none() {
+        return
+    }
+    if waiting >= fragment.bridge.limits.QUEUED_PER_CHAT_MAX || me.state.turns.len() >= fragment.bridge.limits.TURNS_OPEN_MAX {
+        fragment.bridge.log.event("turn.uncontinued", js.obj([("turn", js.of(cut.id)), ("why", js.text("its chat's queue or this computer's turns are full"))]))
+        return
+    }
+    fragment.bridge.log.event("turn.continued", js.obj([("turn", js.of(id)), ("cut", js.of(cut.id)), ("agent", js.of(cut.agent)), ("fragment", js.of(cut.fragment))]))
+    let turn = Turn {
+        id: id.clone(),
+        agent: cut.agent.clone(),
+        fragment: cut.fragment.clone(),
+        cause: cut.cause.clone(),
+        asker: cut.asker.clone(),
+        asker_name: "$CONTINUE_ASKER",
+        by_code: cut.by_code,
+        mandate: cut.mandate.clone(),
+        handed: cut.handed,
+        text: "$CONTINUE_TEXT",
+        attachments: [],
+        attachments_in: .None,
+        routine: cut.routine,
+        hop: cut.hop,
+        // its place: before what was said after the cut turn
+        order: cut.order,
+        phase: Phase.Queued,
+        last_ms: me.now,
+        // its own bounds, as any turn's: they bound the records under a
+        // turn's id (the rest counted, not posted), not its work, and a
+        // continuation is never continued
+        steps: 0,
+        replies: 0,
+        interim: 0,
+        calls: 0,
+        said_at: cut.said_at,
+        last_part: 0,
+        prompts: [],
+        stop_requested: false,
+        owed: [],
+        asking: false,
+        hearing: false,
+        hearing_from: .None,
+        command: false,
+        reply_to: .None,
+        note: .None,
+        late: .None,
+        ret: .None,
+        continues: .Some(cut.id.clone()),
+        continue_after: false,
+        // in its cut turn's room: the same conversation
+        room: cut.room.clone(),
+        place: cut.place.clone(),
+        before: cut.before.clone(),
+        open: .None,
+    }
+    let _ = me.state.turns.insert("$id", turn)
+    me.dirty = true
+    me.pump(cut.agent, cut.fragment)
+}
+
+/// Claims the chat's next turn when its runtime can take one and none
+/// of its agent's runs, is being claimed, or was cut and is not settled
+/// there (`settling`). Next is the one whose cause was said first (the
+/// journal's time, the same in every life: after a restart its channels
+/// are read again in no set order), its admission breaking ties (and
+/// ordering turns of a state from before `said_at`). Nothing is
+/// persisted: the turn stays queued in the state until its claim is
+/// answered, so a life that ends meanwhile leaves it for the next to
+/// claim (a 409 then, if this claim had landed).
+priv fn Engine.pump(mut me: Engine, agent: str, frag: str) needs { bridge.All } {
+    if me.unready.contains(agent) {
+        return
+    }
+    let runtime = me.runtime_of(agent)
+    match me.runtimes.get(runtime) {
+        .Some(r) => if !r.connected {
+            return
+        },
+        .None => {
+            me.refuse_queued(agent, frag, runtime)
+            return
+        }
+    }
+    let busy = me.state.turns.entries_view().any({ pair => let (_, t) = pair; t.agent == agent && t.fragment == frag && (t.active() || me.claiming.contains(t.id) || me.parked.contains(t.id)) })
+    if busy || me.settling(agent, frag) {
+        return
+    }
+    let next = seq.least_by(me.which({ t => t.agent == agent && t.fragment == frag && t.phase == Phase.Queued }), { t => (t.said_at, t.order) }).map({ move t => t.id })
+    let .Some(id) = next else { return }
+    let identity = (base.must(me.agent(agent), "a held turn's agent is on this computer").identity).clone()
+    let t = me.turn(id)
+    let body = fragment.bridge.records.carrying(fragment.bridge.records.turn_start_in(id, t.asker, t.by_code, identity, t.cause, me.life, t.room), t.carried())
+    let _ = me.claiming.insert(id.clone())
+    fragment.bridge.log.event("turn.claiming", js.obj([("turn", js.of(id)), ("agent", js.of(agent)), ("fragment", js.of(frag))]))
+    me.out.push(Effect.Claim { agent: "$agent", fragment: t.fragment.clone(), turn: id.clone(), id: fragment.bridge.records.work_id(id, "start"), body })
+}
+
+/// Whether a turn of the agent's that a restart cut in the chat is not
+/// settled yet: its lost end not answered while it may be continued
+/// (`Turn::continue_after`), or the journal read that judges it out
+/// (`reading_cuts`). Until it is, the chat claims nothing (FIN-501,
+/// FIN-505), so its continuation, queued in its place, runs before
+/// anything said after it and is the one turn told of the cut (note.rs,
+/// said once), and a newer turn never holds the chat (on a card of its
+/// own) while the cut one still looks open. Only a new life has one; its
+/// end is first in the chat's lane anyway, and its read answers within
+/// `NOTE_READ_MS_MAX` (driver.rs, `cut_waited`) or dies with its life.
+priv fn Engine.settling(me: Engine, agent: str, frag: str) -> bool {
+    me.state.turns.entries_view().any({ pair => let (_, t) = pair; t.agent == agent && t.fragment == frag && t.phase == Phase.Ended && t.continue_after }) || me.reading_cuts.entries_view().any({ pair => let (_, t) = pair; t.agent == agent && t.fragment == frag })
+}
+
+/// The agent's turns waiting in the chat end unrun, both their records
+/// posted, the end saying why (and an ask's answer too): its
+/// `agent.json` names a runtime this bridge does not run, so none of them
+/// could run here, and none is handed to another runtime. One being
+/// claimed is `hand`'s to end.
+priv fn Engine.refuse_queued(mut me: Engine, agent: str, frag: str, runtime: str) needs { bridge.All } {
+    let queued: Vec<str> = me.which({ t => t.agent == agent && t.fragment == frag && t.phase == Phase.Queued && !me.claiming.contains(t.id) }).map({ t => t.id.clone() })
+    for id in queued {
+        fragment.bridge.log.event("turn.refused", js.obj([
+            ("turn", js.of(id)),
+            ("agent", js.of(agent)),
+            ("fragment", js.of(frag)),
+            ("why", js.text("its runtime is none this bridge runs")),
+            ("runtime", js.of(runtime)),
+        ]))
+        me.end_unrun(id, fragment.bridge.records.Outcome.Error(refused_runtime(runtime)), true)
+    }
+}
+
+/// The agents not ready for their runtime now (`Input::Unready`): those
+/// ready again hand their parked turns, and their queues move. Said
+/// after the roster (`Input::Agents`), so a turn starts on the runtime
+/// its agent names now.
+priv fn Engine.set_unready(mut me: Engine, move agents: sorted.Set<str>) needs { bridge.All } {
+    assert agents.len() <= fragment.bridge.limits.AGENTS_MAX // the bridge runs at most so many agents
+    let ready: Vec<str> = me.unready.list().filter({ a => !agents.contains(a) })
+    me.unready = agents
+    let parked: Vec<(str, Option<u64>)> = me.parked.pairs().filter({ pair => let (id, _) = pair; !(me.state.turns.get_view(id) is .Some(t) && me.unready.contains(t.agent)) })
+    for (id, seq) in parked {
+        let _ = me.parked.remove(id)
+        // stopped, or its agent gone, while parked: nothing to hand
+        if (me.state.turns.get_view(id) is .Some(t) && t.phase == Phase.Queued && me.agent(t.agent).is_some()) {
+            me.hand(id, seq)
+        }
+    }
+    let chats: sorted.Set<(str, str)> = sorted.Set.of(me.which({ t => ready.contains(t.agent) }).map({ t => (t.agent.clone(), t.fragment.clone()) }))
+    for (agent, frag) in chats.list() {
+        me.pump(agent, frag)
+    }
+}
+
+/// Every chat's queue moves (a claim may be due in any).
+priv fn Engine.pump_all(mut me: Engine) needs { bridge.All } {
+    let chats: sorted.Set<(str, str)> = sorted.Set.of(me.state.turns.values().map({ t => (t.agent.clone(), t.fragment.clone()) }))
+    for (agent, frag) in chats.list() {
+        me.pump(agent, frag)
+    }
+}
+
+/// A claim's answer: this life runs the turn; or it is another life's,
+/// and ends as lost; or nothing is known, and it waits for the next
+/// tick's claim (never sooner, so a held computer is asked once a tick).
+priv fn Engine.claimed(mut me: Engine, id: str, answer: ClaimAnswer) needs { bridge.All } {
+    if !me.claiming.remove(id) {
+        // Stopped, or its agent gone, while its claim was in flight.
+        fragment.bridge.log.event("claim.stale", js.obj([("turn", js.of(id)), ("answer", js.of("$answer"))]))
+        return
+    }
+    assert (me.state.turns.get_view(id) is .Some(t) && t.phase == Phase.Queued) // a turn being claimed is held, queued: {id}
+    let unready = me.unready.contains(me.turn(id).agent)
+    match answer {
+        // its agent stopped being ready while its claim was in flight:
+        // claimed, it waits until its agent is ready again
+        .Ours { seq } if unready => {
+            fragment.bridge.log.event("turn.parked", js.obj([("turn", js.of(id)), ("why", js.text("its agent is not ready for its runtime yet"))]))
+            let _ = me.parked.insert("$id", seq)
+        }
+        .Ours { seq } => me.hand(id, seq),
+        .Theirs => {
+            // It owes its end as lost (a 409 itself when that life ended
+            // it, and let go then like any answered end).
+            let t = me.state.turns.held(id, "checked")
+            let end = Owed { id: fragment.bridge.records.work_id(id, "end"), body: fragment.bridge.records.turn_end(id, fragment.bridge.records.Outcome.Error("$LOST")), to: .None }
+            t[0].1.phase = Phase.Ended
+            t[0].1.owed = [end.clone()]
+            // that life left it with no end of its own when this one's
+            // lands as this life's (`posted`): it was cut, and is
+            // continued once unless the journal says it waited on its
+            // person (`Effect::ReadCut`, read then: this state cannot
+            // know); one that life ended refuses this end (409)
+            let again = continued(t[0].1, false)
+            t[0].1.continue_after = again
+            let (agent, frag) = (t[0].1.agent.clone(), t[0].1.fragment.clone())
+            if again {
+                let _ = me.unread_cuts.insert("$id")
+            }
+            me.dirty = true
+            fragment.bridge.log.event("turn.lost", js.obj([("turn", js.of(id)), ("agent", js.of(agent)), ("why", js.text("another life claimed it"))]))
+            me.owe(agent, frag, id, end)
+            me.owe_answer(id, fragment.bridge.records.Outcome.Error("$LOST"), false)
+            me.pump(agent, frag)
+        }
+        .Refused => {
+            let t = me.turn(id)
+            let (agent, frag) = (t.agent.clone(), t.fragment.clone())
+            fragment.bridge.log.event("turn.dropped", js.obj([("turn", js.of(id)), ("agent", js.of(agent)), ("why", js.text("the agent may not post on the chat's work"))]))
+            me.let_go(id, "it may not answer in $frag")
+            me.pump(agent, frag)
+        }
+        .Unanswered => fragment.bridge.log.event("claim.unanswered", js.obj([("turn", js.of(id))])),
+    }
+}
+
+/// Hands a turn this life claimed to the runtime: from here a restart
+/// ends it. Its note (what a restart cut of the agent's turn before it
+/// in this chat) is the driver's to read from the journal before the
+/// runtime hears of the turn, as its attachments are.
+priv fn Engine.hand(mut me: Engine, id: str, claim_seq: Option<u64>) needs { bridge.All } {
+    let agent = me.turn(id).agent.clone()
+    let a = base.must(me.agent(agent), "a held turn's agent is on this computer")
+    let now = me.now
+    let frag = me.turn(id).fragment.clone()
+    let runtime = me.runtime_of(agent)
+    let .Some(menu) = me.runtimes.get(runtime).map({ move r => r.menu }) else {
+        // its agent's runtime changed, while its claim was in flight, to
+        // one this bridge does not run: claimed, it ends saying so
+        let t = me.state.turns.held(id, "checked")
+        t[0].1.phase = Phase.Running
+        t[0].1.last_ms = now
+        fragment.bridge.log.event("turn.refused", js.obj([
+            ("turn", js.of(id)),
+            ("agent", js.of(agent)),
+            ("fragment", js.of(frag)),
+            ("why", js.text("its runtime is none this bridge runs")),
+            ("runtime", js.of(runtime)),
+        ]))
+        me.end(id, fragment.bridge.records.Outcome.Error(refused_runtime(runtime)), fragment.bridge.records.Closed.Expired)
+        return
+    }
+    // the menu, once a life in each chat, as the agent first runs there
+    if !menu.is_empty() && me.published.insert((agent.clone(), frag.clone())) {
+        me.post(agent, frag, fragment.bridge.records.WORK, fragment.bridge.records.menu_id(me.life), fragment.bridge.records.commands(a.identity, menu), [])
+    }
+    // a cut turn's continuation is shown as it starts
+    let continues = me.turn(id).continues.clone()
+    if continues.is_some() {
+        me.post(agent, frag, fragment.bridge.records.WORK, fragment.bridge.records.work_id(id, "continued"), fragment.bridge.records.turn_notice(id, fragment.bridge.records.NoticeCategory.Info, CONTINUE_NOTICE), [])
+    }
+    // the runtime's notices in this chat are this turn's from here
+    me.noticed.retain({ n => !(n.agent == agent && n.fragment == frag) })
+    me.noticed.push(Noticed { agent: agent.clone(), fragment: frag, turn: "$id", notices: 0 })
+    while me.noticed.len() > fragment.bridge.limits.NOTICE_CHATS_MAX {
+        let _ = me.noticed.try_remove(0)
+    }
+    // its chat its owner's phone (its SimpleX chat): the runtime is told
+    let held = me.state.turns.held(id, "checked")
+    held[0].1.phase = Phase.Running
+    held[0].1.last_ms = now
+    let t = me.turn(id)
+    let simplex = me.mirror(agent) == .Some(t.fragment.clone())
+    me.dirty = true
+    // a message handed long after it was said is told its age (the
+    // driver puts it first in the note); its own note stays a card's,
+    // which takes the cut note's place (driver.rs, `note_for`)
+    let age = fragment.bridge.note.age(t.said_at, now, t.routine || t.command, t.continues.is_some())
+    // a disk filling is told to each agent at its next turn after each
+    // read that finds it so, first in the note; never to a command
+    let command = t.command
+    let disk: Option<str> = match me.disk {
+        .Some(fragment.bridge.api.Disk { at, room, filling }) => if filling && !command && me.disk_told.get(agent) != .Some(at) {
+            let _ = me.disk_told.insert(agent.clone(), at)
+            .Some(fragment.bridge.note.disk(room))
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+    // A private delivery at the door does not make a shared Fragment
+    // chat private. Use the latest view when handing a queued turn.
+    let place: Option<str> = match t.place {
+        .Some(line) => {
+            let alone = (me.views.get_view(t.fragment) is .Some(v) && v.people.len() == 1 && v.people[0] == a.owner && v.agents.len() == 1 && v.agents[0] == a.identity)
+            if t.room.is_none() && !alone {
+                .Some("${fragment.bridge.note.SHARED_CHAT}")
+            } else if t.before is .Some(before) {
+                .Some("$line\n$before")
+            } else {
+                .Some("$line")
+            }
+        }
+        .None => .None,
+    }
+    let start = fragment.bridge.runtime.TurnStart {
+        turn: "$id",
+        agent: a,
+        fragment: t.fragment.clone(),
+        chat_name: "${label(t.fragment)}",
+        seq: t.cause.seq,
+        asker: t.asker.clone(),
+        asker_name: t.asker_name.clone(),
+        text: t.text.clone(),
+        attachments: t.attachments.clone(),
+        attachments_in: t.attachments_in.clone(),
+        late: t.late.clone(),
+        files: [],
+        routine: t.routine,
+        claim_seq,
+        note: t.note.clone(),
+        age,
+        disk,
+        command: t.command,
+        reply_to: t.reply_to,
+        quote: .None,
+        simplex,
+        continues,
+        room: t.room.clone(),
+        place,
+    }
+    fragment.bridge.log.event("turn.handed", js.obj([
+        ("turn", js.of(id)),
+        ("agent", js.of(agent)),
+        ("fragment", js.of(t.fragment)),
+        ("command", js.of(t.command)),
+        ("runtime", js.of(runtime)),
+    ]))
+    let _ = me.handed.insert("$id", runtime.clone())
+    me.out.push(Effect.Runtime { runtime, command: fragment.bridge.runtime.Command.Start(start) })
+}
+
+// ---- Stop and answers ----
+
+/// A message sent while the agent's turn in this chat waits on a
+/// question: handed to that turn as its answer (true), never queued
+/// behind it, where the turn would wait for it until the question's
+/// life ran out. Its words, its files (photos sent as the answer), or
+/// both: the files go with it (`Attached`). A question in words
+/// (`asking`) takes its asker's message as its answer
+/// (`Command::Tell`); a card that takes words (a clarify's "Other"), its
+/// owner's, as that option answered in those words
+/// (`answered`), as if typed on the card. A card that takes no words
+/// (an approval's Allow and Deny) takes a press alone: a message
+/// meanwhile is queued, as anyone else's is.
+/// Only a turn this life runs asks (its claim was answered as this
+/// life's; a restart ends every turn an earlier life ran), so an answer
+/// goes only to the life that claimed its turn. Read by a later life, it
+/// asks nothing, and the message is a turn of its own, claimed and run
+/// as any other.
+priv fn Engine.told(mut me: Engine, agent: fragment.bridge.runtime.Agent, frag: str, principal: str, view: ChatView, m: fragment.bridge.records.Message, the_seq: u64) -> bool needs { bridge.All } {
+    if base.trim(m.text).is_empty() && m.attachments.is_empty() {
+        return false
+    }
+    let text = fragment.bridge.records.cut_bytes(m.text, fragment.bridge.limits.MESSAGE_TEXT_MAX_BYTES)
+    let by_name = match m.heard {
+        .Some(h) => "${h.name}",
+        .None => (view.names.get(principal) ?? "someone"),
+    }
+    let attached: Option<fragment.bridge.runtime.Attached> = (if (!m.attachments.is_empty()) { .Some(fragment.bridge.runtime.Attached { agent: agent.fragment.clone(), fragment: "$frag", by_name: by_name.clone(), refs: m.attachments.clone() }) } else { .None })
+    let mine = me.which({ t => t.agent == agent.fragment && t.fragment == frag })
+    // words said in one room answer only a question asked in it: a turn
+    // in a room is told nothing of another's, nor of the chat's own
+    // (docs/chat-records.md, "A message heard in a room")
+    let room: Option<str> = if m.room is .Some(r) { .Some("${r.id}") } else { .None }
+    // a voice memo alone: no words, every file audio (Austin,
+    // 2026-11-17: words typed with a memo are a written answer, as
+    // they were, since Hermes answers a clarify heard in audio with
+    // the audio's words alone)
+    // within Hermes' media cap, as the relay hosts it: a larger one
+    // is its file's line, a written answer; and to a runtime that
+    // hears it (`Runtime::hears`): one that does not takes its file's
+    // line, and asks nothing more
+    let memo = base.trim(text).is_empty() && !m.attachments.is_empty() && m.attachments.all({ a => a.media_type.starts_with("audio/") && a.size <= fragment.bridge.limits.HERMES_MEDIA_MAX_BYTES })
+    if mine.find({ t => t.asking && t.active() }) is .Some(asking) {
+        let id = asking.id.clone()
+        // (a card answered by voice, while heard, is its answerer's again)
+        let answers = if asking.hearing && asking.hearing_from is .Some(by) { "$by" } else { me.who_answers(asking) }
+        if answers != principal || asking.room != room {
+            return false
+        }
+        let voice = memo && me.hears(id)
+        let t = me.state.turns.held(id, "found")
+        t[0].1.asking = voice
+        t[0].1.hearing = voice
+        if !voice {
+            t[0].1.hearing_from = .None
+        }
+        t[0].1.last_ms = me.now
+        me.dirty = true
+        fragment.bridge.log.event("turn.told", js.obj([("turn", js.of(id)), ("seq", js.of(the_seq)), ("files", js.of(m.attachments.len())), ("voice", js.of(voice))]))
+        me.tell_runtime(id, fragment.bridge.runtime.Command.Tell { turn: id.clone(), seq: the_seq, by: "$principal", by_name, text, attached, files: [], voice })
+        return true
+    }
+    // its card that takes words, the oldest open one: its owner's alone
+    // to answer, as its options are, in words said where it was asked
+    let carded = seq.find_map(mine.filter({ t => t.phase == Phase.Waiting && t.room == room }), { t => t.in_words() })
+    let .Some((id, prompt, option)) = carded else { return false }
+    if principal != agent.owner {
+        return false
+    }
+    // what the card shows it was answered with: the words, the files'
+    // names, or a voice message (the review of #1936, 2026-12-21: a
+    // memo alone answered with its file's name, never heard), which its
+    // runtime is given to hear, as a question in words is (`fenced`):
+    // its question open while it is heard, for its owner's next message
+    // to answer again (`Turn::hearing_from`)
+    let voice = memo && me.hears(id)
+    let shown = if voice {
+        "$VOICE_ANSWER"
+    } else if base.trim(text).is_empty() {
+        std.text.join(m.attachments.map({ a => a.name.clone() }), ", ")
+    } else {
+        "${base.trim(text)}"
+    }
+    fragment.bridge.log.event("prompt.told", js.obj([
+        ("turn", js.of(id)),
+        ("prompt", js.of(prompt)),
+        ("seq", js.of(the_seq)),
+        ("files", js.of(m.attachments.len())),
+        ("voice", js.of(voice)),
+    ]))
+    me.answered(agent.fragment, frag, id, prompt, option, principal, .Some(shown), .Some(text), attached, voice, the_seq)
+    true
+}
+
+/// Whether the runtime `turn` was handed to hears a voice memo.
+priv fn Engine.hears(me: Engine, turn: str) -> bool {
+    match me.handed.get(turn) {
+        .Some(name) => (me.runtimes.get_view(name) is .Some(r) && r.hears),
+        .None => false,
+    }
+}
+
+/// Whom a turn's question in words waits for, and who stops it: its
+/// asker, but a turn caused on its agent's own `tasks` (a routine, an
+/// answer) is its owner's business in its chat, whoever is named as
+/// asking it (an answer names the agent that answered).
+priv fn Engine.who_answers(me: Engine, t: Turn) -> str {
+    let own = t.cause.channel == fragment.bridge.records.TASKS
+    match me.agent(t.agent) {
+        .Some(a) if own => a.owner.clone(),
+        _ => t.asker.clone(),
+    }
+}
+
+/// Whether `principal` stops turn `t`: whoever its question waits for
+/// (`who_answers`), and, in a chat that is one of the agent's doors
+/// (where people outside the platform ask it, on its owner's
+/// computer), the agent's owner, whoever asked.
+priv fn Engine.stops(me: Engine, agent: fragment.bridge.runtime.Agent, t: Turn, principal: str) -> bool {
+    let door = (me.views.get_view(t.fragment) is .Some(v) && v.door.is_some())
+    me.who_answers(t) == principal || (door && principal == agent.owner)
+}
+
+priv fn Engine.stop(mut me: Engine, agent: fragment.bridge.runtime.Agent, frag: str, principal: str, named: Option<str>) needs { bridge.All } {
+    let there = me.which({ t => t.agent == agent.fragment && t.fragment == frag }).filter({ t => match named {
+        // a cut turn's Stop is its continuation's too (a page that
+        // showed the cut turn running names it)
+        .Some(id) => t.id == id || (t.continues is .Some(cut) && cut == id),
+        .None => t.active(),
+    } })
+    let target = seq.least_by(there, { t => if t.phase == Phase.Ended { 1u64 } else { 0u64 } }).map({ move t => (t.id.clone(), me.stops(agent, t, principal), t.phase) })
+    let .Some((id, stops, phase)) = target else {
+        // a cut turn another life ran whose journal is being read
+        // (`ReadCut`), its lost end this life's: stopped, it is never
+        // continued, whatever the read says
+        let id = (if named is .Some(id) { "$id" } else { "" })
+        if me.reading_cuts.get(id) is .Some(cut) && cut.agent == agent.fragment && cut.fragment == frag {
+            if !me.stops(agent, cut, principal) {
+                fragment.bridge.log.event("stop.ignored", js.obj([
+                    ("turn", js.of(id)),
+                    ("why", js.text("only the turn's asker (its owner, for a routine's or an answer's, or in its door) stops it")),
+                ]))
+                return
+            }
+            let _ = me.reading_cuts.remove(id)
+            let _ = me.closed_late.remove(id)
+            fragment.bridge.log.event("turn.uncontinued", js.obj([("turn", js.of(id)), ("why", js.text("its asker stopped it"))]))
+            // settled: its chat claims again (`settling`)
+            me.pump(agent.fragment, frag)
+            return
+        }
+        fragment.bridge.log.event("stop.ignored", js.obj([("agent", js.of(agent.fragment)), ("fragment", js.of(frag)), ("why", js.text("no such turn"))]))
+        return
+    }
+    if !stops {
+        fragment.bridge.log.event("stop.ignored", js.obj([
+            ("turn", js.of(id)),
+            ("why", js.text("only the turn's asker (its owner, for a routine's or an answer's, or in its door) stops it")),
+        ]))
+        return
+    }
+    match phase {
+        .Queued => {
+            // Never run here (a claim in flight is answered to no one).
+            fragment.bridge.log.event("turn.stopped", js.obj([("turn", js.of(id)), ("phase", js.text("queued"))]))
+            me.end_unrun(id, fragment.bridge.records.Outcome.Stopped, false)
+            me.pump(agent.fragment, frag)
+        }
+        .Ended => {
+            // a restart cut it, and its lost end is not yet this life's
+            // (`posted`): stopped, it is never continued
+            let t = me.state.turns.held(id, "found")
+            if t[0].1.continue_after {
+                t[0].1.continue_after = false
+                me.dirty = true
+                fragment.bridge.log.event("turn.uncontinued", js.obj([("turn", js.of(id)), ("why", js.text("its asker stopped it"))]))
+                // settled: its chat claims again (`settling`)
+                me.pump(agent.fragment, frag)
+            } else {
+                fragment.bridge.log.event("stop.ignored", js.obj([("turn", js.of(id)), ("why", js.text("it is over"))]))
+            }
+        }
+        .Running | .Waiting => me.stop_running(agent.fragment, frag, id),
+    }
+}
+
+/// Stops a turn this life runs: its open cards close as stopped, and the
+/// runtime is told (once).
+priv fn Engine.stop_running(mut me: Engine, agent: str, frag: str, id: str) needs { bridge.All } {
+    let t = me.turn(id)
+    assert t.active() // only a running turn is stopped so: {id} is {:?}
+    if t.stop_requested {
+        return
+    }
+    t.stop_requested = true
+    // a Stop is its question's answer too (Relay says `skip` to
+    // a clarify waiting on words): the next message is a turn
+    t.asking = false
+    t.hearing_from = .None
+    let open: Vec<str> = t.prompts.filter({ p => !p.closed }).map({ p => p.id.clone() })
+    for i in 0..t.prompts.len() {
+        t.prompts[i].closed = true
+    }
+    if t.phase == Phase.Waiting {
+        t.phase = Phase.Running
+    }
+    me.keep(t)
+    me.dirty = true
+    fragment.bridge.log.event("turn.stopping", js.obj([("turn", js.of(id))]))
+    for p in open {
+        me.post(agent, frag, fragment.bridge.records.WORK, fragment.bridge.records.work_id(id, "pc:$p"), fragment.bridge.records.turn_prompt_closed(id, p, fragment.bridge.records.Closed.Stopped, .None), [])
+    }
+    me.tell_runtime(id, fragment.bridge.runtime.Command.Stop { turn: "$id" })
+}
+
+/// An answer to a turn's prompt, from the agent's owner. Words go with
+/// it only for an option answered in words (the runtime asks for them
+/// otherwise, as its question in words). An answer naming its card (the
+/// chat's page names its agent and turn) is this agent's only for its
+/// own turn: another agent of the chat may show a card of the same
+/// prompt id, and a click on that card must never answer this one.
+priv fn Engine.answer(mut me: Engine, agent: fragment.bridge.runtime.Agent, frag: str, principal: str, prompt: str, option: str, text: Option<str>, card: Option<fragment.bridge.records.Card>, seq: u64) needs { bridge.All } {
+    if card is .Some(c) && c.agent != agent.identity {
+        fragment.bridge.log.event("prompt.ignored", js.obj([
+            ("agent", js.of(agent.fragment)),
+            ("prompt", js.of(prompt)),
+            ("why", js.text("it answers another agent's card")),
+            ("for", js.of(c.agent)),
+        ]))
+        return
+    }
+    let asked = me.which({ t => t.agent == agent.fragment && t.fragment == frag && !(card is .Some(c) && c.turn != t.id) && t.asks(prompt) })
+    let .Some(id) = asked.find({ _ => true }).map({ move t => t.id }) else {
+        fragment.bridge.log.event("prompt.ignored", js.obj([("agent", js.of(agent.fragment)), ("prompt", js.of(prompt)), ("why", js.text("no open turn asked it"))]))
+        return
+    }
+    if principal != agent.owner {
+        fragment.bridge.log.event("prompt.ignored", js.obj([("turn", js.of(id)), ("prompt", js.of(prompt)), ("why", js.text("only the agent's owner answers"))]))
+        return
+    }
+    let p = base.must(me.turn(id).prompts.find({ p => p.id == prompt }), "found")
+    if p.closed || p.expires_at <= me.now {
+        fragment.bridge.log.event("prompt.ignored", js.obj([("turn", js.of(id)), ("prompt", js.of(prompt)), ("why", js.text("already closed: the first answer won"))]))
+        return
+    }
+    if !p.options.any({ o => o == option }) {
+        fragment.bridge.log.event("prompt.ignored", js.obj([("turn", js.of(id)), ("prompt", js.of(prompt)), ("why", js.text("not one of its options"))]))
+        return
+    }
+    if p.computer.any({ c => c == option }) {
+        fragment.bridge.log.event("prompt.ignored", js.obj([
+            ("turn", js.of(id)),
+            ("prompt", js.of(prompt)),
+            ("why", js.text("answered on its computer alone, never in a record")),
+        ]))
+        return
+    }
+    let words: Option<str> = if p.words.any({ w => w == option }) { text.clone() } else { .None }
+    me.answered(agent.fragment, frag, id, prompt, option, principal, words.clone(), words, .None, false, seq)
+}
+
+/// An open card's option answered on the agent's computer (its `/answer`
+/// page), never in a record (`PromptOption::computer`): its words go to
+/// the runtime alone, and the card closes answered by its owner, saying
+/// nothing of them. Its page is its owner's, through the platform (or
+/// something on the computer itself, which holds what it would give:
+/// docs/bridge.md, "An answer for the computer"). A card no running
+/// turn holds any longer (a restart ended it) is answered no more: its
+/// person asks again with a message.
+priv fn Engine.computer_answer(mut me: Engine, agent: str, turn: str, prompt: str, option: str, move words: str, reply: u64) needs { bridge.All } {
+    let .Some(owner) = me.agent(agent).map({ move a => a.owner }) else {
+        me.out.push(untaken(reply, "no such agent on this computer"))
+        return
+    }
+    let now = me.now
+    let .Some(t) = me.state.turns.get(turn).filter({ t => t.agent == agent && t.active() }) else {
+        fragment.bridge.log.event("prompt.ignored", js.obj([
+            ("turn", js.of(turn)),
+            ("prompt", js.of(prompt)),
+            ("why", js.text("answered on its computer, but no running turn asked it")),
+        ]))
+        me.out.push(untaken(reply, "This ended before your answer came: send a message to start again."))
+        return
+    }
+    let .Some(place) = t.prompts.find_index({ p => p.id == prompt }) else {
+        me.out.push(untaken(reply, "This ended before your answer came: send a message to start again."))
+        return
+    }
+    let p = t.prompts[place].clone()
+    if p.closed || p.expires_at <= now {
+        me.out.push(untaken(reply, "This was already answered, or it expired."))
+        return
+    }
+    if !p.computer.any({ c => c == option }) || base.trim(words).is_empty() || words.len() > fragment.bridge.limits.MESSAGE_TEXT_MAX_BYTES {
+        me.out.push(untaken(reply, "That is not an answer this card takes."))
+        return
+    }
+    let frag = t.fragment.clone()
+    // no record answered it: a seq no record has (the high bit), one
+    // for each of the turn's cards, which a runtime may name it by
+    let the_seq = (1u64 << 63) | (place + 1)
+    me.answered(agent, frag, turn, prompt, option, owner, .None, .Some(words), .None, false, the_seq)
+    me.out.push(Effect.ComputerAnswered { reply, taken: .Ok(true) })
+}
+
+/// A computer's answer not taken, and why.
+priv fn untaken(reply: u64, why: str) -> Effect {
+    Effect.ComputerAnswered { reply, taken: .Err("$why") }
+}
+
+/// An open prompt of turn `id` answered with `option` by `principal`:
+/// closed, its card saying `shown` (the words, typed on it or sent as a
+/// message), the runtime given `words` and the files `attached` (a
+/// voice memo alone to hear: `voice`) once the closure is on `work`
+/// (`fenced`); the turn runs on once none of its prompts is open. The closure names no `answerSeq`: a card
+/// answered live never starts a fresh turn (cards.rs), however far back
+/// a `/data` goes, and the runtime acts on no answer the journal does
+/// not hold.
+priv fn Engine.answered(mut me: Engine, agent: str, frag: str, id: str, prompt: str, option: str, principal: str, shown: Option<str>, words: Option<str>, attached: Option<fragment.bridge.runtime.Attached>, voice: bool, the_seq: u64) needs { bridge.All } {
+    let now = me.now
+    let closed = fragment.bridge.records.turn_prompt_closed(id, prompt, fragment.bridge.records.Closed.Answered, .Some((option.clone(), principal.clone(), shown.clone())))
+    let answer = fragment.bridge.runtime.Command.Answer { turn: "$id", prompt: "$prompt", option: .Some("$option"), seq: the_seq, by: "$principal", words: words.clone(), attached: attached.clone(), files: [], voice }
+    let t = me.turn(id)
+    let at = base.must(t.prompts.find_index({ p => p.id == prompt }), "its prompt")
+    assert !t.prompts[at].closed // a prompt is answered once
+    t.prompts[at].closed = true
+    t.prompts[at].held = .Some(Held { closed: closed.clone(), answer })
+    if t.prompts.all({ p => p.closed }) && t.phase == Phase.Waiting {
+        t.phase = Phase.Running
+    }
+    t.last_ms = now
+    me.keep(t)
+    me.dirty = true
+    fragment.bridge.log.event("prompt.answered", js.obj([("turn", js.of(id)), ("prompt", js.of(prompt)), ("option", js.of(option)), ("words", js.of(words.is_some()))]))
+    me.fence(agent, frag, id, prompt, closed)
+}
+
+priv fn Engine.fence(mut me: Engine, agent: str, frag: str, turn: str, prompt: str, move body: std.json.Value) needs { bridge.All } {
+    let _ = me.fencing.insert(("$turn", "$prompt"))
+    let id = fragment.bridge.records.work_id(turn, "pc:$prompt")
+    me.out.push(Effect.Fence { agent: "$agent", fragment: "$frag", turn: "$turn", prompt: "$prompt", id, body })
+}
+
+/// The platform's answer to a live answer's closure: on `work` (or a
+/// replay of it), the runtime has the answer; another body under its id
+/// (409) or a chat the agent may no longer post in, its wait ends with
+/// no answer, as at an expiry; no answer at all, it is posted again at
+/// the next tick, the answer held meanwhile, which is no sign of life: a
+/// platform that answers none for a turn's idle bound ends the turn,
+/// the answer never acted on.
+priv fn Engine.fenced(mut me: Engine, turn: str, prompt: str, answer: ClaimAnswer) needs { bridge.All } {
+    let _ = me.fencing.remove(("$turn", "$prompt"))
+    let now = me.now
+    let holds = (me.state.turns.get_view(turn) is .Some(t) && t.active() && t.prompts.any({ p => p.id == prompt && p.held.is_some() }))
+    if !holds {
+        fragment.bridge.log.event("fence.stale", js.obj([("turn", js.of(turn)), ("prompt", js.of(prompt)), ("why", js.text("no running turn holds its answer"))]))
+        return
+    }
+    let t = me.turn(turn)
+    if answer != ClaimAnswer.Unanswered {
+        t.last_ms = now
+    }
+    let at = base.must(t.prompts.find_index({ p => p.id == prompt }), "found")
+    let said = match answer {
+        .Unanswered => {
+            me.keep(t)
+            fragment.bridge.log.event("fence.unanswered", js.obj([("turn", js.of(turn)), ("prompt", js.of(prompt))]))
+            return
+        }
+        .Ours { .. } => base.must(std.mem.replace(mut t.prompts[at].held, .None), "held").answer,
+        .Theirs | .Refused => {
+            t.prompts[at].held = .None
+            fragment.bridge.log.event("fence.refused", js.obj([("turn", js.of(turn)), ("prompt", js.of(prompt)), ("why", js.text("its closure is not this answer's to post"))]))
+            fragment.bridge.runtime.Command.Answer { turn: "$turn", prompt: "$prompt", option: .None, seq: 0, by: "", words: .None, attached: .None, files: [], voice: false }
+        }
+    }
+    // a voice answer its runtime hears or not: the turn asks still
+    // until it goes on, as a question in words answered so does
+    // (`Turn::hearing`), so a memo heard as nothing, its clarify kept,
+    // is answered again by its owner's next message; a turn stopping
+    // asks nothing (its next message is a turn)
+    if said is .Answer { voice: true, by, .. } {
+        if !t.stop_requested {
+            t.asking = true
+            t.hearing = true
+            t.hearing_from = .Some(by.clone())
+            me.dirty = true
+        }
+    }
+    me.keep(t)
+    me.tell_runtime(turn, said)
+}
+
+// ---- the runtime ----
+
+/// The turn an event is about.
+priv fn turn_of(e: fragment.bridge.runtime.Event) -> Option<str> {
+    match e {
+        .Draft { turn, .. } | .Reply { turn, .. } | .Attachment { turn, .. } | .Retract { turn, .. } | .Interim { turn, .. } => .Some(turn.clone()),
+        .Called { turn, .. } | .Step { turn, .. } | .Prompt { turn, .. } | .Asked { turn } | .End { turn, .. } => .Some(turn.clone()),
+        .Child { change: .Started { turn, .. }, .. } => .Some(turn.clone()),
+        .Connected(_) | .Working(_) | .Say { .. } | .Notice { .. } | .Child { change: .Ended, .. } | .Taken { .. } => .None,
+    }
+}
+
+priv fn Engine.runtime(mut me: Engine, from: str, move event: fragment.bridge.runtime.Event) needs { bridge.All } {
+    assert me.runtimes.contains(from) // an event comes from a runtime the bridge runs: {from}
+    if turn_of(event) is .Some(id) {
+        if !(me.handed.get_view(id) is .Some(to) && to == from) {
+            fragment.bridge.log.event("runtime.stale", js.obj([("turn", js.of(id)), ("runtime", js.of(from)), ("why", js.text("no turn this life handed to that runtime"))]))
+            return
+        }
+        if !(me.state.turns.get_view(id) is .Some(t) && t.active()) {
+            fragment.bridge.log.event("runtime.stale", js.obj([("turn", js.of(id)), ("why", js.text("the bridge holds no running turn by that id"))]))
+            return
+        }
+        let t = me.state.turns.held(id, "checked")
+        t[0].1.last_ms = me.now
+        // it went on from a voice answer: heard (its question,
+        // if it asks again, is a new one: `Event::Asked`)
+        if t[0].1.hearing {
+            t[0].1.hearing = false
+            t[0].1.hearing_from = .None
+            t[0].1.asking = false
+            me.dirty = true
+            fragment.bridge.log.event("turn.heard", js.obj([("turn", js.of(id))]))
+        }
+    }
+    match move event {
+        // the driver's (crate::seen), which keeps it from here
+        .Taken { .. } => {}
+        .Working(working) => {
+            let spot = me.runtimes.held(from, "checked")
+            spot[0].1.working = working
+        }
+        .Connected(connected) => {
+            let r = me.runtimes.held(from, "checked")
+            if connected != r[0].1.connected {
+                fragment.bridge.log.event("runtime.connected", js.obj([("runtime", js.of(from)), ("connected", js.of(connected))]))
+            }
+            r[0].1.connected = connected
+            me.pump_all()
+        }
+        .Draft { turn, text } => {
+            let t = me.turn(turn)
+            let (agent, frag) = (t.agent.clone(), t.fragment.clone())
+            me.draft(agent, frag, turn, .Some(fragment.bridge.records.cut_bytes(text, fragment.bridge.limits.DRAFT_TEXT_MAX_BYTES)))
+        }
+        .Interim { turn, part } => {
+            if (me.turn(turn).open is .Some(o) && o.part == part) {
+                me.seal(turn, true)
+            }
+        }
+        .Reply { turn, part, text } => me.reply(turn, part, .Some(text), .None),
+        .Attachment { turn, part, file } => me.reply(turn, part, .None, .Some(file)),
+        .Retract { turn, part } => {
+            let t = me.state.turns.held(turn, "checked")
+            if (t[0].1.open is .Some(o) && o.part == part) {
+                t[0].1.open = .None
+                let (agent, frag) = (t[0].1.agent.clone(), t[0].1.fragment.clone())
+                me.draft(agent, frag, turn, .None)
+            }
+        }
+        .Called { turn, call } => {
+            // its intent, on `work` before the call runs (as soon as the
+            // lane posts it: the runtime goes on once told it was heard),
+            // so a turn cut while it ran is told of it (note.rs). Asked
+            // is all it says: no reply is sealed, nothing is shown run.
+            let t = me.state.turns.held(turn, "checked")
+            t[0].1.calls = t[0].1.calls.saturating_add(1)
+            me.dirty = true
+            if t[0].1.calls <= fragment.bridge.limits.STEPS_PER_TURN_MAX && fragment.bridge.records.valid_post_id(call.response) && fragment.bridge.records.valid_post_id(call.tool_call_id) {
+                let (agent, frag) = (t[0].1.agent.clone(), t[0].1.fragment.clone())
+                me.post(agent, frag, fragment.bridge.records.WORK, fragment.bridge.records.call_id(turn, call.response, call.position), fragment.bridge.records.turn_call(turn, call), [])
+            }
+        }
+        .Step { turn, step } => {
+            // the words before a tool call are a reply, posted before
+            // its step; the turn works on after them, so they are
+            // interim (its push leaves them out). Before a call that
+            // only updates its memory they are held open: the turn's
+            // answer if it ends next, interim if it goes on (`seal`)
+            if step.category == fragment.bridge.records.Category.Memory {
+                let t = me.state.turns.held(turn, "checked")
+                if t[0].1.open is .Some(open) {
+                    t[0].1.open = .Some(OpenReply { held: true, ..open.clone() })
+                }
+            } else {
+                me.seal(turn, true)
+            }
+            let t = me.state.turns.held(turn, "checked")
+            t[0].1.steps = t[0].1.steps.saturating_add(1)
+            me.dirty = true
+            if t[0].1.steps <= fragment.bridge.limits.STEPS_PER_TURN_MAX {
+                let (agent, frag, n) = (t[0].1.agent.clone(), t[0].1.fragment.clone(), t[0].1.steps)
+                me.post(agent, frag, fragment.bridge.records.WORK, fragment.bridge.records.work_id(turn, "$n"), fragment.bridge.records.turn_step(turn, n, step), [])
+            }
+        }
+        .Prompt { turn, prompt, text, options, ttl_ms } => me.prompt(turn, prompt, text, options, ttl_ms),
+        .Asked { turn } => {
+            // the question shows before the answer it waits for, and the
+            // chat is told whose answer it waits for (`turn.asked`, once
+            // a question: the part asking it is in its id)
+            me.seal(turn, false)
+            // an ask's turn (one with a return) asks back an agent, whose
+            // words never answer it (`said`: hop 0's alone), so it would
+            // wait out its bound: it is told at once, in words (its
+            // runtime's question wants words: a clarify lets go of
+            // nothing else), that no answer is coming, and goes on to
+            // answer as best it can. A plain hand-off waits as before.
+            let t = me.turn(turn)
+            let answers = me.who_answers(t)
+            if t.ret.is_some() {
+                fragment.bridge.log.event("turn.asked_back", js.obj([("turn", js.of(turn))]))
+                let (by, by_name) = (t.asker.clone(), t.asker_name.clone())
+                me.tell_runtime(turn, fragment.bridge.runtime.Command.Tell { turn: turn.clone(), seq: ASKED_BACK_SEQ, by, by_name, text: "$ASKED_BACK", attached: .None, files: [], voice: false })
+                return
+            }
+            let t = me.state.turns.held(turn, "checked")
+            if !t[0].1.asking {
+                t[0].1.asking = true
+                me.dirty = true
+                fragment.bridge.log.event("turn.asked", js.obj([("turn", js.of(turn))]))
+                let (agent, frag, id, body) = (t[0].1.agent.clone(), t[0].1.fragment.clone(), fragment.bridge.records.work_id(turn, "q${t[0].1.last_part}"), fragment.bridge.records.turn_asked(turn, answers))
+                me.post(agent, frag, fragment.bridge.records.WORK, id, body, [])
+            }
+        }
+        .End { turn, outcome } => me.end(turn, outcome, fragment.bridge.records.Closed.Expired),
+        .Say { agent, fragment: frag, text, files, room } => {
+            if me.agent(agent).is_none() || (base.trim(text).is_empty() && files.is_empty()) {
+                return
+            }
+            me.state.said += 1
+            me.dirty = true
+            let turn = fragment.bridge.records.said_turn_id(agent, me.life, me.state.said)
+            fragment.bridge.log.event("said", js.obj([("agent", js.of(agent)), ("fragment", js.of(frag)), ("turn", js.of(turn))]))
+            let body = fragment.bridge.records.reply(text, turn, [], 0, false)
+            // said in a room's conversation: the room's, as its turns'
+            // replies are (docs/chat-records.md, "An agent's reply")
+            if room is .Some(room) && fragment.bridge.records.valid_token(room, 64) {
+                js.put(mut body, "room", js.text(room))
+            }
+            me.post(agent, frag, fragment.bridge.records.CHAT, fragment.bridge.records.reply_id(turn, 1), body, files)
+        }
+        .Notice { agent, fragment: frag, category, text } => me.notice(agent, frag, category, text),
+        .Child { child, change: .Started { turn, goal } } => me.child_started(turn, child, goal),
+        .Child { child, change: .Ended } => me.child_ended(child),
+    }
+}
+
+/// A helper the running turn `turn` started: kept in the state, and its
+/// chat's set posted. One said again is one; past
+/// `HELPERS_PER_CHAT_MAX` in its chat, or `CHILDREN_OPEN_MAX` in all,
+/// it goes unrecorded (its end then finds nothing to end).
+priv fn Engine.child_started(mut me: Engine, turn: str, runtime_id: str, goal: str) needs { bridge.All } {
+    let child = fragment.bridge.records.child_id(runtime_id)
+    if me.state.children.any({ c => c.child == child }) {
+        fragment.bridge.log.event("child.again", js.obj([("turn", js.of(turn)), ("child", js.of(child))]))
+        return
+    }
+    let t = me.turn(turn)
+    let (agent, frag) = (t.agent.clone(), t.fragment.clone())
+    let there = me.state.children.filter({ c => c.agent == agent && c.fragment == frag }).len()
+    if there >= fragment.bridge.limits.HELPERS_PER_CHAT_MAX || me.state.children.len() >= fragment.bridge.limits.CHILDREN_OPEN_MAX {
+        fragment.bridge.log.event("child.unrecorded", js.obj([
+            ("turn", js.of(turn)),
+            ("child", js.of(child)),
+            ("why", js.text("past the helpers a chat's set names, or the bridge keeps")),
+        ]))
+        return
+    }
+    fragment.bridge.log.event("child.started", js.obj([("turn", js.of(turn)), ("child", js.of(child))]))
+    me.state.children.push(Helper { agent: agent.clone(), fragment: frag.clone(), turn: "$turn", child, goal: fragment.bridge.records.child_goal(goal), since: me.now })
+    me.dirty = true
+    me.post_helpers(agent, frag)
+}
+
+/// A helper ended: it goes, and its chat's set is posted. One this life
+/// never started (an earlier life's, told none at this one's start; one
+/// unrecorded) ends nothing.
+priv fn Engine.child_ended(mut me: Engine, runtime_id: str) needs { bridge.All } {
+    let child = fragment.bridge.records.child_id(runtime_id)
+    let .Some(at) = me.state.children.find_index({ c => c.child == child }) else {
+        fragment.bridge.log.event("child.stale", js.obj([("child", js.of(child)), ("why", js.text("no helper running by that id"))]))
+        return
+    }
+    let h = base.sure((try me.state.children.remove(at)), "found")
+    me.dirty = true
+    fragment.bridge.log.event("child.ended", js.obj([("turn", js.of(h.turn)), ("child", js.of(child))]))
+    me.post_helpers(h.agent, h.fragment)
+}
+
+/// The agent's helpers set in a chat (`turn.helpers`): every helper it
+/// has running there, held until `HELPERS_LEASE_MS` from now. Each set
+/// is a record of its own, newest last on `work` (its lane posts in
+/// order), each its own id (`helpers_n`). A set lost on the way
+/// misleads until its
+/// `until` at most. An agent no longer on this computer posts none.
+priv fn Engine.post_helpers(mut me: Engine, agent: str, frag: str) needs { bridge.All } {
+    let key = ("$agent", "$frag")
+    if me.agent(agent).is_none() {
+        let _ = me.helpers_said.remove(key)
+        return
+    }
+    let until = me.now + fragment.bridge.limits.HELPERS_LEASE_MS
+    let running: Vec<fragment.bridge.records.HelperSaid> = me
+        .state
+        .children
+        .filter({ c => c.agent == agent && c.fragment == frag })
+        .map({ c => fragment.bridge.records.HelperSaid { parent: c.turn.clone(), child: c.child.clone(), goal: c.goal.clone(), since: c.since } })
+    let body = fragment.bridge.records.turn_helpers(running, until)
+    if running.is_empty() {
+        let _ = me.helpers_said.remove(key)
+    } else {
+        let _ = me.helpers_said.insert(key, until)
+    }
+    me.helpers_n += 1
+    let id = fragment.bridge.records.helpers_id(me.life, me.helpers_n)
+    assert me.helpers_said.len() <= fragment.bridge.limits.CHILDREN_OPEN_MAX // a chat's set is said only while it names a helper
+    me.post(agent, frag, fragment.bridge.records.WORK, id, body, [])
+}
+
+/// A notice of the runtime's in a chat (`Event::Notice`): a `turn.notice`
+/// of the agent's turn running there, or of the last one this life handed
+/// there (a review its runtime finishes after the turn's end is about
+/// that turn), at most `NOTICES_PER_TURN_MAX` a turn, numbered from 1
+/// (`n<k>`). With no turn of this life's there (the agent's last ran in
+/// an earlier life, or none did), it is no turn's, and goes unposted.
+priv fn Engine.notice(mut me: Engine, agent: str, frag: str, category: fragment.bridge.records.NoticeCategory, text: str) needs { bridge.All } {
+    if me.agent(agent).is_none() || base.trim(text).is_empty() {
+        return
+    }
+    let .Some(at) = me.noticed.find_index({ n => n.agent == agent && n.fragment == frag }) else {
+        fragment.bridge.log.event("notice.dropped", js.obj([
+            ("agent", js.of(agent)),
+            ("fragment", js.of(frag)),
+            ("why", js.text("no turn of this life's in that chat")),
+        ]))
+        return
+    }
+    let n = base.sure((try me.noticed.remove(at)), "found")
+    if n.notices >= fragment.bridge.limits.NOTICES_PER_TURN_MAX {
+        fragment.bridge.log.event("notice.dropped", js.obj([("turn", js.of(n.turn)), ("why", js.text("a turn posts at most so many"))]))
+        me.noticed.push(n)
+        return
+    }
+    n.notices += 1
+    let (turn, k) = (n.turn.clone(), n.notices)
+    me.noticed.push(n)
+    if me.state.turns.get_mut(turn) is .Some(t) && t[0].1.active() {
+        t[0].1.last_ms = me.now
+    }
+    fragment.bridge.log.event("notice.posted", js.obj([("turn", js.of(turn)), ("n", js.of(k)), ("category", js.text(category.as_str()))]))
+    me.post(agent, frag, fragment.bridge.records.WORK, fragment.bridge.records.work_id(turn, "n$k"), fragment.bridge.records.turn_notice(turn, category, text), [])
+}
+
+/// Reply `part` of a turn changed: its text, or a file it carries.
+priv fn Engine.reply(mut me: Engine, id: str, part: u32, text: Option<str>, file: Option<fragment.bridge.runtime.LocalFile>) needs { bridge.All } {
+    let t = me.turn(id)
+    if part == 0 || part <= t.last_part {
+        fragment.bridge.log.event("reply.late", js.obj([("turn", js.of(id)), ("part", js.of(part))]))
+        return
+    }
+    if (t.open is .Some(o) && o.part > part) {
+        fragment.bridge.log.event("reply.late", js.obj([("turn", js.of(id)), ("part", js.of(part))]))
+        return
+    }
+    if (t.open is .Some(o) && o.part != part) {
+        me.seal(id, false)
+    }
+    let t = me.state.turns.held(id, "checked")
+    let open = match t[0].1.open {
+        .Some(open) => open.clone(),
+        .None => OpenReply { part, ..OpenReply.default() },
+    }
+    if text is .Some(text) {
+        open.text = "$text"
+    }
+    if file is .Some(file) {
+        if open.files.len() < fragment.bridge.limits.ATTACHMENTS_MAX {
+            open.files.push(file.clone())
+        } else {
+            fragment.bridge.log.event("attachment.dropped", js.obj([("turn", js.of(id)), ("why", js.text("a reply carries at most so many"))]))
+        }
+    }
+    let shown = fragment.bridge.records.cut_bytes(open.text, fragment.bridge.limits.DRAFT_TEXT_MAX_BYTES)
+    t[0].1.open = .Some(open)
+    let (agent, frag) = (t[0].1.agent.clone(), t[0].1.fragment.clone())
+    if !base.trim(shown).is_empty() {
+        me.draft(agent, frag, id, .Some(shown))
+    }
+}
+
+/// Posts the turn's open reply, if it says anything: `interim` when
+/// the turn works on after it (a tool call follows its words).
+priv fn Engine.seal(mut me: Engine, id: str, interim: bool) needs { bridge.All } {
+    let view = (me.views.get(me.turn(id).fragment) ?? ChatView.default())
+    let t = me.state.turns.held(id, "sealing a held turn")
+    let .Some(open) = std.mem.replace(mut t[0].1.open, .None) else { return }
+    // words held at a memory call: the turn went on after them (`end`
+    // lets them go as its answer)
+    let interim = interim || open.held
+    t[0].1.last_part = std.num.max(t[0].1.last_part, open.part)
+    let empty = base.trim(open.text).is_empty() && open.files.is_empty()
+    // interim replies have a bound of their own, so narration never
+    // spends what the turn's answer and questions may say
+    let spent = if interim { t[0].1.interim >= fragment.bridge.limits.INTERIM_REPLIES_PER_TURN_MAX } else { t[0].1.replies - t[0].1.interim >= fragment.bridge.limits.REPLIES_PER_TURN_MAX }
+    if empty || spent {
+        if spent && !empty {
+            fragment.bridge.log.event("reply.dropped", js.obj([("turn", js.of(id)), ("interim", js.of(interim)), ("why", js.text("a turn posts at most so many"))]))
+        }
+        return
+    }
+    t[0].1.replies += 1
+    if interim {
+        t[0].1.interim += 1
+    }
+    // what an asked turn says, its answer carries back; its interim
+    // words are narration, kept apart: the answer only when it said
+    // nothing else (it answered, then worked: #720)
+    if t[0].1.ret is .Some(kept) {
+        let r: Return = kept.clone()
+        if interim {
+            said_more(mut r.narrated, open.text)
+        } else {
+            r.files = r.files.saturating_add(open.files.len().to_u32()) // (a reply's files are bounded)
+            said_more(mut r.said, open.text)
+        }
+        t[0].1.ret = .Some(r)
+    }
+    me.dirty = true
+    let (agent, frag, n, hop, room) = (t[0].1.agent.clone(), t[0].1.fragment.clone(), t[0].1.replies, t[0].1.hop, t[0].1.room.clone())
+    // A reply that names another agent of the chat hands off to it; one
+    // in a room hands off to no one, whom the room does not hold
+    let words = fragment.bridge.records.mentions(open.text)
+    let to: Vec<str> = match room {
+        .Some(_) => [],
+        .None => me.agents.filter({ a => a.fragment != agent && view.agents.contains(a.identity) && words.any({ w => answers_to(a, w) }) }).map({ a => a.identity.clone() }),
+    }
+    let body = fragment.bridge.records.reply(open.text, id, to, hop + 1, interim)
+    // said in a room: which, so a quote of it is told only there
+    // (driver.rs, `quote_of`)
+    if room is .Some(room) {
+        js.put(mut body, "room", js.text(room))
+    }
+    fragment.bridge.log.event("reply.posted", js.obj([
+        ("turn", js.of(id)),
+        ("n", js.of(n)),
+        ("files", js.of(open.files.len())),
+        ("to", js.of(to.len())),
+        ("interim", js.of(interim)),
+    ]))
+    me.post(agent, frag, fragment.bridge.records.CHAT, fragment.bridge.records.reply_id(id, n), body, open.files.clone())
+    me.draft(agent, frag, id, .None)
+}
+
+priv fn Engine.prompt(mut me: Engine, id: str, move prompt: str, move text: str, move options: Vec<fragment.bridge.records.PromptOption>, ttl_ms: Option<u64>) needs { bridge.All } {
+    let t = me.turn(id)
+    let valid = fragment.bridge.records.valid_token(prompt, 64)
+        && !options.is_empty()
+        && options.len() <= fragment.bridge.limits.PROMPT_OPTIONS_MAX
+        && options.all({ o => fragment.bridge.records.valid_token(o.id, 32) && !base.trim(o.label).is_empty() })
+        && t.prompts.len() < fragment.bridge.limits.PROMPTS_PER_TURN_MAX
+    let repeat = t.asks(prompt)
+    if repeat {
+        return
+    }
+    if !valid {
+        // A prompt no card can show is expired at once, so the runtime
+        // never waits on it.
+        fragment.bridge.log.event("prompt.refused", js.obj([("turn", js.of(id)), ("why", js.text("not a prompt a card can show"))]))
+        me.tell_runtime(id, fragment.bridge.runtime.Command.Answer { turn: "$id", prompt, option: .None, seq: 0, by: "", words: .None, attached: .None, files: [], voice: false })
+        return
+    }
+    me.seal(id, false)
+    // A runtime's own lifetime is held within bounds; the operator's
+    // setting is theirs (tests run it short).
+    let ttl = match ttl_ms {
+        .Some(t) => std.num.max(fragment.bridge.limits.PROMPT_TTL_MS_MIN, std.num.min(t, fragment.bridge.limits.PROMPT_TTL_MS_MAX)),
+        .None => me.settings.prompt_ttl_ms,
+    }
+    let expires_at = me.now + ttl
+    let t = me.state.turns.held(id, "checked")
+    let .Some(owner) = seq.find(me.agents, { a => a.fragment == t[0].1.agent }).map({ move a => a.owner }) else { return }
+    let computer: Vec<str> = options.filter({ o => o.computer }).map({ o => o.id.clone() })
+    let holds_until = if computer.is_empty() { 0u64 } else { std.num.min(expires_at, me.now + fragment.bridge.limits.COMPUTER_CARD_HOLD_MS) }
+    t[0].1.prompts.push(Prompt { id: prompt.clone(), options: options.map({ o => o.id.clone() }), words: options.filter({ o => o.words && !o.computer }).map({ o => o.id.clone() }), computer, expires_at, closed: false, holds_until, held: .None })
+    t[0].1.phase = Phase.Waiting
+    me.dirty = true
+    let (agent, frag) = (t[0].1.agent.clone(), t[0].1.fragment.clone())
+    fragment.bridge.log.event("prompt.asked", js.obj([("turn", js.of(id)), ("prompt", js.of(prompt)), ("expiresAt", js.of(expires_at))]))
+    me.post(agent, frag, fragment.bridge.records.WORK, fragment.bridge.records.work_id(id, "p:$prompt"), fragment.bridge.records.turn_prompt(id, prompt, text, options, owner, expires_at), [])
+}
+
+/// The run is over: seal its reply and owe its end, then pump the chat.
+/// Unexpired cards outlive the run, except an explicit Stop. Their
+/// later answers are reconstructed from the journal as fresh turns.
+priv fn Engine.end(mut me: Engine, id: str, outcome: fragment.bridge.records.Outcome, unanswered: fragment.bridge.records.Closed) needs { bridge.All } {
+    // words held at a memory call, with nothing after them: the answer
+    if me.state.turns.get_mut(id) is .Some(t) && t[0].1.open is .Some(open) {
+        t[0].1.open = .Some(OpenReply { held: false, ..open.clone() })
+    }
+    me.seal(id, false)
+    let t = me.state.turns.held(id, "ending a held turn")
+    assert t[0].1.active() // a turn's run ends once: {id} is {:?}
+    // a live answer still held goes with it: the runtime never had it
+    let prompts = std.mem.take(mut t[0].1.prompts)
+    let end = Owed { id: fragment.bridge.records.work_id(id, "end"), body: fragment.bridge.records.turn_end(id, outcome), to: .None }
+    t[0].1.phase = Phase.Ended
+    t[0].1.owed = [end.clone()]
+    // over, it asks nothing: its asker's next message is a turn
+    t[0].1.asking = false
+    let (agent, frag, hop) = (t[0].1.agent.clone(), t[0].1.fragment.clone(), t[0].1.hop)
+    me.dirty = true
+    // its replies may be read after it is let go: one hop past it
+    me.ended.push(EndedTurn { id: "$id", agent: agent.clone(), fragment: frag.clone(), hop, at: me.now })
+    while me.ended.len() > fragment.bridge.limits.ENDED_HOPS_MAX {
+        let _ = me.ended.try_remove(0)
+    }
+    fragment.bridge.log.event("turn.end", js.obj([
+        ("turn", js.of(id)),
+        ("agent", js.of(agent)),
+        ("fragment", js.of(frag)),
+        ("outcome", js.of(match outcome { .Idle => "idle", .Stopped => "stopped", .Error(_) => "error" })),
+    ]))
+    me.fencing.retain({ pair => let (t, _) = pair; t != id })
+    let now = me.now
+    for p in prompts.filter({ p => !p.closed && ((outcome is .Stopped) || p.expires_at <= now) }) {
+        me.post(agent, frag, fragment.bridge.records.WORK, fragment.bridge.records.work_id(id, "pc:${p.id}"), fragment.bridge.records.turn_prompt_closed(id, p.id, unanswered, .None), [])
+    }
+    me.owe(agent, frag, id, end)
+    me.owe_answer(id, outcome, false)
+    me.draft(agent, frag, id, .None)
+    me.pump(agent, frag)
+}
+
+// ---- time ----
+
+priv fn Engine.tick(mut me: Engine) needs { bridge.All } {
+    let now = me.now
+    // each chat's set while it names a helper, posted again before it
+    // lapses (ticks missed, once)
+    let renew: Vec<(str, str)> = me.helpers_said.pairs().filter({ pair => let (_, until) = pair; until <= now + fragment.bridge.limits.HELPERS_RENEW_BEFORE_MS }).map({ pair => let (k, _) = pair; k.clone() })
+    for (agent, frag) in renew {
+        me.post_helpers(agent, frag)
+    }
+    let expired: Vec<(str, str)> = []
+    let quiet: Vec<str> = []
+    for (_, t) in me.state.turns.entries_view() {
+        for p in t.prompts.filter({ p => !p.closed && p.expires_at <= now }) {
+            expired.push((t.id.clone(), p.id.clone()))
+        }
+        // a turn asking its person waits as long as a prompt would
+        let bound = if t.asking { std.num.max(me.settings.turn_idle_ms, me.settings.prompt_ttl_ms) } else { me.settings.turn_idle_ms }
+        let idle = t.phase == Phase.Running && now.saturating_sub(t.last_ms) > bound
+        if idle {
+            quiet.push(t.id.clone())
+        }
+    }
+    for (id, prompt) in expired {
+        let t = me.turn(id)
+        let at = base.must(t.prompts.find_index({ p => p.id == prompt }), "listed")
+        t.prompts[at].closed = true
+        if t.prompts.all({ p => p.closed }) && t.phase == Phase.Waiting {
+            t.phase = Phase.Running
+        }
+        t.last_ms = now
+        me.dirty = true
+        let (agent, frag) = (t.agent.clone(), t.fragment.clone())
+        me.keep(t)
+        fragment.bridge.log.event("prompt.expired", js.obj([("turn", js.of(id)), ("prompt", js.of(prompt))]))
+        me.post(agent, frag, fragment.bridge.records.WORK, fragment.bridge.records.work_id(id, "pc:$prompt"), fragment.bridge.records.turn_prompt_closed(id, prompt, fragment.bridge.records.Closed.Expired, .None), [])
+        me.tell_runtime(id, fragment.bridge.runtime.Command.Answer { turn: id.clone(), prompt: prompt.clone(), option: .None, seq: 0, by: "", words: .None, attached: .None, files: [], voice: false })
+    }
+    for id in quiet {
+        me.tell_runtime(id, fragment.bridge.runtime.Command.Forget { turn: id.clone() })
+        me.end(id, fragment.bridge.records.Outcome.Error("the agent stopped answering"), fragment.bridge.records.Closed.Expired)
+    }
+    // a live answer whose closure was not answered: posted again
+    let unfenced: Vec<(str, str, str, str, std.json.Value)> = seq
+        .flat_map(me.which({ t => t.active() }), { t => seq.filter_map(t.prompts, { p => if p.held is .Some(h) { .Some((t.agent.clone(), t.fragment.clone(), t.id.clone(), p.id.clone(), h.closed.clone())) } else { .None } }) })
+        .filter({ pair => let (_, _, turn, prompt, _) = pair; !me.fencing.contains((turn.clone(), prompt.clone())) })
+    for (agent, frag, turn, prompt, body) in unfenced {
+        me.fence(agent, frag, turn, prompt, body.clone())
+    }
+    // A claim left unanswered (no answer, or the computer held) is
+    // claimed again.
+    me.pump_all()
+    // a turn no longer running has nothing more to say to its runtime
+    for id in me.handed.keys() {
+        if !(me.state.turns.get_view(id) is .Some(t) && t.active()) {
+            let _ = me.handed.remove(id)
+        }
+    }
+}
+
+priv fn Engine.gone(mut me: Engine, agent: str, frag: str) needs { bridge.All } {
+    let ids: Vec<str> = me.which({ t => t.agent == agent && t.fragment == frag }).map({ t => t.id.clone() })
+    for id in ids {
+        fragment.bridge.log.event("turn.dropped", js.obj([("turn", js.of(id)), ("why", js.text("the agent is no longer in this fragment"))]))
+        if me.turn(id).active() {
+            me.tell_runtime(id, fragment.bridge.runtime.Command.Forget { turn: id.clone() })
+        }
+        me.let_go(id, "it is no longer in $frag")
+    }
+    me.noticed.retain({ n => !(n.agent == agent && n.fragment == frag) })
+    let _ = me.views.remove(frag)
+    // its helpers there: no set to post where it may not
+    let held = me.state.children.len()
+    me.state.children.retain({ c => !(c.agent == agent && c.fragment == frag) })
+    let _ = me.helpers_said.remove(("$agent", "$frag"))
+    me.dirty = me.dirty || me.state.children.len() != held
+}
+
+/// Whether `agent` answers to `@word`: its name, or its fragment's label.
+priv fn answers_to(agent: fragment.bridge.runtime.Agent, word: str) -> bool {
+    std.text.ascii_lower_str(agent.name) == word || std.text.ascii_lower_str(label(agent.fragment)) == word
+}
+
+/// Whether `o` is one of turn `t`'s own last records.
+priv fn owed_by(t: Turn, o: Owed) -> bool {
+    match o.to {
+        .None => o.id.starts_with("wk:${t.id}:"),
+        .Some(to) => o.id == fragment.bridge.records.answer_id(t.id) && (t.ret is .Some(r) && r.agent == to),
+    }
+}
+
+/// A loaded state agrees with itself, or is corrupt.
+pub fn check(state: State) fails { Corrupt } {
+    if !seq.has(STATE_VERSIONS, state.version) {
+        fail Corrupt { v0: "state version ${state.version} is none of [${std.text.join(seq.map(STATE_VERSIONS, { v => "$v" }), ", ")}]" }
+    }
+    if state.version < version_of(state) {
+        fail Corrupt { v0: "state version ${state.version} holds an ask's return" }
+    }
+    if state.turns.len() > fragment.bridge.limits.TURNS_OPEN_MAX {
+        fail Corrupt { v0: "${state.turns.len()} open turns is past the bound" }
+    }
+    for (id, t) in state.turns.entries_view() {
+        if t.id != id {
+            fail Corrupt { v0: "turn $id holds the id ${t.id}" }
+        }
+        let own_id = match t.continues {
+            .Some(cut) => fragment.bridge.records.continuation_id(cut),
+            .None => fragment.bridge.records.turn_id(t.agent, t.cause.fragment, t.cause.channel, t.cause.seq),
+        }
+        if own_id != t.id {
+            fail Corrupt { v0: "turn $id is not its cause's, nor its cut turn's continuation" }
+        }
+        if t.continues.is_some() && (t.continue_after || t.ret.is_some()) {
+            fail Corrupt { v0: "turn $id continues a cut one and is continued or answers an ask" }
+        }
+        let cursor = (state.cursors.get(cursor_key(t.agent, t.cause.fragment, t.cause.channel)) ?? 0)
+        if cursor < t.cause.seq {
+            fail Corrupt { v0: "turn $id is past its channel's cursor $cursor" }
+        }
+        if t.order == 0 || t.order > state.admitted {
+            fail Corrupt { v0: "turn $id's order ${t.order} is not an admission" }
+        }
+        if t.phase == Phase.Waiting && t.prompts.all({ p => p.closed }) {
+            fail Corrupt { v0: "turn $id waits on no prompt" }
+        }
+        if t.asking && !t.active() {
+            fail Corrupt { v0: "turn $id is ${t.phase} and asks its asker" }
+        }
+        if t.interim > t.replies {
+            fail Corrupt { v0: "turn $id posted ${t.interim} interim replies of ${t.replies}" }
+        }
+        if (t.note is .Some(n) && n.len() > fragment.bridge.limits.NOTE_MAX_BYTES) {
+            fail Corrupt { v0: "turn $id's note is past a note's bound" }
+        }
+        let ended = t.phase == Phase.Ended
+        if ended == t.owed.is_empty() {
+            fail Corrupt { v0: "turn $id is ${t.phase} and owes ${t.owed.len()} records" }
+        }
+        if t.owed.len() > 3 {
+            fail Corrupt { v0: "turn $id owes ${t.owed.len()} records: at most its start, its end and its answer" }
+        }
+        if t.owed.find({ o => !owed_by(t, o) || js.at(o.body, "turn") != js.of(id) }) is .Some(o) {
+            fail Corrupt { v0: "turn $id owes ${o.id}, not one of its own" }
+        }
+        if t.routine && t.hop != 0 {
+            fail Corrupt { v0: "turn $id is a routine at hop ${t.hop}" }
+        }
+        if t.ret is .Some(r) {
+            let whole = fragment.bridge.records.fragment_name_ok(r.agent) && fragment.bridge.records.fragment_name_ok(r.chat) && !base.trim(r.name).is_empty()
+            if !whole || r.said.len() > fragment.bridge.limits.ANSWER_TEXT_MAX_BYTES {
+                fail Corrupt { v0: "turn $id's return is not one an ask makes" }
+            }
+        }
+    }
+    if state.children.len() > fragment.bridge.limits.CHILDREN_OPEN_MAX {
+        fail Corrupt { v0: "${state.children.len()} helpers is past the bound" }
+    }
+    for i in 0..state.children.len() { let c = state.children[i];
+        let whole = fragment.bridge.records.fragment_name_ok(c.agent)
+            && fragment.bridge.records.fragment_name_ok(c.fragment)
+            && fragment.bridge.records.valid_post_id(c.turn)
+            && c.child.len() == 24
+            && std.bytes.of_str(c.child).all({ b => std.text.is_ascii_hexdigit(b) && !std.text.is_ascii_upper(b) })
+            && std.text.char_count(c.goal) <= fragment.bridge.limits.CHILD_GOAL_MAX_CHARS
+        if !whole {
+            fail Corrupt { v0: "helper $i is not one a turn starts" }
+        }
+        if state.children[..i].any({ o => o.child == c.child }) {
+            fail Corrupt { v0: "helper ${c.child} is held twice" }
+        }
+    }
+    let chats: sorted.Map<(str, str), u64> = sorted.Map.new()
+    for c in state.children {
+        let spot = chats.entry((c.agent.clone(), c.fragment.clone()), 0u64)
+        spot[0].1 += 1
+    }
+    if chats.entries_view().any({ pair => let (_, n) = pair; n > fragment.bridge.limits.HELPERS_PER_CHAT_MAX }) {
+        fail Corrupt { v0: "a chat's helpers are past the bound" }
+    }
+    if state.agent_turns.len() > fragment.bridge.limits.AGENT_TURN_CHATS_MAX {
+        fail Corrupt { v0: "${state.agent_turns.len()} chats' agent turns is past the bound" }
+    }
+    for (chat, times) in state.agent_turns.entries_view() {
+        if times.is_empty() || times.len() > fragment.bridge.limits.AGENT_TURNS_PER_CHAT_MAX || !seq.windows(times, 2).all({ w => w[0] <= w[1] }) {
+            fail Corrupt { v0: "chat $chat's agent turns are not 1 to ${fragment.bridge.limits.AGENT_TURNS_PER_CHAT_MAX} times in order" }
+        }
+    }
+
+}
+

@@ -1,0 +1,9 @@
+/// What of a comment is reckoned without its runtime: `blood test cell -k "comments:"`.
+namespace fragment.cell.comments
+
+test "comments: an id is a number from one" {
+    assert comment_id("12")? == 12
+    for bad in ["0", "-1", "x", "", "1.5"] {
+        assert (try comment_id(bad)) is .Err(e) && e.message() == "a comment's id is a number (`fragment comment list`), not ${base.quoted(bad)}"
+    }
+}

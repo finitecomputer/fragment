@@ -1,0 +1,95 @@
+namespace fragment.xtask.build
+
+/// `image_cache_args` in an environment of `pairs`.
+priv fn flags_of(pairs: [(str, str)], first: bool) -> Vec<str> {
+    image_cache_args({ k =>
+        let found: Option<str> = .None
+        for (name, v) in pairs {
+            if name == k { found = .Some(v.clone()) }
+        }
+        found
+    }, first)
+}
+
+/// The environment of a CI run that saves its Actions cache.
+priv fn saves(k: str) -> Option<str> {
+    match k {
+        "FRAGMENT_IMAGE_CACHE" => .Some("type=gha,scope=e2e-stub"),
+        "FRAGMENT_IMAGE_CACHE_SAVE" => .Some("true"),
+        _ => .None,
+    }
+}
+
+/// The images `ahead` names in such a run, each with its cache flags.
+priv fn ahead_of(config: std.json.Value, cell: str, classes: [str]) -> Vec<(str, str)> needs { os.All } fails { base.Oops } {
+    ahead(config, cell, classes, saves)?.map({ image => (image.0.clone(), std.text.join(image.2, " ")) })
+}
+
+/// Goal: an image built ahead of the node reads the Actions cache only
+/// when CI names one, and writes it only when asked, from the config's
+/// first image. Valid: outside Actions (nothing set, or an empty name),
+/// no cache flags at all, as a local `cargo xtask e2e` builds; a cache
+/// named, `--cache-from` it; asked to save, `--cache-to` it (every
+/// stage's layers), from the first image alone. Invalid: a save asked
+/// with no cache named writes nothing; a save other than `true`, none.
+test "an image reads the actions cache only where one is named" {
+    let gha = "type=gha,scope=e2e-stub"
+    assert flags_of([], true).is_empty() // outside Actions: no cache flags
+    assert flags_of([("FRAGMENT_IMAGE_CACHE", "")], true).is_empty()
+    assert flags_of([("FRAGMENT_IMAGE_CACHE_SAVE", "true")], true).is_empty() // nothing to write to
+    assert flags_of([("FRAGMENT_IMAGE_CACHE", "$gha")], true) == ["--cache-from", "$gha"]
+    assert flags_of([("FRAGMENT_IMAGE_CACHE", "$gha"), ("FRAGMENT_IMAGE_CACHE_SAVE", "false")], true) == ["--cache-from", "$gha"]
+    let saving = [("FRAGMENT_IMAGE_CACHE", "$gha"), ("FRAGMENT_IMAGE_CACHE_SAVE", "true")]
+    assert flags_of(saving, true) == ["--cache-from", "$gha", "--cache-to", "type=gha,scope=e2e-stub,mode=max,ignore-error=true"]
+    assert flags_of(saving, false) == ["--cache-from", "$gha"] // only the first image writes
+}
+
+/// Goal: a run builds ahead of the node the images its node builds,
+/// and reads and writes the Actions cache for the stub's alone. Valid:
+/// a run of the door's lane builds the door's image too; a run that
+/// makes computers, the stub's two alone; a run that makes none (its
+/// node runs no container: the suite's `node_classes`), none. In CI the
+/// stub writes the cache and its next build reads it. Invalid: the
+/// door's image reads the stub's cache, where none of its layers are,
+/// or writes it, which would replace the stub's there (a run of the
+/// door's lane alone too, its door the first image it builds).
+test "a run builds ahead only the images its node builds" {
+    provide { task.Host } {
+        let cell = fragment.devstack.cell_dir()
+        let config = fragment.devstack.read_config(cell)?
+        let gha = "type=gha,scope=e2e-stub"
+        let (computers, doors): (str, str) = (fragment.devstack.COMPUTER_CLASS, fragment.devstack.DOOR_CLASS)
+        let (reads, writes) = ("--cache-from $gha", "--cache-from $gha --cache-to $gha,mode=max,ignore-error=true")
+        let stubs = [("stub", "$writes"), ("stub-next", "$reads")]
+        assert ahead_of(config, cell, [computers.clone()])? == stubs // no door's image for a run without its lane
+        let with_door = [("stub", "$writes"), ("stub-next", "$reads"), ("door", "")]
+        assert ahead_of(config, cell, [computers.clone(), doors.clone()])? == with_door // the door's image for its lane's run, with no cache flags
+        assert ahead_of(config, cell, [])?.is_empty() // no image for a run that makes no computer
+        assert ahead_of(config, cell, [doors.clone()])? == [("door", "")] // a door's run alone writes no stub's cache
+        for (_, image, _) in ahead(config, cell, [computers.clone(), doors.clone()], saves)? {
+            assert paths.is_absolute(js.word(image, "dockerfile")) // its Dockerfile's path works from anywhere
+        }
+    }
+}
+
+/// Goal: a build ahead of the node leaves no image in Docker's store,
+/// unless it reads a remote cache, whose hits only an exported result
+/// fetches into the builder. Valid: a local build (no cache flags)
+/// exports nothing; CI's (`--cache-from`, and `--cache-to` when it
+/// saves) loads its image. Invalid: a local build that loads an
+/// untagged image no one removes.
+test "a build ahead loads an image only to fetch a remote cache" {
+    assert ahead_output([]) == "--output=type=cacheonly"
+    let gha = "type=gha,scope=e2e-stub"
+    assert ahead_output(["--cache-from", "$gha"]) == "--load"
+    assert ahead_output(["--cache-from", "$gha", "--cache-to", "$gha,mode=max"]) == "--load"
+}
+
+/// Goal: a build's cached steps are counted from BuildKit's plain
+/// progress: a stage's step, then its `CACHED`, once each however often
+/// a step is printed; its internal and auth steps are no stage's.
+test "a builds cached steps are counted from its progress" {
+    let progress = "#1 [internal] load build definition from Dockerfile\n#1 DONE 0.0s\n#2 [auth] library/rust:pull token\n#8 [stage-2  1/10] FROM docker.io/library/busybox\n#8 CACHED\n#14 [cli  2/25] WORKDIR /src\n#14 CACHED\n#28 [build 6/6] RUN cargo build --release\n#28 0.512 Compiling fragment-bridge\n#28 [build 6/6] RUN cargo build --release\n#28 DONE 93.1s\n#3 CACHED\n"
+    assert cached_steps(progress) == (2, 3) // FROM and WORKDIR cached, the bridge compiled; #3 is no stage's step
+    assert cached_steps("") == (0, 0)
+}

@@ -1,0 +1,356 @@
+/// The fragment end-to-end suite: the real cell under `wrangler dev`
+/// (workerd, from a staged copy under `target/e2e/<run>`, so a running
+/// `xtask dev` is never touched), the code.storage fake from
+/// `crates/fakes`, the real CLI, and signed HTTP the
+/// way the CLI and a browser send it. The fakes stand only at vendor
+/// boundaries (code.storage, WorkOS, the model, a push service): this is
+/// the lower rung under the hosted lane.
+///
+/// `cargo xtask e2e [--only <section>[,<section>...] | --except <section>[,...]]`.
+/// Each section makes its own fragments, so any set can run alone. Every check prints `ok` or
+/// `FAIL`, and a section that stops early is one FAIL, with the sections
+/// after it still run; the process exits non-zero when any check fails.
+/// A run's scratch (`target/e2e/<run>`: the staged cell, each node boot's
+/// log, the lanes' directories and screenshots) is
+/// removed when every check passes, and kept when one fails (or when
+/// `FRAGMENT_E2E_KEEP` is set).
+///
+/// The hosted lane (`--hosted`, hosted.rs) runs the same sections against
+/// a branch deployment on real vendors: each section says what it needs
+/// (needs.rs), and one that needs what a preview lacks (a fake, the node,
+/// the whole deployment, local Docker) is a skip that says why.
+///
+/// `FRAGMENT_E2E_RUNTIME=celld` runs the local node on `celld dev` instead
+/// (`CELLD_BIN`; docs/self-host.md, seam 1), on the same fakes: a section
+/// that needs the runtime's own containers is a skip (needs.rs), and so is
+/// a check of what celld has no part in (a card's shot: no Browser
+/// Rendering), each saying why. Its secrets are read by celld from OpenBao,
+/// its node's secrets backend (docs/self-host.md, seam 12), unless
+/// `FRAGMENT_E2E_SECRETS=vars` puts them in its node's secrets file.
+///
+/// `FRAGMENT_E2E_CODESTORE=macrofiche` keeps the node's git in macrofiche
+/// (`MACROFICHE_BIN`; docs/self-host.md, seam 5), started for the run
+/// (store.rs): the lanes read it through its REST API, and a check that
+/// pulls one of the code.storage fake's levers is a skip that says which.
+namespace fragment.e2e
+
+pub fn main() {
+    provide { e2e.Host } {
+        if (try asked(std.os.args())) is .Err(e) {
+            os.warn("Error: $e")
+            os.exit<()>(1)
+        }
+    }
+}
+
+/// What the command line past the program's own name asks for.
+priv fn asked(args: [str]) needs { e2e.All } fails { base.Oops } {
+    if !args.is_empty() && args[0] == "scenario" {
+        return fragment.e2e.hosted.scenario.run(args[1..])?
+    }
+    if args.len() == 4 {
+        let (op, target, dir, driver) = (args[0].clone(), args[1].clone(), args[2].clone(), args[3].clone())
+        if op == "scenario-once" && (target == "box" || target == "local") {
+            return supervise.supervised(args, false, { _ => [] }, { => try local(.Some([]), [], LocalRun { rehearse: .None, shard: .None, scenario: .Some((target.clone(), dir.clone(), driver.clone())) }) })?
+        }
+    }
+    let line = args
+    let args = fragment.e2e.hosted.parse(line)?
+    match args.hosted {
+        // a wrangler node's (xtask builds no image for a run on celld)
+        .None if args.containers => {
+            let (computers, doors) = node_classes(fragment.e2e.hosted.plan_local(args.only, args.except.clone(), args.shard, local_rung(.None, args.rehearse)))
+            if computers { os.line(fragment.devstack.COMPUTER_CLASS) }
+            if doors { os.line(fragment.devstack.DOOR_CLASS) }
+        }
+        .None => supervise.supervised(line, true, { asked =>
+            let celld: Option<fragment.devstack.celld.CelldTools> = if (os.env("FRAGMENT_E2E_RUNTIME") ?? "") == "celld" { (try fragment.devstack.celld.CelldTools.locate()).ok() } else { .None }
+            let rung = local_rung(celld, args.rehearse)
+            unasked(fragment.e2e.hosted.plan_local(args.only, args.except.clone(), args.shard, rung), asked)
+        }, { => try local(args.only, args.except.clone(), LocalRun { rehearse: args.rehearse, shard: args.shard, scenario: .None }) })?,
+        .Some(hosted) => fragment.e2e.hosted.run(line, args.only, args.except.clone(), hosted)?,
+    }
+}
+
+/// The CLI the lanes drive (`FRAGMENT_BIN`, else the release build).
+pub fn cli_binary() -> str needs { e2e.All } fails { base.Oops } {
+    let cli = os.env("FRAGMENT_BIN") ?? paths.join(fragment.devstack.repo_root(), "target/release/fragment")
+    if !files.is_file(cli) {
+        fail base.oops("no CLI at $cli (cargo build --release -p fragment-cli, or set FRAGMENT_BIN)")
+    }
+    cli
+}
+
+/// A run's name: distinguishes its fragments from any earlier state, and
+/// (hosted) names the run its sweep removes; its scratch is
+/// `target/e2e/<run>`. Its clock and a random nonce, so runs started in the
+/// same second still have names of their own.
+pub fn run_name() -> str needs { e2e.All } {
+    let nonce = base.sure((try ints.u16_radix(fragment.devstack.random_hex(2), 16)), "two random bytes are a u16")
+    fragment.e2e.hosted.sweep.run_id(fragment.e2e.api.now_s(), nonce)
+}
+
+/// Makes a run's scratch, `dir`: never one another run has made (an id
+/// they share is refused, never trampled).
+pub fn make_scratch(dir: str) needs { e2e.All } fails { base.Oops } {
+    files.create_dir_all(base.must(paths.parent(dir), "a run's scratch is in target/e2e")) catch { e => fail base.oops("$e") }
+    files.create_dir(dir) catch { e => fail base.within(e, "$dir: this run's scratch, made by another run first") }
+}
+
+/// The node's secrets by `FRAGMENT_E2E_SECRETS`, and whether OpenBao holds
+/// them: on wrangler, `store`, its local Secrets Store, as a deploy binds
+/// the account's; on celld, its node's secrets backend: `openbao` (the
+/// default, as a self-hosted deployment's: docs/self-host.md, seam 12), or
+/// `vars`, a file of their values. Either way the cell reads them through
+/// its Secrets Store bindings.
+pub fn secrets_of(celld: bool, var: Option<str>) -> (fragment.devstack.Secrets, bool) fails { base.Oops } {
+    let named = var ?? (if celld { "openbao" } else { "store" })
+    match (celld, named) {
+        (false, "store") => (fragment.devstack.Secrets.Store, false),
+        (false, "vars") | (false, "openbao") => fail base.oops("FRAGMENT_E2E_SECRETS=$named is celld's backend: wrangler reads its own Secrets Store (drop it, or add FRAGMENT_E2E_RUNTIME=celld)"),
+        (true, "store") => fail base.oops("FRAGMENT_E2E_SECRETS=store is wrangler's: celld reads its node's backend, openbao or vars"),
+        (true, "vars") => (fragment.devstack.Secrets.Vars, false),
+        (true, "openbao") => (fragment.devstack.Secrets.Vars, true),
+        _ => fail base.oops("FRAGMENT_E2E_SECRETS is store, vars or openbao, not ${base.quoted(named)}"),
+    }
+}
+
+/// A local run's settings beside its sections (hosted.rs `Args`).
+pub struct LocalRun {
+    pub scenario: Option<(str, str, str)>,
+    /// A rehearsal of the hosted lane, lending at most this many paid calls.
+    pub rehearse: Option<u64>,
+    pub shard: Option<u32>,
+}
+
+/// Removes what a run's nodes left on `project`. A wrangler node's: their
+/// containers and sidecars, then the images they built, labeled for it
+/// (devstack::containers `remove_images`), so a run's images go with it:
+/// each run is a project of its own, whose images no later run uses. A
+/// celld node's: the VMs it left on its krun `engine` (a node's own stop
+/// reaps them; one killed outright did not), and no image: it built them
+/// in that engine (docs/self-host.md, seam 2), under names by their
+/// content that the next run builds again, so Docker is never asked.
+/// Answers how many containers and images.
+pub fn remove_leftovers(stack: fragment.devstack.Stack, project: str, engine: Option<fragment.devstack.celld.Engine>) -> (u64, u64) needs { e2e.All } fails { base.Oops } {
+    if engine is .Some(engine) {
+        return (engine.remove(project)?.to_u64(), 0)
+    }
+    let containers = fragment.devstack.containers.remove(stack, project)?.containers
+    (containers, fragment.devstack.containers.remove_images(stack, project)?)
+}
+
+/// Where a local run runs (its node's, as `local` starts it, celld's
+/// `celld`): wrangler's, or celld's, with the fakes; a rehearsal's, shaped
+/// as a branch deployment's (`rehearse`: the paid calls it may lend).
+pub fn local_rung(celld: Option<fragment.devstack.celld.CelldTools>, rehearse: Option<u64>) -> fragment.e2e.needs.Rung needs { e2e.All } {
+    match (rehearse, celld) {
+        (.None, .Some(c)) => fragment.e2e.needs.Rung.Celld { computers: c.engine.computers() },
+        (.None, .None) => fragment.e2e.needs.Rung.Local,
+        // its computers answer through the scripted model: no real agent
+        (.Some(paid_calls), _) => {
+            fragment.e2e.needs.Rung.Hosted(fragment.e2e.needs.Offers { levers: true, computers: true, disks: false, doors: false, models: paid_calls > 0, chrome: fragment.e2e.browser.chrome().is_some(), real_agent: false, operator: true })
+        }
+    }
+}
+
+/// Whether what a section names gives a local node its computers' class:
+/// computers, or this machine's Docker.
+pub fn uses_computers(needs: [fragment.e2e.needs.Need]) -> bool {
+    needs.any({ n => (n is .Computers | .LocalDocker) })
+}
+
+/// The container classes a local node runs, by its run's plan: computers
+/// (`devstack::COMPUTER_CLASS`) when a section it runs needs or uses
+/// computers or this machine's Docker, and SimpleX doors (`DOOR_CLASS`)
+/// when one needs doors. With none, the node's config names no container,
+/// so its boot builds no image.
+pub fn node_classes(planned: [Planned]) -> (bool, bool) {
+    let computers = planned.any({ p => p.skip.is_none() && (uses_computers(p.needs) || uses_computers(p.uses)) })
+    (computers, fragment.e2e.needs.Need.Doors.used_by(planned))
+}
+
+/// The run's OpenBao (docs/self-host.md, seam 12): the pinned binary, its
+/// state in the run's scratch, on a free loopback port, every request in
+/// its audit log (read at the run's end: `openbao_reads`).
+pub fn openbao(stack: fragment.devstack.Stack, state: str, scratch: str) -> fragment.devstack.openbao.OpenBao needs { e2e.All } fails { base.Oops } {
+    let bin = fragment.devstack.openbao.locate(paths.join(fragment.devstack.repo_root(), fragment.devstack.TOOLS_DIR)) catch { e => fail base.oops("$e") }
+    let opts = fragment.devstack.openbao.Options { dir: paths.join(state, "openbao"), port: fragment.devstack.free_port()?, audit: true }
+    match (try fragment.devstack.openbao.OpenBao.start(stack, bin, opts)) {
+        .Ok(started) => {
+            let (bao, took) = move started
+            os.line("secrets: OpenBao ${fragment.devstack.openbao_release.OPENBAO_VERSION} at ${bao.target().addr} (ready in ${e2e.took_to(took, 1)}; every secret read by the celld node)")
+            move bao
+        }
+        .Err(e) => {
+            // its log goes with the run's RAM: kept in the scratch first
+            keep_openbao_logs(state, scratch)
+            fail base.oops("OpenBao did not start (its logs, kept: ${paths.join(scratch, "openbao")}): $e")
+        }
+    }
+}
+
+/// In a run's RAM directory: the path of its scratch, on disk.
+pub const SCRATCH_NOTE: str = "scratch"
+
+/// A run killed outright kept nothing of its RAM: before a later run's
+/// sweep removes it, its OpenBao logs go to its scratch (`SCRATCH_NOTE`),
+/// as its own end would have put them.
+pub fn keep_gone_runs_logs(dir: str) needs { e2e.All } {
+    let .Ok(scratch) = try files.read_to_string(paths.join(dir, SCRATCH_NOTE)) else { return }
+    if files.is_dir(scratch) {
+        keep_openbao_logs(dir, scratch)
+    }
+}
+
+/// OpenBao's own log and its audit log, copied from `state` (the run's RAM)
+/// into `scratch` (`openbao/`), kept for a look after its RAM is removed.
+/// Copied, not written there: OpenBao answers a request only once its audit
+/// log has it, and a log on the busy disk would hold every secret's read.
+/// Nothing to copy when `state` is the scratch (a wrangler run's).
+pub fn keep_openbao_logs(state: str, scratch: str) needs { e2e.All } {
+    if state == scratch {
+        return
+    }
+    let (from, to) = (paths.join(state, "openbao"), paths.join(scratch, "openbao"))
+    for name in ["openbao.log", "audit.log"] {
+        if !files.is_file(paths.join(from, name)) {
+            continue
+        }
+        if (try kept(paths.join(from, name), to, name)) is .Err(e) {
+            os.line("      could not keep OpenBao's $name in $to: $e")
+        }
+    }
+}
+
+priv fn kept(from: str, to: str, name: str) needs { e2e.All } fails { os.Error } {
+    files.create_dir_all(to)?
+    let _ = files.copy(from, paths.join(to, name))?
+}
+
+/// What the run asked of OpenBao, from its audit log: the cell's reads of
+/// the secrets, and the log's size.
+pub fn openbao_reads(s: Suite) needs { e2e.All } {
+    if !s.has_openbao() { return }
+    match (try fragment.devstack.openbao.audited(s.openbao[0].layout())) {
+        .Ok(a) => os.line("      (OpenBao: ${a.cell_reads} reads of the secrets by the cell's token, ${a.requests} requests in all, ${a.bytes / 1024} KiB of audit log)"),
+        .Err(e) => os.line("      (OpenBao's audit log: $e)"),
+    }
+}
+
+/// A run's end: a name `--only` or `--except` gave that no section has
+/// fails it; the node stops; the counts, each FAIL, and (hosted) what the
+/// run spent are printed. Non-zero when any check failed, the scratch kept.
+pub fn finish(mut s: Suite) needs { e2e.All } fails { base.Oops } {
+    // a trap from here on is the end's own: no run is started again for it
+    supervise.note(s.journal, ["ending"])
+    let named: Vec<(str, str)> = seq.joined(seq.map(s.only ?? [], { n => ("--only", n.clone()) }), seq.map(s.except, { n => ("--except", n.clone()) }))
+    for (flag, name) in named {
+        if !seq.has(s.asked, name) {
+            s.fail("$flag $name", "no section has that name")
+        }
+    }
+    // what the run's people spent, from their ledgers, while they answer
+    if s.hosted() {
+        fragment.e2e.hosted.spent(mut s)
+    }
+    if s.node.is_some() {
+        let t0 = clock.now()
+        if (try s.stop()) is .Err(e) {
+            s.fail("the node stops at the end of the run", "$e")
+        }
+        os.line("      (the node stopped in ${e2e.took_to(e2e.since(t0), 1)})")
+    }
+    // its computers' containers and their sidecars, whatever left them
+    // (wrangler's teardown removes the containers alone; a crash, neither)
+    let t0 = clock.now()
+    match (try s.remove_containers()) {
+        .Ok(.Some((containers, images))) => os.line("      (removed $containers containers and $images images of this run in ${e2e.took_to(e2e.since(t0), 1)})"),
+        .Ok(.None) => {}
+        .Err(e) => s.fail("the run removes the containers its nodes left and the images they built", "$e"),
+    }
+    let t0 = clock.now()
+    s.chrome.close()
+    os.line("      (Chrome closed in ${e2e.took_to(e2e.since(t0), 1)})")
+    openbao_reads(s)
+    let kept = std.mem.replace(mut s.openbao, Vec.new_linear<fragment.devstack.openbao.OpenBao>())
+    for held in move kept {
+        let bao = move held
+        if (try bao.down()) is .Err(e) {
+            s.fail("OpenBao stops at the end of the run", "$e")
+        }
+        bao.free()
+    }
+    // the node's git, when macrofiche held it: alive through the whole
+    // run, then stopped as an operator stops it
+    if s.macrofiche.take() is .Some(held) {
+        let m = move held
+        match m.exited() {
+            .Some(status) => s.fail("macrofiche runs through the whole run", "it exited ($status); its log, ${m.log}"),
+            .None => {
+                if (try m.stop()) is .Err(e) {
+                    s.fail("macrofiche stops at the end of the run", "$e")
+                }
+            }
+        }
+        m.free()
+    }
+    // on celld, the node's state and OpenBao's, in RAM: gone with the run,
+    // once both are stopped, and before an exit that runs no drop (OpenBao's
+    // logs kept in the scratch, with the run's own)
+    if s.ram.take() is .Some(ram) {
+        keep_openbao_logs(ram.path(), s.scratch)
+        let t0 = clock.now()
+        match (try ram.remove()) {
+            .Ok(()) => os.line("      (the run's state removed from RAM in ${e2e.took_to(e2e.since(t0), 1)})"),
+            .Err(e) => s.fail("the run removes its state from RAM", "$e"),
+        }
+        ram.free()
+    }
+    // what a run that died before this one left for a look
+    let kept: Vec<str> = [s.scratch.clone()]
+    if s.journal is .Some(path) {
+        let before = seq.map(supervise.read(path)?.left, { l => l.scratch.clone() })
+        kept = seq.joined(kept, seq.keep(before, { l => l != s.scratch }))
+    }
+    tally(s.passed, s.failed, s.skipped.len(), skips_said(s), kept, !s.hosted())
+    if !s.failed.is_empty() {
+        os.exit<()>(1)
+    }
+    if os.env("FRAGMENT_E2E_KEEP").is_some() {
+        os.line("kept: ${s.scratch}")
+    } else if (try files.remove_dir_all(s.scratch)) is .Err(e) {
+        os.line("could not remove ${s.scratch}: $e")
+    }
+}
+
+/// The last line's word for the run's skips.
+pub fn skips_said(s: Suite) -> str {
+    match s.hosted() || s.on_celld() || s.store.is_some() {
+        true => "skipped (each says why)",
+        false => "skipped (the hosted lane's)",
+    }
+}
+
+/// The counts, each FAIL, and with one where its run's scratch is `kept`
+/// (a `local` run's, its node's logs in it).
+pub fn tally(passed: u64, failed: [str], skipped: u64, says: str, kept: [str], local: bool) needs { e2e.All } {
+    os.line("\n$passed passed, ${failed.len()} failed, $skipped $says")
+    if failed.is_empty() {
+        return
+    }
+    for f in failed {
+        os.line("  FAIL $f")
+    }
+    for scratch in kept {
+        match local {
+            false => os.line("kept for a look: $scratch"),
+            true => os.line("kept for a look: $scratch (each node boot's log is node-<port>-<boot>.log there)"),
+        }
+    }
+}
+
+/// The sections of `planned` that would run and were never asked for.
+pub fn unasked(planned: [Planned], asked: [str]) -> Vec<str> {
+    seq.filter_map(planned, { p => if p.skip.is_none() && !seq.has(asked, p.section) { .Some(p.section.clone()) } else { .None } })
+}

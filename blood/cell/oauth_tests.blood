@@ -1,0 +1,18 @@
+/// What the consent form is of: pure of the host (the Rust had no unit test
+/// of it).
+namespace fragment.cell.oauth
+
+test "slice 4: the host a client sends its person back to" {
+    assert host_of("https://claude.ai:8443/cb") == "claude.ai"
+    assert host_of("http://[::1]:1234/cb") == "[::1]"
+    assert host_of("com.example:/cb") == ""
+    assert host_of("no address") == ""
+}
+
+test "slice 4: a consent form's token is for its client and its challenge" {
+    let query = "client_id=0123456789abcdef0123456789abcdef&redirect_uri=https%3A%2F%2Fclaude.ai%2Fcb&response_type=code&code_challenge=C-h_4&code_challenge_method=S256&state=s"
+    let a = fragment.core.oauth.Authorize.of(forms.of_url(std.url.parse("https://finite.chat/oauth/authorize?$query")?))
+    assert purpose(a) == "mcp:0123456789abcdef:C-h_4"
+    let short = fragment.core.oauth.Authorize.of(forms.of_url(std.url.parse("https://finite.chat/?client_id=short&code_challenge=c")?))
+    assert purpose(short) == "mcp:short:c"
+}

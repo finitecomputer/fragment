@@ -1,0 +1,7 @@
+namespace js
+
+test "a word and a yes inside a value" {
+    let v = obj([("a", text("b")), ("n", of(1i64)), ("y", yes(true)), ("no", yes(false))])
+    assert (word(v, "a"), word(v, "n"), word(v, "x"), word(.Null, "a")) == ("b", "", "", "")
+    assert is_true(v, "y") && !is_true(v, "no") && !is_true(v, "a") && !is_true(v, "x") && !is_true(.Null, "y")
+}

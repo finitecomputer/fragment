@@ -1,0 +1,6 @@
+/// Blood's own `pkg/time` as released with 0.0.19: the reader of compiled
+/// time zones (TZif) and their closing POSIX rule, its sources unchanged;
+/// its tests and its loader (which will not follow a zone's symlink, and
+/// needs `.Fs`) left out. MIT, see LICENSE. `native`'s `zone.named` finds
+/// and reads the files.
+Package { name: "time" }

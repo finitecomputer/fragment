@@ -1,0 +1,23 @@
+/// Texts cut at their ends, and one that may be empty.
+namespace base
+
+/// `s.trim_start_matches(cut)`: every `cut` it begins with gone. `cut` is
+/// not empty.
+pub fn cut_start(s: str, cut: str) -> str {
+    let at: u64 = 0
+    while cut.len() > 0 && s[at..].starts_with(cut) { at += cut.len() }
+    s[at..].clone()
+}
+
+/// `s.trim_end_matches(cut)`: every `cut` it ends with gone.
+pub fn cut_end(s: str, cut: str) -> str {
+    let end = s.len()
+    while cut.len() > 0 && s[..end].ends_with(cut) { end -= cut.len() }
+    s[..end].clone()
+}
+
+/// None for "": what a crate says with an `Option` and std with an empty
+/// text (`url.host_str()`).
+pub fn some_text(s: str) -> Option<str> {
+    if s.is_empty() { .None } else { .Some(s.clone()) }
+}

@@ -1,0 +1,325 @@
+/// The Registry's MCP clients (calls.rs, "MCP clients"; their rules are
+/// `fragment_core::oauth`'s): registrations, the codes a person's yes
+/// makes, and each connection's key and tokens. A connection is a key on
+/// its person's identity like any of theirs (`keys`, labelled with its
+/// client's name and the host it sends them back to), whose secret is
+/// sealed here for that key alone (`client_keys`), and whose tokens, kept
+/// hashed (`client_tokens`), reach the platform's `/mcp` and nothing else.
+/// Revoking the key (Settings, `fragment keys revoke`) ends them, and a
+/// wipe deletes them with the person's keys (wipe.rs `end_access`).
+namespace fragment.cell.registry.object.oauth
+
+/// A person's codes waiting at once, at most (the oldest go first): one
+/// for each connect under way.
+priv const CODES_PER_IDENTITY_MAX: i64 = 8
+
+/// A connection's live access tokens, at most: the newest, and the one
+/// before it, which a request under way as its client refreshed may
+/// still carry.
+priv const ACCESS_PER_KEY_MAX: i64 = 2
+
+@derive(std.Json, shape.Serde)
+priv struct ClientRow {
+    priv name: str,
+    /// A JSON array of strings.
+    priv redirect_uris: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct CodeRow {
+    priv client: str,
+    priv identity: str,
+    priv redirect_uri: str,
+    priv challenge: str,
+    priv write: i64,
+    priv created_at: i64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct SpentRow {
+    priv key: str,
+    priv expires_at: i64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct ConnectionRow {
+    priv client: str,
+    priv revoked_at: Option<i64>,
+}
+
+/// An access token's connection, its key live.
+@derive(std.Json, shape.Serde)
+priv struct TokenRow {
+    priv key: str,
+    priv identity: str,
+    priv write: i64,
+    priv sealed: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct MadeRow {
+    priv n: i64,
+}
+
+/// What a connection's key is called: its client's name, which the client
+/// chose, and the host it sends its person back to, which it cannot.
+priv fn label(name: str, redirect_uri: str) -> str {
+    let host = ((try std.url.parse(redirect_uri)).ok().and_then({ move u => base.some_text(u.host) }) ?? "")
+    "$name ($host)"
+}
+
+priv fn registration_ok(b: fragment.cell.registry.calls.OAuthRegister) -> bool {
+    let named = !b.name.is_empty() && seq.chars(b.name).len() <= fragment.core.oauth.CLIENT_NAME_MAX_CHARS && !base.any_char(b.name, { c => base.is_control(c) })
+    named && ((b.redirect_uris.len()) >= 1 && (b.redirect_uris.len()) <= fragment.core.oauth.REDIRECT_URIS_MAX) && b.redirect_uris.all({ u => fragment.core.oauth.redirect_ok(u) })
+}
+
+priv fn invalid_grant(why: str) -> fragment.cell.registry.calls.OAuthIssued fails { fragment.cell.error.CellError } {
+    fragment.cell.registry.calls.OAuthIssued.InvalidGrant { why: "$why" }
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.oauth_route(me: fragment.cell.registry.object.RegistryCell, path: str, bytes: [u8]) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    .Some(match path {
+        at if at == fragment.cell.registry.calls.OAuthRegister.PATH => fragment.cell.registry.object.reply(me.oauth_register(fragment.cell.registry.object.body<fragment.cell.registry.calls.OAuthRegister>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.OAuthClient.PATH => fragment.cell.registry.object.reply(me.oauth_client(fragment.cell.registry.object.body<fragment.cell.registry.calls.OAuthClient>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.OAuthGrant.PATH => fragment.cell.registry.object.reply(me.oauth_grant(fragment.cell.registry.object.body<fragment.cell.registry.calls.OAuthGrant>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.OAuthTokens.PATH => fragment.cell.registry.object.reply(me.oauth_tokens(fragment.cell.registry.object.body<fragment.cell.registry.calls.OAuthTokens>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.Connected.PATH => fragment.cell.registry.object.reply(me.connected(fragment.cell.registry.object.body<fragment.cell.registry.calls.Connected>(bytes)?)?)?,
+        _ => return .None,
+    })
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.oauth_register(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.OAuthRegister) -> fragment.cell.registry.calls.OAuthRegistered needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if b.from.is_empty() || b.from.len() > fragment.cell.registry.calls.CliBegin.FROM_MAX_BYTES {
+        fail fragment.cell.error.CellError.invalid("a registration names the address it came from")
+    }
+    if !registration_ok(b) {
+        fail fragment.cell.error.CellError.invalid("a registration as fragment_core::oauth reads one")
+    }
+    let now = fragment.cell.js.now_ms()
+    if !me.cli_begins.with({ mut it => it.allow(b.from, now) }) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "too many registrations from here this minute: wait a minute, then connect again")
+    }
+    me.sweep_by(now + fragment.core.oauth.UNUSED_CLIENT_MS)?
+    let id = fragment.cell.registry.object.signin.fresh_token()
+    let uris = shape.text(b.redirect_uris)
+    let made = (me
+        .row<MadeRow>(
+            "INSERT INTO oauth_clients (id, name, redirect_uris, created_at) VALUES (?, ?, ?, ?) RETURNING rowid AS n",
+            [id.bound(), b.name.bound(), uris.bound(), .Integer(now)],
+        )? ?? fail fragment.cell.error.CellError.host("a registration's insert answered no row"))
+    // bounded: the newest `CLIENTS_MAX` no one said yes to (claude.ai
+    // registers at each connect), and every one someone did. Each insert
+    // looks at the one row it pushes past the cap, by its rowid: a rowid
+    // is one more than the newest's, so every row is looked at once it
+    // is `CLIENTS_MAX` behind, and a registration costs one lookup
+    // however many connections were ever made.
+    let cap = base.sure((try ints.i64(fragment.core.oauth.CLIENTS_MAX)), "the cap fits a rowid")
+    me.exec("DELETE FROM oauth_clients WHERE rowid = ? AND used_at IS NULL", [.Integer(made.n - cap)])?
+    fragment.cell.registry.calls.OAuthRegistered { client_id: id, created_at: now }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.client(me: fragment.cell.registry.object.RegistryCell, client_id: str) -> Option<fragment.cell.registry.calls.OAuthClientAnswer> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.oauth.token_ok(client_id) {
+        return .None
+    }
+    let .Some(row) = me.row<ClientRow>("SELECT name, redirect_uris FROM oauth_clients WHERE id = ?", [client_id.bound()])? else { return .None }
+    let redirect_uris = shape.decode_bytes<Vec<str>>(base.bytes(row.redirect_uris)) catch { e => fail fragment.cell.error.CellError.host("oauth_clients.redirect_uris: ${js.says(e)}") }
+    .Some(fragment.cell.registry.calls.OAuthClientAnswer { name: row.name, redirect_uris })
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.oauth_client(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.OAuthClient) -> fragment.cell.registry.calls.OAuthClientAnswer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (me.client(b.client_id)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no such client: connect again from the app that sent you"))
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.oauth_grant(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.OAuthGrant) -> fragment.cell.registry.calls.OAuthCode needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    me.sweep_by(now + fragment.core.oauth.CODE_TTL_MS)?
+    let who = me.live_session(b.token, .None, false)?.session.identity
+    if who.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only a person connects an MCP client")
+    }
+    me.not_wiping(who)?
+    if !fragment.core.oauth.challenge_ok(b.challenge) {
+        fail fragment.cell.error.CellError.invalid("a code_challenge, S256")
+    }
+    let client = me.oauth_client(fragment.cell.registry.calls.OAuthClient { client_id: b.client_id.clone() })?
+    if !fragment.core.oauth.redirect_matches(client.redirect_uris, b.redirect_uri) {
+        fail fragment.cell.error.CellError.invalid("redirect_uri is not one its client registered")
+    }
+    // the key its token makes will fit them (`key_room`, as
+    // `insert_key` asks it): said here, where they see it, and not only
+    // to the client
+    me.key_room(who.id)?
+    let code = fragment.cell.registry.object.signin.fresh_token()
+    me.exec(
+        "INSERT INTO oauth_codes (hash, client, identity, redirect_uri, challenge, write, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            fragment.cell.registry.object.signin.sha(code).bound(),
+            b.client_id.bound(),
+            who.id.bound(),
+            b.redirect_uri.bound(),
+            b.challenge.bound(),
+            .Integer((if b.write { 1 } else { 0 })),
+            .Integer(now),
+        ],
+    )?
+    me.exec(
+        "DELETE FROM oauth_codes WHERE rowid IN (SELECT rowid FROM oauth_codes WHERE identity = ? ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
+        [who.id.bound(), .Integer(CODES_PER_IDENTITY_MAX)],
+    )?
+    fragment.cell.registry.calls.OAuthCode { code }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.oauth_tokens(me: fragment.cell.registry.object.RegistryCell, pair1: fragment.cell.registry.calls.OAuthTokens) -> fragment.cell.registry.calls.OAuthIssued needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let fragment.cell.registry.calls.OAuthTokens(ask) = pair1
+    match ask {
+        .Code { code, verifier, client_id, redirect_uri } => me.spend_code(code, verifier, client_id, redirect_uri)?,
+        .Refresh { refresh, client_id } => me.refresh(refresh, client_id)?,
+    }
+}
+
+/// A code spent: its connection's key made and added to its person,
+/// and the key's first tokens. A code is tried once (RFC 6749, 4.1.2):
+/// it is gone whatever the answer.
+priv fn fragment.cell.registry.object.RegistryCell.spend_code(me: fragment.cell.registry.object.RegistryCell, code: str, verifier: str, client_id: str, redirect_uri: str) -> fragment.cell.registry.calls.OAuthIssued needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.oauth.token_ok(code) {
+        return invalid_grant("no such code: connect again")?
+    }
+    // made before the code is read: sealing awaits, and the code's
+    // check and its spending are one turn
+    let (key, sealed) = fragment.cell.keys.connection_keypair(me.env)?
+    let now = fragment.cell.js.now_ms()
+    me.sweep_by(now + fragment.core.oauth.ACCESS_TTL_MS)?
+    let spent = me.row<CodeRow>(
+        "DELETE FROM oauth_codes WHERE hash = ? RETURNING client, identity, redirect_uri, challenge, write, created_at",
+        [fragment.cell.registry.object.signin.sha(code).bound()],
+    )?
+    let .Some(row) = spent else { return invalid_grant("this code is unknown or spent: connect again")? }
+    if row.created_at + fragment.core.oauth.CODE_TTL_MS <= now {
+        return invalid_grant("this code expired: connect again")?
+    }
+    if row.client != client_id || row.redirect_uri != redirect_uri {
+        return invalid_grant("this code was sent to another client, or another redirect_uri")?
+    }
+    if !fragment.core.oauth.verifier_matches(verifier, row.challenge) {
+        return invalid_grant("code_verifier is not the one its challenge was made from")?
+    }
+    let .Some(client) = me.client(client_id)? else { return fragment.cell.registry.calls.OAuthIssued.InvalidClient { why: "no such client: connect again" } }
+    if me.wiping(row.identity)? {
+        return invalid_grant("this account is being wiped")?
+    }
+    match (try me.insert_key(row.identity, key, row.identity)) {
+        .Ok(true) => {}
+        .Ok(false) => fail fragment.cell.error.CellError.host("a connection's new key was its person's already"),
+        // the most keys they may hold, since the code was granted
+        .Err(e) if e.code == fragment.proto.ErrorCode.InvalidRequest => return fragment.cell.registry.calls.OAuthIssued.InvalidGrant { why: e.message() },
+        .Err(e) => fail e,
+    }
+    let label = label(client.name, row.redirect_uri)
+    let write = row.write != 0
+    me.exec("UPDATE keys SET label = ? WHERE key = ?", [label.bound(), key.bound()])?
+    me.exec(
+        "INSERT INTO client_keys (key, client, write, sealed) VALUES (?, ?, ?, ?)",
+        [key.bound(), client_id.bound(), .Integer(row.write), sealed.bound()],
+    )?
+    me.exec("UPDATE oauth_clients SET used_at = ? WHERE id = ?", [.Integer(now), client_id.bound()])?
+    let (access, refresh) = me.issue(key, now)?
+    let email = me.email_of(row.identity)?
+    fragment.cell.registry.calls.OAuthIssued.Tokens { access, refresh, added: .Some(fragment.cell.registry.calls.ConnectionAdded { key, label, write, email }) }
+}
+
+/// A refresh token spent, and replaced (RFC 9700, 2.2.2): one sent
+/// again is no good, and its connection stays as it was.
+priv fn fragment.cell.registry.object.RegistryCell.refresh(me: fragment.cell.registry.object.RegistryCell, refresh: str, client_id: str) -> fragment.cell.registry.calls.OAuthIssued needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.oauth.token_ok(refresh) {
+        return invalid_grant("no such refresh token: connect again")?
+    }
+    let now = fragment.cell.js.now_ms()
+    me.sweep_by(now + fragment.core.oauth.ACCESS_TTL_MS)?
+    let .Some(spent) = me.row<SpentRow>("DELETE FROM client_tokens WHERE hash = ? AND refresh = 1 RETURNING key, expires_at", [fragment.cell.registry.object.signin.sha(refresh).bound()])? else {
+        return invalid_grant("this refresh token is unknown, or was replaced: connect again")?
+    }
+    if spent.expires_at <= now {
+        // its last way in, spent: the connection ends now, as the sweep would end it
+        me.retire_key(spent.key, now)?
+        return invalid_grant("this connection went unused too long: connect again")?
+    }
+    let live = me.row<ConnectionRow>("SELECT c.client, k.revoked_at FROM client_keys c JOIN keys k ON k.key = c.key WHERE c.key = ?", [spent.key.bound()])?
+    match live {
+        .Some(c) if c.client == client_id && c.revoked_at.is_none() => {}
+        .Some(c) if c.client != client_id => return invalid_grant("this refresh token is another client's")?,
+        _ => return invalid_grant("this connection was revoked: connect again")?,
+    }
+    let (access, refresh) = me.issue(spent.key, now)?
+    fragment.cell.registry.calls.OAuthIssued.Tokens { access, refresh, added: .None }
+}
+
+/// A connection's new tokens, kept hashed: its newest access tokens
+/// alone (`ACCESS_PER_KEY_MAX`), and this one refresh token.
+priv fn fragment.cell.registry.object.RegistryCell.issue(me: fragment.cell.registry.object.RegistryCell, key: str, now: i64) -> (str, str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (access, refresh) = (fragment.cell.registry.object.signin.fresh_token(), fragment.cell.registry.object.signin.fresh_token())
+    me.exec(
+        "INSERT INTO client_tokens (hash, key, refresh, expires_at) VALUES (?, ?, 0, ?), (?, ?, 1, ?)",
+        [
+            fragment.cell.registry.object.signin.sha(access).bound(),
+            key.bound(),
+            .Integer(now + fragment.core.oauth.ACCESS_TTL_MS),
+            fragment.cell.registry.object.signin.sha(refresh).bound(),
+            key.bound(),
+            .Integer(now + fragment.core.oauth.REFRESH_TTL_MS),
+        ],
+    )?
+    me.exec(
+        "DELETE FROM client_tokens WHERE rowid IN (SELECT rowid FROM client_tokens WHERE key = ? AND refresh = 0 ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
+        [key.bound(), .Integer(ACCESS_PER_KEY_MAX)],
+    )?
+    (access, refresh)
+}
+
+/// The connection a live access token names, its key's secret opened.
+priv fn fragment.cell.registry.object.RegistryCell.connected(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.Connected) -> fragment.cell.registry.calls.Connection needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.oauth.token_ok(b.token) {
+        fail fragment.cell.registry.object.unauthenticated("this token is unknown or expired, or its connection was revoked: connect again")
+    }
+    let row = (me
+        .row<TokenRow>(
+            "SELECT t.key, k.identity, c.write, c.sealed FROM client_tokens t JOIN keys k ON k.key = t.key AND k.revoked_at IS NULL JOIN client_keys c ON c.key = t.key WHERE t.hash = ? AND t.refresh = 0 AND t.expires_at > ?",
+            [fragment.cell.registry.object.signin.sha(b.token).bound(), .Integer(fragment.cell.js.now_ms())],
+        )? ?? fail fragment.cell.registry.object.unauthenticated("this token is unknown or expired, or its connection was revoked: connect again"))
+    let opened = fragment.cell.keys.open(me.env, fragment.cell.keys.connection_scope(row.key), row.sealed)?
+    if opened.resealed is .Some(resealed) {
+        me.exec("UPDATE client_keys SET sealed = ? WHERE key = ?", [resealed.bound(), row.key.bound()])?
+    }
+    let secret = std.text.from_utf8(opened.plaintext) catch { _ => fail fragment.cell.error.CellError.host("a connection's sealed secret is not text") }
+    fragment.cell.registry.calls.Connection { identity: row.identity, key: row.key, secret, write: row.write != 0 }
+}
+
+/// A key revoked, whatever revokes it (its person, in Settings or with
+/// `fragment keys revoke`; or `end_unused`): a connection's tokens and
+/// sealed secret go with it, and Settings shows it revoked.
+pub fn fragment.cell.registry.object.RegistryCell.retire_key(me: fragment.cell.registry.object.RegistryCell, key: str, now: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec("UPDATE keys SET revoked_at = ? WHERE key = ? AND revoked_at IS NULL", [.Integer(now), key.bound()])?
+    me.exec("DELETE FROM client_tokens WHERE key = ?", [key.bound()])?
+    me.exec("DELETE FROM client_keys WHERE key = ?", [key.bound()])?
+}
+
+/// The sweep's: connections whose refresh token expired, unused all its
+/// life (each use replaces it), retired as a revoke would retire them
+/// (at most `batch`), so Settings never lists one as live that can't
+/// work again. How many.
+pub fn fragment.cell.registry.object.RegistryCell.end_unused(me: fragment.cell.registry.object.RegistryCell, now: i64, batch: i64) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let ended = me.rows<SpentRow>(
+        "SELECT key, expires_at FROM client_tokens WHERE refresh = 1 AND expires_at <= ? LIMIT ?",
+        [.Integer(now), .Integer(batch)],
+    )?
+    for e in ended {
+        me.retire_key(e.key, now)?
+    }
+    ended.len()
+}
+
+/// The test hook's: this token (access or refresh) expires now, its
+/// connection's others as they were.
+pub fn fragment.cell.registry.object.RegistryCell.expire_token(me: fragment.cell.registry.object.RegistryCell, token: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec("UPDATE client_tokens SET expires_at = ? WHERE hash = ?", [.Integer(fragment.cell.js.now_ms()), fragment.cell.registry.object.signin.sha(token).bound()])?
+}

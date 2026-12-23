@@ -1,0 +1,815 @@
+/// The hosted lane's own tests, with no preview: its arguments, its plan
+/// (each section's needs against what a preview offers), and its client
+/// against a server of the tests' own that records what it is sent.
+namespace fragment.e2e.hosted.tests
+
+priv const SECRET: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn strings(args: [str]) -> Vec<str> {
+    seq.map(args, { a => "$a" })
+}
+
+priv fn hosted(args: [str]) -> fragment.e2e.hosted.Hosted needs { e2e.All } {
+    base.must((base.sure((try fragment.e2e.hosted.parse(strings(args))), "it is there").hosted).clone(), "a hosted run")
+}
+
+// ---- arguments
+
+/// A local run's arguments are as they were; `--rehearse` keeps the
+/// hosted lane's rules on the local node.
+test "a local run reads as before" {
+    provide { e2e.Host } {
+        assert fragment.e2e.hosted.parse([])? == fragment.e2e.hosted.Args { only: .None, except: [], hosted: .None, rehearse: .None, shard: .None, containers: false }
+        let only = fragment.e2e.hosted.parse(strings(["--only", "ledger,ai"]))?
+        assert (only.only, only.hosted) == (.Some(strings(["ledger", "ai"])), .None)
+        assert fragment.e2e.hosted.parse(strings(["--except", "hermes"]))?.except == strings(["hermes"])
+        assert fragment.e2e.hosted.parse(strings(["--rehearse"]))?.rehearse == .Some(fragment.e2e.hosted.MAX_PAID_CALLS_DEFAULT)
+        assert fragment.e2e.hosted.parse(strings(["--rehearse", "--max-paid-calls", "3", "--only", "computers"]))?.rehearse == .Some(3)
+        let bads: Vec<Vec<str>> = [["--only", "a", "--except", "b"], ["--only"], ["--max-paid-calls", "3"], ["--dry-run"], ["--zone", "finite.place"], ["--nope"], ["--only", ""]]
+        for bad in bads {
+            assert (try fragment.e2e.hosted.parse(strings(bad))).is_err() // {bad:?}
+        }
+        // the containers a run's node runs, asked of a local run's selection alone
+        let asked = fragment.e2e.hosted.parse(strings(["--shard", "2/5", "--containers"]))?
+        assert (asked.containers, asked.shard) == (true, .Some(2))
+        assert (try fragment.e2e.hosted.parse(strings(["--hosted", "--zone", "finite.place", "--branch", "p5", "--containers"]))).is_err() // a hosted run's node is no local one
+    }
+}
+
+/// A local run takes one shard of the table's split, as CI runs it; a
+/// shard is never beside `--only`, `--except`, a rehearsal, a hosted run,
+/// or a split the table does not have.
+test "a local run takes one shard" {
+    provide { e2e.Host } {
+        let n = fragment.e2e.lanes.shards().len()
+        let args = fragment.e2e.hosted.parse(strings(["--shard", "2/$n"]))?
+        assert args.shard == .Some(2) && args.only is .None && args.except.is_empty() && args.hosted is .None && args.rehearse is .None
+        assert fragment.e2e.hosted.parse(strings(["--shard", "$n/$n"]))?.shard == .Some(n.to_u32())
+        let split = "1/$n"
+        for bad in [
+            strings(["--shard", split.clone(), "--only", "auth"]),
+            strings(["--except", "auth", "--shard", split.clone()]),
+            strings(["--shard", split.clone(), "--shard", split.clone()]),
+            strings(["--shard", split.clone(), "--rehearse"]),
+            strings(["--shard", "1/${n + 1}"]),
+            strings(["--shard", "${n + 1}/$n"]),
+            strings(["--shard", "0/4"]),
+            strings(["--shard"]),
+            strings(["--shard", "1"]),
+            strings(["--shard", "a/b"]),
+            strings(["--summary", "s.json"]),
+            strings(["--hosted", "--zone", "finite.place", "--branch", "p5", "--dry-run", "--shard", split]),
+        ] {
+            assert (try fragment.e2e.hosted.parse(bad)).is_err() // {bad:?}
+        }
+    }
+}
+
+test "a hosted run names its preview and secret" {
+    provide { e2e.Host } {
+        let h = hosted(["--hosted", "--zone", "finite.place", "--branch", "p5", "--secret-file", "/s/test", "--offers", "computers,models", "--only", "computers"])
+        assert h.preview == fragment.e2e.api.Preview.new("finite.place", "p5")
+        assert h.preview.platform() == "https://p5.finite.place"
+        assert h.secret_file == .Some("/s/test") && h.computers && h.models && h.max_paid_calls == fragment.e2e.hosted.MAX_PAID_CALLS_DEFAULT && h.action == fragment.e2e.hosted.Action.Run
+        let dry = hosted(["--hosted", "--zone", "finite.place", "--branch", "p5", "--dry-run"])
+        assert dry.action == fragment.e2e.hosted.Action.DryRun && dry.secret_file is .None && !dry.computers // a dry run reads no secret, so needs none
+    }
+}
+
+/// An upgrade's starting image (docs/computers.md, "Preview and
+/// production"): a hosted run's, on a deployment that offers computers,
+/// once; a local run, a rehearsal or a sweep takes none, and a name no pin
+/// takes is refused. Its plan says what it does.
+priv fn upgrading(extra: [str]) -> fragment.e2e.hosted.Hosted needs { e2e.All } fails { base.Oops } {
+    let args = seq.joined(["--hosted", "--zone", "finite.build", "--branch", "preview", "--secret-file", "/s/test", "--offers", "computers,models"], extra)
+    fragment.e2e.hosted.parse(args)?.hosted ?? base.broken("a hosted run")
+}
+
+test "a hosted run takes an upgrade from" {
+    provide { e2e.Host } {
+        let h = upgrading(["--upgrade-from", "production", "--only", "agent-restart"])?
+        assert h.upgrade_from == .Some("production")
+        assert upgrading([])?.upgrade_from is .None // none: a restart on the deployment's default
+        let bads: Vec<Vec<str>> = [
+            ["--upgrade-from"],
+            ["--upgrade-from", ""],
+            ["--upgrade-from", "a b"],
+            ["--upgrade-from", "--only"],
+            ["--upgrade-from", "production", "--upgrade-from", "other"],
+            ["--upgrade-from", "production", "--sweep"],
+        ]
+        for bad in bads {
+            assert (try upgrading(bad)).is_err() // {bad:?}
+        }
+        let long = std.text.repeat("x", 65)
+        assert (try upgrading(["--upgrade-from", long])).is_err()
+        assert (try fragment.e2e.hosted.parse(strings(["--hosted", "--zone", "finite.build", "--branch", "preview", "--secret-file", "/s/test", "--upgrade-from", "production"]))).is_err() // no computers offered
+        assert (try fragment.e2e.hosted.parse(strings(["--upgrade-from", "stub-next"]))).is_err() // a local run's computers are the stub's
+        assert (try fragment.e2e.hosted.parse(strings(["--rehearse", "--upgrade-from", "stub-next"]))).is_err()
+        let (planned, unknown) = fragment.e2e.hosted.plan(.Some(strings(["agent-restart"])), [], h)
+        assert fragment.e2e.hosted.render(h, planned, unknown).contains("upgrade      agent-restart's computer starts on production, upgrades into the default")
+    }
+}
+
+priv fn with(more: [str]) -> Vec<str> {
+    seq.joined(strings(["--hosted", "--zone", "finite.place", "--branch", "p5", "--secret-file", "/s/test"]), strings(more))
+}
+
+priv fn action(more: [str]) -> fragment.e2e.hosted.Action needs { e2e.All } fails { base.Oops } {
+    e2e.must(fragment.e2e.hosted.parse(with(more))?.hosted.clone(), "a hosted run")?.action.clone()
+}
+
+/// A sweep is one run's: the last that finished here (`--sweep`), or one
+/// it names by its id; `--sweep-all` is every run's, and says so.
+test "a sweep names its run or all" {
+    provide { e2e.Host } {
+    assert action(["--sweep"])? == fragment.e2e.hosted.Action.Sweep(fragment.e2e.hosted.SweepOf.LastRun)
+    assert action(["--sweep", "c58b2a3f9e"])? == fragment.e2e.hosted.Action.Sweep(fragment.e2e.hosted.SweepOf.Run("c58b2a3f9e"))
+    assert action(["--sweep", "0000000000"])? == fragment.e2e.hosted.Action.Sweep(fragment.e2e.hosted.SweepOf.Run("0000000000"))
+    assert action(["--sweep-all"])? == fragment.e2e.hosted.Action.Sweep(fragment.e2e.hosted.SweepOf.All)
+    let last = hosted(with(["--sweep", "--max-paid-calls", "0"]))
+    assert last.action == fragment.e2e.hosted.Action.Sweep(fragment.e2e.hosted.SweepOf.LastRun) && last.max_paid_calls == 0 // a flag after --sweep is not its run
+    let named = hosted(with(["--sweep", "c58b2a3f9e", "--max-paid-calls", "0"]))
+    assert named.action == fragment.e2e.hosted.Action.Sweep(fragment.e2e.hosted.SweepOf.Run("c58b2a3f9e")) && named.max_paid_calls == 0
+    for bad in [
+        with(["--sweep", "C58B2A3F9E"]),
+        with(["--sweep", "c58b2"]),
+        with(["--sweep", "c58b2a3f9e0"]),
+        with(["--sweep", "c58b2a"]),
+        with(["--sweep", "e2e-c58b2a3f9e-todo"]),
+        with(["--sweep", "c58b2a3f9g"]),
+        with(["--sweep", "c58b2a3f9e", "--sweep", "c58b2b3f9e"]),
+        with(["--sweep", "--sweep-all"]),
+        with(["--sweep-all", "--sweep"]),
+        with(["--sweep-all", "--sweep-all"]),
+        with(["--sweep-all", "c58b2a3f9e"]),
+        with(["--sweep-all", "--dry-run"]),
+        with(["--sweep-all", "--only", "auth"]),
+        strings(["--hosted", "--zone", "finite.place", "--branch", "p5", "--sweep-all"]),
+        strings(["--sweep-all"]),
+        strings(["--sweep", "c58b2a3f9e"]),
+    ] {
+        assert (try fragment.e2e.hosted.parse(bad)).is_err() // {bad:?}
+    }
+    }
+}
+
+test "a hosted run refuses what it cannot do" {
+    provide { e2e.Host } {
+    for bad in [
+        with(["--dry-run", "--sweep"]),
+        with(["--sweep", "--only", "auth"]),
+        with(["--offers", "computers,gpus"]),
+        with(["--max-paid-calls", "${(fragment.e2e.hosted.MAX_PAID_CALLS_MAX + 1)}"]),
+        with(["--max-paid-calls", "many"]),
+        with(["--rehearse"]),
+        strings(["--hosted", "--zone", "finite.place", "--branch", "p5"]),
+        strings(["--hosted", "--zone", "finite.place", "--secret-file", "/s"]),
+        strings(["--hosted", "--branch", "p5", "--secret-file", "/s"]),
+        strings(["--hosted", "--zone", "finite.place", "--branch", "P5", "--secret-file", "/s"]),
+        strings(["--hosted", "--zone", "finite.place", "--branch", "a--b", "--secret-file", "/s"]),
+        strings(["--hosted", "--zone", "localhost", "--branch", "p5", "--secret-file", "/s"]),
+    ] {
+        assert (try fragment.e2e.hosted.parse(bad)).is_err() // {bad:?}
+    }
+    }
+}
+
+// ---- the plan: each section's needs against what the preview offers
+
+priv fn planned(h: fragment.e2e.hosted.Hosted) -> sorted.Map<str, Option<str>> needs { e2e.All } {
+    let (plan, unknown) = fragment.e2e.hosted.plan(.None, [], h)
+    assert unknown.is_empty()
+    let by_section = sorted.Map.new<str, Option<str>>()
+    for p in plan {
+        assert by_section.insert(p.section.clone(), p.skip.clone()) is .None // {} is planned once
+    }
+    by_section
+}
+
+priv fn runs(plan: sorted.Map<str, Option<str>>, s: str) -> bool {
+    let .Some(skip) = plan.get(s) else { return base.broken("$s is planned") }
+    skip is .None
+}
+
+priv fn why(plan: sorted.Map<str, Option<str>>, s: str) -> str {
+    let skip = plan.get(s) ?? .None
+    skip ?? ""
+}
+
+/// A preview with computers and models runs the sections whose needs it
+/// meets, and skips the rest saying why; a dry run calls nothing.
+test "the plan follows what each section needs" {
+    provide { e2e.Host } {
+        let full = hosted(["--hosted", "--zone", "finite.place", "--branch", "p5", "--secret-file", "/s/test", "--offers", "computers,models", "--dry-run"])
+        let plan = planned(full)
+
+        for section in ["computers", "templates", "members", "delegation", "secrets", "auth", "cli", "deploy", "keys", "watch", "routes", "public"] {
+            assert runs(plan, section) // {section} runs on a preview: {}
+        }
+        for (section, need) in [("ops", "fakes"), ("ai", "fakes"), ("restart", "node"), ("identities", "deployment"), ("lockdown", "node"), ("frames", "two-sites"), ("chat", "fakes")] {
+            assert !runs(plan, section) && why(plan, section).contains(need) // {section} is skipped for {need}: {}
+        }
+        assert why(plan, "hermes").contains("fakes") // the real-Hermes lane scripts its model: {}
+        // a real agent runs on a preview, by name alone (it spends the run's paid calls)
+        assert why(plan, "agent-smoke").contains("--only agent-smoke") && why(plan, "agent-smoke").contains("--branch p5") // {}
+        let (named, _) = fragment.e2e.hosted.plan(.Some(["agent-smoke"]), [], full)
+        assert named.len() == 1 && named[0].skip.is_none() // by name it runs: {:?}
+        // every lane asked for its section: the whole list, each once
+        assert plan.len() >= 45 // {} sections
+
+        // without computers the computers section is skipped; without a secret, everything
+        let bare = hosted(["--hosted", "--zone", "finite.place", "--branch", "p5", "--secret-file", "/s/test", "--offers", "models", "--dry-run"])
+        assert why(planned(bare), "computers").contains("makes none")
+        let (named, _) = fragment.e2e.hosted.plan(.Some(["agent-smoke"]), [], bare)
+        assert (named[0].skip is .Some(w) && w.contains("makes none")) // no computers, no real agent: {:?}
+        let unsigned = hosted(["--hosted", "--zone", "finite.place", "--branch", "p5", "--dry-run"])
+        assert planned(unsigned).values().all({ skip => (skip is .Some(w) && w.contains("test secret")) })
+        // no paid calls to lend: no models
+        let broke = hosted(["--hosted", "--zone", "finite.place", "--branch", "p5", "--secret-file", "/s", "--offers", "computers,models", "--max-paid-calls", "0", "--dry-run"])
+        assert why(planned(broke), "computers").contains("models")
+    }
+}
+
+test "the plan names the preview and each skip" {
+    provide { e2e.Host } {
+        let args = fragment.e2e.hosted.parse(strings(["--hosted", "--zone", "finite.place", "--branch", "p5", "--secret-file", "/s/test", "--offers", "computers,models", "--dry-run", "--only", "computers,ops,nonesuch"]))?
+        let h = base.must(args.hosted.clone(), "a hosted run")
+        let (plan, unknown) = fragment.e2e.hosted.plan(args.only, args.except.clone(), h)
+        assert unknown == ["nonesuch"]
+        assert plan.map({ p => p.section.clone() }) == ["ops", "computers"] // only what --only names, in the lanes' order
+        let text = fragment.e2e.hosted.render(h, plan, unknown)
+        for part in ["https://p5.finite.place", "<name>--p5.finite.place", "labels e2e-<run>-…", "/s/test", "would run (1)", "would skip (1)", "computers", "needs computers, models", "no section is named nonesuch"] {
+            assert text.contains(part) // {part} in: {text}
+        }
+        assert !text.contains(SECRET)
+    }
+}
+
+// ---- the client, against a server that records what it is sent
+
+/// A request as the recorder saw it.
+priv struct Seen {
+    priv method: str,
+    priv path: str,
+    priv host: str,
+    priv headers: Vec<(str, str)>,
+    priv body: str,
+}
+
+priv fn Seen.header(me: Seen, name: str) -> Option<str> {
+    me.headers.find({ pair => let (k, _) = pair; std.text.eq_ignore_ascii_case(k, name) }).map({ move pair => let (_, v) = pair; v })
+}
+
+/// A server on a free local port that answers each request by `answer`,
+/// one request a connection, and keeps what it saw.
+priv struct Recorder {
+    at: net.Listener,
+    port: u16,
+    seen: std.sync.Mutex<Vec<Seen>>,
+}
+
+priv fn recorder() -> Recorder needs { e2e.All } fails { os.Error } {
+    let at = net.listen(std.sys.SocketAddr.localhost(0))?
+    match (try at.port()) {
+        .Ok(port) => Recorder { at: move at, port, seen: std.sync.Mutex.new([]) },
+        .Err(e) => {
+            at.close()
+            fail e
+        }
+    }
+}
+
+/// Until its task is cancelled.
+priv fn Recorder.serves(me: Recorder, answer: |Seen| -> (u16, str)) needs { e2e.All } {
+    while me.at.accept() is .Some(got) {
+        let .Ok(stream) = move got else { continue }
+        defer stream.close()
+        let .Some(req) = read_request(stream) else { continue }
+        let (status, body) = answer(req)
+        me.seen.with({ mut seen => seen.push(req.clone()) })
+        let resp = "HTTP/1.1 $status Answered\r\ncontent-type: application/json\r\ncontent-length: ${std.bytes.of_str(body).len()}\r\nconnection: close\r\n\r\n$body"
+        let _ = try stream.write_all(std.bytes.of_str(resp))
+    }
+}
+
+/// What it saw so far.
+priv fn Recorder.saw(me: Recorder) -> Vec<Seen> needs { e2e.All } {
+    me.seen.with({ mut seen => seen.clone() })
+}
+
+priv fn Recorder.free(move me: Recorder) needs { e2e.All } {
+    let Recorder { at, port: _, seen } = move me
+    let _ = std.sync.Mutex.into_inner(move seen)
+    at.close()
+}
+
+priv fn read_request(stream: net.Stream) -> Option<Seen> needs { e2e.All } {
+    let buf: Vec<u8> = []
+    let chunk: [u8; 4096] = [0; 4096]
+    let end = 0u64
+    loop {
+        let n = (try stream.read(mut chunk)).ok()?
+        if n == 0 || buf.len() > 1 << 20 {
+            return .None
+        }
+        buf.append_cloned(chunk[..n].to_vec())
+        if seq.windows(buf, 4).find_index({ w => w == b"\r\n\r\n" }) is .Some(at) {
+            end = at
+            break
+        }
+    }
+    let lines: Vec<str> = std.text.from_utf8_lossy(buf[..end]).split("\r\n")
+    let first: Vec<str> = seq.first(lines)?.split(" ")
+    if first.len() < 2 { return .None }
+    let (method, path) = (first[0].clone(), first[1].clone())
+    let headers: Vec<(str, str)> = seq.filter_map(lines[1..], { l => base.split_once(l, ":") }).map({ pair => let (k, v) = pair; (k.trim(), v.trim()) })
+    let length: u64 = headers.find({ pair => let (k, _) = pair; std.text.eq_ignore_ascii_case(k, "content-length") }).and_then({ move pair => let (_, v) = pair; nums.read_u64(v) }) ?? 0
+    let body: Vec<u8> = buf[end + 4..].to_vec()
+    while body.len() < length {
+        let n = (try stream.read(mut chunk)).ok()?
+        if n == 0 {
+            break
+        }
+        body.append_cloned(chunk[..n].to_vec())
+    }
+    let host = headers.find({ pair => let (k, _) = pair; std.text.eq_ignore_ascii_case(k, "host") }).map({ move pair => let (_, v) = pair; v.clone() }) ?? ""
+    .Some(Seen { method, path, host, headers, body: std.text.from_utf8_lossy(body) })
+}
+
+/// Rust's `unwrap()`: beside a server that must be stopped, what fails ends
+/// the test there and then.
+priv fn unwrapped<T: ?Discard, E: Show>(move x: Result<T, E>) -> T {
+    match move x {
+        .Ok(v) => v,
+        .Err(e) => base.broken("unwrap() on an error: $e"),
+    }
+}
+
+/// The levers' sign-in as a preview answers it: the session, the person,
+/// and the cap it was asked for.
+priv fn preview_answer(req: Seen) -> (u16, str) {
+    match req.path {
+        "/api/test/signin" => {
+            let asked: std.json.Value = (js.parse(req.body) ?? std.json.Value.Null)
+            let who = "${(seq.first((js.at(asked, "email").as_str() ?? "").split("@")) ?? "")}"
+            (200, "${std.json.encode(js.obj([
+                ("session", js.of(std.text.repeat("5", 64))),
+                ("identity", js.of("id:$who")),
+                ("created", js.yes(true)),
+                ("paidCalls", js.of(js.at(asked, "paidCalls"))),
+            ]))}")
+        }
+        _ => (200, "${std.json.encode(js.obj([("ok", js.yes(true))]))}"),
+    }
+}
+
+priv const ZONE: str = "preview.e2e-tests.invalid"
+priv const FRAGMENT: str = "e2e-todo-1--p2m4"
+
+/// A hosted API at the recorder, as the preview `p5` of `ZONE`.
+priv fn api_at(port: u16, run: fragment.e2e.api.Run) -> fragment.e2e.api.Api {
+    let preview = fragment.e2e.api.Preview.local_http(ZONE, "p5", port)
+    let hosts = ["p5.$ZONE", "e2e-todo-1--p2m4--p5.$ZONE"]
+    fragment.e2e.api.Api.hosted_at(preview, run, hosts, std.sys.SocketAddr.localhost(port))
+}
+
+/// The secret goes to the platform's levers alone: never to another of its
+/// routes, nor to a fragment's host, where an app's code reads the headers
+/// (its own route may be named `/api/test/…`).
+test "the secret goes to the platforms levers alone" {
+    provide { e2e.Host } {
+        let there = recorder()?
+        defer there.free()
+        scope {
+            let served = fork { there.serves({ req => preview_answer(req) }) }
+            let run = fragment.e2e.api.Run.signing_in_by_levers(SECRET.clone(), 0)
+            let api = api_at(there.port, run)
+            unwrapped((try api.unsigned("POST", "/api/test/people", .Some(js.obj([])))))
+            unwrapped((try api.unsigned("GET", "/api/fragments", .None)))
+            unwrapped((try api.page(FRAGMENT, "api/test/people", .None)))
+            let seen = there.saw()
+            assert seen.len() == 3
+            assert seen[0].method == "POST" && seen[0].path == "/api/test/people" && seen[0].host == "p5.$ZONE:${there.port}"
+            assert seen[0].header(fragment.core.levers.SECRET_HEADER) == .Some(SECRET)
+            assert seen[1].header(fragment.core.levers.SECRET_HEADER) == .None // another platform route
+            assert seen[2].host == "e2e-todo-1--p2m4--p5.$ZONE:${there.port}" // the fragment's own host, by its name
+            assert seen[2].header(fragment.core.levers.SECRET_HEADER) == .None // a fragment's host never gets the secret
+            std.tasks.Task.cancel(move served)
+        }
+    }
+}
+
+/// A hosted sign-in goes through the levers, lends from the run's budget,
+/// and keeps its person; one past the budget is refused before it is sent.
+test "an e2e sign in lends from the run" {
+    provide { e2e.Host } {
+        let there = recorder()?
+        defer there.free()
+        scope {
+            let served = fork { there.serves({ req => preview_answer(req) }) }
+            let run = fragment.e2e.api.Run.signing_in_by_levers(SECRET.clone(), 5)
+            let api = api_at(there.port, run)
+            let (session, identity) = unwrapped((try api.e2e_sign_in("paying@e2e.test", 3)))
+            assert (session.len(), identity) == (64, "id:paying")
+            assert run.paid_calls_left() == 2 && run.paid_calls_lent() == 3 && run.people() == ["id:paying"]
+            let refused = ((try api.e2e_sign_in("greedy@e2e.test", 3)).err().map({ move e => "$e" }) ?? "")
+            assert refused.contains("paid calls are spent") // {refused}
+            assert there.saw().len() == 1 // a sign-in past the budget is never sent
+            // a plain sign-in is the levers' too, lent nothing: it names no paid
+            // calls, so the cap a lane lent its person stays (a sweep's beside it)
+            unwrapped((try api.sign_in("plain@e2e.test")))
+            let seen = there.saw()
+            let body: std.json.Value = unwrapped((try js.parse(seen[1].body)))
+            assert seen[1].path == "/api/test/signin" && body == js.obj([("email", js.text("plain@e2e.test"))])
+            assert seen[1].header(fragment.core.levers.SECRET_HEADER) == .Some(SECRET)
+            assert run.people().len() == 2
+            std.tasks.Task.cancel(move served)
+        }
+    }
+}
+
+priv fn otherwise(req: Seen) -> (u16, str) {
+    match req.path {
+        "/api/test/signin" => (200, "${std.json.encode(js.obj([
+            ("session", js.of(std.text.repeat("5", 64))),
+            ("identity", js.text("id:x")),
+            ("created", js.yes(true)),
+            ("paidCalls", js.of(99i64)),
+        ]))}"),
+        _ => (404, "{}"),
+    }
+}
+
+/// A sign-in the preview caps otherwise than asked is an error, not a
+/// person spending what the run did not lend.
+test "a sign in capped otherwise is refused" {
+    provide { e2e.Host } {
+        let there = recorder()?
+        defer there.free()
+        scope {
+            let served = fork { there.serves({ req => otherwise(req) }) }
+            let run = fragment.e2e.api.Run.signing_in_by_levers(SECRET.clone(), 5)
+            assert (try api_at(there.port, run).e2e_sign_in("x@e2e.test", 1)).is_err()
+            std.tasks.Task.cancel(move served)
+        }
+    }
+}
+
+/// Over https a browser holds the cell's host cookies under `__Host-`
+/// names, and reads them back by their plain ones.
+test "https cookies carry the host prefix" {
+    assert fragment.e2e.api.https_cookies("fragment_session=a; fragview=b; fragment_site=c") == "__Host-fragment_session=a; __Host-fragview=b; __Host-fragment_site=c"
+    assert fragment.e2e.api.https_cookies("fragment_anon=d; other=e") == "__Host-fragment_anon=d; other=e" // an anonymous visitor's cookie is the origin's own too
+    let headers = http.Headers { all: [("set-cookie", "__Host-fragment_site=t; Path=/; Secure"), ("set-cookie", "__Host-fragment_anon=v; Path=/; Secure")] }
+    let reply = fragment.e2e.api.Reply { status: 302, body: std.json.Value.Null, text: "", bytes: [], headers }
+    assert reply.cookies() == ["fragment_site=t", "fragment_anon=v"]
+}
+
+/// A preview's platform and fragments are its own hosts, over https.
+test "a preview names its hosts" {
+    provide { e2e.Host } {
+        let preview = fragment.e2e.api.Preview.new("finite.place", "p5")
+        let run = fragment.e2e.api.Run.signing_in_by_levers(SECRET.clone(), 0)
+        let api = fragment.e2e.api.Api.hosted(preview, run)
+        assert api.base == "https://p5.finite.place"
+        assert api.site_url("todo--k3x9", "x?y=1") == "https://todo--k3x9--p5.finite.place/x?y=1"
+        assert api.site_origin("todo--k3x9") == "https://todo--k3x9--p5.finite.place"
+        assert api.signs_in_by_levers()
+        let local = fragment.e2e.api.Api.new(8790, "fragment.localhost", fragment.e2e.api.Run.new(SECRET.clone(), 0))
+        assert local.site_url("todo--k3x9", "") == "http://todo--k3x9.fragment.localhost:8790/"
+        assert local.branch("rh").site_url("todo--k3x9", "") == "http://todo--k3x9--rh.fragment.localhost:8790/" // a rehearsal's node is shaped as a branch
+    }
+}
+
+// ---- the sweep: what it chooses, and the whole of one against a fake preview
+
+/// A run's id is six hex digits of its clock, padded and wrapped, then
+/// four of its nonce, so runs started in the same second differ; a label
+/// names its run right after `e2e-`, so a label a lane extends still names
+/// it, and one of an older layout (`e2e-<base>-<run>`, or a six-digit id)
+/// names none.
+test "a label names its run" {
+    provide { e2e.Host } {
+        assert fragment.e2e.hosted.sweep.run_id(5, 0) == "0000050000"
+        assert fragment.e2e.hosted.sweep.run_id(0xc5_8b2a, 0x3f9e) == "c58b2a3f9e"
+        assert fragment.e2e.hosted.sweep.run_id((1 << 24) + 5, 0xffff) == "000005ffff" // the clock wraps every 16^6 s
+        assert fragment.e2e.hosted.sweep.run_id(0xc5_8b2a, 1) != fragment.e2e.hosted.sweep.run_id(0xc5_8b2a, 2) // one second, two runs
+        assert fragment.e2e.hosted.sweep.run_id(fragment.e2e.api.now_s(), 7).len() == fragment.e2e.hosted.sweep.RUN_HEX
+        assert fragment.e2e.hosted.sweep.is_run(fragment.e2e.run_name()) // a run's name is its id
+        let run = "c58b2a3f9e"
+        for base in ["todo", "agent", "ledger-guest-agent", "juniper", "e2e", "000000"] {
+            let label = fragment.e2e.hosted.sweep.label(run, base)
+            assert fragment.proto.valid_label(label) // {label}
+            assert label.len() + "-chat".len() <= fragment.proto.limits.LABEL_ROOM_MIN_BYTES // {label} fits any deployment, extended
+            assert fragment.e2e.hosted.sweep.run_of(label) == .Some(run.clone()) // {label}
+        }
+        assert fragment.e2e.hosted.sweep.run_of("${fragment.e2e.hosted.sweep.label(run, "agent")}-chat") == .Some(run.clone()) // agent-smoke's chat extends its agent's label
+        for none in ["e2e-todo-c5065a", "e2e-agent-c5065a-chat", "e2e-c58b2a3f9e", "e2e-c58b2a3f9e-", "e2e-C58B2A3F9E-todo", "e2e-c58b2-todo", "e2e-c58b2a3f9e0-todo", "e2e-c58b2a-todo", "c58b2a3f9e-todo", "todo", ""] {
+            assert fragment.e2e.hosted.sweep.run_of(none) == .None // {none:?}
+        }
+    }
+}
+
+priv const NOW_MS: i64 = 1_800_000_000_000
+priv const MIN_MS: i64 = 60_000
+
+priv fn never_asked() -> Option<i64> {
+    base.broken("a run's sweep never asks a fragment's age")
+}
+
+/// A run's sweep chooses its run's fragments by their labels, whatever
+/// their age (it never asks), and keeps another run's, one whose label
+/// names no run, and one not the e2e's.
+test "a runs sweep chooses its runs fragments alone" {
+    provide { e2e.Host } {
+        let ours = fragment.e2e.hosted.sweep.Scope.Run("c58b2a3f9e")
+        assert fragment.e2e.hosted.sweep.choose(ours, "e2e-c58b2a3f9e-todo", never_asked, NOW_MS) == fragment.e2e.hosted.sweep.Choice.Delete
+        assert fragment.e2e.hosted.sweep.choose(ours, "e2e-c58b2a3f9e-agent-chat", never_asked, NOW_MS) == fragment.e2e.hosted.sweep.Choice.Delete
+        assert fragment.e2e.hosted.sweep.choose(ours, "e2e-c58c013f9e-todo", never_asked, NOW_MS) == fragment.e2e.hosted.sweep.Choice.Keep(fragment.e2e.hosted.sweep.Kept.OtherRun(.Some("c58c013f9e")))
+        assert fragment.e2e.hosted.sweep.choose(ours, "e2e-todo-c58b2a3f9e", never_asked, NOW_MS) == fragment.e2e.hosted.sweep.Choice.Keep(fragment.e2e.hosted.sweep.Kept.OtherRun(.None)) // the older layout names no run, even this one's id
+        assert fragment.e2e.hosted.sweep.choose(ours, "c58b2a3f9e-todo", never_asked, NOW_MS) == fragment.e2e.hosted.sweep.Choice.Keep(fragment.e2e.hosted.sweep.Kept.NotE2e)
+        assert fragment.e2e.hosted.sweep.choose(ours, "juniper", never_asked, NOW_MS) == fragment.e2e.hosted.sweep.Choice.Keep(fragment.e2e.hosted.sweep.Kept.NotE2e)
+    }
+}
+
+/// The whole sweep takes every e2e fragment, any run's or none's, once it
+/// is old enough; it spares a younger one (one the clocks put in the
+/// future too) and one whose age does not answer, and never asks the age
+/// of one not the e2e's.
+test "the whole sweep takes all but the young" {
+    provide { e2e.Host } {
+    let all = fragment.e2e.hosted.sweep.Scope.All { spared_for_ms: fragment.e2e.hosted.sweep.SPARED_FOR_MS }
+    for label in ["e2e-c58b2a3f9e-todo", "e2e-c58c013f9e-todo", "e2e-todo-c5065a", "e2e-decoy"] {
+        assert fragment.e2e.hosted.sweep.choose(all, label, { => .Some(NOW_MS - (2 * fragment.e2e.hosted.sweep.SPARED_FOR_MS)) }, NOW_MS) == fragment.e2e.hosted.sweep.Choice.Delete // {label}
+        assert fragment.e2e.hosted.sweep.choose(all, label, { => .Some(NOW_MS - (fragment.e2e.hosted.sweep.SPARED_FOR_MS)) }, NOW_MS) == fragment.e2e.hosted.sweep.Choice.Delete // {label}, exactly as old as it spares
+        assert fragment.e2e.hosted.sweep.choose(all, label, { => .Some(NOW_MS - (fragment.e2e.hosted.sweep.SPARED_FOR_MS - 1)) }, NOW_MS) == fragment.e2e.hosted.sweep.Choice.Keep(fragment.e2e.hosted.sweep.Kept.Young(fragment.e2e.hosted.sweep.SPARED_FOR_MS - 1)) // {label}
+        assert fragment.e2e.hosted.sweep.choose(all, label, { => .Some(NOW_MS - (5 * MIN_MS)) }, NOW_MS) == fragment.e2e.hosted.sweep.Choice.Keep(fragment.e2e.hosted.sweep.Kept.Young(5 * MIN_MS)) // {label}
+        assert fragment.e2e.hosted.sweep.choose(all, label, { => .Some(NOW_MS - (-MIN_MS)) }, NOW_MS) == fragment.e2e.hosted.sweep.Choice.Keep(fragment.e2e.hosted.sweep.Kept.Young(-MIN_MS)) // {label}, made in the future
+        assert fragment.e2e.hosted.sweep.choose(all, label, { => .None }, NOW_MS) == fragment.e2e.hosted.sweep.Choice.Keep(fragment.e2e.hosted.sweep.Kept.AgeUnknown) // {label}
+    }
+    assert fragment.e2e.hosted.sweep.choose(all, "juniper", never_asked, NOW_MS) == fragment.e2e.hosted.sweep.Choice.Keep(fragment.e2e.hosted.sweep.Kept.NotE2e)
+    // sparing nothing (a rehearsal's last sweep) takes even the newest
+    assert fragment.e2e.hosted.sweep.choose(fragment.e2e.hosted.sweep.Scope.All { spared_for_ms: 0 }, "e2e-c58c013f9e-todo", { => .Some(NOW_MS) }, NOW_MS) == fragment.e2e.hosted.sweep.Choice.Delete
+    }
+}
+
+/// A run's sweep puts a person's computers to sleep when it deleted one of
+/// their fragments and spared none of the e2e's (a person signed in by a
+/// fixed email in every run may have another run's agent on it); the whole
+/// sweep, unless it spared one of theirs.
+test "a computer sleeps when its person is the sweeps alone" {
+    let ours = fragment.e2e.hosted.sweep.Scope.Run("c58b2a3f9e")
+    assert fragment.e2e.hosted.sweep.computers(ours, 0, 0) == fragment.e2e.hosted.sweep.Computers.Untouched // no fragment of the run's: not the run's person
+    assert fragment.e2e.hosted.sweep.computers(ours, 0, 3) == fragment.e2e.hosted.sweep.Computers.Untouched
+    assert fragment.e2e.hosted.sweep.computers(ours, 2, 0) == fragment.e2e.hosted.sweep.Computers.Sleep
+    assert fragment.e2e.hosted.sweep.computers(ours, 2, 1) == fragment.e2e.hosted.sweep.Computers.LeftAwake
+    let all = fragment.e2e.hosted.sweep.Scope.All { spared_for_ms: fragment.e2e.hosted.sweep.SPARED_FOR_MS }
+    assert fragment.e2e.hosted.sweep.computers(all, 0, 0) == fragment.e2e.hosted.sweep.Computers.Sleep // an e2e person with nothing spared is the whole sweep's
+    assert fragment.e2e.hosted.sweep.computers(all, 2, 0) == fragment.e2e.hosted.sweep.Computers.Sleep
+    assert fragment.e2e.hosted.sweep.computers(all, 2, 1) == fragment.e2e.hosted.sweep.Computers.LeftAwake
+}
+
+/// A fake preview for a whole sweep: two pages of e2e people, each signed
+/// in to a session that names them, with these fragments (made this long
+/// ago) and an awake computer each:
+/// - `a`, run c58b2a3f9e's: two of its fragments and one not the e2e's;
+/// - `b`, run c58c013f9e's, still going: one made five minutes ago, and an
+///   editor's seat on one of `a`'s (not theirs to delete);
+/// - `c`, leftovers: one of the older layout and one of run 0a0a0a0a0a's;
+/// - `d`, a fixed email signed in by both runs: one fragment of each.
+priv fn fake_preview(req: Seen) -> (u16, str) {
+    let h: i64 = 60 * MIN_MS
+    let who = "${(req.header("cookie").and_then({ move c => (try c.strip_prefix("fragment_session=s-")).ok() }) ?? "")}"
+    let fragments: Vec<(str, i64)> = match who {
+        "a" => [("e2e-c58b2a3f9e-todo--pa22", 2 * h), ("e2e-c58b2a3f9e-agent-chat--pa22", 2 * h), ("notes--pa22", 9 * h)],
+        "b" => [("e2e-c58c013f9e-todo--pb22", 5 * MIN_MS)],
+        "c" => [("e2e-todo-c5065a--pc22", 48 * h), ("e2e-0a0a0a0a0a-files--pc22", 3 * h)],
+        "d" => [("e2e-c58b2a3f9e-x--pd22", 2 * h), ("e2e-c58c013f9e-y--pd22", 10 * MIN_MS)],
+        _ => [],
+    }
+    let all: Vec<(str, i64)> = [
+        ("e2e-c58b2a3f9e-todo--pa22", 2 * h),
+        ("e2e-c58b2a3f9e-agent-chat--pa22", 2 * h),
+        ("notes--pa22", 9 * h),
+        ("e2e-c58c013f9e-todo--pb22", 5 * MIN_MS),
+        ("e2e-todo-c5065a--pc22", 48 * h),
+        ("e2e-0a0a0a0a0a-files--pc22", 3 * h),
+        ("e2e-c58b2a3f9e-x--pd22", 2 * h),
+        ("e2e-c58c013f9e-y--pd22", 10 * MIN_MS),
+    ]
+    let body: std.json.Value = (js.parse(req.body) ?? std.json.Value.Null)
+    match (req.method, req.path) {
+        ("POST", "/api/test/people") => {
+            match js.at(body, "after").as_str() {
+                .None => said(js.obj([("people", js.list([person("a"), person("b")])), ("next", js.text("id:b"))])),
+                .Some("id:b") => said(js.obj([("people", js.list([person("c"), person("d")])), ("next", std.json.Value.Null)])),
+                .Some(_) => (400, "{}"),
+            }
+        }
+        ("POST", "/api/test/signin") => {
+            let w = "${(seq.first((js.at(body, "email").as_str() ?? "").split("@")) ?? "")}"
+            said(js.obj([
+                ("session", js.of("s-$w")),
+                ("identity", js.of("id:$w")),
+                ("created", js.yes(false)),
+                ("paidCalls", js.at(body, "paidCalls").clone()),
+            ]))
+        }
+        ("GET", "/api/fragments") => {
+            let listed: Vec<std.json.Value> = fragments.map({ pair => let (n, _) = pair; js.obj([("name", js.of(n)), ("role", js.text("owner"))]) })
+            if who == "b" {
+                listed.push(js.obj([("name", js.text("e2e-c58b2a3f9e-todo--pa22")), ("role", js.text("editor"))]))
+            }
+            said(js.obj([("fragments", js.list(listed))]))
+        }
+        ("GET", path) if path.starts_with("/api/f/") && path.ends_with("/members") => {
+            let name = path["/api/f/".len()..path.len() - "/members".len()]
+            match all.find({ pair => let (n, _) = pair; n == name }) {
+                .Some((_, ago)) => said(js.obj([
+                    ("members", js.list([js.obj([("principal", js.of("id:$who")), ("role", js.text("owner")), ("addedAt", js.of(NOW_MS - ago))])])),
+                ])),
+                .None => (404, "{}"),
+            }
+        }
+        ("DELETE", path) if path.starts_with("/api/f/") => said(js.obj([("ok", js.yes(true)), ("deleted", js.yes(true))])),
+        ("GET", "/api/computers") => said(js.obj([
+            ("computers", js.list([js.obj([("computer", js.of("c$who")), ("phase", js.text("awake"))]), js.obj([("computer", js.of("z$who")), ("phase", js.text("asleep"))])])),
+        ])),
+        ("POST", path) if path.starts_with("/api/computers/") && path.ends_with("/sleep") => said(js.obj([("phase", js.text("asleep"))])),
+        _ => (404, "{}"),
+    }
+}
+
+priv fn said(v: std.json.Value) -> (u16, str) { (200, std.json.encode(v)) }
+
+priv fn person(w: str) -> std.json.Value {
+    js.obj([("identity", js.of("id:$w")), ("email", js.of("$w@e2e.test"))])
+}
+
+/// What a sweep asked the fake preview to do: its deletes, its sleeps,
+/// and whether it asked any fragment's age.
+priv fn asked(there: Recorder) -> (Vec<str>, Vec<str>, bool) needs { e2e.All } {
+    let seen = there.seen.with({ mut seen => std.mem.replace(mut seen, []) })
+    let deleted: Vec<str> = seen.filter({ r => r.method == "DELETE" }).map({ r => base.trim_start(r.path, "/api/f/") })
+    let slept: Vec<str> = seen.filter({ r => r.path.ends_with("/sleep") }).map({ r => r.path.split("/").get(3) ?? "" })
+    deleted.sort()
+    slept.sort()
+    (deleted, slept, seen.any({ r => r.path.ends_with("/members") }))
+}
+
+/// Goal: on a shared preview, a run's sweep deletes that run's fragments
+/// and nothing else, and puts to sleep only its people's computers, while
+/// the whole sweep takes every run's but the young; each says what it kept.
+/// Method: both sweeps against the fake preview above, reading what they
+/// asked it to do.
+test "a sweep against a shared preview" {
+    provide { e2e.Host } {
+        let there = recorder()?
+        defer there.free()
+        scope {
+            let served = fork { there.serves({ req => fake_preview(req) }) }
+            let run = fragment.e2e.api.Run.signing_in_by_levers(SECRET.clone(), 0)
+            let api = api_at(there.port, run)
+
+            let ours = fragment.e2e.hosted.sweep.sweep_on(api, fragment.e2e.hosted.sweep.Scope.Run("c58b2a3f9e"), fragment.e2e.hosted.sweep.Who.Everyone, NOW_MS)
+            assert ours.left.is_empty() // {:?}
+            let (deleted, slept, aged) = asked(there)
+            assert deleted == ["e2e-c58b2a3f9e-agent-chat--pa22", "e2e-c58b2a3f9e-todo--pa22", "e2e-c58b2a3f9e-x--pd22"] // the run's, and none of another run's (b is an editor of one: not theirs to delete)
+            assert slept == ["ca"] // a's computer alone: d also owns another run's fragment, and b and c are not the run's
+            assert !aged // a run's sweep asks no fragment's age
+            assert ours.people == 4 && ours.deleted == 3 && ours.slept == 1 && ours.not_e2e == 1 && ours.awake == 1
+            let spared = ours.spared.clone()
+            spared.sort()
+            assert spared == [
+                    ("e2e-0a0a0a0a0a-files--pc22", fragment.e2e.hosted.sweep.Kept.OtherRun(.Some("0a0a0a0a0a"))),
+                    ("e2e-c58c013f9e-todo--pb22", fragment.e2e.hosted.sweep.Kept.OtherRun(.Some("c58c013f9e"))),
+                    ("e2e-c58c013f9e-y--pd22", fragment.e2e.hosted.sweep.Kept.OtherRun(.Some("c58c013f9e"))),
+                    ("e2e-todo-c5065a--pc22", fragment.e2e.hosted.sweep.Kept.OtherRun(.None)),
+                ]
+            let report = ours.report()
+            for part in ["kept 4 e2e- fragments", "4 of other runs: 0a0a0a0a0a (1), c58c013f9e (2), no run id (1)", "kept 1 fragment not the e2e's", "left 1 computer awake"] {
+                assert report.contains(part) // {part} in: {report}
+            }
+
+            let all = fragment.e2e.hosted.sweep.sweep_on(api, fragment.e2e.hosted.sweep.Scope.All { spared_for_ms: fragment.e2e.hosted.sweep.SPARED_FOR_MS }, fragment.e2e.hosted.sweep.Who.Everyone, NOW_MS)
+            assert all.left.is_empty() // {:?}
+            let (deleted, slept, aged) = asked(there)
+            assert deleted == ["e2e-0a0a0a0a0a-files--pc22", "e2e-c58b2a3f9e-agent-chat--pa22", "e2e-c58b2a3f9e-todo--pa22", "e2e-c58b2a3f9e-x--pd22", "e2e-todo-c5065a--pc22"] // every run's an hour old, and none's
+            assert slept == ["ca", "cc"] // b's and d's own a young fragment: a run may be using their computers
+            assert aged
+            assert (all.deleted, all.slept, all.not_e2e, all.awake) == (5, 2, 1, 2)
+            assert all.spared_for({ k => (k is .Young(_)) }) == ["e2e-c58c013f9e-todo--pb22", "e2e-c58c013f9e-y--pd22"]
+            let report = all.report()
+            for part in ["kept 2 e2e- fragments", "2 younger than 60 min (a run may be using them): e2e-c58c013f9e-todo--pb22 (5 min old), e2e-c58c013f9e-y--pd22 (10 min old)", "left 2 computers awake"] {
+                assert report.contains(part) // {part} in: {report}
+            }
+            std.tasks.Task.cancel(move served)
+        }
+    }
+}
+
+/// A broken list leaves that person's data and computers alone, but does
+/// not prevent later people or later pages from being swept. The final
+/// error names the person so a partial sweep cannot look successful.
+test "a sweep continues after a persons list fails" {
+    provide { e2e.Host } {
+        let there = recorder()?
+        defer there.free()
+        scope {
+            let served = fork { there.serves({ req => broken_list(req) }) }
+            let run = fragment.e2e.api.Run.signing_in_by_levers(SECRET.clone(), 0)
+            let api = api_at(there.port, run)
+            for scope in [fragment.e2e.hosted.sweep.Scope.Run("c58b2a3f9e"), fragment.e2e.hosted.sweep.Scope.All { spared_for_ms: fragment.e2e.hosted.sweep.SPARED_FOR_MS }] {
+                let error = fragment.e2e.hosted.sweep.sweep_on(api, scope, fragment.e2e.hosted.sweep.Who.Everyone, NOW_MS).report()
+                assert error.contains("listing a@e2e.test's fragments: 500") // {error}
+                assert error.contains("internal error") // {error}
+                let requests = there.saw()
+                assert !requests.any({ r => r.header("cookie") == .Some("fragment_session=s-a") && r.path != "/api/fragments" })
+                assert requests.any({ r => r.path == "/api/f/e2e-c58b2a3f9e-x--pd22" && r.method == "DELETE" }) // later pages still swept
+                e2e.dropped(requests)
+                let (deleted, slept, _) = asked(there)
+                assert !deleted.any({ n => n.ends_with("--pa22") })
+                assert !slept.any({ n => n == "ca" })
+            }
+            std.tasks.Task.cancel(move served)
+        }
+    }
+}
+
+priv fn broken_list(req: Seen) -> (u16, str) {
+    if req.path == "/api/fragments" && req.header("cookie") == .Some("fragment_session=s-a") {
+        return (500, "${std.json.encode(js.obj([("error", js.text("host_failed")), ("message", js.text("internal error"))]))}")
+    }
+    fake_preview(req)
+}
+
+/// Goal (FIN-362): a run's sweep signs in the run's own people alone, as
+/// the run noted them, never the levers' list of every e2e person, and
+/// deletes the run's fragments among theirs. Method: run c58b2a3f9e's
+/// people (`a`, `d`) against the fake preview, counting its sign-ins.
+test "a runs sweep signs in its noted people alone" {
+    provide { e2e.Host } {
+        let there = recorder()?
+        defer there.free()
+        scope {
+            let served = fork { there.serves({ req => fake_preview(req) }) }
+            let run = fragment.e2e.api.Run.signing_in_by_levers(SECRET.clone(), 0)
+            let api = api_at(there.port, run)
+            let people: Vec<str> = ["a@e2e.test", "d@e2e.test"]
+            let swept = fragment.e2e.hosted.sweep.sweep_on(api, fragment.e2e.hosted.sweep.Scope.Run("c58b2a3f9e"), fragment.e2e.hosted.sweep.Who.These(people), NOW_MS)
+            let requests = there.saw().clone()
+            assert !requests.any({ r => r.path == "/api/test/people" }) // the levers' list of everyone is never asked
+            assert requests.filter({ r => r.path == "/api/test/signin" }).len() == 2 // two people signed in, no more
+            let (deleted, slept, _) = asked(there)
+            assert deleted == ["e2e-c58b2a3f9e-agent-chat--pa22", "e2e-c58b2a3f9e-todo--pa22", "e2e-c58b2a3f9e-x--pd22"]
+            assert slept == ["ca"]
+            assert (swept.people, swept.deleted, swept.left.len()) == (2, 3, 0)
+            std.tasks.Task.cancel(move served)
+        }
+    }
+}
+
+/// Goal (FIN-362): a person whose sign-in fails (a preview's 500) is
+/// passed and said, and the sweep goes on to the rest, its report naming
+/// what it left. Method: `b`'s sign-in answers 500.
+test "a sweep passes a person whose sign in fails" {
+    provide { e2e.Host } {
+        let there = recorder()?
+        defer there.free()
+        scope {
+            let served = fork { there.serves({ req => broken_signin(req) }) }
+            let run = fragment.e2e.api.Run.signing_in_by_levers(SECRET.clone(), 0)
+            let api = api_at(there.port, run)
+            let swept = fragment.e2e.hosted.sweep.sweep_on(api, fragment.e2e.hosted.sweep.Scope.Run("c58b2a3f9e"), fragment.e2e.hosted.sweep.Who.Everyone, NOW_MS)
+            let (deleted, _, _) = asked(there)
+            assert deleted == ["e2e-c58b2a3f9e-agent-chat--pa22", "e2e-c58b2a3f9e-todo--pa22", "e2e-c58b2a3f9e-x--pd22"] // the people after b still swept
+            assert (swept.people, swept.left.len()) == (4, 1)
+            assert swept.left[0].starts_with("signing b@e2e.test in") && swept.left[0].contains("500") // {:?}
+            assert swept.report().contains("left 1 thing undone (sweep again)") // {}
+            std.tasks.Task.cancel(move served)
+        }
+    }
+}
+
+priv fn broken_signin(req: Seen) -> (u16, str) {
+    if req.path == "/api/test/signin" && req.body.contains("\"b@e2e.test\"") {
+        return (500, "${std.json.encode(js.obj([("error", js.text("host_failed")), ("message", js.text("Error: internal error; reference = x"))]))}")
+    }
+    fake_preview(req)
+}
+
+/// A run's people, noted and read back, one email a line; a run not noted
+/// here reads as none.
+test "a runs people are noted and read back" {
+    provide { e2e.Host } {
+        let preview = fragment.e2e.api.Preview.local_http(ZONE, "notes-${os.pid()}", 9)
+        let run = "c58b2a3f9e"
+        assert fragment.e2e.hosted.sweep.run_people(preview, run) == .None
+        let people: Vec<str> = ["a@e2e.test", "cli-0123456789ab@e2e.test"]
+        fragment.e2e.hosted.sweep.note_run_people(preview, run, people)?
+        assert fragment.e2e.hosted.sweep.run_people(preview, run) == .Some(people)
+        files.remove_file(fragment.e2e.hosted.sweep.run_people_file(preview, run))?
+    }
+}
+

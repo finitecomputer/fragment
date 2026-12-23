@@ -1,0 +1,426 @@
+/// `fpac-remote`: the gate to the remote (docs/contract.md). The guest
+/// speaks plain HTTP/1.1 to one intercepted host and holds no credential:
+/// the handler on the other side knows the disk and this life's epoch
+/// from what the platform gave it, never from the guest.
+///
+/// Three calls: `open` (who am I), a ranged `get`, and `put`, which is
+/// put-if-absent with the body's SHA-256. A put that meets an object
+/// already at its name answers that object's checksum: ours is our own
+/// earlier put whose answer was lost (`Put::Same`); another is another
+/// writer (`Put::Conflict`), and the caller stops.
+namespace fpac_remote
+
+/// The header that carries a body's SHA-256, lowercase hex.
+pub const SHA256_HEADER: str = "x-fpac-sha256"
+/// `/open`'s answers.
+pub const DISK_HEADER: str = "x-fpac-disk"
+pub const EPOCH_HEADER: str = "x-fpac-epoch"
+pub const VOLUME_HEADER: str = "x-fpac-volume-bytes"
+pub const HEAD_HEADER: str = "x-fpac-head"
+/// `POST /head`'s answer: `taken` or `same`.
+pub const HEAD_ANSWER_HEADER: str = "x-fpac-head-answer"
+
+pub enum RemoteError {
+    /// The remote is slow, absent or failing: try again later.
+    Unavailable(str),
+    /// The remote refused the call as asked (a name outside this life's
+    /// epoch, a body past a limit). A bug or a fence; never retried.
+    Refused { status: u16, detail: str },
+    /// An answer that breaks the contract.
+    Protocol(str),
+    /// Bytes that fail their checksum.
+    Corrupt(str),
+}
+
+impl Show for RemoteError {
+    fn show(e: RemoteError, mut out: str) {
+        match e {
+            .Unavailable(says) => out.push("the remote is unavailable: $says"),
+            .Refused { status, detail } => out.push("the remote refused it ($status): $detail"),
+            .Protocol(says) => out.push("the remote broke the contract: $says"),
+            .Corrupt(says) => out.push("corrupt: $says"),
+        }
+    }
+}
+
+pub fn RemoteError.from_http_error(e: fpac_remote.http.HttpError) -> RemoteError {
+    match e {
+        .Io(_) | .Closed => RemoteError.Unavailable("$e"),
+        .Malformed(_) | .TooBig(_) => RemoteError.Protocol("$e"),
+        .Sink(s) => RemoteError.Corrupt(s.clone()),
+    }
+}
+
+/// A put's outcome.
+@derive(Eq)
+pub enum Put {
+    Created,
+    /// The same bytes were already there: our earlier put landed.
+    Same,
+    /// Other bytes are there: another writer. The caller is fenced.
+    Conflict { sha256: [u8; 32] },
+}
+
+@derive(Eq)
+pub struct Open {
+    pub disk: str,
+    pub epoch: u64,
+    pub volume_bytes: u64,
+    /// None: a new disk.
+    pub head: Option<Head>,
+}
+
+/// A checkpoint by its name's parts (`e<epoch>/c<seq>`) and its object's
+/// SHA-256.
+@derive(Copy, Eq)
+pub struct CheckpointRef {
+    pub epoch: u64,
+    pub seq: u64,
+    pub sum: [u8; 32],
+}
+
+/// The head (docs/design.md, Consistency): which checkpoint a disk opens
+/// from, and which life's segments follow it. On the wire it is one line,
+/// `<epoch> <checkpoint epoch> <checkpoint seq> <sha256 hex>`, or
+/// `<epoch> - - -` for a disk with no checkpoint yet, and ` clean` after
+/// it when the life slept cleanly: its checkpoint covers everything it
+/// shipped, so the next open replays nothing and asks for no segment.
+@derive(Copy, Eq)
+pub struct Head {
+    pub epoch: u64,
+    pub checkpoint: Option<CheckpointRef>,
+    pub clean: bool,
+}
+
+pub fn Head.encode(me: Head) -> str {
+    let line = match me.checkpoint {
+        .Some(c) => "${me.epoch} ${c.epoch} ${c.seq} ${hex(c.sum)}",
+        .None => "${me.epoch} - - -",
+    }
+    if me.clean {
+        "$line clean"
+    } else {
+        line
+    }
+}
+
+/// The head from its wire form: only the form `encode` writes (no
+/// sign, no leading zero, lowercase hex), so a head has one spelling.
+pub fn Head.decode(s: str) -> Option<Head> {
+    let h = Head.parse(s)?
+    if h.encode() == s { .Some(h) } else { .None }
+}
+
+priv fn Head.parse(s: str) -> Option<Head> {
+    let p = s.split(" ")
+    let clean = p.len() == 5 && p[4] == "clean"
+    if p.len() != 4 && !clean {
+        return .None
+    }
+    let (e, ce, cs, sum) = (p[0].clone(), p[1].clone(), p[2].clone(), p[3].clone())
+    let epoch = number(e)?
+    if ce == "-" && cs == "-" && sum == "-" {
+        return .Some(Head { epoch, checkpoint: .None, clean })
+    }
+    let c = CheckpointRef { epoch: number(ce)?, seq: number(cs)?, sum: unhex32(sum)? }
+    .Some(Head { epoch, checkpoint: .Some(c), clean })
+}
+
+priv fn number(s: str) -> Option<u64> {
+    let n = nums.read_u64(s)?
+    if n > 0 && n <= fpac_remote.limits.HEAD_NUMBER_MAX { .Some(n) } else { .None }
+}
+
+/// A head post's answer.
+@derive(Eq)
+pub enum HeadAnswer {
+    Taken,
+    /// The same head again: an earlier post whose answer was lost.
+    Same,
+}
+
+pub fn hex(b: [u8]) -> str {
+    std.enc.hex_str(b)
+}
+
+/// 64 lowercase hex digits as 32 bytes; anything else is refused.
+pub fn unhex32(s: str) -> Option<[u8; 32]> {
+    let b = std.bytes.of_str(s)
+    if b.len() != 64 {
+        return .None
+    }
+    let out = [0u8; 32]
+    for i in 0..32 {
+        out[i] = (digit(b[2 * i])? << 4) | digit(b[2 * i + 1])?
+    }
+    .Some(out)
+}
+
+priv fn digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10)
+    } else {
+        .None
+    }
+}
+
+pub fn sha256(b: [u8]) -> [u8; 32] {
+    std.crypto.sha256(b)
+}
+
+/// An object's name, checked: `e<epoch>/<rest>`, where the epoch is a
+/// number with no leading zero and at least 1, and the rest starts with a
+/// lowercase letter followed by lowercase letters, digits, `.` and `-`.
+/// Answers the epoch.
+pub fn name_epoch(name: str) -> Option<u64> {
+    if name.len() > fpac_remote.limits.NAME_BYTES_MAX {
+        return .None
+    }
+    let (e, rest) = base.split_once((try std.text.strip_prefix(name, "e")).ok()?, "/")?
+    let digits_ok = !e.is_empty() && e.len() <= 20 && std.bytes.of_str(e).all({ c => std.text.is_ascii_digit(c) }) && !e.starts_with("0")
+    let r = std.bytes.of_str(rest)
+    let rest_ok = !r.is_empty() && std.text.is_ascii_lower(r[0]) && r.all({ c => std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '.' || c == '-' })
+    if digits_ok && rest_ok {
+        nums.read_u64(e)
+    } else {
+        .None
+    }
+}
+
+/// A client of the remote at `host:port`, keeping one connection open
+/// between calls when the remote allows it. The connection is the caller's
+/// `Stream` (http.blood): what the Rust had from `TcpStream`.
+pub struct Remote<S> {
+    priv host: str,
+    priv port: u16,
+    priv conn: fpac_remote.http.Conn<S>,
+    /// Whether `conn` is open and may carry the next call.
+    priv kept: bool,
+    /// The last call's timing.
+    pub timing: fpac_remote.http.Timing,
+    /// The last answer's headers (names lowercased), for a caller that
+    /// must say which answer it was (a wrong read's request id, say).
+    pub last_headers: Vec<(str, str)>,
+    /// Connections opened so far (a sniff for keep-alive).
+    pub connects: u64,
+}
+
+pub fn Remote.new<S: fpac_remote.http.Stream>(host: str, port: u16, move stream: S) -> Remote<S> {
+    Remote { host: host.clone(), port, conn: fpac_remote.http.Conn.new(move stream), kept: false, timing: fpac_remote.http.Timing.default(), last_headers: [], connects: 0 }
+}
+
+priv fn Remote.connect<S: fpac_remote.http.Stream>(mut me: Remote<S>) fails { RemoteError } {
+    me.conn.connect(me.host, me.port) catch { e => fail RemoteError.Unavailable("connect ${me.host}:${me.port}: $e") }
+    me.connects += 1
+}
+
+/// One exchange. A connection kept from an earlier call may have been
+/// closed by the remote meanwhile: then the call is made once more on
+/// a new one. Every call here may be repeated (a get; a put that
+/// lands twice answers `Same`).
+priv fn Remote.call<S: fpac_remote.http.Stream>(mut me: Remote<S>, method: str, path: str, headers: [(str, str)], body: [u8], body_max: u64, sink: (u16, [u8]) -> Result<(), str>) -> fpac_remote.http.Head fails { RemoteError } {
+    let reused = me.kept
+    // until this call has its answer whole, the connection is not kept
+    me.kept = false
+    if !reused {
+        me.connect()?
+    }
+    let host = me.host.clone()
+    let req = fpac_remote.http.Request { method: method.clone(), path: path.clone(), host, headers, body }
+    let wrote = false
+    let answer = try me.conn.exchange(req, body_max, { status, b =>
+        wrote = true
+        sink(status, b)
+    })
+    let again = reused && !wrote && match answer {
+        .Err(.Closed) | .Err(.Io(_)) => true,
+        _ => false,
+    }
+    if again {
+        me.connect()?
+        answer = try me.conn.exchange(req, body_max, { status, b => sink(status, b) })
+    }
+    match answer {
+        .Err(e) => {
+            me.conn.stream.close()
+            fail RemoteError.from_http_error(e)
+        }
+        .Ok((head, timing)) => {
+            me.timing = timing
+            me.last_headers = head.headers.clone()
+            if head.close {
+                me.conn.stream.close()
+            } else {
+                me.kept = true
+            }
+            head
+        }
+    }
+}
+
+priv fn detail(status: u16, body: [u8]) -> RemoteError {
+    let detail = std.text.from_utf8_lossy(body[..std.num.min(body.len(), 500)])
+    if status >= 500 {
+        RemoteError.Unavailable("$status: $detail")
+    } else {
+        RemoteError.Refused { status, detail }
+    }
+}
+
+pub fn Remote.open<S: fpac_remote.http.Stream>(mut me: Remote<S>) -> Open fails { RemoteError } {
+    let body: Vec<u8> = []
+    let h = me.call("GET", "/open", [], [], fpac_remote.limits.SMALL_BODY_BYTES_MAX, { _, b =>
+        body.push_bytes(b)
+        .Ok(())
+    })?
+    if h.status != 200 {
+        fail detail(h.status, body)
+    }
+    let disk = h.header(DISK_HEADER) ?? fail RemoteError.Protocol("open names no disk")
+    let epoch = (above_zero(h.header(EPOCH_HEADER)) ?? fail RemoteError.Protocol("open names no epoch"))
+    let volume_bytes = (above_zero(h.header(VOLUME_HEADER)) ?? fail RemoteError.Protocol("open names no volume"))
+    let line = h.header(HEAD_HEADER) ?? fail RemoteError.Protocol("open names no head")
+    let head: Option<Head> = .None
+    if line != "none" {
+        head = .Some(Head.decode(line) ?? fail RemoteError.Protocol("open names a malformed head: $line"))
+    }
+    if head is .Some(h) && h.epoch >= epoch {
+        fail RemoteError.Protocol("open names a head no older than this life")
+    }
+    Open { disk, epoch, volume_bytes, head }
+}
+
+/// Posts this life's head: taken, or the same again. A head the
+/// platform refuses (another life's, or one going back) is `Refused`.
+pub fn Remote.post_head<S: fpac_remote.http.Stream>(mut me: Remote<S>, head: Head) -> HeadAnswer fails { RemoteError } {
+    let line = head.encode()
+    let answer: Vec<u8> = []
+    let h = me.call("POST", "/head", [("content-type", "text/plain")], std.bytes.of_str(line), fpac_remote.limits.SMALL_BODY_BYTES_MAX, { _, b =>
+        answer.push_bytes(b)
+        .Ok(())
+    })?
+    if h.status != 200 {
+        fail detail(h.status, answer)
+    }
+    let said = h.header(HEAD_ANSWER_HEADER)
+    if said == .Some("taken") {
+        HeadAnswer.Taken
+    } else if said == .Some("same") {
+        HeadAnswer.Same
+    } else {
+        fail RemoteError.Protocol("a head post answered ${debugged(said)}")
+    }
+}
+
+/// `{:?}` of an optional text.
+priv fn debugged(o: Option<str>) -> str {
+    match o {
+        .Some(s) => "Some(${base.quoted(s)})",
+        .None => "None",
+    }
+}
+
+/// A header's number, at least 1.
+priv fn above_zero(o: Option<str>) -> Option<u64> {
+    let n = nums.read_u64(o?)?
+    if n > 0 { .Some(n) } else { .None }
+}
+
+/// Puts `body` at `name` if nothing is there.
+pub fn Remote.put<S: fpac_remote.http.Stream>(mut me: Remote<S>, name: str, body: [u8]) -> Put fails { RemoteError } {
+    assert name_epoch(name).is_some() // a name we make is valid: {name}
+    if body.len() > fpac_remote.limits.OBJECT_BYTES_MAX {
+        fail RemoteError.Refused { status: 413, detail: "${body.len()} bytes" }
+    }
+    let sum = sha256(body)
+    let sum_hex = hex(sum)
+    let answer: Vec<u8> = []
+    let h = me.call("PUT", "/o/$name", [(SHA256_HEADER, sum_hex), ("content-type", "application/octet-stream")], body, fpac_remote.limits.SMALL_BODY_BYTES_MAX, { _, b =>
+        answer.push_bytes(b)
+        .Ok(())
+    })?
+    let stored = stored_sum(h)
+    let ours = stored == .Some(sum)
+    match h.status {
+        201 if ours => Put.Created,
+        200 if ours => Put.Same,
+        409 if !ours && stored.is_some() => Put.Conflict { sha256: stored ?? sum },
+        n if n == 200 || n == 201 || n == 409 => {
+            let shown: Option<str> = if stored is .Some(s) { .Some(hex(s)) } else { .None }
+            fail RemoteError.Protocol("a put answered $n with checksum ${debugged(shown)}")
+        }
+        n => fail detail(n, answer),
+    }
+}
+
+/// The checksum an answer names, if it names one well.
+priv fn stored_sum(h: fpac_remote.http.Head) -> Option<[u8; 32]> {
+    unhex32(h.header(SHA256_HEADER)?)
+}
+
+/// Reads `buf.len()` bytes of `name` from `offset`: the bytes read
+/// (fewer only at the object's end), or None when it is absent.
+pub fn Remote.get_range<S: fpac_remote.http.Stream>(mut me: Remote<S>, name: str, offset: u64, mut buf: [u8]) -> Option<u64> fails { RemoteError } {
+    assert !buf.is_empty()
+    assert name_epoch(name).is_some() // a name we read is valid: {name}
+    let last = offset + buf.len() - 1
+    let range = "bytes=$offset-$last"
+    let at = 0u64
+    let small: Vec<u8> = []
+    // An error's text is kept apart from the object's bytes; it may be
+    // longer than the range, so its own bound is the small body's.
+    let h = me.call("GET", "/o/$name", [("range", range)], [], std.num.max(buf.len(), fpac_remote.limits.SMALL_BODY_BYTES_MAX), { status, b =>
+        if status != 206 && status != 200 {
+            small.push_bytes(b[..std.num.min(b.len(), 500u64.saturating_sub(small.len()))])
+            return .Ok(())
+        }
+        if at + b.len() > buf.len() {
+            return .Err("more than the range")
+        }
+        std.slice.copy_bytes(mut buf[at..at + b.len()], b)
+        at += b.len()
+        .Ok(())
+    })?
+    match h.status {
+        206 => .Some(at),
+        // a whole object no larger than the range
+        200 if offset == 0 => .Some(at),
+        404 => .None,
+        s => fail detail(s, small),
+    }
+}
+
+/// Streams all of `name` to `sink` and checks it against the checksum
+/// the remote stored with it: its length, or None when it is absent.
+pub fn Remote.get<S: fpac_remote.http.Stream>(mut me: Remote<S>, name: str, sink: ([u8]) -> ()) -> Option<u64> fails { RemoteError } {
+    assert name_epoch(name).is_some() // a name we read is valid: {name}
+    let hasher = std.crypto.Sha256.new()
+    let n = 0u64
+    let small: Vec<u8> = []
+    let h = me.call("GET", "/o/$name", [], [], fpac_remote.limits.OBJECT_BYTES_MAX, { status, b =>
+        if status != 200 {
+            small.push_bytes(b[..std.num.min(b.len(), 500u64.saturating_sub(small.len()))])
+            return .Ok(())
+        }
+        hasher.update(b)
+        n += b.len()
+        sink(b)
+        .Ok(())
+    })?
+    match h.status {
+        200 => {
+            let stored = (stored_sum(h) ?? fail RemoteError.Protocol("an object with no checksum"))
+            let got = hasher.finish()
+            if got == stored {
+                .Some(n)
+            } else {
+                fail RemoteError.Corrupt("$name: $n bytes hash ${hex(got)}, stored ${hex(stored)}")
+            }
+        }
+        404 => .None,
+        s => fail detail(s, small),
+    }
+}
+

@@ -1,0 +1,512 @@
+/// `fragment ask <agent> <text>`: ask another of your agents something
+/// (an agent asks another of its owner's), in a chat its owner sees.
+///
+/// The chat is `--chat`, or else one of the two agents and their owner
+/// (`<a>-<b>`, their labels in order, so either asking the other finds the
+/// same one), made the first time on the blessed `chat` template; a person
+/// asking finds their direct chat with the agent (`<agent>-chat`, as the
+/// shell names it). Each agent not in the chat is added as an editor, as
+/// the shell adds agents (decision 36: an agent shares its owner's
+/// fragments for them). The question is a message whose `to` names the
+/// asked agent (docs/chat-records.md), so its bridge takes it as a turn;
+/// the hop is that bridge's to count, never this post's (engine.rs,
+/// `hop_of`). `--wait` follows the chat's `work` for the asked agent's turn
+/// of that message, and prints its replies once the turn ends.
+/// `--return-to` (an agent's) names the chat it asks from instead: once the
+/// asked agent's turn is over, its bridge wakes the asking agent there with
+/// the answer, as a turn of its own, whether or not it still runs
+/// (docs/chat-records.md, "An ask").
+///
+/// Who may be asked is the computer's own list: an agent's `GET
+/// /api/computer` (its computer's agents, all its owner's), a person's
+/// `GET /api/computers`.
+namespace fragment.cli.ask
+
+/// `--wait`'s longest wait, in seconds. Its default, main.rs's flag's, is
+/// 150: under Hermes' terminal tool's own default of 180 s, so an agent's
+/// call says "no answer yet" rather than being cut; a longer wait needs the
+/// tool call's own timeout above it.
+pub const WAIT_S_MAX: u64 = 1_800
+/// How often `--wait` reads the chat's `work`.
+pub const POLL_MS: u64 = 2_000
+/// Pages of a channel one look reads, at most (1000 records each).
+priv const PAGES_MAX: u64 = 10
+/// A question asked again (the same `--id`: a replay) was posted before, so
+/// its answer may be on `work` already: `--wait` reads back this many of
+/// `work`'s records for it. One further back than that is not found.
+pub const REPLAY_BACK_RECORDS: i64 = 2_000
+
+/// An agent that may be asked: one its owner's computer runs.
+@derive(Eq)
+pub struct Agent {
+    /// Its agent fragment (`fred--k3x9`).
+    pub fragment: str,
+    /// Its identity (an npub), which a message's `to` names.
+    pub identity: str,
+    /// Its label (`fred`): how it is @mentioned.
+    pub name: str,
+    /// Its name (its agent fragment's title), as the signer's list says it
+    /// (`named`): what the CLI calls it (`shown`). None when the list does
+    /// not say, or it has none.
+    pub title: Option<str>,
+    /// Its owner, whose list names it for an agent asking (never printed).
+    pub owner: str,
+}
+
+impl std.Json for Agent {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("fragment", x.fragment)
+        o.field("identity", x.identity)
+        o.field("name", x.name)
+        o.field_if(x.title.is_some(), "title", x.title)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Agent.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        // what else its computer's list says of it is not asked for here
+        let f = js.fields(bytes, mut at, depth)?
+        Agent {
+            fragment: f.need("fragment")?,
+            identity: f.need("identity")?,
+            name: f.need("name")?,
+            title: f.or("title", .None)?,
+            owner: f.or("owner", "")?,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Agent")
+    }
+}
+
+/// What it is called: its name, else its label (docs/api.md, "An
+/// agent's name and picture").
+pub fn Agent.shown(me: Agent) -> str {
+    fragment.core.face.agent_name(me.title, me.fragment)
+}
+
+priv fn label(name: str) -> str {
+    fragment.proto.split_fragment_name(name).map_or(name.clone(), { move pair => let (label, _) = pair; label })
+}
+
+/// The agent `who` names: its fragment's name or its identity, else its
+/// label or its name (its title, as the signer's list says it: what a
+/// roster calls it) when only one agent answers to it (case aside, but for
+/// the identity). Else the agents that answer to it: none, or more than
+/// one (never a guess).
+pub fn pick(agents: [Agent], who: str) -> Result<Agent, Vec<Agent>> {
+    let who = base.trimmed(who)
+    let lower = base.lower(who)
+    if seq.find(agents, { a => a.identity == who || a.fragment == lower }) is .Some(a) {
+        return .Ok(a)
+    }
+    let many = seq.keep(agents, { a => label(a.fragment) == lower || std.text.ascii_lower_str(a.name) == lower || titled(a, lower) })
+    if many.len() == 1 { .Ok(many[0].clone()) } else { .Err(move many) }
+}
+
+priv fn titled(a: Agent, lower: str) -> bool {
+    (a.title is .Some(t) && base.lower(base.trimmed(t)) == lower)
+}
+
+/// `s` cut to at most `max` bytes (a label is ASCII), never ending in `-`.
+priv fn cut_label(s: str, max: u64) -> str {
+    base.trim_end(base.first_chars(s, max), "-")
+}
+
+/// The chat of two agents (fragment names, one owner's) and their owner:
+/// their labels in order, joined by `-`, each cut so the chat's host is one
+/// DNS label on any deployment, a branch's mark included (docs/api.md,
+/// Names). Either asking the other names the same chat.
+pub fn pair_label(a: str, b: str) -> str {
+    let max = fragment.proto.limits.LABEL_ROOM_MIN_BYTES
+    let (a, b) = (label(a), label(b))
+    let (first, second) = if a <= b { (a, b) } else { (b, a) }
+    let half = (max - 1) / 2
+    let out = if first.len() + 1 + second.len() <= max { "$first-$second" } else { "${cut_label(first, half)}-${cut_label(second, half)}" }
+    assert out.len() <= max && fragment.proto.valid_label(out) // a pair's label is a label whose name fits: {out}
+    out
+}
+
+/// The chat of two agents, named in full: their pair's label, and a suffix
+/// drawn from a digest of their identities, so either asking finds the
+/// same one, and two asking at once make one (the second's create is 409).
+pub fn pair_name(a: Agent, b: Agent) -> str {
+    let (x, y) = if a.identity <= b.identity { (a.identity.clone(), b.identity.clone()) } else { (b.identity.clone(), a.identity.clone()) }
+    let digest = std.crypto.sha256(std.bytes.of_str("fragment pair chat\0$x\0$y"))
+    fragment.proto.fragment_name(pair_label(a.fragment, b.fragment), [digest[0], digest[1], digest[2]])
+}
+
+/// A person's direct chat with an agent (its fragment's name), as the shell
+/// labels it: `<label>-chat`.
+pub fn direct_label(agent: str) -> str {
+    let max = fragment.proto.limits.LABEL_MAX_BYTES
+    let out = "${cut_label(label(agent), max - "-chat".len())}-chat"
+    assert out.len() <= max && fragment.proto.valid_label(out) // a direct chat's label is a label whose name fits: {out}
+    out
+}
+
+/// The asked agent's turn of the message at `seq` on `chat`, from records
+/// of the chat's `work` (docs/chat-records.md: its `turn.start` names the
+/// agent and the record that caused it).
+pub fn turn_for(work: [std.json.Value], agent: str, the_seq: i64) -> Option<str> {
+    let started = seq.find(seq.map(work, { r => js.at(r, "body") }), { b => is_word(b, "kind", "turn.start") && is_word(b, "agent", agent) && is_word(js.at(b, "cause"), "channel", "chat") && js.at(js.at(b, "cause"), "seq").as_i64() == .Some(the_seq) })
+    if started is .Some(b) { js.at(b, "turn").as_str() } else { .None }
+}
+
+/// `v[key] == word`.
+priv fn is_word(v: std.json.Value, key: str, word: str) -> bool {
+    js.at(v, key).as_str() == .Some(word.clone())
+}
+
+/// How `turn` ended, from records of `work`: its outcome, and its error.
+pub fn end_of(work: [std.json.Value], turn: str) -> Option<(str, Option<str>)> {
+    let ended = seq.find(seq.map(work, { r => js.at(r, "body") }), { b => is_word(b, "kind", "turn.end") && is_word(b, "turn", turn) })
+    if ended is .Some(b) { .Some((js.word(b, "outcome"), js.at(b, "error").as_str())) } else { .None }
+}
+
+/// One reply of the asked agent's turn.
+@derive(Eq, std.Json)
+pub struct Reply {
+    pub seq: i64,
+    pub text: str,
+    /// Files it carries (the chat's blobs).
+    pub attachments: u64,
+}
+
+/// `agent`'s replies in `turn`, from records of `chat`, in order.
+pub fn replies_of(chat: [std.json.Value], agent: str, turn: str) -> Vec<Reply> {
+    let ours = seq.keep(chat, { r => is_word(r, "principal", agent) && is_word(js.at(r, "body"), "turn", turn) && is_message(js.at(r, "body")) })
+    seq.map(ours, { r => Reply {
+        seq: js.at(r, "seq").as_i64() ?? 0,
+        text: js.word(js.at(r, "body"), "text"),
+        attachments: js.items(js.at(js.at(r, "body"), "attachments")).len(),
+    } })
+}
+
+/// A record's body with no kind, or a message's.
+priv fn is_message(body: std.json.Value) -> bool {
+    let fields = js.object(body) ?? sorted.Map.new()
+    !fields.contains("kind") || is_word(body, "kind", "message")
+}
+
+/// What `--wait` found: the asked agent's turn, how it ended, its replies.
+@derive(Eq, std.Json)
+pub struct Answer {
+    pub turn: str,
+    pub outcome: str,
+    @std.Json(omit_empty: true)
+    pub error: Option<str>,
+    pub replies: Vec<Reply>,
+}
+
+/// What `fragment ask` did.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Asked {
+    /// The chat's full name.
+    pub chat: str,
+    pub asked: Agent,
+    /// The question's record.
+    pub record: std.json.Value,
+    pub replayed: bool,
+    /// The chat was made for this question.
+    pub created: bool,
+    /// The agents added to the chat for it.
+    pub added: Vec<str>,
+    /// `--wait`: its answer, or none in the time given.
+    @std.Json(omit_empty: true)
+    pub answer: Option<Answer>,
+    /// `--return-to`: the chat its answer comes back to, in full.
+    @std.Json(omit_empty: true)
+    pub return_to: Option<str>,
+    @std.Json(omit_empty: true)
+    pub waited_s: Option<u64>,
+}
+
+priv fn coded(code: fragment.cli.api.Code, msg: str) -> fcli.Error {
+    fcli.own(fragment.cli.api.CodedError { code, msg: msg.clone() })
+}
+
+@derive(std.Json)
+priv struct Roster {
+    priv agents: Vec<Agent>,
+}
+
+@derive(std.Json)
+priv struct Computers {
+    priv computers: Vec<Roster>,
+}
+
+/// The asker (an agent; none for a person) and the agents it may ask.
+priv fn roster(c: fragment.cli.api.Client) -> (Option<Agent>, Vec<Agent>) needs { fcli.All } fails { fcli.Error } {
+    match c.agent() {
+        .Some(mode) => {
+            // the computer's own route: every agent it runs, all its owner's
+            let r = c.get("/api/computer")? // a `catch` takes an inner `?` too: only the reading has the context
+            let r = c.call_as<Roster>(r) catch { e => fail e.context("reading this computer's agents") }
+            let me = (seq.find(r.agents, { a => a.fragment == mode.agent }) ?? fail coded(fragment.cli.api.Code.Forbidden, "${mode.agent} does not run on this computer"))
+            (.Some(me), r.agents.clone())
+        }
+        .None => {
+            let r = c.get("/api/computers")?
+            let r = c.call_as<Computers>(r) catch { e => fail e.context("reading your computer's agents") }
+            (Option<Agent>.None, seq.flat_map(r.computers, { c => c.agents.clone() }))
+        }
+    }
+}
+
+/// The chat's members, or none when there is no such chat.
+priv fn members(c: fragment.cli.api.Client, chat: str) -> Option<fragment.proto.MemberList> needs { fcli.All } fails { fcli.Error } {
+    let r = c.get("/api/f/$chat/members")?
+    if r.status == 404 {
+        return .None
+    }
+    .Some(c.call_as<fragment.proto.MemberList>(r)?)
+}
+
+/// A chat this makes is titled as the shell titles a new one: its own
+/// title, never its agents' names, which a rename would leave behind (the
+/// owner's shell titles it from its first message).
+pub const UNTITLED_CHAT: str = "New chat"
+
+/// Each agent's name, as the signer's list says it now: a person's own
+/// list, or an agent's of its owner's (`?for=`), where its owner's agents
+/// are. A list that does not read names them by their labels.
+priv fn named(c: fragment.cli.api.Client, asker: Option<Agent>, agents: [Agent]) -> Vec<Agent> needs { fcli.All } {
+    let listed = match (try listing(c, names_path(c.signer, asker))) {
+        .Ok(v) => js.items(js.at(v, "fragments")),
+        .Err(_) => return seq.map(agents, { a => a.clone() }),
+    }
+    seq.map(agents, { a => Agent { title: title_in(listed, a.fragment), ..a.clone() } })
+}
+
+priv fn listing(c: fragment.cli.api.Client, path: str) -> std.json.Value needs { fcli.All } fails { fcli.Error } {
+    c.call(c.get(path)?)?
+}
+
+priv fn title_in(listed: [std.json.Value], fragment: str) -> Option<str> {
+    let row = seq.find(listed, { f => is_word(f, "name", fragment) }) ?? { return .None }
+    js.at(row, "title").as_str()
+}
+
+/// The list that names an agent's fellow agents: its owner's, `for` named
+/// once. An agent's CLI on its computer acts for its owner already
+/// (`FRAGMENT_FOR`), which the signer adds itself (`Signer::path`), and the
+/// platform refuses `for` named twice (Alex's review of #630).
+priv fn names_path(signer: fragment.cli.api.Signer, asker: Option<Agent>) -> str {
+    match (signer, asker) {
+        (.Agent(fragment.cli.api.AgentMode { acting_for: .Some(_), .. }), _) => "/api/fragments",
+        (_, .Some(a)) if !a.owner.is_empty() => "/api/fragments?for=${a.owner}",
+        _ => "/api/fragments",
+    }
+}
+
+/// Asks `who` `text`, as the CLI's signer: finds or makes the chat, adds
+/// whoever of the two is missing, posts, and with `wait` follows the
+/// asked agent's turn to its end; with `return_to` (an agent's), its
+/// answer comes back to that chat as the asking agent's turn instead.
+pub fn ask(c: fragment.cli.api.Client, who: str, text: str, chat: Option<str>, wait: Option<u64>, return_to: Option<str>, move id: str) -> Asked needs { fcli.All } fails { fcli.Error } {
+    let text = base.trim(text)
+    if text.is_empty() {
+        fail coded(fragment.cli.api.Code.InvalidUsage, "ask something: the text is empty")
+    }
+    if wait is .Some(s) && !(s >= 1 && s <= WAIT_S_MAX) {
+        fail coded(fragment.cli.api.Code.InvalidUsage, "--wait is 1 to $WAIT_S_MAX seconds")
+    }
+    if wait.is_some() && return_to.is_some() {
+        fail coded(fragment.cli.api.Code.InvalidUsage, "--wait prints the answer; --return-to has it come back as a turn: one of the two")
+    }
+    let (asker, unnamed) = roster(c)?
+    let agents = named(c, asker, unnamed)
+    // the chat the answer comes back to: one the asking agent answers in
+    let return_to: Option<str> = match (return_to, asker) {
+        (.None, _) => Option<str>.None,
+        (.Some(_), .None) => fail coded(fragment.cli.api.Code.InvalidUsage, "--return-to is an agent's: a person reads the answer where they asked, or with --wait"),
+        (.Some(r), .Some(me)) => {
+            let full = c.fragment(base.trim(r))?
+            let list = (members(c, full)? ?? fail coded(fragment.cli.api.Code.NotFound, "no chat named $full"))
+            if !list.members.any({ m => m.principal == me.identity && m.role >= fragment.proto.Role.Editor }) {
+                fail coded(fragment.cli.api.Code.Forbidden, "${me.shown()} is no editor of $full, so its answer cannot come back there: return to a chat it answers in")
+            }
+            // a turn there is recorded on its `work`: a chat's
+            let channels = c.call(c.get("/api/f/$full/channels")?)?
+            if !(has(channels, "chat") && has(channels, "work")) {
+                fail coded(fragment.cli.api.Code.InvalidRequest, "$full is no chat: an answer comes back as a turn in a chat")
+            }
+            .Some(full)
+        }
+    }
+    let asked = match pick(agents, who) {
+        .Ok(a) => a.clone(),
+        .Err(many) if many.len() > 1 => {
+            let fragments = many.map({ a => a.fragment.clone() })
+            fail coded(fragment.cli.api.Code.Conflict, "${base.quoted(who)} names ${many.len()} agents (${std.text.join(fragments, ", ")}): name one by its fragment")
+        }
+        .Err(_) => {
+            let names = seq.keep(agents, { a => !(asker is .Some(me) && me.identity == a.identity) }).map({ a => "${a.shown()} (${a.fragment})" })
+            fail coded(fragment.cli.api.Code.NotFound, "${base.quoted(who)} is none of the agents that may be asked here (${if names.is_empty() { "none" } else { std.text.join(names, ", ") }})")
+        }
+    }
+    if (asker is .Some(a) && a.identity == asked.identity) {
+        fail coded(fragment.cli.api.Code.InvalidUsage, "an agent asks another agent, not itself")
+    }
+    // the chat: one named (--chat), the two agents' (named in full), or a
+    // person's direct chat with the agent (by its label, as the shell's)
+    let (found, make) = match (chat, asker) {
+        (.Some(named), _) => (Option.Some(c.fragment(base.trim(named))?), Option<std.json.Value>.None),
+        (.None, .Some(a)) => {
+            let full = pair_name(a, asked)
+            (Option.Some(full.clone()), Option.Some(js.obj([("name", js.of(full))])))
+        }
+        (.None, .None) => {
+            let label = direct_label(asked.fragment)
+            ((try c.fragment(label)).ok(), Option.Some(js.obj([("label", js.of(label))])))
+        }
+    }
+
+    // found, or (ours to name) made
+    let created = false
+    let existing = match found {
+        .Some(full) => if members(c, full)? is .Some(m) { Option.Some((full.clone(), m.clone())) } else { Option<(str, fragment.proto.MemberList)>.None },
+        .None => Option<(str, fragment.proto.MemberList)>.None,
+    }
+    let (full, list) = match (existing, make) {
+        (.Some(found), _) => found.clone(),
+        (.None, .Some(asks)) => {
+            let make = asks.clone()
+            js.put(mut make, "template", js.text("chat"))
+            js.put(mut make, "title", js.of(UNTITLED_CHAT))
+            let made = c.post_json("/api/fragments", make)?
+            let full = if made.status == 409 {
+                // made meanwhile (the other agent asking at once): the same chat
+                (found ?? fail coded(fragment.cli.api.Code.ServerError, "a chat made under a label was 409"))
+            } else {
+                created = true
+                c.call_as<fragment.proto.Created>(made)?.name
+            }
+            let list = (members(c, full)? ?? fail coded(fragment.cli.api.Code.ServerError, "$full was made, and has no members"))
+            (full, list)
+        }
+        (.None, .None) => fail coded(fragment.cli.api.Code.NotFound, "no chat named ${found ?? ""}"),
+    }
+    let channels = c.call(c.get("/api/f/$full/channels")?)?
+    let listed = js.items(js.at(channels, "channels"))
+    let postable_chat = listed.any({ ch => js.at(ch, "name").as_str() == .Some("chat") && js.at(ch, "post").as_str().is_some() })
+    if !postable_chat {
+        fail coded(fragment.cli.api.Code.InvalidRequest, "$full is no chat: it has no channel `chat` to post on (pass --chat)")
+    }
+    let work_seq = seq.find_map(listed, { ch => if is_word(ch, "name", "work") { js.at(ch, "seq").as_i64() } else { .None } }) ?? 0
+
+    // each of the two in it, an editor (an agent's turns are recorded on `work`)
+    let added: Vec<str> = []
+    let both: Vec<(Agent, bool)> = []
+    if asker is .Some(a) {
+        both.push((a.clone(), false))
+    }
+    both.push((asked.clone(), true))
+    for (who, must) in both {
+        match seq.find(list.members, { m => m.principal == who.identity }) {
+            .Some(m) if must && m.role < fragment.proto.Role.Editor => {
+                fail coded(fragment.cli.api.Code.Forbidden, "${who.shown()} is a viewer in $full, so it cannot answer there (its turns are an editor's): ask it in another chat")
+            }
+            .Some(_) => {}
+            .None => {
+                let r = c.put_json("/api/f/$full/members/${who.identity}", js.obj([("role", js.text("editor"))]))?
+                if r.ok() {
+                    added.push(who.identity.clone())
+                } else if must {
+                    let e = r.refusal()
+                    fail coded(e.code, "${who.shown()} is not in $full, and adding it was refused (${e.msg}): only the chat's owner, or their agent, adds agents to it")
+                }
+                // the asker not added (a chat its owner only edits): it posts acting for them
+            }
+        }
+    }
+    if !added.is_empty() {
+        list = (members(c, full)? ?? list)
+    }
+    assert list.members.any({ m => m.principal == asked.identity }) // the asked agent is in the chat before it is asked
+
+    let body = js.obj([("text", js.of(text)), ("to", js.list([js.of(asked.identity)]))])
+    if return_to is .Some(r) {
+        js.put(mut body, "return_to", js.of(r))
+    }
+    let posted = posting(c, full, fragment.proto.PostRecord { id: id.clone(), body }) catch { e => fail e.calling(fcli.CallId.post(id)) }
+    let at = posted.record.seq
+    let record = js.of(posted.record)
+    // a replay's turn may have run already: read `work` back for it
+    let from = if posted.replayed { std.num.max((work_seq - REPLAY_BACK_RECORDS), 0) } else { work_seq }
+    let answer: Option<Answer> = match wait {
+        .Some(s) => answered(c, full, asked.identity, at, from, os.secs(s))?,
+        .None => .None,
+    }
+    Asked { chat: full, asked, record, replayed: posted.replayed, created, added, answer, return_to, waited_s: wait }
+}
+
+priv fn posting(c: fragment.cli.api.Client, chat: str, post: fragment.proto.PostRecord) -> fragment.proto.Posted needs { fcli.All } fails { fcli.Error } {
+    c.call_as<fragment.proto.Posted>(c.post_json_by_id("/api/f/$chat/channels/chat", post)?)?
+}
+
+/// Whether a fragment's `channels` answer names one `name`.
+priv fn has(channels: std.json.Value, name: str) -> bool {
+    js.items(js.at(channels, "channels")).any({ ch => is_word(ch, "name", name) })
+}
+
+/// Records of `channel` after `after`, at most `PAGES_MAX` pages, and the
+/// cursor after them.
+priv fn records_after(c: fragment.cli.api.Client, chat: str, channel: str, after: i64) -> (Vec<std.json.Value>, i64) needs { fcli.All } fails { fcli.Error } {
+    let out: Vec<std.json.Value> = []
+    let cursor = after
+    // bounded: PAGES_MAX pages
+    for _ in 0..PAGES_MAX {
+        let page = c.call(c.get("/api/f/$chat/channels/$channel?after=$cursor")?)?
+        let records = js.items(js.at(page, "records"))
+        let next = (js.at(page, "next").as_i64() ?? cursor)
+        // a page cut by its bytes says `more` (an older platform's does not)
+        let full = (js.at(page, "more").as_bool() ?? records.len() >= 1000)
+        out.append_cloned(records)
+        if next <= cursor || !full {
+            cursor = std.num.max(next, cursor)
+            break
+        }
+        cursor = next
+    }
+    (out, cursor)
+}
+
+/// Follows the chat's `work` from `work_seq` until the asked agent's turn
+/// of the record at `asked_at` ends, or `limit` passes: its replies, or none.
+priv fn answered(c: fragment.cli.api.Client, chat: str, agent: str, asked_at: i64, work_seq: i64, limit: u64) -> Option<Answer> needs { fcli.All } fails { fcli.Error } {
+    let begun = os.Instant.now()
+    let seen: Vec<std.json.Value> = []
+    let cursor = work_seq
+    let turn: Option<str> = .None
+    // bounded by the deadline: one look every POLL_MS
+    loop {
+        let (more, next) = records_after(c, chat, "work", cursor)?
+        cursor = next
+        seen.append_cloned(more)
+        if turn.is_none() {
+            turn = turn_for(seen, agent, asked_at)
+        }
+        if turn is .Some(t) {
+            if end_of(seen, t) is .Some((outcome, error)) {
+                let (said, _) = records_after(c, chat, "chat", asked_at)?
+                return .Some(Answer { turn: t.clone(), outcome, error, replies: replies_of(said, agent, t) })
+            }
+            // only its own records matter from here
+            seen = seen.filter({ r => is_word(js.at(r, "body"), "turn", t) })
+        } else {
+            // the start may be in a later page; a record of no turn of its is none of ours
+            seen = seen.filter({ r => is_word(js.at(r, "body"), "agent", agent) })
+        }
+        let left = limit.saturating_sub(begun.elapsed())
+        if left == 0 {
+            return .None
+        }
+        fcli.sleep(std.num.min(left, os.ms(POLL_MS)))
+    }
+}
+

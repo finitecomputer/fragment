@@ -1,0 +1,299 @@
+/// An org's content governance (docs/cloudflare-v1.md, decisions 69 to
+/// 71; docs/api.md, Org content), at its public routes on the Stripe
+/// fake. Who pays offers the first content admin's place, and once anyone
+/// accepts one, their other "firsts" lapse; no billing admin, seat,
+/// stranger or agent holds any content power. An accepted admin offers the
+/// next, withdraws an offer, and steps admins down (never the last), each
+/// one logged in the change's own turn; a client's id never collides with
+/// the platform's. An offer is answered once, and accepted only while its
+/// grounds hold: one an admin made lapses as they step down, across a
+/// restart, while a new one is accepted. An org's content outlives its
+/// billing; an org dropped takes its offers with it, so no one's list of
+/// offers breaks; a sole admin's wipe waits on an operator's recovery,
+/// which no offer waiting blocks.
+namespace fragment.e2e.lanes.governance
+
+priv fn governance_content(root: str, api: fragment.e2e.api.Api, who: fragment.nip98.Keys) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(who, "GET", "$root/content", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+priv fn governance_offer(root: str, api: fragment.e2e.api.Api, who: fragment.nip98.Keys, id: str, to: fragment.nip98.Keys) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(who, "POST", "$root/content-admin-offers", .Some(js.obj([("id", js.of(id)), ("email", js.of(fragment.e2e.api.Api.email_of(to)))])))?
+}
+
+priv fn governance_reply(root: str, api: fragment.e2e.api.Api, who: fragment.nip98.Keys, offer: str, verb: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(who, "POST", "$root/content-admin-offers/$offer/$verb", .Some(js.obj([])))?
+}
+
+priv fn governance_person(v: std.json.Value, id: str) -> std.json.Value {
+    (js.items(js.at(v, "people")).find({ p => js.at(p, "person") == js.of(id) }) ?? std.json.Value.Null)
+}
+
+priv fn governance_id_of(r: fragment.e2e.api.Reply) -> str {
+    "${(js.at(r.body, "id").as_str() ?? "")}"
+}
+
+priv fn governance_entries_of(api: fragment.e2e.api.Api, s: fragment.e2e.Suite, cat_id: str, org: str) -> u64 needs { e2e.All } {
+    ((try api.signed(s.operator, "GET", "/api/admin/orgs/$org/content", .None))
+        .map({ move r => js.items(js.at(r.body, "log")).filter({ e => js.at(e, "action") == js.text("wiped") && js.at(e, "subject") == js.of(cat_id) }).len() }).ok() ?? 0)
+}
+
+pub fn governance(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("governance", [fragment.e2e.needs.Need.Fakes]) {
+        return
+    }
+    let pam = api.person()?
+    let org = fragment.e2e.lanes.billing.buys(s, api, pam)?
+    let root = "/api/orgs/$org"
+    let bea = api.person()?
+    let r = api.signed(pam, "POST", "/api/org/admins", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(bea)))])))?
+    fragment.e2e.lanes.billing.answer(api, bea, (js.at(js.at(r.body, "admin"), "id").as_str() ?? ""), "accept")?
+
+    // billing_admin_has_no_content_power, nor an agent
+    let cat = api.person()?
+    let cat_id = api.identity(cat)?
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let made = api.signed(cat, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, cat)))])))?
+    if !(made.status == 200) { fail base.oops("an agent of cat's: $made") }
+    let refused: Vec<(str, fragment.e2e.api.Reply, u16)> = [
+        ("a billing admin offers no place", governance_offer(root, api, bea, "bea-1", cat)?, 403),
+        ("nor reads its content", api.signed(bea, "GET", "$root/content", .None)?, 403),
+        ("nor steps anyone down", api.signed(bea, "DELETE", "$root/content-admins/$cat_id", .None)?, 403),
+        ("who pays reads none of it", api.signed(pam, "GET", "$root/content", .None)?, 403),
+        ("an agent offers none", governance_offer(root, api, hand, "agent-1", cat)?, 403),
+        ("nor reads it", api.signed(hand, "GET", "$root/content", .None)?, 403),
+        ("nor lists offers", api.signed(hand, "GET", "/api/orgs/offers", .None)?, 403),
+        ("nor answers one", governance_reply(root, api, hand, "cof-0000000000000000", "accept")?, 403),
+        ("nor withdraws one", api.signed(hand, "DELETE", "$root/content-admin-offers/cof-0000000000000000", .None)?, 403),
+        ("nor steps anyone down", api.signed(hand, "DELETE", "$root/content-admins/$cat_id", .None)?, 403),
+    ]
+    let all = refused.all({ pair => let (_, r, status) = pair; r.status == status })
+    s.ok(
+        "billing_admin_has_no_content_power: a billing admin offers no content admin's place, reads none of its content and steps no one down; who pays reads none; an agent does none of it (403)",
+        all,
+        js.of(refused.map({ pair => let (w, r, _) = pair; js.list([js.of(w), js.of(r.status), js.of(r.body)]) })),
+    )
+
+    // who pays offers the first; once anyone accepts one, the rest lapse
+    let first = governance_offer(root, api, pam, "first", cat)?
+    let first_id = governance_id_of(first)
+    let again = governance_offer(root, api, pam, "first", cat)?
+    let other = governance_offer(root, api, pam, "first", bea)?
+    let kim = api.person()?
+    let to_kim = governance_offer(root, api, pam, "first-kim", kim)?
+    let theirs = api.signed(cat, "GET", "/api/orgs/offers", .None)?
+    let sal = api.person()?
+    let not_theirs = governance_reply(root, api, sal, first_id, "accept")?
+    let took = governance_reply(root, api, cat, first_id, "accept")?
+    let kim_late = governance_reply(root, api, kim, governance_id_of(to_kim), "accept")?
+    let pam_again = governance_offer(root, api, pam, "second", sal)?
+    let lapsed_logged = js.items(js.at(governance_content(root, api, cat), "log")).any({ e => js.at(e, "action") == js.text("admin-accepted") && js.at(js.at(e, "detail"), "lapsed") == js.list([js.of(governance_id_of(to_kim))]) })
+    s.ok(
+        "who pays offers the first content admin's place, once by its id (another email under it: 409), waiting on its email and no one else's to answer (404); once one is accepted, its other \"firsts\" lapse with it, named in its entry (their accept: 404), and who pays offers no more (403)",
+        first.status == 200
+            && js.at(first.body, "grounds") == js.text("payer")
+            && js.at(first.body, "answer").is_null()
+            && js.at(again.body, "id") == js.of(first_id)
+            && other.status == 409
+            && (js.array(js.at(theirs.body, "offers")) is .Some(o) && o.any({ x => js.at(x, "id") == js.of(first_id) }))
+            && not_theirs.status == 404
+            && took.status == 200
+            && js.at(took.body, "answer") == js.text("accepted")
+            && kim_late.status == 404
+            && lapsed_logged
+            && pam_again.status == 403,
+        js.list([js.of(first.body), js.of(other.body), js.of(not_theirs.body), js.of(took.body), js.of(kim_late.body), js.of(pam_again.body)]),
+    )
+    // R1: an admin's offer to someone whose old offer lapsed is a new one, accepted
+    let to_kim_again = governance_offer(root, api, cat, "kim-2", kim)?
+    let kim_took = governance_reply(root, api, kim, governance_id_of(to_kim_again), "accept")?
+    let kim_down = api.signed(cat, "DELETE", "$root/content-admins/${api.identity(kim)?}", .None)?
+    s.ok(
+        "an admin's offer to someone whose earlier offer lapsed is a new one, on the admin's grounds, and is accepted",
+        to_kim_again.status == 200 && js.at(to_kim_again.body, "id") != js.at(to_kim.body, "id") && js.at(to_kim_again.body, "grounds") == js.text("admin") && kim_took.status == 200 && kim_down.status == 200,
+        js.list([js.of(to_kim_again.body), js.of(kim_took.body)]),
+    )
+
+    // role_answer_conflict
+    let replayed = governance_reply(root, api, cat, first_id, "accept")?
+    let declined = governance_reply(root, api, cat, first_id, "decline")?
+    s.ok(
+        "role_answer_conflict: its accept again answers as it did; a decline after it is refused (409) and changes nothing",
+        replayed.status == 200 && js.at(replayed.body, "answer") == js.text("accepted") && declined.status == 409 && js.at(governance_person(governance_content(root, api, cat), cat_id), "admin") == js.yes(true),
+        js.list([js.of(replayed.body), js.of(declined.body)]),
+    )
+
+    // accepted_admin_controls: offers, withdraws, steps down, never the last
+    let dan = api.person()?
+    let dan_id = api.identity(dan)?
+    let to_dan = governance_offer(root, api, cat, "dan-1", dan)?
+    let dan_took = governance_reply(root, api, dan, governance_id_of(to_dan), "accept")?
+    let fay = api.person()?
+    let to_fay = governance_offer(root, api, cat, "fay-1", fay)?
+    let withdrawn = api.signed(cat, "DELETE", "$root/content-admin-offers/${governance_id_of(to_fay)}", .None)?
+    let fay_late = governance_reply(root, api, fay, governance_id_of(to_fay), "accept")?
+    let down = api.signed(cat, "DELETE", "$root/content-admins/$dan_id", .None)?
+    let last = api.signed(cat, "DELETE", "$root/content-admins/$cat_id", .None)?
+    let view = governance_content(root, api, cat)
+    let actions: Vec<str> = seq.filter_map(js.items(js.at(view, "log")), { e => js.at(e, "action").as_str() })
+    let no_email = !"${e2e.said(js.at(view, "log"))}".contains("@e2e.test")
+    s.ok(
+        "accepted_admin_controls: a content admin offers the next, withdraws an offer (its answer then 404), steps an admin down (still in its content), never the last (409); each change is in its governance log, which names no email",
+        dan_took.status == 200
+            && withdrawn.status == 200
+            && js.at(withdrawn.body, "answer") == js.text("withdrawn")
+            && fay_late.status == 404
+            && down.status == 200
+            && js.at(down.body, "admin") == js.yes(false)
+            && last.status == 409
+            && js.at(governance_person(view, cat_id), "admin") == js.yes(true)
+            && ["admin-stepped-down", "admin-offer-withdrawn", "admin-accepted", "admin-offered"].all({ a => actions.contains(a) })
+            && no_email,
+        js.obj([
+            ("withdrawn", js.of(withdrawn.body)),
+            ("down", js.of(down.body)),
+            ("last", js.of(last.body)),
+            ("log", js.of(actions)),
+        ]),
+    )
+
+    // a client's id never takes the platform's: an offer named for another's answer
+    let gus = api.person()?
+    let to_gus = governance_offer(root, api, cat, "gus-1", gus)?
+    let squat = governance_offer(root, api, cat, "answer:${governance_id_of(to_gus)}", sal)?
+    let gus_took = governance_reply(root, api, gus, governance_id_of(to_gus), "accept")?
+    let logged = js.items(js.at(governance_content(root, api, cat), "log")).any({ e => js.at(e, "action") == js.text("admin-accepted") && js.at(e, "request") == js.text("answer:${governance_id_of(to_gus)}") })
+    s.ok(
+        "a client's id is kept as its kind's (offer:…), never the platform's: an offer named for another's answer leaves that answer logged",
+        squat.status == 200 && gus_took.status == 200 && logged,
+        js.list([js.of(squat.body), js.of(gus_took.body)]),
+    )
+
+    // an admin's offer lapses as they step down, across a restart; a new one is accepted
+    let to_dan = governance_offer(root, api, cat, "dan-2", dan)?
+    governance_reply(root, api, dan, governance_id_of(to_dan), "accept")?
+    let hal = api.person()?
+    let dans = governance_offer(root, api, dan, "hal-1", hal)?
+    let dan_self = governance_offer(root, api, dan, "self-1", sal)?
+    let down = api.signed(cat, "DELETE", "$root/content-admins/$dan_id", .None)?
+    if !(dans.status == 200 && dan_self.status == 200 && down.status == 200) { fail base.oops("dan's offers made, then dan stepped down: $dans; $down") }
+    let api = if s.runs("governance", [fragment.e2e.needs.Need.Node])? {
+        s.stop()?
+        s.start(false)?
+    } else {
+        api.clone()
+    }
+    let hal_late = governance_reply(root, api, hal, governance_id_of(dans), "accept")?
+    let fresh = governance_offer(root, api, cat, "hal-2", hal)?
+    let hal_took = governance_reply(root, api, hal, governance_id_of(fresh), "accept")?
+    s.ok(
+        "stale_offer_refused_after_restart: an offer whose maker stepped down was taken back with them, and after a restart is still refused (404); a new one is accepted",
+        hal_late.status == 404 && fresh.status == 200 && hal_took.status == 200 && js.at(governance_person(governance_content(root, api, cat), api.identity(hal)?), "admin") == js.yes(true),
+        js.list([js.of(hal_late.body), js.of(fresh.body), js.of(hal_took.body)]),
+    )
+
+    // an org dropped takes its offers with it: no one's list breaks
+    let ivy = api.person()?
+    let ivy_org = api.signed(s.operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(ivy))), ("kind", js.text("seat"))])))?
+    let ivy_org = "${(js.at(js.at(ivy_org.body, "org"), "id").as_str() ?? fail base.oops("ivy's comped org"))}"
+    let joy = api.person()?
+    let orphan = api.signed(s.operator, "POST", "/api/admin/orgs/$ivy_org/content-admin-offers", .Some(js.obj([("id", js.text("recover-ivy")), ("email", js.of(fragment.e2e.api.Api.email_of(joy)))])))?
+    let kept = governance_offer(root, api, cat, "joy-1", joy)?
+    let r = api.signed(pam, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(ivy)))])))?
+    let moved = fragment.e2e.lanes.billing.answer(api, ivy, (js.at(js.at(r.body, "seat"), "id").as_str() ?? ""), "accept")?
+    let gone = s.eventually(fragment.e2e.lanes.billing.PUSHED, { => ((try api.signed(s.operator, "GET", "/api/admin/orgs/$ivy_org", .None)) is .Ok(r) && r.status == 404) })
+    let joys = api.signed(joy, "GET", "/api/orgs/offers", .None)?
+    s.ok(
+        "an org dropped with no one in its content takes its offers with it: their recipient's list still answers, the other org's offer in it",
+        orphan.status == 200 && kept.status == 200 && moved.status == 200 && gone && joys.status == 200
+            && (js.array(js.at(joys.body, "offers")) is .Some(o) && o.len() == 1 && js.at(o[0], "id") == js.at(kept.body, "id")),
+        js.list([js.of(orphan.body), js.of(moved.body), js.of(joys.body)]),
+    )
+
+    // its content outlives its billing
+    let sub = fragment.e2e.lanes.billing.subscription_of(s, org)? ?? fail base.oops("the org's subscription")
+    s.stripe()?.set_status(sub, "canceled") catch { e => fail base.oops("$e") }
+    if !(s.eventually(fragment.e2e.lanes.billing.PUSHED, { => js.at(js.at(fragment.e2e.lanes.billing.seat(api, pam), "seat"), "good") == js.yes(false) })) { fail base.oops("the subscription lapses: ${e2e.said(fragment.e2e.lanes.billing.seat(api, pam))}") }
+    // who paid steps down and leaves while the other admin stays; then the
+    // other, alone there, takes a seat in another org, which ends its billing
+    let ivy_left = api.signed(ivy, "POST", "/api/seat/leave", .Some(js.obj([])))?
+    let pam_row = "${(js.at(js.at(fragment.e2e.lanes.billing.seat(api, pam), "seat"), "id").as_str() ?? "")}"
+    let pam_down = api.signed(pam, "DELETE", "/api/org/admins/$pam_row", .None)?
+    let pam_left = api.signed(pam, "POST", "/api/seat/leave", .Some(js.obj([])))?
+    let fio = api.person()?
+    fragment.e2e.lanes.billing.buys(s, api, fio)?
+    let to_bea = api.signed(fio, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(bea)))])))?
+    let bea_moved = fragment.e2e.lanes.billing.answer(api, bea, (js.at(js.at(to_bea.body, "seat"), "id").as_str() ?? ""), "accept")?
+    if !(ivy_left.status == 200 && pam_down.status == 200 && pam_left.status == 200 && bea_moved.status == 200) { fail base.oops("the billing side goes: $ivy_left; $pam_down; $pam_left; $bea_moved") }
+    let billing_gone = s.eventually(fragment.e2e.lanes.billing.PUSHED, { => fragment.e2e.lanes.billing.org_of(api, pam).is_empty() && fragment.e2e.lanes.billing.org_of(api, bea) != org })
+    let kept = api.signed(cat, "GET", "$root/content", .None)?
+    let listed = api.signed(s.operator, "GET", "/api/admin/orgs/$org", .None)?
+    s.ok(
+        "its billing ended and everyone in it gone, the org stays for its content: its admins read it, and an operator finds it",
+        billing_gone && kept.status == 200 && listed.status == 200,
+        js.list([js.of(kept.body), js.of(listed.status)]),
+    )
+
+    let refused: Vec<(str, fragment.e2e.api.Reply, u16)> = [
+        ("unsigned (401)", api.unsigned("GET", "$root/content", .None)?, 401),
+        ("an org that is none (404)", api.signed(cat, "GET", "/api/orgs/org-0000000000000000/content", .None)?, 404),
+        ("a log page's before that is no number (400)", api.signed(cat, "GET", "$root/content?before=soon", .None)?, 400),
+        ("an offer with a field it does not take (400)", api.signed(cat, "POST", "$root/content-admin-offers", .Some(js.obj([("id", js.text("z")), ("email", js.text("a@e2e.test")), ("admin", js.yes(true))])))?, 400),
+        ("an offer to no email (400)", api.signed(cat, "POST", "$root/content-admin-offers", .Some(js.obj([("id", js.text("z")), ("email", js.text("nobody"))])))?, 400),
+        ("an operator's recovery while it has admins (403)", api.signed(s.operator, "POST", "/api/admin/orgs/$org/content-admin-offers", .Some(js.obj([("id", js.text("r0")), ("email", js.of(fragment.e2e.api.Api.email_of(sal)))])))?, 403),
+    ]
+    let all = refused.all({ pair => let (_, r, status) = pair; r.status == status })
+    s.ok("and refused: each says why", all, js.of(refused.map({ pair => let (w, r, _) = pair; js.list([js.of(w), js.of(r.status), js.of(r.body)]) })))
+
+    // a sole admin's wipe: their place goes, and an operator recovers it,
+    // whatever offers wait
+    if !s.runs("governance", [fragment.e2e.needs.Need.Operator])? {
+        s.skip("a sole content admin's wipe leaves the org to an operator's recovery", "it needs an operator key no person holds (a wipe's)")
+        return
+    }
+    let wiper = s.wiper.clone() ?? fail base.oops("Need::Operator lends an operator key")
+    for who in [dan, gus, hal] {
+        let id = api.identity(who)?
+        let down = api.signed(cat, "DELETE", "$root/content-admins/$id", .None)?
+        if !(down.status == 200) { fail base.oops("$id steps down: $down") }
+    }
+    // cat, an admin of a second org too (an operator's comp, its first by recovery)
+    let lou = api.person()?
+    let lou_org = api.signed(s.operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(lou))), ("kind", js.text("seat"))])))?
+    let lou_org = "${(js.at(js.at(lou_org.body, "org"), "id").as_str() ?? fail base.oops("lou's comped org"))}"
+    let to_cat = api.signed(s.operator, "POST", "/api/admin/orgs/$lou_org/content-admin-offers", .Some(js.obj([("id", js.text("cat")), ("email", js.of(fragment.e2e.api.Api.email_of(cat)))])))?
+    let cat_second = api.signed(cat, "POST", "/api/orgs/$lou_org/content-admin-offers/${governance_id_of(to_cat)}/accept", .Some(js.obj([])))?
+    if !(cat_second.status == 200) { fail base.oops("cat in lou's org's content too: $cat_second") }
+    let waiting = governance_offer(root, api, cat, "waits", sal)?
+    // the wipe's registry step fails just after its orgs' content: run
+    // again, it finishes, each org logged once
+    let failed = api.unsigned("POST", "/api/test/registry", .Some(js.obj([("failWipeRows", js.of(1i64))])))?
+    let (first_try, _) = fragment.e2e.lanes.billing.wipe_until_done(api, wiper, cat_id)?
+    let (wiped, _) = fragment.e2e.lanes.billing.wipe_until_done(api, wiper, cat_id)?
+    s.ok(
+        "a wipe whose registry step failed after its orgs' content is run again and finishes, each org's place and offers written once, one entry each",
+        failed.status == 200 && js.at(first_try.body, "state") != js.text("wiped") && wiped.status == 200 && js.at(wiped.body, "state") == js.text("wiped") && governance_entries_of(api, s, cat_id, org) == 1 && governance_entries_of(api, s, cat_id, lou_org) == 1,
+        js.obj([("first", js.of(first_try.body)), ("then", js.of(wiped.body))]),
+    )
+    // the operator's recovery goes to kim, whose payer offer lapsed: a new one
+    let recover = api.signed(s.operator, "POST", "/api/admin/orgs/$org/content-admin-offers", .Some(js.obj([("id", js.text("recover-1")), ("email", js.of(fragment.e2e.api.Api.email_of(kim)))])))?
+    let kim_took = governance_reply(root, api, kim, governance_id_of(recover), "accept")?
+    let sal_late = governance_reply(root, api, sal, governance_id_of(waiting), "accept")?
+    let view = governance_content(root, api, kim)
+    let wiped_entry = js.items(js.at(view, "log")).any({ e => js.at(e, "action") == js.text("wiped") && js.at(e, "subject") == js.of(cat_id) && (js.array(js.at(js.at(e, "detail"), "withdrawn")) is .Some(w) && w.contains(js.of(governance_id_of(waiting)))) })
+    let recovered = js.items(js.at(view, "log")).any({ e => js.at(e, "action") == js.text("admin-offered") && js.at(js.at(e, "detail"), "grounds") == js.text("operator") })
+    s.ok(
+        "a sole content admin's wipe leaves the org to an operator's recovery: their place and their offers went with them (the offers named in its entry), an operator offers the next, a new offer though theirs once lapsed, and it is accepted",
+        waiting.status == 200
+            && recover.status == 200
+            && js.at(recover.body, "id") != js.at(to_kim.body, "id")
+            && kim_took.status == 200
+            && sal_late.status == 404
+            && js.at(governance_person(view, cat_id), "admin") == js.yes(false)
+            && wiped_entry
+            && recovered,
+        js.obj([("recover", js.of(recover.body)), ("sal", js.of(sal_late.body)), ("log", js.of(js.at(view, "log")))]),
+    )
+
+}

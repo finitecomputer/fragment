@@ -1,0 +1,384 @@
+/// The door's passkeys past the first: another, a lost one's recovery, new
+/// words, the bounds of what is kept, a counter, and an earlier door's
+/// invites.
+namespace fragment.identity_door.passkeys
+
+/// `email`'s account as one made before backup keys.
+priv fn unbacked(p: Passkeys, email: str) needs { task.All } fails { PasskeyError } {
+    p.change({ mut st =>
+        let at = base.must(st.at_email(email), "the account")
+        st.accounts[at].backup = .None
+    })?
+}
+
+// Goal: another passkey comes only by the account's own. Valid: one of
+// its passkeys approves the next device's, which then signs the same
+// person in. Invalid: a device not the account's approves nothing.
+// Replay: an approval answers once, and makes one passkey. An account
+// at `PASSKEYS_MAX` adds no more, and its sign-in's flow seals well
+// within `FLOW_BYTES_MAX` even when each has the longest credential id
+// WebAuthn allows. Restart: the passkeys added sign in after it.
+test "another passkey comes by the accounts own" {
+    provide { task.Host } {
+        let (p, d) = door("add")
+        let phone = Device.new()
+        enroll(p, phone, "hu@example.com", 1_000)?
+
+        let (flow, options) = p.add_begin("hu@example.com", 1_001)?
+        assert (try p.add_prove(flow, Device.new().get(options), 1_001)) is .Err(.Refused(_)) // a device not the account's
+        let proof = phone.get(options)
+        let (made, options) = p.add_prove(flow, proof, 1_001)?
+        assert (try p.add_prove(flow, proof, 1_001)) is .Err(.Refused(_)) // an approval answers once
+        let laptop = Device.new()
+        p.add_finish(made, laptop.create(options), 1_001)?
+        assert (try p.add_finish(made, Device.new().create(options), 1_001)) is .Err(.Refused(_)) // and makes one passkey
+        assert sign_in(p, laptop, "hu@example.com", 1_002)?.email == "hu@example.com"
+
+        // one add every 100 s, as a person's devices come: no flow
+        // spent here holds back the next, so the limit is what refuses;
+        // the last two race, and the door keeps only the one it has room
+        // for
+        let devices: Vec<Device> = [phone.clone(), laptop.clone()]
+        let now = 1_100
+        while devices.len() < fragment.identity_door.passkeys.store.PASSKEYS_MAX - 1 {
+            let next = Device.long()
+            let (flow, options) = p.add_begin("hu@example.com", now)?
+            let (made, options) = p.add_prove(flow, devices[0].get(options), now)?
+            p.add_finish(made, next.create(options), now)?
+            devices.push(next.clone())
+            now += 100
+        }
+        let (one, options) = p.add_begin("hu@example.com", now)?
+        let (one, one_options) = p.add_prove(one, devices[0].get(options), now)?
+        let (other, options) = p.add_begin("hu@example.com", now)?
+        let (other, other_options) = p.add_prove(other, devices[0].get(options), now)?
+        let next = Device.long()
+        p.add_finish(one, next.create(one_options), now)?
+        devices.push(next.clone())
+        let raced = try p.add_finish(other, Device.new().create(other_options), now)
+        assert raced is .Err(.Refused(why)) && why.contains("as many passkeys") // the race's loser, at PASSKEYS_MAX: {raced:?}
+        now += 100
+        let past = try p.add_begin("hu@example.com", now)
+        assert past is .Err(.Refused(why)) && why.contains("as many passkeys") // past PASSKEYS_MAX, before any passkey is asked: {past:?}
+
+        let (flow, _) = p.signin_begin(begun(), "hu@example.com", now)?
+        assert flow.len() < FLOW_BYTES_MAX * 9 / 10 // a sign-in's flow for PASSKEYS_MAX passkeys: {} bytes
+        os.warn("a sign-in's flow for ${fragment.identity_door.passkeys.store.PASSKEYS_MAX} passkeys, ${fragment.identity_door.passkeys.store.PASSKEYS_MAX - 2} of them with 1023-byte ids: ${flow.len()} bytes")
+        let again = restarted(p)
+        assert base.must(again.store.read()?.by_email("hu@example.com"), "the account").passkeys.len() == fragment.identity_door.passkeys.store.PASSKEYS_MAX
+        assert (try sign_in(again, base.must(seq.last(devices), "a device"), "hu@example.com", now + 1)).is_ok() // a passkey added signs in after a restart
+        os.warn("accounts.json, one such account: ${files.metadata(paths.join(d, "accounts.json"))?.len} bytes")
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: an account is made with its backup key, in one change. Valid:
+// the key the browser offers, signed for this enrollment, is kept, its
+// public key alone. Invalid: no key, another key's signature, one for
+// another purpose or another flow: nothing is made and the invite
+// still works. Restart: the key is there after it.
+test "an account is made with its backup key" {
+    provide { task.Host } {
+        let (p, d) = door("enroll-backup")
+        let phone = Device.new()
+        let words = words_for("kai@example.com")
+        let t = p.invite("kai@example.com", 3600, 1_000)?
+        let (flow, options) = p.enroll_begin(t, 1_000)?
+        let made = phone.create(options)
+        let (other, _) = p.enroll_begin(t, 1_000)?
+        let stranger = offer(words, fragment.identity_door.passkeys.backup.Purpose.Enroll, flow)
+        stranger.signature = offer(words_for("x@example.com"), fragment.identity_door.passkeys.backup.Purpose.Enroll, flow).signature
+        for (bad, why) in [
+            (fragment.identity_door.passkeys.backup.Offered { public_key: .None, ..offer(words, fragment.identity_door.passkeys.backup.Purpose.Enroll, flow) }, "no key"),
+            (stranger, "another key's signature"),
+            (offer(words, fragment.identity_door.passkeys.backup.Purpose.Recover, flow), "another purpose"),
+            (offer(words, fragment.identity_door.passkeys.backup.Purpose.Enroll, other), "another flow"),
+            (fragment.identity_door.passkeys.backup.Offered { public_key: .Some("ab"), ..offer(words, fragment.identity_door.passkeys.backup.Purpose.Enroll, flow) }, "not a key"),
+        ] {
+            assert (try p.enroll_finish(flow, made, bad, 1_000)) is .Err(.Refused(_)) // {why}
+        }
+        assert p.store.read()?.accounts.is_empty() // nothing made
+        assert p.invite_email(t, 1_000)? == "kai@example.com" // and the invite still works
+        p.enroll_finish(flow, made, offer(words, fragment.identity_door.passkeys.backup.Purpose.Enroll, flow), 1_000)?
+        let kept = base.must(base.must(restarted(p).store.read()?.by_email("kai@example.com"), "the account").backup.clone(), "a backup key")
+        assert kept == fragment.identity_door.passkeys.backup.Backup { public_key: fragment.identity_door.passkeys.backup.public_hex(base.must(fragment.identity_door.passkeys.backup.key_of(words), "words")), made_at_s: 1_000 }
+        let file = files.read_to_string(paths.join(d, "accounts.json"))?
+        assert !file.contains(words.split(" ")[0]) // no word is kept
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: a lost passkey comes back by the backup key alone. Valid: the
+// words sign for a new passkey, which replaces all of the account's, so
+// the lost devices sign no one in and the new one does; the backup
+// key stays. Invalid: other words, or a signature for another flow,
+// change nothing; an account with no backup key has no recovery.
+// Replay: the same recovery again is refused. Restart: one begun
+// before it finishes after it.
+test "the backup key recovers a lost passkey" {
+    provide { task.Host } {
+        let (p, d) = door("recover")
+        let (phone, laptop, spare) = (Device.new(), Device.new(), Device.new())
+        let email = "lea@example.com"
+        let words = words_for(email)
+        enroll(p, phone, email, 1_000)?
+        let (flow, options) = p.add_begin(email, 1_001)?
+        let (made, options) = p.add_prove(flow, phone.get(options), 1_001)?
+        p.add_finish(made, laptop.create(options), 1_001)?
+
+        let (flow, options) = p.recover_begin(email, 1_002)?
+        let answer = spare.create(options)
+        let wrong = offer(words_for("not-lea@example.com"), fragment.identity_door.passkeys.backup.Purpose.Recover, flow).signature
+        assert (try p.recover_finish(flow, answer, wrong, 1_002)) is .Err(.Refused(why)) && why.contains("backup key") // other words
+        let (elsewhere, _) = p.recover_begin(email, 1_002)?
+        let misplaced = offer(words, fragment.identity_door.passkeys.backup.Purpose.Recover, elsewhere).signature
+        assert (try p.recover_finish(flow, answer, misplaced, 1_002)) is .Err(.Refused(_)) // signed for another flow
+        let purpose = offer(words, fragment.identity_door.passkeys.backup.Purpose.Replace, flow).signature
+        assert (try p.recover_finish(flow, answer, purpose, 1_002)) is .Err(.Refused(_)) // signed for another purpose
+        // the check before the device makes a passkey refuses the same, and
+        // takes the right words without spending the flow
+        for (bad, why) in [(wrong, "other words"), (misplaced, "another flow"), (purpose, "another purpose")] {
+            assert (try p.recover_check(flow, bad, 1_002)) is .Err(.Refused(_)) // checked: {why}
+        }
+        let right = offer(words, fragment.identity_door.passkeys.backup.Purpose.Recover, elsewhere).signature
+        p.recover_check(elsewhere, right, 1_002)?
+        p.recover_check(elsewhere, right, 1_002)?
+        assert (try p.recover_check(elsewhere, right, 1_002 + FLOW_TTL_S)) is .Err(.Refused(_)) // checked: a flow past its life
+        assert (try sign_in(p, phone, email, 1_003)).is_ok() // a refused recovery changes nothing
+
+        // approvals the lost phone gave before the recovery, finished after it
+        let (flow, options) = p.add_begin(email, 1_004)?
+        let (approved, approved_options) = p.add_prove(flow, phone.get(options), 1_004)?
+        let (renewal, options) = p.replace_begin(email, 1_004)?
+        let renewal_proof = phone.get(options)
+        let (before, before_options) = p.recover_begin(email, 1_004)?
+        let again = restarted(p)
+        let signed = offer(words, fragment.identity_door.passkeys.backup.Purpose.Recover, before).signature
+        again.recover_check(before, signed, 1_005)?
+        let answer = spare.create(before_options)
+        again.recover_finish(before, answer, signed, 1_005)?
+        assert (try again.recover_finish(before, answer, signed, 1_005)) is .Err(.Refused(_)) // a replay
+        assert (try sign_in(again, phone, email, 1_006)).is_err() // the lost phone signs no one in
+        assert (try sign_in(again, laptop, email, 1_006)).is_err() // nor the lost laptop
+        let late = try again.add_finish(approved, Device.new().create(approved_options), 1_006)
+        assert late is .Err(.Refused(why)) && why.contains("no longer") // nor adds a passkey by an approval it gave before: {late:?}
+        let late = try again.replace_finish(renewal, renewal_proof, offer(words_for("thief"), fragment.identity_door.passkeys.backup.Purpose.Replace, renewal), 1_006)
+        assert late is .Err(.Refused(why)) && why.contains("no longer") // nor saves new words by one: {late:?}
+        assert sign_in(again, spare, email, 1_006)?.email == email // the new passkey signs the person in
+        let a = base.must(again.store.read()?.by_email(email), "the account")
+        assert a.passkeys.len() == 1 && a.backup.map({ move b => b.made_at_s }) == .Some(1_000) // one passkey, the same backup key
+        assert (try recover(again, Device.new(), email, words, 1_007)).is_ok() // the words recover again
+
+        unbacked(again, email)?
+        assert (try again.recover_begin(email, 1_008)) is .Err(.Refused(why)) && why.contains("no backup key") // an account with none
+        assert (try again.recover_begin("nobody@example.com", 1_008)) is .Err(.Refused(_))
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: new backup words come only by the account's own passkey, and
+// the old ones stop working. Valid: the account's passkey approves the
+// new key, which then recovers; an account made with none gets one so.
+// Invalid: a device not the account's, or a new key that did not sign
+// this approval, changes nothing. Replay: the same approval again is
+// refused. A recovery begun with the old words, finished after the
+// new ones were saved, is refused. Restart: the new key is kept.
+test "new words come by the accounts own passkey" {
+    provide { task.Host } {
+        let (p, d) = door("replace")
+        let phone = Device.new()
+        let email = "max@example.com"
+        let (old, new) = (words_for(email), words_for("new words"))
+        enroll(p, phone, email, 1_000)?
+
+        let (flow, options) = p.replace_begin(email, 1_001)?
+        assert (try p.replace_finish(flow, Device.new().get(options), offer(new, fragment.identity_door.passkeys.backup.Purpose.Replace, flow), 1_001)) is .Err(.Refused(_)) // a device not the account's
+        let (elsewhere, _) = p.replace_begin(email, 1_001)?
+        let proof = phone.get(options)
+        assert (try p.replace_finish(flow, proof, offer(new, fragment.identity_door.passkeys.backup.Purpose.Replace, elsewhere), 1_001)) is .Err(.Refused(_)) // the new key signed another flow
+        assert (try p.replace_finish(flow, proof, offer(new, fragment.identity_door.passkeys.backup.Purpose.Enroll, flow), 1_001)) is .Err(.Refused(_)) // or another purpose
+        assert base.must(p.store.read()?.by_email(email), "the account").backup.map({ move b => b.made_at_s }) == .Some(1_000) // nothing changed
+
+        let (stale, stale_options) = p.recover_begin(email, 1_002)?
+        p.replace_finish(flow, proof, offer(new, fragment.identity_door.passkeys.backup.Purpose.Replace, flow), 1_002)?
+        assert (try p.replace_finish(flow, proof, offer(new, fragment.identity_door.passkeys.backup.Purpose.Replace, flow), 1_002)) is .Err(.Refused(_)) // a replay
+        assert (try p.recover_check(stale, offer(old, fragment.identity_door.passkeys.backup.Purpose.Recover, stale).signature, 1_003)) is .Err(.Refused(_)) // the old words, checked
+        let late = try p.recover_finish(stale, Device.new().create(stale_options), offer(old, fragment.identity_door.passkeys.backup.Purpose.Recover, stale).signature, 1_003)
+        assert late is .Err(.Refused(_)) // a recovery begun with the old words: {late:?}
+        assert (try recover(p, Device.new(), email, old, 1_003)).is_err() // the old words recover nothing
+        assert (try sign_in(p, phone, email, 1_004)).is_ok() // and the refusals changed nothing
+        let again = restarted(p)
+        let spare = Device.new()
+        assert (try recover(again, spare, email, new, 1_005)).is_ok() // the new words recover, after a restart
+        assert (try sign_in(again, spare, email, 1_006)).is_ok()
+
+        // an account made before backup keys gets one by its passkey
+        let older = Device.new()
+        enroll(again, older, "ned@example.com", 1_010)?
+        unbacked(again, "ned@example.com")?
+        assert (try again.recover_begin("ned@example.com", 1_011)).is_err()
+        replace(again, older, "ned@example.com", new, 1_011)?
+        assert (try recover(again, Device.new(), "ned@example.com", new, 1_012)).is_ok()
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: an approval leaves room for what it approves: with one slot
+// left in the account's spent list, the approval takes it, and the new
+// passkey is refused before the device is asked to make one.
+test "an approval with no room asks for no passkey" {
+    provide { task.Host } {
+        let (p, d) = door("room")
+        let phone = Device.new()
+        enroll(p, phone, "jo@example.com", 1_000)?
+        for _ in 0..fragment.identity_door.passkeys.store.SPENT_MAX - 1 {
+            sign_in(p, phone, "jo@example.com", 1_001)?
+        }
+        let (flow, options) = p.add_begin("jo@example.com", 1_002)?
+        let refused = try p.add_prove(flow, phone.get(options), 1_002)
+        assert refused is .Err(.Refused(why)) && why.contains("try again") // {:?}
+        assert (try p.add_begin("jo@example.com", 1_001 + FLOW_TTL_S)).is_ok() // once the list empties
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: the state file's bound holds every account the door may keep,
+// each at its worst (`PASSKEYS_MAX` passkeys with the longest
+// credential id WebAuthn allows, `SPENT_MAX` flows, the longest
+// email), and every open invite. So no account, nor any number of
+// them, fills the file for another's sign-in.
+test "the file holds every account at its worst" {
+    provide { task.Host } {
+        let (p, d) = door("worst")
+        let passkeys: Vec<fragment.identity_door.webauthn.Passkey> = []
+        for _ in 0..fragment.identity_door.passkeys.store.PASSKEYS_MAX {
+            let (options, reg) = p.webauthn.start_passkey_registration(fragment.identity_door.Uuid.new_v4(), "x", "x", .None)?
+            passkeys.push(p.webauthn.finish_passkey_registration(Device.long().create(options), reg)?)
+        }
+        let email = "${std.text.repeat("a", 64)}@${std.text.repeat("b", fragment.identity_door.passkeys.store.EMAIL_BYTES_MAX - 69)}.com"
+        assert email.len() == fragment.identity_door.passkeys.store.EMAIL_BYTES_MAX
+        let spent: Vec<fragment.identity_door.passkeys.store.Spent> = []
+        for _ in 0..fragment.identity_door.passkeys.store.SPENT_MAX {
+            spent.push(fragment.identity_door.passkeys.store.Spent { id: token(), at_s: std.i64.MIN })
+        }
+        // a backup key's public key and its time, its key at twice its size
+        let backup: Option<fragment.identity_door.passkeys.backup.Backup> = .Some(fragment.identity_door.passkeys.backup.Backup { public_key: std.text.repeat("ab", 64), made_at_s: std.i64.MIN })
+        let worst = fragment.identity_door.passkeys.store.Account { id: fragment.identity_door.Uuid.new_v4(), email: email.clone(), created_at_s: std.i64.MIN, passkeys, spent, backup }
+        let invite = fragment.identity_door.passkeys.store.Invite { token_sha256: sha256_hex("t"), email, expires_at_s: std.i64.MIN, owned: true }
+        let (account, invite) = (std.json.encode(worst).len(), std.json.encode(invite).len())
+        // the accounts' file; the removed ones' (store.rs `LEFT`) holds
+        // fewer, those here and removed being `ACCOUNTS_MAX` together
+        let file = fragment.identity_door.passkeys.store.ACCOUNTS_MAX * (account + 1) + fragment.identity_door.passkeys.store.INVITES_MAX * (invite + 1) + 64
+        os.warn("the worst account: $account bytes; the worst file: $file bytes, of ${fragment.identity_door.passkeys.store.FILE_BYTES_MAX}")
+        assert file <= fragment.identity_door.passkeys.store.FILE_BYTES_MAX // {file} bytes past FILE_BYTES_MAX
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: a passkey that counts must count forward. Valid: an answer
+// past the kept counter signs in. Invalid: of two sign-ins begun
+// together, the later count answered first, the earlier is refused
+// (both flows' snapshots saw the old counter). Replay: the same count
+// again is refused. Restart: the counter is kept.
+test "a counter that went back is refused" {
+    provide { task.Host } {
+        let (p, d) = door("counter")
+        let key = Device.new()
+        enroll(p, key, "ivy@example.com", 1_000)?
+        let (first, first_options) = p.signin_begin(begun(), "ivy@example.com", 1_001)?
+        let (second, second_options) = p.signin_begin(begun(), "ivy@example.com", 1_001)?
+        assert (try p.signin_finish(second, key.counted(second_options, 12), 1_002)).is_ok()
+        let stale = try p.signin_finish(first, key.counted(first_options, 11), 1_002)
+        assert stale is .Err(.Refused(why)) && why.contains("counter") // {stale:?}
+        let again = restarted(p)
+        let (flow, options) = again.signin_begin(begun(), "ivy@example.com", 1_003)?
+        assert (try again.signin_finish(flow, key.counted(options, 12), 1_003)) is .Err(.Refused(_)) // the same count again, after a restart
+        let (flow, options) = again.signin_begin(begun(), "ivy@example.com", 1_004)?
+        assert (try again.signin_finish(flow, key.counted(options, 13), 1_004)).is_ok()
+        files.remove_dir_all(d)?
+    }
+}
+
+/// An open invite for `email`, as a door from before owners left it in
+/// a home's accounts' file (no word of who made it): its link's token.
+priv fn left_by_an_earlier_door(d: str, email: str, now: i64) -> str needs { task.All } {
+    let t = token()
+    let path = paths.join(d, "accounts.json")
+    let left = js.obj([("token_sha256", js.text(sha256_hex(t))), ("email", js.text(email)), ("expires_at_s", js.of(now + 3600))]).encode()
+    let file = base.sure((try files.read_to_string(path)), "the accounts' file")
+    let (head, invites) = base.must(base.split_once(file, "\"invites\":["), "its invites")
+    let rest = if invites.starts_with("]") { invites.clone() } else { ",$invites" }
+    base.sure((try files.write_text(path, "$head\"invites\":[$left$rest")), "written")
+    t
+}
+
+// Goal: a home that had its owner before this door keeps no invite an
+// earlier door made (the inviter's asks then made invites into a home
+// with an owner): once it runs, an unused one opens nothing, and the
+// file loses it at the next change. The owner's own invite, made by
+// this door, is kept across a restart and opens.
+test "an earlier doors invite opens nothing in a home with an owner" {
+    provide { task.Host } {
+        let (p, d) = door("earlier-unused")
+        let now = unix_now()
+        let owner = Device.new()
+        enroll(p, owner, "own@example.com", now)?
+        let bo = owner_invite(p, owner, "own@example.com", "bo@example.com", now)?
+        let earlier = left_by_an_earlier_door(d, "cy@example.com", now)
+        // the door before owners, as it parses the accounts' file: it still
+        // starts (a rollback), and the owner's invite is not there for it
+        let before = js.decode_bytes<Before>(files.read(paths.join(d, "accounts.json"))?)?
+        assert !before.invites.any({ i => i.token_sha256 == sha256_hex(bo) }) // the owner's invite is in a file of its own
+        let again = restarted(p)
+        assert (try again.invite_email(earlier, now)).is_err() // an earlier door's invite opens nothing
+        assert (try again.enroll_begin(earlier, now)).is_err()
+        assert again.invite_email(bo, now)? == "bo@example.com" // the owner's kept across a restart
+        let owned_file = files.read(paths.join(d, "invites-owned.json"))?
+        joined(again, Device.new(), bo, "bo@example.com", now)?
+        // cut short between the two files: bo's account made, the owner's
+        // invites' file not yet written, so it still holds bo's invite
+        files.write(paths.join(d, "invites-owned.json"), owned_file)?
+        assert (try restarted(again).invite_email(bo, now)).is_err() // an invite for an email with an account opens nothing
+        assert !restarted(again).store.read()?.invites.any({ i => i.email == "bo@example.com" }) // nor holds a place among the invites
+        let file = files.read_to_string(paths.join(d, "accounts.json"))?
+        assert !file.contains(sha256_hex(earlier)) // gone from the file at the next change
+        assert again.store.read()?.accounts.len() == 2
+        files.remove_dir_all(d)?
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Before {
+    priv accounts: Vec<std.json.Value>,
+    priv invites: Vec<BeforeInvite>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct BeforeInvite {
+    priv token_sha256: str,
+    priv email: str,
+    priv expires_at_s: i64,
+}
+
+// Goal: an enrollment an earlier door began on such an invite, in a
+// home with its owner, and finished on this door makes no account:
+// its flow is good (the same secret sealed it), its invite is not.
+test "an enrollment an earlier door began makes no account" {
+    provide { task.Host } {
+        let (p, d) = door("earlier-begun")
+        let now = unix_now()
+        enroll(p, Device.new(), "own@example.com", now)?
+        let earlier = left_by_an_earlier_door(d, "cy@example.com", now)
+        // the begin as the earlier door made it: its invite open there
+        let account = fragment.identity_door.Uuid.new_v4()
+        let (options, reg) = p.webauthn.start_passkey_registration(account, "cy@example.com", "cy@example.com", .None)?
+        let flow = p.seal(Flow.Enroll { invite_sha256: sha256_hex(earlier), email: "cy@example.com", account, reg }, now)?
+        let again = restarted(p)
+        let finished = try again.enroll_finish(flow, Device.new().create(options), offer(words_for("cy@example.com"), fragment.identity_door.passkeys.backup.Purpose.Enroll, flow), now)
+        assert finished is .Err(.Refused(_)) // {finished:?}
+        assert again.store.read()?.accounts.len() == 1 // no account made
+        files.remove_dir_all(d)?
+    }
+}

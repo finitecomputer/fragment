@@ -1,0 +1,8 @@
+/// The Hermes image's own builds (.github/secret-scan/own-builds.txt): the
+/// files it compiles from this repository in its own stages, whose matches
+/// the secret scan lets through whatever their value (scan.sh). Their guard
+/// (.github/secret-scan/own_builds_guard.rs, std alone) runs here, on every
+/// `cargo xtask check`, and in each Docker-lane leg before its scan: the
+/// exemption breaks the moment a stage takes a secret input.
+namespace fragment.xtask.image.own_builds
+

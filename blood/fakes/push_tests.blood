@@ -1,0 +1,76 @@
+namespace fragment.fakes.push
+
+/// RFC 8291 section 5's example, base64url as the RFC prints it (its
+/// line breaks removed): the receiver's key and auth secret, and the
+/// body a push service receives. fragment_core::webpush encrypts the
+/// same plaintext to the same body.
+priv const RFC_RECEIVER_SECRET: str = "q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94"
+priv const RFC_AUTH: str = "BTBZMqHH6r4Tts7J_aSIgg"
+priv const RFC_BODY: str = "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"
+
+/// Goal: a token's contact is one a push service accepts. Method: the
+/// platform's origin and a real address pass; none, a reserved domain
+/// (the cell's old `mailto:webpush@fragment.invalid`), or no scheme
+/// is refused.
+test "a contact is one a push service can reach" {
+    for ok in ["https://fragment.club", "http://127.0.0.1:8790", "mailto:ops@example.com"] {
+        assert reachable(ok) // {ok}
+    }
+    for bad in ["", "mailto:webpush@fragment.invalid", "https://platform.invalid", "mailto:", "ops@example.com", "https://"] {
+        assert !reachable(bad) // {bad:?}
+    }
+}
+
+/// Goal: the fake browser reads a push as RFC 8291 says a browser
+/// does, so the push lane holds the cell to the real format. Method:
+/// section 5's body decrypts to its plaintext with its receiver's key;
+/// a flipped byte, another auth secret, or a cut body is refused.
+test "the rfc 8291 example decrypts to its plaintext" {
+    let secret = fragment.crypto.SecretKey.from_slice(base64.decode_url(RFC_RECEIVER_SECRET)?)?
+    let (auth, body) = (base64.decode_url(RFC_AUTH)?, base64.decode_url(RFC_BODY)?)
+    assert decrypt(secret, auth, body)? == std.bytes.of_str("When I grow up, I want to be a watermelon")
+    let tampered = body.clone()
+    let end = tampered.len() - 1
+    tampered[end] = tampered[end] ^ 1
+    assert (try decrypt(secret, auth, tampered)).is_err() // a flipped byte
+    assert (try decrypt(secret, [1u8; 16], body)).is_err() // another auth secret
+    for cut in [0u64, 20, 21, 85] {
+        assert (try decrypt(secret, auth, body[..cut])).is_err() // cut at {cut}
+    }
+}
+
+/// A push to `sub` as the cell makes one, handed to the service: its status.
+priv fn send(push: PushService, sub: Subscribed) -> u16 needs { task.All } {
+    let made = fragment.core.webpush.Subscription { endpoint: sub.endpoint.clone(), p256dh: sub.p256dh.clone(), auth: sub.auth.clone() }
+    let body = base.sure(try fragment.core.webpush.encrypt(made, std.bytes.of_str("{\"n\":1}"), fragment.core.webpush.Ephemeral.draw({ => [3u8; 32] }), [4u8; 16]), "a push")
+    let tokens = fragment.core.webpush.Tokens.new(fragment.core.webpush.Vapid.draw({ => [9u8; 32] }), "mailto:ops@example.com", 1_790_000_000)
+    let token = base.sure(try tokens.authorization(sub.endpoint), "a token")
+    let path = sub.endpoint[push.url.len()..sub.endpoint.len()].clone()
+    push.handles(fragment.fakes.http.Request.new("POST", path, [("authorization", token), ("content-encoding", "aes128gcm")], body)).status
+}
+
+/// Not in the Rust: its levers change the subscription they name, not a
+/// copy of it (Blood hands a struct out by value). Method: a push as the
+/// cell makes one, sent at a slow endpoint, at one that fails once, and at
+/// one that is gone; each lever leaves the other subscription alone.
+test "a lever changes the endpoint it names" {
+    provide { task.Host } {
+        let push = PushService.start()?
+        defer { push.free() }
+        let (one, two) = (push.subscribe("one", 7), push.subscribe("two", 8))
+        assert send(push, one) == 201
+        push.slow("one", 30_000_000)
+        let t0 = clock.now()
+        assert send(push, two) == 201
+        let quick = clock.now() - t0
+        assert send(push, one) == 201
+        assert clock.now() - t0 - quick >= 30_000_000
+        push.slow("one", 0)
+        push.fail("one", 1)
+        assert [send(push, two), send(push, one), send(push, one)] == [201, 503, 201]
+        push.forget("one")
+        assert [send(push, two), send(push, one)] == [201, 410]
+        assert push.received("one").len() == 3 && push.landed("one").len() == 3
+        assert push.received("two").len() == 3
+    }
+}

@@ -1,0 +1,144 @@
+/// A model call: what of the conversation it is sent, and what its answer
+/// comes to.
+namespace oi_kit
+
+/// The agent-visible conversation as the provider sees it: tool requests left
+/// with no response from an earlier turn are dropped, since nothing will respond to them now.
+priv fn messages_for_provider(conversation: Conversation, start: u64, keep_empty_messages: bool) -> Vec<Message> {
+    let answered = sorted.Set.of(seq.flat_map(conversation.messages, { m => m.tool_response_ids() }))
+    let sent: Vec<Message> = []
+    for (index, message) in seq.numbered(conversation.messages) {
+        if !message.metadata.agent_visible { continue }
+        let content = message.content.filter({ c => match c {
+            .ToolRequest(request) => index >= start || answered.contains(request.id),
+            _ => true,
+        } })
+        if keep_empty_messages || !content.is_empty() { sent.push(Message { content, ..message.clone() }) }
+    }
+    sent
+}
+
+/// Whether a model call is due: the conversation ends on a person's words
+/// or a tool's answer, and on no error.
+pub fn applies(conversation: Conversation) -> bool {
+    let .Ok(start) = try kickoff(conversation) else { return false }
+    if trailing_error(conversation).is_some() { return false }
+    let projected = seq.last(messages_for_provider(conversation, start, true))
+    if projected is .Some(last) {
+        if last.content.is_empty() { return false }
+    }
+    match seq.last(messages_for_provider(conversation, start, false)) {
+        .Some(last) => effective_role(last) != .Assistant,
+        .None => false,
+    }
+}
+
+/// The messages a call is sent, mended for a provider that wants the roles
+/// to alternate.
+pub fn messages_to_send(conversation: Conversation) -> Vec<Message> fails { base.Oops } {
+    let start = kickoff(conversation)?
+    let projected = Conversation.new_unvalidated(messages_for_provider(conversation, start, false)).agent_visible_messages()
+    let (fixed, _) = fix_conversation(Conversation.new_unvalidated(projected))
+    merge_consecutive_messages_for_request(fixed.messages)
+}
+
+/// An answer as it comes (goose's `InferenceRunner`). Signed reasoning only
+/// verifies with the provider account that produced it: goose drops
+/// another's before a call; one turn has one provider, and here no other's
+/// is ever in it.
+pub struct Inference {
+    accumulator: Conversation,
+    tools: Vec<Tool>,
+    metadata: InferenceMetadata,
+    tool_request_ids: sorted.Set<str>,
+}
+
+pub fn Inference.new(provider: str, requested_model: str, tools: Vec<Tool>) -> Inference {
+    Inference {
+        accumulator: Conversation.empty(),
+        tools: tools.clone(),
+        metadata: InferenceMetadata { provider: provider.clone(), requested_model: requested_model.clone() },
+        tool_request_ids: sorted.Set.new(),
+    }
+}
+
+priv fn Inference.emit_message(mut i: Inference, message: Message, emit: |Message| -> ()) {
+    i.accumulator.push(message.clone())
+    emit(message)
+}
+
+/// Takes one message of the stream, and gives `emit` what is new in it.
+pub fn Inference.take(mut i: Inference, chunk: Message, emit: |Message| -> ()) {
+    let chunk = chunk.clone().with_inference_if_assistant(i.metadata)
+    let content: Vec<Content> = []
+    for c in chunk.content {
+        if c is .ToolRequest(request) {
+            if !i.tool_request_ids.insert(request.id.clone()) { continue }
+        }
+        content.push(c.clone())
+    }
+    chunk.content = content
+    drop_repeated_tool_call_thinking(i.accumulator, mut chunk)
+    if chunk.content.is_empty() && !chunk.metadata.output_token_limit_reached {
+        i.accumulator.push(chunk)
+    } else {
+        i.emit_message(chunk, emit)
+    }
+}
+
+priv fn drop_repeated_tool_call_thinking(accumulator: Conversation, mut chunk: Message) {
+    if !chunk.content.any({ c => c is .ToolRequest(_) }) { return }
+    let role = chunk.role
+    let prior = seq.flat_map(accumulator.messages.filter({ m => m.role == role }), { m => seq.filter_map(m.content, { c => thought(c) }) })
+    chunk.content = chunk.content.filter({ c => match thought(c) {
+        .Some(new) => !prior.any({ p => p == new }),
+        .None => true,
+    } })
+}
+
+/// A thought and its signature.
+priv fn thought(content: Content) -> Option<(str, str)> {
+    match content {
+        .Thinking { thinking, signature } => .Some((thinking.clone(), signature.clone())),
+        _ => .None,
+    }
+}
+
+/// The answer once its stream has ended, well or in `error`: the messages it
+/// adds to the conversation.
+pub fn Inference.end(mut i: Inference, error: Option<ProviderError>, emit: |Message| -> ()) -> Vec<Message> needs { Cancel } {
+    if error.is_none() && i.accumulator.messages.all({ m => is_empty_response(m) }) && !Cancel.stopped() {
+        i.accumulator = Conversation.new_unvalidated([Message.assistant()])
+    }
+    if unadvertised_tool_responses(i.accumulator, i.tools) is .Some(tool_responses) {
+        i.emit_message(tool_responses, emit)
+    }
+    if error is .Some(err) {
+        i.emit_message(Message.from_provider_error(err), emit)
+    }
+    i.accumulator.messages.clone()
+}
+
+priv fn is_empty_response(message: Message) -> bool {
+    !message.metadata.output_token_limit_reached
+        && message.content.all({ content => match content {
+            .Text(text) => base.trimmed(text).is_empty(),
+            .Thinking { thinking, signature } => base.trimmed(thinking).is_empty() && signature.is_empty(),
+            _ => false,
+        } })
+}
+
+priv fn unadvertised_tool_responses(reply: Conversation, tools: Vec<Tool>) -> Option<Message> {
+    let available_tools = std.text.join(sorted.Set.of(tools.map({ tool => tool.name.clone() })).list(), ", ")
+    let tool_responses = Message.user()
+    for message in reply.messages {
+        if message.role != .Assistant { continue }
+        for request in seq.filter_map(message.content, { c => c.as_tool_request() }) {
+            let .Ok(call) = request.tool_call else { continue }
+            if tools.any({ tool => tool.name == call.name }) { continue }
+            let text = "Tool '${call.name}' was not available in this request. Available tools: [$available_tools]."
+            tool_responses.add_tool_response(request.id, .Ok(ToolAnswer.error(text)))
+        }
+    }
+    if tool_responses.content.is_empty() { .None } else { .Some(tool_responses) }
+}

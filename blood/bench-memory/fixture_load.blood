@@ -1,0 +1,274 @@
+/// A fixture read from its folder, and what is counted of it.
+namespace fragment.bench_memory.fixture
+
+/// Where this bench lies: the Rust compiles its own folder in (`CARGO_MANIFEST_DIR`).
+pub fn bench_dir() -> str needs { os.All } { "${os.env("FRAGMENT_REPO") ?? ".."}/bench/memory" }
+
+/// The file at `path`, decoded.
+priv fn read_json<T: std.Json>(path: str) -> T needs { os.All } fails { base.Oops } {
+    let text = files.read_to_string(path) catch { e => fail base.within(e, "reading $path") }
+    js.decode<T>(text) catch { e => fail base.within(js.says(e), "parsing $path") }
+}
+
+/// The same, where the Rust says nothing of the path.
+priv fn read_plain(path: str) -> Vec<str> needs { os.All } fails { base.Oops } {
+    let text = files.read_to_string(path) catch { e => fail base.oops("$e") }
+    js.decode(text) catch { e => fail base.oops(js.says(e)) }
+}
+
+priv fn text_len(files: sorted.Map<str, str>) -> u64 {
+    let n = 0u64
+    for (_, text) in files.entries_view() { n += text.len() }
+    n
+}
+
+pub fn load(root: str, scale: u8, noise_seed: u64) -> Fixture needs { os.All } fails { base.Oops } {
+    if !files.is_dir(root) { fail base.oops("fixture directory does not exist: $root") }
+
+    let meta_path = paths.join(root, "world.json")
+    let meta: WorldMeta = read_json(meta_path)?
+
+    let brains_dir = paths.join(root, "brains")
+    if !files.is_dir(brains_dir) { fail base.oops("missing brains/ directory in $root") }
+
+    let extras = fragment.bench_memory.noise.generate_noise(scale, noise_seed)
+    let brains: sorted.Map<str, BrainFixture> = sorted.Map.new()
+    let entries = files.read_dir(brains_dir) catch { e => fail base.within(e, "reading $brains_dir") }
+    for entry in entries {
+        let path = entry.path.clone()
+        if !files.is_dir(path) {
+            continue
+        }
+        let bname = entry.name.clone()
+        let c1_dir = paths.join(path, "commit1")
+        if !files.is_dir(c1_dir) { fail base.oops("brain $bname missing commit1/") }
+        let commit1 = read_tree(c1_dir)?
+        if extras.get_view(bname) is .Some(extra) {
+            for (k, v) in extra.entries_view() {
+                if commit1.contains(k) { fail base.oops("noise collided with gold file $bname/$k") }
+                let _ = commit1.insert(k.clone(), v.clone())
+            }
+        }
+        let c1_fb_dir = paths.join(path, "commit1-fallback")
+        let commit1_fallback = if files.is_dir(c1_fb_dir) { read_tree(c1_fb_dir)? } else { sorted.Map.new() }
+        let c2_dir = paths.join(path, "commit2")
+        let commit2 = if files.is_dir(c2_dir) { read_tree(c2_dir)? } else { sorted.Map.new() }
+        let c2_del_path = paths.join(path, "commit2_deletes.json")
+        let commit2_deletes: Vec<str> = if files.exists(c2_del_path) {
+            read_plain(c2_del_path)?
+        } else {
+            []
+        }
+        let c3_dir = paths.join(path, "commit3")
+        let commit3 = if files.is_dir(c3_dir) { read_tree(c3_dir)? } else { sorted.Map.new() }
+
+        let wiki_root = detect_wiki_root(bname, commit1)?
+        let sources_path = seq.find(commit1.keys(), { k => k.ends_with("/datasets/sources.json") })
+        let restricted = bname.contains("restricted")
+        let is_meta = sources_path.is_some()
+
+        let _ = brains.insert(
+            bname.clone(),
+            BrainFixture {
+                name: bname,
+                wiki_root,
+                commit1,
+                commit1_fallback,
+                commit2,
+                commit2_deletes,
+                commit3,
+                restricted,
+                is_meta,
+                sources_path,
+            },
+        )
+    }
+
+    let chats_path = paths.join(root, "chats.json")
+    let chats: Vec<ChatSeed> = read_json(chats_path)?
+
+    let schedules_path = paths.join(root, "schedules.json")
+    let schedules: Vec<ScheduleSeed> = if files.exists(schedules_path) {
+        read_json(schedules_path)?
+    } else {
+        []
+    }
+
+    let sessions_path = paths.join(root, "sessions.json")
+    let sessions: Vec<fragment.core.session.Session> = if files.exists(sessions_path) {
+        let raw: Vec<fragment.core.session.Session> = read_json(sessions_path)?
+        raw.map({ s => s.clone().normalized() })
+    } else {
+        []
+    }
+
+    let cases_path = paths.join(root, "cases.jsonl")
+    let cases_raw = files.read_to_string(cases_path) catch { e => fail base.within(e, "reading $cases_path") }
+    let cases: Vec<EvalCase> = []
+    for (idx, line) in seq.numbered(std.text.lines(cases_raw)) {
+        let trimmed = base.trim(line)
+        if trimmed.is_empty() {
+            continue
+        }
+        let case: EvalCase = js.decode(trimmed) catch { e => fail base.within(js.says(e), "parsing $cases_path line ${idx + 1}") }
+        cases.push(case)
+    }
+
+    let world_hash = hash_world(root, scale, noise_seed, extras)?
+    let cases_hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(cases_raw)))
+
+    let fixture = Fixture {
+        meta,
+        world_hash,
+        cases_hash,
+        scale,
+        noise_seed,
+        brains,
+        chats,
+        schedules,
+        sessions,
+        cases,
+    }
+    fixture.validate()?
+    fixture
+}
+
+/// Computes final HEAD files for a Brain (after commit1 + commit2 + deletes + commit3).
+pub fn Fixture.head_files(brain: BrainFixture) -> sorted.Map<str, str> {
+    let files = brain.commit1.clone()
+    for (p, t) in brain.commit2.entries_view() {
+        let _ = files.insert(p.clone(), t.clone())
+    }
+    for p in brain.commit2_deletes {
+        let _ = files.remove(p)
+    }
+    for (p, t) in brain.commit3.entries_view() {
+        let _ = files.insert(p.clone(), t.clone())
+    }
+    files
+}
+
+/// Counts indexable markdown pages at HEAD (matches Brain template rule: `.md`, excluding `AGENTS.md` and `_index.md`).
+pub fn Fixture.expected_indexed_pages(brain: BrainFixture) -> u64 {
+    seq.keep(Fixture.head_files(brain).keys(), { p =>
+            p.ends_with(".md")
+                && !p.ends_with("/AGENTS.md")
+                && p != "AGENTS.md"
+                && !p.ends_with("/_index.md")
+                && p != "_index.md"
+        }).len()
+}
+
+pub fn Fixture.stats(me: Fixture) -> FixtureStats {
+    let total_files = 0u64
+    let total_bytes = 0u64
+    let commit2_files = 0u64
+    let commit2_deletes = 0u64
+    let commit3_files = 0u64
+    for (_, b) in me.brains.entries_view() {
+        total_files += b.commit1.len() + b.commit2.len() + b.commit3.len()
+        commit2_files += b.commit2.len()
+        commit2_deletes += b.commit2_deletes.len()
+        commit3_files += b.commit3.len()
+        total_bytes += text_len(b.commit1)
+        total_bytes += text_len(b.commit2)
+        total_bytes += text_len(b.commit3)
+    }
+    let by_bucket: sorted.Map<str, u64> = sorted.Map.new()
+    let by_ticket: sorted.Map<str, u64> = sorted.Map.new()
+    let probes_verified = 0u64
+    for c in me.cases {
+        by_bucket.edit(c.bucket.clone(), 0, { mut n => n += 1 })
+        for t in c.tracks {
+            by_ticket.edit(t.clone(), 0, { mut n => n += 1 })
+        }
+        probes_verified += c.probes.gold_pass.len() + c.probes.gold_fail.len()
+    }
+    FixtureStats {
+        name: me.meta.name.clone(),
+        as_of_date: me.meta.as_of_date.clone(),
+        world_hash: me.world_hash.clone(),
+        cases_hash: me.cases_hash.clone(),
+        scale: me.scale,
+        noise_seed: me.noise_seed,
+        brain_count: me.brains.len(),
+        restricted_brain_count: seq.keep(me.brains.values(), { b => b.restricted }).len(),
+        meta_brain_count: seq.keep(me.brains.values(), { b => b.is_meta }).len(),
+        total_files,
+        total_bytes,
+        commit2_files,
+        commit2_deletes,
+        commit3_files,
+        chat_count: me.chats.len(),
+        chat_turns: me.chats.map({ c => c.messages.len() }).fold(0, { sum, x => sum + x }),
+        schedule_count: me.schedules.len(),
+        session_archive_count: me.sessions.len(),
+        session_archive_messages: me.sessions.map({ s => s.messages.len() }).fold(0, { sum, x => sum + x }),
+        case_count: me.cases.len(),
+        probes_verified,
+        by_bucket,
+        by_ticket,
+    }
+}
+
+priv fn detect_wiki_root(brain_name: str, files: sorted.Map<str, str>) -> str fails { base.Oops } {
+    let top_dirs: sorted.Set<str> = sorted.Set.new()
+    for path in files.keys() {
+        let .Some((first, _)) = base.split_once(path, "/") else {
+            fail base.oops("brain $brain_name has root-level file '$path'; Brain template requires <wiki>/... folders")
+        }
+        let _ = top_dirs.insert(first)
+    }
+    if !(top_dirs.len() == 1) { fail base.oops("brain $brain_name should have one top-level wiki folder, found {${std.text.join(top_dirs.list().map({ d => base.quoted(d) }), ", ")}}") }
+    base.must(seq.first(top_dirs.items_view()), "it is there")
+}
+
+priv fn read_tree(dir: str) -> sorted.Map<str, str> needs { os.All } fails { base.Oops } {
+    let out: sorted.Map<str, str> = sorted.Map.new()
+    collect_files(dir, dir, mut out)?
+    out
+}
+
+priv fn collect_files(root: str, dir: str, mut out: sorted.Map<str, str>) needs { os.All } fails { base.Oops } {
+    let entries = files.read_dir(dir) catch { e => fail base.within(e, "reading $dir") }
+    entries.sort_by({ a, b => paths.order(a.path, b.path) })
+    for entry in entries {
+        let path = entry.path.clone()
+        if files.is_dir(path) {
+            collect_files(root, path, mut out)?
+        } else if files.is_file(path) {
+            let rel = (paths.strip_prefix(path, root) ?? fail base.oops("prefix not found")).replace("\\", "/")
+            let text = files.read_to_string(path) catch { e => fail base.within(e, "reading $path") }
+            let _ = out.insert(rel, text)
+        }
+    }
+}
+
+/// Computes `world_hash` over everything EXCEPT `cases.jsonl` PLUS the actual
+/// materialized noise paths and contents (so any generator change updates `world_hash`).
+priv fn hash_world(root: str, scale: u8, noise_seed: u64, noise: sorted.Map<str, sorted.Map<str, str>>) -> str needs { os.All } fails { base.Oops } {
+    let files = read_tree(root)?
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(std.bytes.of_str("scale=$scale;noise_seed=$noise_seed\u{0}"))
+    for (rel, content) in files.entries_view() {
+        if rel == "cases.jsonl" {
+            continue
+        }
+        hasher.update(std.bytes.of_str(rel))
+        hasher.update([0u8])
+        hasher.update(std.bytes.of_str(content))
+        hasher.update([0u8])
+    }
+    for (brain, generated) in noise.entries_view() {
+        for (path, content) in generated.entries_view() {
+            hasher.update(std.bytes.of_str("noise:"))
+            hasher.update(std.bytes.of_str(brain))
+            hasher.update(std.bytes.of_str("/"))
+            hasher.update(std.bytes.of_str(path))
+            hasher.update([0u8])
+            hasher.update(std.bytes.of_str(content))
+            hasher.update([0u8])
+        }
+    }
+    std.enc.hex_str(hasher.finish())
+}

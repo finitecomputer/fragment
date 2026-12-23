@@ -1,0 +1,253 @@
+/// A job's run: its body, over the steps it has taken.
+///
+/// Each step below is durable: the platform takes it once and keeps its
+/// answer. The body runs again from the top at every step with the answers so
+/// far, so it must reach its steps in the same order each time and change
+/// nothing except through them (docs/api.md, Jobs). At a step not taken yet
+/// the run stops there, for good: nothing after it is run, `drop`s included.
+///
+/// A step that failed for good is a failure of these functions; a job that
+/// hands it on fails with the platform's own words.
+namespace app
+
+/// Whose ask it runs, how it started, and where.
+@derive(Shape)
+pub struct Job {
+    pub principal: str,
+    pub agent: Option<str>,
+    pub role: str,
+    pub run: u64,
+    pub attempt: u64,
+    /// How the run started: call, job, cron, channel, files.
+    pub via: str,
+    pub fragment: str,
+    /// A connector's door, while it is one (docs/api.md, "An agent's doors").
+    pub door: Option<Door>,
+    /// Where outside senders reach its inbox (a webhook's URL).
+    pub inbox: Option<str>,
+}
+
+@derive(Shape)
+pub struct Door {
+    /// The one `relayed` its records may carry, as it is.
+    pub relayed: std.json.Value,
+    pub to: str,
+}
+
+/// What a record became once it was appended.
+@derive(Shape)
+pub struct Posted { pub seq: i64 }
+
+/// How many subscriptions a push went out to.
+@derive(Shape)
+pub struct Queued { pub queued: i64 }
+
+/// An operation that runs as a Workflow (docs/api.md, Jobs).
+pub fn Ops.job<I: Shape, O: Shape>(mut ops: Ops, name: str, run: |I, Job| -> Result<O, base.Oops> from {}) needs { Host } {
+    if !ops.runs(name, JOB) { return }
+    let input = read_of<I>(Host.asked(WHAT_INPUT)) catch { e => return refused("the input: ", e) }
+    let job = runner() catch { e => return refused("the run: ", e) }
+    match run(input, job) {
+        .Ok(answer) => answered(json(answer)),
+        .Err(e) => refused("", e),
+    }
+}
+
+@inline(never)
+priv fn runner() -> Job needs { Host } fails { base.Oops } { read_of<Job>(Host.asked(WHAT_CALLER))? }
+
+/// Waits for `name` of the platform's; its answer as it is, if there is one.
+fn waited(name: str, args: str) -> Option<str> needs { Host } fails { base.Oops } {
+    text_of(Host.wait(name, args))?
+}
+
+fn asked_of<T: Shape>(name: str, args: str) -> T needs { Host } fails { base.Oops } {
+    read_of<T>(Host.wait(name, args))?
+}
+
+/// An operation of this fragment, as the run's principal. Calling a job
+/// starts it and answers `{run, status}`.
+pub fn Job.call<I: Shape, O: Shape>(_: Job, op: str, input: I) -> O needs { Host } fails { base.Oops } {
+    asked_of<O>("call", "[${json(op)},${json(input)}]")?
+}
+
+/// `call` for what it does, not what it answers.
+pub fn Job.tell<I: Shape>(_: Job, op: str, input: I) needs { Host } fails { base.Oops } {
+    let _ = waited("call", "[${json(op)},${json(input)}]")?
+}
+
+/// Another fragment's query, asked as this app's viewer, its owner, and only
+/// while the app is theirs alone.
+pub fn Job.read<I: Shape, O: Shape>(_: Job, fragment: str, op: str, input: I) -> O needs { Host } fails { base.Oops } {
+    asked_of<O>("read", "[${json(fragment)},${json(op)},${json(input)}]")?
+}
+
+/// Another fragment's operation, as this app's owner, under a grant of theirs
+/// to it. `wait`: until a job of its is done, for its output.
+pub fn Job.invoke<I: Shape, O: Shape>(_: Job, fragment: str, op: str, input: I, wait: bool = false) -> O needs { Host } fails { base.Oops } {
+    asked_of<O>("invoke", "[${json(fragment)},${json(op)},${json(input)},{\"wait\":$wait}]")?
+}
+
+/// Appends a record to a channel declared in fragment.json.
+pub fn Job.publish<T: Shape>(_: Job, channel: str, body: T, kind: str = "message") -> Posted needs { Host } fails { base.Oops } {
+    asked_of<Posted>("publish", "[${json(channel)},${json(body)},${json(kind)}]")?
+}
+
+/// `publish` for what it does, not what the record became.
+pub fn Job.say<T: Shape>(_: Job, channel: str, body: T, kind: str = "message") needs { Host } fails { base.Oops } {
+    let _ = waited("publish", "[${json(channel)},${json(body)},${json(kind)}]")?
+}
+
+/// A web push to the subscriptions tagged `who` ("*": all).
+pub fn Job.push<T: Shape>(_: Job, who: str, payload: T) -> Queued needs { Host } fails { base.Oops } {
+    asked_of<Queued>("push", "[${json(who)},${json(payload)}]")?
+}
+
+/// The fragment's members, as `__members` lists them, the first added first.
+pub fn Job.members<T: Shape>(_: Job) -> Vec<T> needs { Host } fails { base.Oops } {
+    asked_of<Vec<T>>("members", "[]")?
+}
+
+/// Names for identities, by identity, as `__people` answers.
+pub fn Job.people(_: Job, ids: [str]) -> std.json.Value needs { Host } fails { base.Oops } {
+    asked_of<std.json.Value>("people", "[${json(ids.to_vec())}]")?
+}
+
+/// Who is here now, as the pages' presence lists hold them.
+pub fn Job.presence<T: Shape>(_: Job) -> Vec<T> needs { Host } fails { base.Oops } {
+    asked_of<Vec<T>>("presence", "[]")?
+}
+
+/// Waits this many milliseconds, up to 30 days.
+pub fn Job.sleep(_: Job, ms: i64) needs { Host } fails { base.Oops } {
+    let _ = waited("sleep", "[$ms]")?
+}
+
+/// `job.ai`: `text`, `decide`, `image` or `video` (docs/api.md), its options
+/// and its answer as the platform has them.
+pub fn Job.ai<I: Shape, O: Shape>(_: Job, what: str, options: I) -> O needs { Host } fails { base.Oops } {
+    asked_of<O>("ai.$what", "[${json(options)}]")?
+}
+
+/// An HTTP request from the platform (the app itself has no network). A
+/// header's value may name the fragment's secrets as {{NAME}}.
+pub struct Fetch {
+    pub url: str,
+    pub method: str = "GET",
+    pub headers: Vec<(str, str)> = [],
+    pub body: Option<str> = .None,
+    /// One of the connector's blobs, as the body.
+    pub blob: Option<str> = .None,
+    /// A form: its text fields, and the one file it carries.
+    pub form: Option<Form> = .None,
+    /// Keep the answer as one of the fragment's blobs, served as this type
+    /// if it is given.
+    pub keep: bool = false,
+    pub kind: Option<str> = .None,
+}
+
+pub struct Form {
+    pub fields: Vec<(str, str)>,
+    pub field: str,
+    pub blob: str,
+    pub name: str,
+    pub kind: Option<str>,
+}
+
+@derive(Shape)
+pub struct Blob { pub sha256: str, pub size: i64, @Shape(rename: "type") pub kind: Option<str> }
+
+@derive(Shape)
+pub struct Fetched {
+    pub status: i64,
+    /// Names in lowercase.
+    pub headers: std.json.Value,
+    pub body: str,
+    pub blob: Option<Blob>,
+}
+
+pub fn Fetched.ok(r: Fetched) -> bool { r.status >= 200 && r.status < 300 }
+
+pub fn Fetched.header(r: Fetched, name: str) -> Option<str> { js.at(r.headers, name).as_str() }
+
+/// `[(key, JSON)]` as an object's text, in this order.
+priv fn object(pairs: [(str, str)]) -> str {
+    let out = "{"
+    for i in 0..pairs.len() {
+        if i > 0 { out.push(",") }
+        out.push(json(pairs[i].0))
+        out.push(":")
+        out.push(pairs[i].1)
+    }
+    out.push("}")
+    out
+}
+
+priv fn texts(pairs: [(str, str)]) -> str {
+    let quoted: Vec<(str, str)> = []
+    for p in pairs { quoted.push((p.0.clone(), json(p.1))) }
+    object(quoted)
+}
+
+/// A request whose body is `x`'s JSON, and says so.
+pub fn posted<T: Shape>(url: str, x: T) -> Fetch {
+    Fetch { url: url.clone(), method: "POST", headers: [("content-type", "application/json")], body: .Some(json(x)) }
+}
+
+pub fn Job.fetch(_: Job, f: Fetch) -> Fetched needs { Host } fails { base.Oops } {
+    let init: Vec<(str, str)> = [("method", json(f.method)), ("headers", texts(f.headers))]
+    if f.body is .Some(b) { init.push(("body", json(b))) }
+    if f.blob is .Some(b) { init.push(("blob", json(b))) }
+    if f.form is .Some(form) { init.push(("form", form.said())) }
+    if f.keep { init.push(("keep", "true")) }
+    if f.kind is .Some(kind) { init.push(("type", json(kind))) }
+    asked_of<Fetched>("fetch", "[${json(f.url)},${object(init)}]")?
+}
+
+priv fn Form.said(form: Form) -> str {
+    let file: Vec<(str, str)> = [("blob", form.blob.clone()), ("name", form.name.clone())]
+    if form.kind is .Some(kind) { file.push(("type", kind.clone())) }
+    let all: Vec<(str, str)> = []
+    for f in form.fields { all.push((f.0.clone(), json(f.1))) }
+    all.push((form.field.clone(), texts(file)))
+    object(all)
+}
+
+/// `new URL(url).origin`, or its refusal of what is no URL. (Asked of the
+/// platform: a URL's whole parser is 140 KB of module.)
+pub fn origin(url: str) -> str needs { Host } fails { base.Oops } {
+    read_of<str>(Host.call("url.origin", "[${json(url)}]"))?
+}
+
+/// `new URLSearchParams(pairs)`, as a request's query or its form.
+pub fn form(pairs: [(str, str)]) -> str {
+    let out = ""
+    for p in pairs {
+        if !out.is_empty() { out.push("&") }
+        escaped(mut out, p.0, "*-._", "+")
+        out.push("=")
+        escaped(mut out, p.1, "*-._", "+")
+    }
+    out
+}
+
+/// `encodeURIComponent(s)`.
+pub fn component(s: str) -> str {
+    let out = ""
+    escaped(mut out, s, "-_.!~*'()", "%20")
+    out
+}
+
+@inline(never)
+priv fn escaped(mut out: str, s: str, kept: str, space: str) {
+    let digits = "0123456789ABCDEF"
+    for b in std.bytes.of_str(s) {
+        let plain = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || std.bytes.of_str(kept).any({ k => k == b })
+        if plain { out.push(std.text.from_scalar(b.to_u32())); continue }
+        if b == 32 { out.push(space); continue }
+        let (hi, lo) = ((b >> 4).to_u64(), (b & 15).to_u64())
+        out.push("%")
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+}

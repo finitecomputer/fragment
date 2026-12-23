@@ -1,0 +1,571 @@
+/// Which cores run: each started and stopped as the computer, the hold and
+/// its link say.
+namespace fragment.bridge.simplex.run
+
+/// The computer as read: a slot for each agent it runs (its link read
+/// from its file), none for one that left (its core stopped; its
+/// state stays, as the agent's other files do).
+fn Manager.computer(mut me: Manager, computer: fragment.bridge.api.Computer, agents: Vec<fragment.bridge.runtime.Agent>) needs { bridge.All } {
+    let hosts = match computer.relay {
+        .Some(o) => o.hosts.len(),
+        .None => 0,
+    }
+    let relay = computer.relay.clone()
+    let news = me.offer.update_if({ mut was => {
+        let news = was != relay
+        if news {
+            was = relay.clone()
+        }
+        news
+    } })
+    if news {
+        fragment.bridge.log.event("simplex.relay_offered", js.obj([("hosts", js.of(hosts))]))
+    }
+    let at = 0u64
+    while at < me.slots.len() {
+        let f = me.slots[at].agent.fragment.clone()
+        if agents.any({ a => a.fragment == f }) {
+            at += 1
+            continue
+        }
+        me.stop_core(f)
+        match move (try me.slots.remove(at)) {
+            .Ok(s) => s.free(),
+            .Err(_) => base.broken<()>("its slot is there"),
+        }
+        fragment.bridge.log.event("simplex.agent_gone", js.obj([("agent", js.text(f))]))
+    }
+    for a in agents {
+        if me.slot(a.fragment).is_none() && dir_name_ok(a.fragment) {
+            me.taken_on(a)
+        }
+    }
+    me.computer = .Some(computer.clone())
+    // before any core starts, or anything links
+    me.finish_adoptions()
+    me.reconcile()
+}
+
+/// A slot for an agent new to this life, from what its directory holds.
+priv fn Manager.taken_on(mut me: Manager, a: fragment.bridge.runtime.Agent) needs { bridge.All } {
+    let dir = paths.join(me.cfg.dir, a.fragment)
+    let saved = load(dir, a) ?? Saved.fresh(a.identity)
+    let resume = fragment.bridge.simplex.stage.pending(dir)
+    let s = Slot.new(a, dir, saved)
+    s.door = fragment.bridge.simplex.door.Key.load(dir)
+    s.staged = fragment.bridge.simplex.stage.ready(dir)
+    // an adoption a life before this one committed: finished first
+    s.committing = fragment.bridge.simplex.stage.committed<Adoption>(dir)
+    // before any send of this life: what the last one left unnamed goes,
+    // and what it sent waits again from now
+    sweep_out(dir, saved)
+    for id in saved.sending.keys() {
+        let _ = s.sends.insert(id, clock.now())
+    }
+    me.put_slot(move s)
+    // a set-aside a bridge before this one began and did not finish
+    if resume is .Some(stage) {
+        me.set_aside(a.fragment, stage)
+    }
+}
+
+/// Its slot, in its place by its agent's name.
+fn Manager.put_slot(mut me: Manager, move s: Slot) {
+    me.slots.push_linear(move s)
+    let at = me.slots.len() - 1
+    while at > 0 && me.slots[at].agent.fragment < me.slots[at - 1].agent.fragment {
+        me.slots.swap(at - 1, at)
+        at -= 1
+    }
+}
+
+/// The agents whose name is due a read: each whose core runs, its last
+/// read `TITLE_EVERY_MS` ago or never, none under way; marked under way.
+fn Manager.names_due(mut me: Manager, now: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..me.slots.len() {
+        let due = me.slots[i].core.is_some() && !me.slots[i].naming && match me.slots[i].named_at {
+            .Some(t) => now.saturating_sub(t) >= os.ms(TITLE_EVERY_MS),
+            .None => true,
+        }
+        if due {
+            me.slots[i].naming = true
+            me.slots[i].named_at = .Some(now)
+            out.push(me.slots[i].agent.fragment.clone())
+        }
+    }
+    out
+}
+
+/// Each running core's agent's name, read again off the loop: its agent
+/// fragment's title, as its status says it now (the one way an image
+/// reads it: hermes-boot's `read_title` too), never a list's copy.
+fn Manager.read_names(mut me: Manager, now: u64) {
+    for agent in me.names_due(now) {
+        me.jobs.go(Job.Names { agent: agent.clone() })
+    }
+}
+
+/// A read of an agent's name answered: kept (its label for a fragment
+/// with no title), and its core's profile named so. One that failed
+/// changes nothing: a name is never taken back to the label for an
+/// answer that did not come.
+fn Manager.titled(mut me: Manager, f: str, title: Result<Option<str>, str>) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    me.slots[i].naming = false
+    match title {
+        .Ok(title) => {
+            let name = display_name(title, me.slots[i].agent.name)
+            if me.slots[i].name != .Some(name.clone()) {
+                fragment.bridge.log.event("simplex.named", js.obj([("agent", js.text(f)), ("name", js.text(name)), ("was", js.of(me.slots[i].name))]))
+                me.slots[i].name = .Some(name)
+            }
+            me.profile(f)
+        }
+        .Err(e) => {
+            let said = fragment.bridge.simplex.wire.cut(e, 200).clone()
+            fragment.bridge.log.event("simplex.title_unread", js.obj([("agent", js.text(f)), ("error", js.text(said))]))
+        }
+    }
+}
+
+/// Its core's profile named as the agent is, once its name is read and
+/// while it was asked for another (or none, since it came up): one
+/// command a start and a rename, which the core sends on to the owner's
+/// app (and answers `userProfileNoChange` for the name it holds). A
+/// refusal is logged, and not asked again until the name changes or the
+/// core comes up again; a core taking no commands now is asked at the
+/// next read.
+fn Manager.profile(mut me: Manager, f: str) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    let taking = me.slots[i].up && match me.slots[i].core {
+        .Some(c) => c.writer.len() < c.room,
+        .None => false,
+    }
+    let name = me.slots[i].name.clone() ?? return
+    if !taking || me.slots[i].profiled == .Some(name.clone()) {
+        return
+    }
+    me.slots[i].profiled = .Some(name.clone())
+    me.act(f, fragment.bridge.simplex.link.Action.Ask(fragment.bridge.simplex.wire.Cmd.Profile { name }))
+}
+
+fn Manager.tick(mut me: Manager) needs { bridge.All } {
+    let held = fragment.bridge.marker.held(me.hold)
+    if held && !me.held {
+        me.held = true
+        fragment.bridge.log.event("simplex.hold", js.obj([("cores", js.of(me.running()))]))
+        me.stop_all()
+    } else if !held && me.held {
+        me.held = false
+        fragment.bridge.log.event("simplex.unhold", js.obj([]))
+    }
+    me.finish_adoptions()
+    if me.pulse_until is .Some(t) && clock.now() >= t {
+        me.pulse_until = .None
+        let _ = me.pulse.set(false)
+    }
+    me.retake()
+    me.reconcile()
+    me.read_names(clock.now())
+    me.resync()
+    me.recheck(clock.now())
+    me.files_overdue(clock.now())
+    me.sends_overdue(clock.now())
+    me.set_quiet(me.running() == 0)
+}
+
+/// Each core whose contact's queues another client took (FIN-483): a
+/// core run elsewhere on a copy of its databases (an old agent started
+/// again) subscribes to them, and this one hears nothing more until it
+/// subscribes again, which only a start does (v7.0.3; the 2026-11-10
+/// spike). Stopped, and counted as an exit, so it is started again
+/// after `RESTART_MS`, within `EXITS_MAX`: one that keeps losing them
+/// waits for its owner. Its next start's state read heals the ratchet
+/// unforced, as for any start.
+fn Manager.retake(mut me: Manager) needs { bridge.All } {
+    let taken: Vec<str> = []
+    for i in 0..me.slots.len() {
+        if me.slots[i].taken {
+            taken.push(me.slots[i].agent.fragment.clone())
+        }
+    }
+    for f in taken {
+        fragment.bridge.log.event("simplex.taken", js.obj([("agent", js.text(f))]))
+        // its replies meanwhile wait for its next start, not for no core
+        me.apply(f, fragment.bridge.simplex.link.Input.Restarting)
+        me.stop_core(f)
+        if me.slot(f) is .Some(i) {
+            me.slots[i].taken = false
+        }
+        me.count_exit(f, "another SimpleX client took its chat")
+    }
+}
+
+fn Manager.running(me: Manager) -> u64 {
+    let n = 0u64
+    for i in 0..me.slots.len() {
+        if me.slots[i].core.is_some() {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Each core started or stopped as the computer, the hold and its link
+/// say.
+fn Manager.reconcile(mut me: Manager) needs { bridge.All } {
+    if me.computer.is_none() {
+        return
+    }
+    let always_on = me.always_on()
+    let now = clock.now()
+    for i in 0..me.slots.len() {
+        let f = me.slots[i].agent.fragment.clone()
+        let moved = me.moved(f)
+        // linked, or with an unlink's let-go still to do
+        // none while an adoption replaces its databases, nor while a
+        // handover reads them; none for a link handed over to its door
+        let quiet = me.slots[i].adopting.is_some() || me.slots[i].committing.is_some() || me.slots[i].handing || moved
+        let asked = !(me.slots[i].saved.link.phase is .Off) || me.slots[i].saved.link.cleanup.is_some() || !me.slots[i].saved.link.leftovers.is_empty()
+        let want = !me.held && always_on && !quiet && asked && me.slots[i].broken.is_none()
+        let runs = me.slots[i].core.is_some()
+        if want && !runs && passed(me.slots[i].retry_at, now) {
+            me.start_core(f)
+        } else if !want && runs {
+            // its last commands answered first (an unlink's delete), within a bound
+            let since = me.slots[i].draining_since ?? now
+            me.slots[i].draining_since = .Some(since)
+            if me.held || me.slots[i].pending.is_empty() || clock.now().saturating_sub(since) >= os.ms(DRAIN_MS) {
+                me.stop_core(f)
+            }
+        } else {
+            me.slots[i].draining_since = .None
+        }
+    }
+}
+
+fn Manager.start_core(mut me: Manager, f: str) needs { bridge.All } {
+    // two cores on one identity break its ratchets (FIN-483): the door's
+    // runs where this one ran
+    assert !me.moved(f) // a link handed over to its door never starts its core here: {f}
+    // not running, then held: the bridge's answer to a hold that came
+    // as this start began waits for it, and it is called off
+    me.set_quiet(false)
+    if fragment.bridge.marker.held(me.hold) {
+        me.set_quiet(me.running() == 0)
+        return
+    }
+    let i = base.must(me.slot(f), "a slot")
+    let dir = me.slots[i].dir.clone()
+    for sub in ["", "files", "tmp"] {
+        if (try files.create_dir_all(if sub.is_empty() { dir.clone() } else { paths.join(dir, sub) })) is .Err(e) {
+            me.slots[i].note = .Some("SimpleX could not start: its folder: $e")
+            return
+        }
+    }
+    // a profile its database lacks (its first start) is made with its
+    // label, which the core always takes (it makes none of a name it
+    // refuses, and would not start), and named once it is up (`profile`)
+    let name = display_name(.None, me.slots[i].agent.name)
+    let cmd = core_command(me.cfg.bin, dir).args(core_args(me.cfg, paths.join(dir, "sx"), dir, name, me.socks))
+    match move (try started_core(cmd)) {
+        .Ok(core) => me.started(i, move core),
+        .Err(e) => {
+            me.slots[i].broken = .Some("SimpleX could not start: $e")
+            fragment.bridge.log.event("simplex.spawn_failed", js.obj([("agent", js.text(f)), ("error", js.text("$e"))]))
+        }
+    }
+}
+
+/// Slot `i`'s core, its process just started: its end waited for, and its
+/// bot API dialed.
+priv fn Manager.started(mut me: Manager, i: u64, move core: child.Child) needs { bridge.All } {
+    let f = me.slots[i].agent.fragment.clone()
+    let pid = core.id()
+    me.slots[i].epoch += 1
+    me.slots[i].spawned_ms = fragment.bridge.log.now_ms()
+    // a look an earlier life asked for is this start's own to ask
+    me.slots[i].recheck_at = .None
+    me.slots[i].up = false
+    me.slots[i].pending.clear()
+    me.slots[i].draining_since = .None
+    let epoch = me.slots[i].epoch
+    let writer = chan.Queue.new<str>(WRITER_MAX)
+    let writes = writer.share()
+    let ended = chan.Watch.new(false)
+    let gone = ended.share()
+    bridge.look({ s => s.cores.with({ mut c => { let _ = c.insert(pid) } }) })
+    me.slots[i].put_core(Core { pid, writer: move writer, room: WRITER_MAX, exited: ended.share(), planned: false })
+    fragment.bridge.log.event("simplex.core_started", js.obj([("agent", js.text(f)), ("epoch", js.of(epoch)), ("pid", js.of(pid))]))
+    // its end, with its last words
+    me.jobs.go(Job.Ends { core: move core, epoch, agent: f.clone(), ended: move ended })
+    // its bot API, then its frames
+    me.jobs.go(Job.Talks { agent: f, epoch, pid, writes: move writes, gone: move gone })
+}
+
+/// A core's end: its stderr read to it, its process reaped, its manager told.
+fn ends(w: Works, move core: child.Child, epoch: u64, agent: str, move ended: chan.Watch<bool>) needs { bridge.All } {
+    let pid = core.id()
+    let tail: Vec<u8> = []
+    match move core.take_stderr() {
+        .Some(err) => {
+            let buf = Vec.zeroed_u8(1_024)
+            // bounded by the process: its stderr ends with it
+            while (try err.read(mut buf)) is .Ok(n) && n > 0 {
+                tail.push_bytes(buf[..n])
+                if tail.len() > STDERR_TAIL_BYTES {
+                    tail = tail[tail.len() - STDERR_TAIL_BYTES..].to_vec()
+                }
+            }
+            err.close()
+        }
+        .None => {}
+    }
+    let status = core.wait()
+    if status.is_none() {
+        // this task is cancelled, as its bridge ends: Rust's `kill_on_drop`
+        core.signal(SIGKILL)
+    }
+    core.free()
+    // reaped: no signal reaches its pid from here on
+    bridge.look({ s => s.cores.with({ mut c => { let _ = c.remove(pid) } }) })
+    let _ = ended.set(true)
+    ended.free()
+    let last = last_words(tail)
+    let code = match status {
+        .Some(s) => "$s",
+        .None => "it was let go",
+    }
+    let why = if last.is_empty() { code } else { "$code: ${fragment.bridge.simplex.wire.cut(last, 200)}" }
+    let _ = tell(w.h.tx, Msg.Exited { agent: agent.clone(), epoch, why })
+}
+
+/// The last line of its stderr that says something, never one that echoes
+/// what it was sent.
+fn last_words(tail: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(tail)
+    let last = ""
+    for l in text.lines() {
+        if !base.trim(l).is_empty() && !l.contains("received command") {
+            last = l.clone()
+        }
+    }
+    last
+}
+
+/// A core's bot API dialed until it answers, then its frames.
+fn talks(w: Works, agent: str, epoch: u64, pid: u32, writes: chan.Queue<str>, gone: chan.Watch<bool>) needs { bridge.All } {
+    let t0 = clock.now()
+    // bounded by CONNECT_MS_MAX
+    loop {
+        // ended: nothing of its to dial, and its pid may be another's
+        if gone.get() {
+            return
+        }
+        let why = "its bot API is not listening"
+        if listening_port(pid) is .Some(port) {
+            match move (try wsock.connect("ws://127.0.0.1:$port", http.headers(), wsock.Limits {}, clock.NEVER)) {
+                .Ok(ws) => {
+                    if tell(w.h.tx, Msg.Up { agent: agent.clone(), epoch }) && frames(w, agent, epoch, writes, ws) {
+                        // closed under it: its process may live on, unheard
+                        let _ = tell(w.h.tx, Msg.Lost { agent: agent.clone(), epoch })
+                    }
+                    ws.free()
+                    return
+                }
+                .Err(e) => why = "$e",
+            }
+        }
+        if clock.now() - t0 >= os.ms(CONNECT_MS_MAX) {
+            fragment.bridge.log.event("simplex.api_unreached", js.obj([("agent", js.text(agent)), ("error", js.text(why))]))
+            // a signal to the core's own process, by its pid
+            proc.signal(pid, SIGKILL)
+            return
+        }
+        if !task.sleep(os.ms(200)) {
+            return
+        }
+    }
+}
+
+/// What a core's bot API carries next: a command of its manager's, or its
+/// own word.
+priv enum Carried {
+    Command { frame: Option<str> },
+    Word { m: Option<Result<wsock.Message, wsock.Error>> },
+}
+
+/// Its commands and frames, until its socket closes: whether it did, or
+/// its manager let it go.
+priv fn frames(w: Works, agent: str, epoch: u64, writes: chan.Queue<str>, ws: wsock.Socket) -> bool needs { bridge.All } {
+    // bounded by the socket, which closes with the process
+    loop {
+        let next = task.select<Carried>({ mut r => {
+            if writes.poll(r) is .Some(frame) {
+                return .Some(.Command { frame })
+            }
+            if ws.poll(mut r) is .Some(m) {
+                return .Some(.Word { m })
+            }
+            .None
+        } }) ?? return false
+        match next {
+            .Command { frame: .Some(frame) } => {
+                if (try ws.send(wsock.Message.Text { text: frame })).is_err() {
+                    return true
+                }
+            }
+            // its manager let it go (a planned stop)
+            .Command { frame: .None } => return false,
+            .Word { m: .Some(.Ok(.Text { text })) } => {
+                if text.len() > fragment.bridge.simplex.wire.FRAME_MAX_BYTES {
+                    fragment.bridge.log.event("simplex.frame_too_large", js.obj([("agent", js.text(agent)), ("bytes", js.of(text.len()))]))
+                    continue
+                }
+                if !tell(w.h.tx, Msg.Frame { agent: agent.clone(), epoch, text: text.clone() }) {
+                    return false
+                }
+            }
+            .Word { m: .Some(.Ok(_)) } => {}
+            .Word { .. } => return true,
+        }
+    }
+}
+
+/// A core whose bot API closed: its process stopped (if it lives on)
+/// and counted as an exit of its own, so it is started again within
+/// the bound as one that crashed is. One that ended anyway is its
+/// `Exited`'s.
+fn Manager.lost(mut me: Manager, f: str, epoch: u64) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    let unasked = me.slots[i].epoch == epoch && match me.slots[i].core {
+        .Some(c) => !c.planned && !c.exited.get(),
+        .None => false,
+    }
+    if !unasked {
+        return
+    }
+    match move me.slots[i].take_core() {
+        .Some(core) => {
+            fragment.bridge.log.event("simplex.api_lost", js.obj([("agent", js.text(f)), ("epoch", js.of(epoch))]))
+            stop_process(f, core)
+            core.free()
+        }
+        .None => {}
+    }
+    me.count_exit(f, "its bot API closed")
+}
+
+fn Manager.stop_core(mut me: Manager, f: str) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    match move me.slots[i].take_core() {
+        .Some(core) => {
+            me.slots[i].draining_since = .None
+            stop_process(f, core)
+            core.free()
+            me.set_quiet(me.running() == 0)
+        }
+        .None => {}
+    }
+}
+
+/// Every core stopped, together (a hold, the bridge's own stop).
+fn Manager.stop_all(mut me: Manager) needs { bridge.All } {
+    let stopping = Vec.new_linear<(str, Core)>()
+    for i in 0..me.slots.len() {
+        match move me.slots[i].take_core() {
+            .Some(core) => stopping.push_linear((me.slots[i].agent.fragment.clone(), move core)),
+            .None => {}
+        }
+    }
+    scope {
+        let ends = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for k in 0..stopping.len() {
+            ends.push_linear(fork { stop_process(stopping[k].0, stopping[k].1) })
+        }
+        Vec.drain_with(move ends, { move t => std.tasks.Task.join_ok(move t) })
+    }
+    Vec.drain_with(move stopping, { move s => {
+        let (_, core) = move s
+        core.free()
+    } })
+    me.set_quiet(true)
+}
+
+fn Manager.up(mut me: Manager, f: str, epoch: u64) needs { bridge.All } {
+    let c = me.computer.clone() ?? return
+    let i = me.slot(f) ?? return
+    if me.slots[i].epoch != epoch || me.slots[i].core.is_none() {
+        return
+    }
+    me.slots[i].up = true
+    let rollback = !me.slots[i].started && rolled_back(c, me.slots[i].saved)
+    if !me.slots[i].started && c.generation > me.slots[i].saved.generation {
+        me.slots[i].saved.generation = c.generation
+    }
+    me.slots[i].started = true
+    me.slots[i].profiled = .None
+    fragment.bridge.log.event("simplex.core_up", js.obj([
+        ("agent", js.text(f)),
+        ("epoch", js.of(epoch)),
+        ("rollback", js.yes(rollback)),
+        ("phase", js.text(me.slots[i].view(c.always_on, .None).phase)),
+    ]))
+    // its name first, so an invitation this start makes is the new name's
+    me.profile(f)
+    me.apply(f, fragment.bridge.simplex.link.Input.Started { rollback })
+    // an adoption's first start: told once, by that name, that it moved
+    if me.slots[i].moved {
+        me.slots[i].moved = false
+        let name = me.slots[i].shown_name()
+        me.apply(f, fragment.bridge.simplex.link.Input.Reply(moved(name)))
+    }
+    // what a way back brought from its door, sent once, then let go
+    let carried = me.slots[i].saved.carried.clone()
+    if !carried.is_empty() {
+        me.slots[i].saved.carried = []
+        for text in carried {
+            me.apply(f, fragment.bridge.simplex.link.Input.Reply(text.clone()))
+        }
+        me.stored(i)
+    }
+}
+
+fn Manager.exited(mut me: Manager, f: str, epoch: u64, why: str) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    if me.slots[i].epoch != epoch {
+        return
+    }
+    let planned = match me.slots[i].core {
+        .Some(c) => c.planned,
+        .None => true,
+    }
+    fragment.bridge.log.event("simplex.core_exited", js.obj([("agent", js.text(f)), ("epoch", js.of(epoch)), ("planned", js.yes(planned)), ("why", js.text(why))]))
+    if planned {
+        return
+    }
+    match move me.slots[i].take_core() {
+        .Some(core) => core.free(),
+        .None => {}
+    }
+    me.count_exit(f, why)
+}
+
+/// An exit the bridge did not ask for: tried again after a while,
+/// doubling, until `EXITS_MAX` in the window.
+fn Manager.count_exit(mut me: Manager, f: str, why: str) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    let now = clock.now()
+    me.slots[i].exits.push_back(now)
+    while me.slots[i].exits.get(0) is .Some(t) && now.saturating_sub(t) > os.ms(EXITS_WINDOW_MS) {
+        let _ = me.slots[i].exits.pop_front()
+    }
+    let n = me.slots[i].exits.len()
+    if n >= EXITS_MAX {
+        me.slots[i].broken = .Some("SimpleX stopped $n times in 10 minutes ($why), so it waits for you to link again.")
+    } else {
+        me.slots[i].retry_at = .Some(now + os.ms(RESTART_MS << (n - 1).to_u32()))
+    }
+    me.set_quiet(me.running() == 0)
+}

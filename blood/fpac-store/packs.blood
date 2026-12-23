@@ -1,0 +1,247 @@
+/// Packs: what a boot read, for the next wake to fetch at once.
+namespace fpac_store
+
+/// A pack for the next wake: the extents this boot read, in the order
+/// it read them, then those this life wrote, newest first (the next
+/// boot reads what this life left: its databases, its logs), each once,
+/// each clean in
+/// the cache (its bytes the map's), up to PACK_EXTENTS_MAX. One object
+/// for the next wake to fetch.
+pub fn Store.pack<C: CacheGate>(mut me: Store, mut cache: C) -> Option<Outgoing> fails { StoreError } {
+    let order = seq.joined(me.boot, seq.reversed(me.written))
+    let (name, body, pr) = me.build_pack(mut cache, order, fpac_format.limits.PACK_EXTENTS_MAX.to_u64())? ?? return .None
+    .Some(Outgoing { name, body, kind: Kind.Pack(pr) })
+}
+
+/// A periodic checkpoint's crash pack: what this life rewrote, newest
+/// first, up to CRASH_PACK_EXTENTS; None when it rewrote nothing.
+pub fn Store.crash_pack<C: CacheGate>(mut me: Store, mut cache: C) -> Option<Outgoing> fails { StoreError } {
+    let order = seq.reversed(me.rewritten)
+    let (name, body, pr) = me.build_pack(mut cache, order, CRASH_PACK_EXTENTS)? ?? return .None
+    .Some(Outgoing { name, body, kind: Kind.CrashPack(pr) })
+}
+
+/// The crash pack landed: the next checkpoint names it.
+pub fn Store.crash_pack_landed(mut me: Store, pr: fpac_format.PackRef) {
+    me.crash_pack = .Some(pr)
+    me.crash_pack_pages = me.landed_pack_pages(pr)
+}
+
+/// The pages of a pack this life built, as it lands.
+priv fn Store.landed_pack_pages(mut me: Store, pr: fpac_format.PackRef) -> sorted.Set<u32> {
+    assert pr.epoch == me.epoch // a pack this life built
+    let (n, pages) = me.built_pack_pages.take() ?? return sorted.Set.new()
+    if n == pr.seq { pages } else { sorted.Set.new() }
+}
+
+/// A pack of `order`'s extents, each once, each clean in the cache
+/// (its bytes the map's), up to `max`.
+priv fn Store.build_pack<C: CacheGate>(mut me: Store, mut cache: C, order: [u64], max: u64) -> Option<(str, Vec<u8>, fpac_format.PackRef)> fails { StoreError } {
+    // a sealed extent carries its tag: one fewer fits the object
+    let max = if me.seal.is_some() { std.num.min(max, fpac_format.seal.PACK_EXTENTS_SEALED_MAX.to_u64()) } else { max }
+    let n = me.next_pack
+    let images: Vec<(u64, fpac_format.Loc, Vec<u8>)> = []
+    let taken: Set<u64> = Set.new()
+    for e in order {
+        if images.len() == max || !taken.insert(e) {
+            continue
+        }
+        if me.local.get(e) != .Some(Local.Clean) {
+            continue
+        }
+        let l = me.map.get(e) ?? continue
+        if l.is_zero() {
+            continue
+        }
+        let b = Vec.zeroed_u8(fpac_format.limits.EXTENT_BYTES.to_u64())
+        cache_read(mut cache, e, mut b)?
+        // clean is the map's bytes; a sealed cache checked them as read
+        if me.seal.is_some() || fpac_format.sum64(b) == l.sum {
+            images.push((e, l, b))
+        }
+    }
+    if images.is_empty() {
+        return .None
+    }
+    // the pages that check its extents, for the checkpoints that name
+    // it once it lands: a pack places nothing by itself (`pack_install`)
+    me.built_pack_pages = .Some((n, sorted.Set.of(seq.map(images, { x => page_of(x.0) }))))
+    let name = fpac_format.pack_name(me.epoch, n)
+    let (body, header_sum) = match me.seal {
+        .Some(s) => fpac_format.encode_pack_sealed(s, name, images),
+        .None => {
+            let body = fpac_format.encode_pack(images)
+            let h = base.sure(try fpac_format.decode_pack_header(body), "a pack we made decodes")
+            let sum = fpac_format.sha256(body[..h.len()])
+            (body, sum)
+        }
+    }
+    let pr = fpac_format.PackRef { epoch: me.epoch, seq: n, header_sum }
+    me.next_pack += 1
+    .Some((name, body, pr))
+}
+
+/// The pack landed: the next checkpoint names it.
+pub fn Store.pack_landed(mut me: Store, pr: fpac_format.PackRef) {
+    me.pack = .Some(pr)
+    me.pack_pages = me.landed_pack_pages(pr)
+    // a sleep's pack holds what it wrote: no crash pack after it
+    me.crash_pack = .None
+    me.crash_pack_pages = sorted.Set.new()
+}
+
+/// The pack this life opened with, if any: fetch its header
+/// (`PACK_HEADER_FETCH_BYTES`), then `pack_ranges` in parallel, and
+/// install each with `pack_install`.
+pub fn Store.pack_to_fetch(me: Store) -> Option<(str, fpac_format.PackRef)> {
+    let p = me.opened.pack?
+    .Some((fpac_format.pack_name(p.epoch, p.seq), p))
+}
+
+/// The crash pack this life opened with, if any (a wake after a crash):
+/// fetched as the pack is.
+pub fn Store.crash_pack_to_fetch(me: Store) -> Option<(str, fpac_format.PackRef)> {
+    let p = me.opened.crash_pack?
+    .Some((fpac_format.pack_name(p.epoch, p.seq), p))
+}
+
+/// A pack's header as a wake reads it: where its extents start in the
+/// object, and how far apart (64 KiB, and a tag when sealed).
+pub struct PackView {
+    pub header: fpac_format.PackHeader,
+    pub name: str,
+    pub images_at: u64,
+    pub stride: u64,
+}
+
+/// The pack's header, checked against the checkpoint's record of it:
+/// where its extents are in the object, and how far apart. The pages
+/// of a pack this life opened with, while its checkpoints still name
+/// it, are named among their boot pages from then on.
+pub fn Store.pack_header(mut me: Store, name: str, pr: fpac_format.PackRef, prefix: [u8]) -> PackView fails { StoreError } {
+    let (header, sum, images_at, stride) = match me.seal {
+        .Some(s) => {
+            let (h, sum) = fpac_format.decode_pack_header_sealed(s, name, prefix) catch { e => fail StoreError.Corrupt("$name: $e") }
+            let at = fpac_format.sealed_pack_header_len(h.entries.len())
+            (h, sum, at, fpac_format.seal.SEALED_EXTENT_BYTES)
+        }
+        .None => {
+            let h = fpac_format.decode_pack_header(prefix) catch { e => fail StoreError.Corrupt("$name: $e") }
+            let sum = fpac_format.sha256(prefix[..h.len()])
+            let at = h.len()
+            (h, sum, at, fpac_format.limits.EXTENT_BYTES)
+        }
+    }
+    if sum != pr.header_sum {
+        fail StoreError.Corrupt("$name is not the pack its checkpoint names")
+    }
+    let extents = me.extents()
+    let pages: sorted.Set<u32> = sorted.Set.new()
+    for x in header.entries {
+        if x.0 < extents {
+            let _ = pages.insert(page_of(x.0))
+        }
+    }
+    if me.pack == .Some(pr) && me.opened.pack == .Some(pr) {
+        me.pack_pages = pages.clone()
+    }
+    if me.crash_pack == .Some(pr) && me.opened.crash_pack == .Some(pr) {
+        me.crash_pack_pages = pages
+    }
+    PackView { header, name: name.clone(), images_at, stride: stride.to_u64() }
+}
+
+/// The pack's data from its extent `from` on, split into ranges of
+/// about `bytes` each (whole extents), to fetch in parallel: (offset
+/// in the object, length).
+pub fn Store.pack_ranges(v: PackView, from: u64, bytes: u64) -> Vec<(u64, u64)> {
+    let per = std.num.max(bytes / v.stride, 1)
+    let n = v.header.entries.len().saturating_sub(from)
+    let first = v.images_at + from * v.stride
+    let out: Vec<(u64, u64)> = []
+    let at = 0u64
+    while at < n {
+        out.push((first + at * v.stride, std.num.min(per, n - at) * v.stride))
+        at += per
+    }
+    out
+}
+
+/// Installs a fetched range of the pack: each extent whose sum the map
+/// still names, and whose bytes check out, goes to the cache as clean.
+/// Answers how many were installed.
+///
+/// The map decides, never the pack (FIN-933): a pack is a copy made at
+/// one moment, and the checkpoints after it carry it while the disk
+/// moves on. An extent whose map page is not loaded is left to its
+/// read, which loads the page first. A sleep's checkpoint names its
+/// pack's pages among the boot's, so the next open loads them in its
+/// round and the pack's extents are checked against them.
+pub fn Store.pack_install<C: CacheGate>(mut me: Store, mut cache: C, v: PackView, offset: u64, bytes: [u8]) -> u32 fails { StoreError } {
+    assert offset >= v.images_at && (offset - v.images_at) % v.stride == 0
+    let first = (offset - v.images_at) / v.stride
+    let installed = 0u32
+    let plain = Vec.zeroed_u8(fpac_format.limits.EXTENT_BYTES.to_u64())
+    for i in 0..bytes.len() / v.stride {
+        if first + i >= v.header.entries.len() {
+            break
+        }
+        let got = bytes[i * v.stride..(i + 1) * v.stride]
+        let (e, loc) = v.header.entries[first + i]
+        // only where the map places the extent with the pack's sum (a
+        // replay, a landing and a loaded page are all newer than the
+        // pack)
+        let wanted = !me.local.contains(e) && me.map.get(e) is .Some(l) && !l.is_zero() && l.sum == loc.sum
+        if !wanted {
+            continue
+        }
+        let place = fpac_format.seal.Place.Packed { pack: v.name.clone(), index: (first + i).to_u32(), extent: e }
+        if !packed_image(me.seal, place, got, loc.sum, mut plain) {
+            continue
+        }
+        // when the cache's disk is full: not kept; a read of it fetches
+        // it (`install`), and the rest of the pack goes on
+        if kept(mut cache, e, plain)? {
+            set_local(mut me, e, .Some(Local.Clean))
+            installed += 1
+        }
+    }
+    installed
+}
+
+/// A packed extent's bytes, checked, into `plain`. A sealed one opens at
+/// its place in the pack, under the pack's own tag (the map's sum is its
+/// segment's).
+priv fn packed_image(seal: Option<fpac_format.seal.Sealer>, place: fpac_format.seal.Place, got: [u8], sum: u64, mut plain: [u8]) -> bool {
+    match seal {
+        .Some(s) => {
+            let at = fpac_format.limits.EXTENT_BYTES.to_u64()
+            let tag = [0u8; 16]
+            std.slice.copy_bytes(mut tag, got[at..])
+            std.slice.copy_bytes(mut plain, got[..at])
+            (try s.open_detached(place, mut plain, tag)).is_ok()
+        }
+        .None => image_of(.None, place, got, sum, mut plain),
+    }
+}
+
+/// Bytes of a pack's object that hold its header, whatever its count.
+pub const PACK_HEADER_FETCH_BYTES: u64 = fpac_format.limits.PACK_HEADER_BYTES_MAX
+
+/// The pack's head as fetched in the open's round, plain or sealed: its
+/// header and its first PACK_HEAD_EXTENTS extents.
+pub fn pack_head_fetch_bytes(sealed: bool) -> u64 {
+    if sealed {
+        fpac_format.seal.SEALED_PREFIX_BYTES.to_u64() + PACK_HEADER_FETCH_BYTES + fpac_format.seal.TAG_BYTES.to_u64() + PACK_HEAD_EXTENTS.to_u64() * fpac_format.seal.SEALED_EXTENT_BYTES.to_u64()
+    } else {
+        PACK_HEAD_FETCH_BYTES
+    }
+}
+
+/// The pack's head, fetched in the open's one round: its header and, after
+/// it, its first extents, so a mount waits for no other round trip. An
+/// ext4 mount of a 20 GB disk read past the first 16 and the first 32 of
+/// them on krun (docs/spike.md, P5); 64 is 4 MiB.
+pub const PACK_HEAD_FETCH_BYTES: u64 = PACK_HEADER_FETCH_BYTES + PACK_HEAD_EXTENTS.to_u64() * fpac_format.limits.EXTENT_BYTES.to_u64()
+
+pub const PACK_HEAD_EXTENTS: u32 = 64

@@ -1,0 +1,110 @@
+/// Queues: sending to one, and a batch that came of one.
+namespace worker
+
+@derive(Copy)
+pub struct Queue { js: JsValue }
+
+pub fn Queue.raw(q: Queue) -> JsValue { q.js }
+
+/// Sends one message, its body as JSON.
+pub fn Queue.send<T: shape.Serde>(q: Queue, message: T) needs { Host } fails { base.Oops } {
+    q.js.tell_wait("send", [JsValue.of(message)])?
+}
+
+/// `send`, delivered no sooner than so many seconds from now.
+pub fn Queue.send_later<T: shape.Serde>(q: Queue, message: T, delay_seconds: u32) needs { Host } fails { base.Oops } {
+    q.js.tell_wait("send", [JsValue.of(message), delayed(delay_seconds)])?
+}
+
+/// Sends these at once: at most 100, as the runtime takes them.
+pub fn Queue.send_batch<T: shape.Serde>(q: Queue, messages: [T]) needs { Host } fails { base.Oops } {
+    let list = JsValue.array([])
+    for message in messages {
+        let one = JsValue.object()
+        put(one, "body", JsValue.of(message))
+        list.push(one)
+    }
+    q.js.tell_wait("sendBatch", [list])?
+}
+
+priv fn delayed(seconds: u32) -> JsValue needs { Host } {
+    let options = JsValue.object()
+    put(options, "delaySeconds", JsValue.from_f64(seconds.to_f64()))
+    options
+}
+
+/// What the Worker's event `.Queue` brings. A message neither `ack`ed nor
+/// `retry`ed is taken as heard once the handler is done.
+@derive(Copy)
+pub struct MessageBatch { js: JsValue }
+
+pub fn MessageBatch.at(js: JsValue) -> MessageBatch { MessageBatch { js } }
+
+/// The queue's name.
+pub fn MessageBatch.queue(b: MessageBatch) -> str needs { Host } { b.js.field("queue").as_string() ?? "" }
+
+/// Its messages, their bodies as they came.
+pub fn MessageBatch.raw_iter(b: MessageBatch) -> Vec<RawMessage> needs { Host } {
+    let items = b.js.field("messages").items() catch { e => broken("MessageBatch.messages: ${e.said()}") }
+    items.map({ js => RawMessage { js } })
+}
+
+/// Its messages, each body read; one that does not read fails them all.
+pub fn MessageBatch.messages<T: shape.Serde>(b: MessageBatch) -> Vec<Message<T>> needs { Host } fails { base.Oops } {
+    let out: Vec<Message<T>> = []
+    for raw in b.raw_iter() { out.push(Message.try_from<T>(raw)?) }
+    out
+}
+
+pub fn MessageBatch.ack_all(b: MessageBatch) needs { Host } {
+    b.js.tell("ackAll", []) catch { e => broken("ackAll: $e") }
+}
+
+pub fn MessageBatch.retry_all(b: MessageBatch) needs { Host } {
+    b.js.tell("retryAll", []) catch { e => broken("retryAll: $e") }
+}
+
+/// A message as it came.
+@derive(Copy)
+pub struct RawMessage { js: JsValue }
+
+pub fn RawMessage.body(m: RawMessage) -> JsValue needs { Host } { m.js.field("body") }
+pub fn RawMessage.id(m: RawMessage) -> str needs { Host } { m.js.field("id").as_string() ?? "" }
+
+pub fn RawMessage.timestamp(m: RawMessage) -> Date needs { Host } {
+    let at = m.js.field("timestamp").call("getTime", []) catch { e => broken("Message.timestamp: ${e.said()}") }
+    Date { ms: at.as_f64() ?? 0.0 }
+}
+
+/// Which delivery this is, from 1.
+pub fn RawMessage.attempts(m: RawMessage) -> u16 needs { Host } {
+    (m.js.field("attempts").as_f64() ?? 1.0).to_u16()
+}
+
+/// Heard: it does not come again.
+pub fn RawMessage.ack(m: RawMessage) needs { Host } {
+    m.js.tell("ack", []) catch { e => broken("ack: $e") }
+}
+
+/// To come again, at the queue's own pace.
+pub fn RawMessage.retry(m: RawMessage) needs { Host } {
+    m.js.tell("retry", []) catch { e => broken("retry: $e") }
+}
+
+/// To come again, no sooner than so many seconds from now
+/// (`retry_with_options`).
+pub fn RawMessage.retry_after(m: RawMessage, delay_seconds: u32) needs { Host } {
+    m.js.tell("retry", [delayed(delay_seconds)]) catch { e => broken("retry: $e") }
+}
+
+/// A message whose body is read.
+pub struct Message<T> { body: T, raw: RawMessage }
+
+pub fn Message.try_from<T: shape.Serde>(raw: RawMessage) -> Message<T> needs { Host } fails { base.Oops } {
+    Message<T> { body: raw.body().read<T>()?, raw }
+}
+
+pub fn Message.body<T>(m: Message<T>) -> view T from { m } { m.body }
+pub fn Message.into_body<T>(move m: Message<T>) -> T { m.body }
+/// Its `ack`, `retry`, `id` and time.
+pub fn Message.raw<T>(m: Message<T>) -> RawMessage { m.raw }

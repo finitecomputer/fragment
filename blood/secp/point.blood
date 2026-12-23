@@ -1,0 +1,271 @@
+/// The curve y^2 = x^3 + 7: secret multiples of G for keys and signatures,
+/// and the sum of two public multiples for checking one. UNAUDITED: see
+/// package.blood.
+namespace fragment.secp
+
+/// A point by its coordinates.
+@derive(Copy)
+priv struct Affine { x: [u64; 4], y: [u64; 4] }
+
+/// (X/Z, Y/Z); Z = 0 is the point at infinity.
+@derive(Copy)
+priv struct Proj { x: [u64; 4], y: [u64; 4], z: [u64; 4] }
+
+/// (X/Z^2, Y/Z^3); limbs of Z all zero is the point at infinity.
+@derive(Copy)
+priv struct Point { x: [u64; 4], y: [u64; 4], z: [u64; 4] }
+
+priv const ONE: [u64; 4] = [1, 0, 0, 0]
+
+priv const G: Affine = Affine {
+    x: [0x59F2815B16F81798, 0x029BFCDB2DCE28D9, 0x55A06295CE870B07, 0x79BE667EF9DCBBAC],
+    y: [0x9C47D08FFB10D4B8, 0xFD17B448A6855419, 0x5DA4FBFC0E1108A8, 0x483ADA7726A3C465],
+}
+
+/// A cube root of one modulo p: LAMBDA (x, y) = (BETA x, y).
+priv const BETA: [u64; 4] = [0xc1396c28719501ee, 0x9cf0497512f58995, 0x6e64479eac3434e9, 0x7ae96a2b657c0710]
+
+// ---- with secrets ----------------------------------------------------------
+
+/// Four rows of 15: row c holds, for d from 1, the sum over the bits b of d
+/// of 2^(64 b + 16 c) G.
+priv const COMB: [[Affine; 15]; 4] = build_comb()
+
+/// a + b, right for every a, infinity and b itself included (Renes, Costello
+/// and Batina 2016, algorithm 8): no case to tell apart.
+@inline
+priv fn proj_add(a: Proj, b: Affine) -> Proj {
+    let t0 = fe_mul(a.x, b.x)
+    let t1 = fe_mul(a.y, b.y)
+    let t3 = fe_sub(fe_mul(fe_add(b.x, b.y), fe_add(a.x, a.y)), fe_add(t0, t1))
+    let t4 = fe_add(fe_mul(b.y, a.z), a.y)
+    let y3 = fe_times21(fe_add(fe_mul(b.x, a.z), a.x))
+    let t0 = fe_add(fe_double(t0), t0)
+    let t2 = fe_times21(a.z)
+    let z3 = fe_add(t1, t2)
+    let t1 = fe_sub(t1, t2)
+    Proj {
+        x: fe_sub(fe_mul(t3, t1), fe_mul(t4, y3)),
+        y: fe_add(fe_mul(t1, z3), fe_mul(y3, t0)),
+        z: fe_add(fe_mul(z3, t4), fe_mul(t0, t3)),
+    }
+}
+
+/// 2a for every a (the same, algorithm 9).
+@inline
+priv fn proj_double(a: Proj) -> Proj {
+    let t0 = fe_sq(a.y)
+    let z8 = fe_double(fe_double(fe_double(t0)))
+    let t1 = fe_mul(a.y, a.z)
+    let t2 = fe_times21(fe_sq(a.z))
+    let y3 = fe_add(t0, t2)
+    let less = fe_sub(t0, fe_add(fe_double(t2), t2))
+    Proj {
+        x: fe_double(fe_mul(less, fe_mul(a.x, a.y))),
+        y: fe_add(fe_mul(t2, z8), fe_mul(less, y3)),
+        z: fe_mul(t1, z8),
+    }
+}
+
+/// The entry `digit` names, 1 for the first; every entry is read. For 0, the
+/// first.
+@inline
+priv fn comb_entry(entries: [Affine; 15], digit: u64) -> Affine {
+    let want = digit.black_box()
+    let x = entries[0].x
+    let y = entries[0].y
+    for i in 1..15 {
+        let hit = std.crypto.ct_is_zero_u64(want ^ i + 1)
+        x = pick(hit, entries[i].x, x)
+        y = pick(hit, entries[i].y, y)
+    }
+    Affine { x, y }
+}
+
+/// k * G for a secret k from 1 to n - 1: 15 doublings and 64 additions
+/// whatever k is, an addition done and dropped where a digit is 0.
+priv fn times_g(k: [u64; 4]) -> Affine {
+    let acc = Proj { x: [0; 4], y: ONE, z: [0; 4] }
+    for step in 0..16 {
+        if step > 0 { acc = proj_double(acc) }
+        for c in 0..4 {
+            let at = c * 16 + 15 - step
+            let digit = k[0] >> at & 1 | (k[1] >> at & 1) << 1 | (k[2] >> at & 1) << 2 | (k[3] >> at & 1) << 3
+            let sum = proj_add(acc, comb_entry(COMB[c], digit))
+            let none = std.crypto.ct_is_zero_u64(digit.black_box())
+            acc = Proj { x: pick(none, acc.x, sum.x), y: pick(none, acc.y, sum.y), z: pick(none, acc.z, sum.z) }
+        }
+    }
+    let zi = fe_inv(acc.z)
+    let out = Affine { x: fe_full(fe_mul(acc.x, zi)), y: fe_full(fe_mul(acc.y, zi)) }
+    std.mem.volatile_zero_slice(mut acc.x)
+    std.mem.volatile_zero_slice(mut acc.y)
+    std.mem.volatile_zero_slice(mut acc.z)
+    std.mem.volatile_zero_slice(mut zi)
+    out
+}
+
+// ---- with public values only -----------------------------------------------
+
+priv const INFINITY: Point = Point { x: ONE, y: ONE, z: [0; 4] }
+
+/// Odd multiples 1, 3, .. 127 of G, and of 2^128 G.
+priv const ODD_G: [Affine; 64] = build_odd(0)
+priv const ODD_HIGH_G: [Affine; 64] = build_odd(128)
+
+@inline(always)
+priv fn at_infinity(a: Point) -> bool { a.z[0] | a.z[1] | a.z[2] | a.z[3] == 0 }
+
+@inline
+priv fn double(a: Point) -> Point {
+    // no point of this curve has y = 0, so only infinity stays infinity
+    if at_infinity(a) { return a }
+    // the curve's a is 0, so the slope is 3x^2
+    let xx = fe_sq(a.x)
+    let yy = fe_sq(a.y)
+    let s = fe_double(fe_double(fe_mul(a.x, yy)))
+    let m = fe_add(fe_double(xx), xx)
+    let x = fe_sub(fe_sq(m), fe_double(s))
+    let e = fe_double(fe_double(fe_double(fe_sq(yy))))
+    Point { x, y: fe_sub(fe_mul(m, fe_sub(s, x)), e), z: fe_double(fe_mul(a.y, a.z)) }
+}
+
+/// a + b, for a b of coordinates (Z = 1).
+@inline
+priv fn plus_affine(a: Point, b: Affine) -> Point {
+    if at_infinity(a) { return Point { x: b.x, y: b.y, z: ONE } }
+    let zz = fe_sq(a.z)
+    finish_plus(a.x, fe_mul(b.x, zz), a.y, fe_mul(b.y, fe_mul(zz, a.z)), a.z, a)
+}
+
+priv fn plus(a: Point, b: Point) -> Point {
+    if at_infinity(a) { return b }
+    if at_infinity(b) { return a }
+    let za = fe_sq(a.z)
+    let zb = fe_sq(b.z)
+    finish_plus(fe_mul(a.x, zb), fe_mul(b.x, za), fe_mul(a.y, fe_mul(zb, b.z)), fe_mul(b.y, fe_mul(za, a.z)), fe_mul(a.z, b.z), a)
+}
+
+/// The sum of two points brought to one denominator: (u1, s1), which is a,
+/// and (u2, s2), z the product of their Zs.
+@inline
+priv fn finish_plus(u1: [u64; 4], u2: [u64; 4], s1: [u64; 4], s2: [u64; 4], z: [u64; 4], a: Point) -> Point {
+    let h = fe_sub(u2, u1)
+    let r = fe_sub(s2, s1)
+    if fe_is_zero(h) { return if fe_is_zero(r) { double(a) } else { INFINITY } }
+    let hh = fe_sq(h)
+    let hhh = fe_mul(hh, h)
+    let v = fe_mul(u1, hh)
+    let x = fe_sub(fe_sub(fe_sq(r), hhh), fe_double(v))
+    Point { x, y: fe_sub(fe_mul(r, fe_sub(v, x)), fe_mul(s1, hhh)), z: fe_mul(z, h) }
+}
+
+/// The table's entry for a digit that is not zero: digit * the table's point,
+/// minus it for `flip`.
+@inline
+priv fn odd_g(table: [Affine; 64], digit: i8) -> Affine {
+    let d = digit.to_i64()
+    if d > 0 { return table[d.to_u64() >> 1] }
+    let e = table[(0 - d).to_u64() >> 1]
+    Affine { x: e.x, y: fe_neg(e.y) }
+}
+
+/// The same out of q's multiples; `flip` for minus it, and `turned` for
+/// LAMBDA times it.
+@inline
+priv fn odd_q(table: [Point; 8], digit: i8, flip: bool, turned: bool) -> Point {
+    let d = digit.to_i64()
+    let e = table[(if d > 0 { d } else { 0 - d }).to_u64() >> 1]
+    if turned { e.x = fe_mul(e.x, BETA) }
+    if d < 0 != flip { e.y = fe_neg(e.y) }
+    e
+}
+
+priv fn more(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+/// u1 * G + u2 * q for public scalars under n and a q that is not infinity.
+/// Each scalar in two halves, u1 at 2^128 and u2 by LAMBDA, so that 128
+/// doublings serve all four.
+priv fn times_two(u1: [u64; 4], u2: [u64; 4], q: Affine) -> Point {
+    let (first, second) = split(u2)
+    let g0: [i8; 130] = [0; 130]
+    let g1: [i8; 130] = [0; 130]
+    let q0: [i8; 130] = [0; 130]
+    let q1: [i8; 130] = [0; 130]
+    let digits = more(
+        more(wnaf(u1[0], u1[1], 8, mut g0), wnaf(u1[2], u1[3], 8, mut g1)),
+        more(wnaf(first.size[0], first.size[1], 5, mut q0), wnaf(second.size[0], second.size[1], 5, mut q1)),
+    )
+    let odd: [Point; 8] = [Point { x: q.x, y: q.y, z: ONE }; 8]
+    let twice = double(odd[0])
+    for i in 1..8 { odd[i] = plus(odd[i - 1], twice) }
+    let acc = INFINITY
+    for step in 0..digits {
+        let i = digits - 1 - step
+        acc = double(acc)
+        if g0[i] != 0 { acc = plus_affine(acc, odd_g(ODD_G, g0[i])) }
+        if g1[i] != 0 { acc = plus_affine(acc, odd_g(ODD_HIGH_G, g1[i])) }
+        if q0[i] != 0 { acc = plus(acc, odd_q(odd, q0[i], first.minus, false)) }
+        if q1[i] != 0 { acc = plus(acc, odd_q(odd, q1[i], second.minus, true)) }
+    }
+    acc
+}
+
+/// The coordinates of a public point that is not infinity.
+priv fn affine(a: Point) -> Affine requires a.z[0] | a.z[1] | a.z[2] | a.z[3] != 0 {
+    let zi = fe_inv(a.z)
+    let zz = fe_sq(zi)
+    Affine { x: fe_full(fe_mul(a.x, zz)), y: fe_full(fe_mul(a.y, fe_mul(zz, zi))) }
+}
+
+// ---- the tables, made by the compiler --------------------------------------
+
+/// 64 points as coordinates, with one inversion for all of them. The
+/// compiler has a limit on the work a constant may take: one each is past it.
+priv fn all_affine(points: [Point; 64]) -> [Affine; 64] {
+    let before: [[u64; 4]; 64] = [ONE; 64]
+    for i in 1..64 { before[i] = fe_mul(before[i - 1], points[i - 1].z) }
+    let inverse = fe_inv(fe_mul(before[63], points[63].z))
+    let out: [Affine; 64] = [G; 64]
+    for step in 0..64 {
+        let i = 63 - step
+        let zi = fe_mul(inverse, before[i])
+        inverse = fe_mul(inverse, points[i].z)
+        let zz = fe_sq(zi)
+        out[i] = Affine { x: fe_full(fe_mul(points[i].x, zz)), y: fe_full(fe_mul(points[i].y, fe_mul(zz, zi))) }
+    }
+    out
+}
+
+priv const START: Point = Point { x: G.x, y: G.y, z: ONE }
+
+priv fn build_comb() -> [[Affine; 15]; 4] {
+    // powers[c][b] = 2^(64 b + 16 c) G
+    let powers: [[Point; 4]; 4] = [[START; 4]; 4]
+    let p = START
+    for i in 0..16 {
+        powers[i % 4][i / 4] = p
+        if i < 15 { for _ in 0..16 { p = double(p) } }
+    }
+    let sums: [Point; 64] = [START; 64]
+    for c in 0..4 {
+        for d in 1..16 {
+            let sum = INFINITY
+            for b in 0..4 { if d >> b & 1 == 1 { sum = plus(sum, powers[c][b]) } }
+            sums[c * 15 + d - 1] = sum
+        }
+    }
+    let flat = all_affine(sums)
+    let out: [[Affine; 15]; 4] = [[G; 15]; 4]
+    for i in 0..60 { out[i / 15][i % 15] = flat[i] }
+    out
+}
+
+priv fn build_odd(shift: u64) -> [Affine; 64] {
+    let p = START
+    for _ in 0..shift { p = double(p) }
+    let twice = double(p)
+    let points: [Point; 64] = [p; 64]
+    for i in 1..64 { points[i] = plus(points[i - 1], twice) }
+    all_affine(points)
+}

@@ -1,0 +1,350 @@
+/// What a meter counted (`Usage`), as it is written and read, and whether a book can price it.
+namespace fragment.core.price.usage
+
+/// What happened, in a meter's own unit (decision 24). The quantities are
+/// exactly what the source counted; the book prices them. Written tagged by
+/// `kind`; read as its fields (`UsageFields`), not as serde's internally
+/// tagged reading, which buffers each usage to find its kind: about 30 KB
+/// more of the cell's Wasm. Both read every form a release has written.
+@derive(Eq)
+pub enum Usage {
+    /// A model's tokens through AI Gateway, by its catalog id. `input`
+    /// excludes cached tokens (OpenAI-shaped usage counts them in
+    /// `prompt_tokens`, so the intercept subtracts them); `cache_write` is
+    /// Anthropic's cache creation. Only the stream's last, cumulative
+    /// usage is metered (spike S4).
+    Tokens { model: str, input: u64, cached_input: u64, cache_write: u64, output: u64 },
+    /// Workers AI neurons through the gateway, in thousandths of a neuron
+    /// (the fraction Workers AI reports, × 1000, rounded up; an image's,
+    /// from its tiles and steps: crate::media).
+    Neurons { milli: u64 },
+    /// A computer awake, in milliseconds, on its instance type (the
+    /// book's name for it).
+    Awake { instance: str, ms: u64 },
+    /// Bytes held, sampled: the sample's bytes × the hours since the last.
+    Storage { class: StorageClass, byte_hours: u64 },
+    /// Requests served (each a router Worker request and the Durable
+    /// Object request behind it).
+    Requests { count: u64 },
+    /// Unique dynamic workers (one fragment's code version) loaded on one
+    /// UTC day.
+    DynamicWorkers { count: u64 },
+    /// Browser Rendering time, in milliseconds (a deploy's screenshot).
+    Browser { ms: u64 },
+    /// Cloudflare Images' unique transformations.
+    Images { count: u64 },
+    /// An operator key's use (decision 37), in the key's own unit: a call,
+    /// unless its price counts something else.
+    Key { key: str, units: u64 },
+}
+
+/// A `Usage` as it is read: every kind's fields, flat, none unknown, and
+/// none `null` (`named`).
+@derive(shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+priv struct UsageFields {
+    priv kind: js.Tag<UsageKind>,
+    @shape.Serde(default: true, given: true, omit_empty: true)
+    priv model: Option<str>,
+    @shape.Serde(default: true, given: true, omit_empty: true)
+    priv input: Option<u64>,
+    @shape.Serde(default: true, given: true, omit_empty: true)
+    priv cached_input: Option<u64>,
+    @shape.Serde(default: true, given: true, omit_empty: true)
+    priv cache_write: Option<u64>,
+    @shape.Serde(default: true, given: true, omit_empty: true)
+    priv output: Option<u64>,
+    @shape.Serde(default: true, given: true, omit_empty: true)
+    priv milli: Option<u64>,
+    @shape.Serde(default: true, given: true, omit_empty: true)
+    priv instance: Option<str>,
+    @shape.Serde(default: true, given: true, omit_empty: true)
+    priv ms: Option<u64>,
+    @shape.Serde(default: true, given: true, omit_empty: true)
+    priv class: Option<StorageClass>,
+    @shape.Serde(default: true, given: true, omit_empty: true)
+    priv byte_hours: Option<u64>,
+    @shape.Serde(default: true, given: true, omit_empty: true)
+    priv count: Option<u64>,
+    @shape.Serde(default: true, given: true, omit_empty: true)
+    priv key: Option<str>,
+    @shape.Serde(default: true, given: true, omit_empty: true)
+    priv units: Option<u64>,
+}
+
+/// Each field `UsageFields` names: its value, never `null` (`given`). An
+/// `Option`'s `null` would read as absent, so a field of another kind's,
+/// `null`, would pass where the tagged reading refused it as unknown.
+priv fn UsageFields.read(bytes: [u8], mut at: u64, depth: u64) -> UsageFields fails { std.json.Bad } {
+    let f = js.fields(bytes, mut at, depth)?
+    let x = UsageFields {
+        kind: js.Tag { it: variant(f.need<str>("kind")?)? },
+        model: f.given("model")?,
+        input: f.given("input")?,
+        cached_input: f.given("cached_input")?,
+        cache_write: f.given("cache_write")?,
+        output: f.given("output")?,
+        milli: f.given("milli")?,
+        instance: f.given("instance")?,
+        ms: f.given("ms")?,
+        class: match f.given<str>("class")? {
+            .Some(c) => .Some(variant(c)?),
+            .None => .None,
+        },
+        byte_hours: f.given("byte_hours")?,
+        count: f.given("count")?,
+        key: f.given("key")?,
+        units: f.given("units")?,
+    }
+    f.done()?
+    x
+}
+
+/// The variant `name` names, of an enum of names alone.
+priv fn variant<T: shape.Serde>(name: str) -> T fails { std.json.Bad } {
+    shape.decode<T>(shape.text(name)) catch { _ => fail js.refused(0, "unknown variant `$name`") }
+}
+
+/// A usage's `kind`: read as an identifier, a string alone, as the tagged
+/// reading read its tag (serde's derived enum also takes
+/// `{"<kind>": null}`; Blood's takes the string alone).
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+priv enum UsageKind {
+    Tokens,
+    Neurons,
+    Awake,
+    Storage,
+    Requests,
+    DynamicWorkers,
+    Browser,
+    Images,
+    Key,
+}
+
+/// The kind its `kind` names, with each of that kind's fields and no
+/// other kind's, as the tagged reading refused one.
+priv fn Usage.from_usage_fields(move f: UsageFields) -> Usage fails { base.Oops } {
+    let named: Vec<bool> = [
+        f.model.is_some(),
+        f.input.is_some(),
+        f.cached_input.is_some(),
+        f.cache_write.is_some(),
+        f.output.is_some(),
+        f.milli.is_some(),
+        f.instance.is_some(),
+        f.ms.is_some(),
+        f.class.is_some(),
+        f.byte_hours.is_some(),
+        f.count.is_some(),
+        f.key.is_some(),
+        f.units.is_some(),
+    ]
+    let (fields, usage): (u64, Usage) = match f.kind.it {
+        .Tokens => (
+            5,
+            Usage.Tokens {
+                model: need(f.model, "model")?,
+                input: need(f.input, "input")?,
+                cached_input: need(f.cached_input, "cached_input")?,
+                cache_write: need(f.cache_write, "cache_write")?,
+                output: need(f.output, "output")?,
+            },
+        ),
+        .Neurons => (1, Usage.Neurons { milli: need(f.milli, "milli")? }),
+        .Awake => (2, Usage.Awake { instance: need(f.instance, "instance")?, ms: need(f.ms, "ms")? }),
+        .Storage => (2, Usage.Storage { class: need(f.class, "class")?, byte_hours: need(f.byte_hours, "byte_hours")? }),
+        .Requests => (1, Usage.Requests { count: need(f.count, "count")? }),
+        .DynamicWorkers => (1, Usage.DynamicWorkers { count: need(f.count, "count")? }),
+        .Browser => (1, Usage.Browser { ms: need(f.ms, "ms")? }),
+        .Images => (1, Usage.Images { count: need(f.count, "count")? }),
+        .Key => (2, Usage.Key { key: need(f.key, "key")?, units: need(f.units, "units")? }),
+    }
+    // each of its own fields is there, so any more is another kind's
+    if named.filter({ n => n }).len() != fields {
+        fail base.oops("unknown field: a usage names its own kind's fields alone")
+    }
+    usage
+}
+
+/// `x`'s kind, with that kind's fields alone.
+priv fn UsageFields.from_usage(x: Usage) -> UsageFields {
+    let f = UsageFields { kind: js.Tag { it: x.kind() }, model: .None, input: .None, cached_input: .None, cache_write: .None, output: .None, milli: .None, instance: .None, ms: .None, class: .None, byte_hours: .None, count: .None, key: .None, units: .None }
+    match x {
+        .Tokens { model, input, cached_input, cache_write, output } => {
+            f.model = .Some(model.clone())
+            f.input = .Some(input)
+            f.cached_input = .Some(cached_input)
+            f.cache_write = .Some(cache_write)
+            f.output = .Some(output)
+        }
+        .Neurons { milli } => { f.milli = .Some(milli) }
+        .Awake { instance, ms } => {
+            f.instance = .Some(instance.clone())
+            f.ms = .Some(ms)
+        }
+        .Storage { class, byte_hours } => {
+            f.class = .Some(class)
+            f.byte_hours = .Some(byte_hours)
+        }
+        .Requests { count } | .DynamicWorkers { count } | .Images { count } => { f.count = .Some(count) }
+        .Browser { ms } => { f.ms = .Some(ms) }
+        .Key { key, units } => {
+            f.key = .Some(key.clone())
+            f.units = .Some(units)
+        }
+    }
+    f
+}
+
+priv fn Usage.kind(me: Usage) -> UsageKind {
+    match me {
+        .Tokens { .. } => .Tokens,
+        .Neurons { .. } => .Neurons,
+        .Awake { .. } => .Awake,
+        .Storage { .. } => .Storage,
+        .Requests { .. } => .Requests,
+        .DynamicWorkers { .. } => .DynamicWorkers,
+        .Browser { .. } => .Browser,
+        .Images { .. } => .Images,
+        .Key { .. } => .Key,
+    }
+}
+
+impl shape.Serde for Usage {
+    fn write_json(x: Self, mut w: shape.Writer) { UsageFields.from_usage(x).write_json(mut w) }
+    fn read_json(mut r: shape.Reader) -> Self {
+        let f: UsageFields = shape.Serde.read_json(mut r)
+        Usage.from_usage_fields(f) catch { e => {
+            r.refuse(e.says)
+            Usage.Requests { count: 0 }
+        } }
+    }
+}
+
+impl std.Json for Usage {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        match x {
+            .Tokens { model, input, cached_input, cache_write, output } => {
+                o.field("kind", "tokens")
+                o.field("model", model)
+                o.field("input", input)
+                o.field("cached_input", cached_input)
+                o.field("cache_write", cache_write)
+                o.field("output", output)
+            }
+            .Neurons { milli } => {
+                o.field("kind", "neurons")
+                o.field("milli", milli)
+            }
+            .Awake { instance, ms } => {
+                o.field("kind", "awake")
+                o.field("instance", instance)
+                o.field("ms", ms)
+            }
+            .Storage { class, byte_hours } => {
+                o.field("kind", "storage")
+                o.field("class", class)
+                o.field("byte_hours", byte_hours)
+            }
+            .Requests { count } => {
+                o.field("kind", "requests")
+                o.field("count", count)
+            }
+            .DynamicWorkers { count } => {
+                o.field("kind", "dynamic_workers")
+                o.field("count", count)
+            }
+            .Browser { ms } => {
+                o.field("kind", "browser")
+                o.field("ms", ms)
+            }
+            .Images { count } => {
+                o.field("kind", "images")
+                o.field("count", count)
+            }
+            .Key { key, units } => {
+                o.field("kind", "key")
+                o.field("key", key)
+                o.field("units", units)
+            }
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Usage.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = UsageFields.read(bytes, mut at, depth)?
+        Usage.from_usage_fields(f) catch { e => fail js.refused(start, e.says) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a usage")
+    }
+}
+
+priv fn need<T>(move v: Option<T>, name: str) -> T fails { base.Oops } {
+    v ?? fail base.oops("missing field `$name`")
+}
+
+/// Where sampled bytes are held.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum StorageClass {
+    /// Blobs, site copies, screenshots and backups.
+    R2,
+    /// A fragment's SQLite (its Durable Object's).
+    Sqlite,
+    /// A fragment's git repository at code.storage.
+    Git,
+}
+
+/// Why a usage is not one the book can price.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum UsageFault {
+    /// A model, instance or key name that is empty, too long, or not
+    /// printable ASCII.
+    Name,
+    /// A quantity over `QUANTITY_MAX`.
+    Quantity,
+}
+
+/// Whether `s` is 1 to `max` bytes of printable ASCII without spaces: the
+/// shape of every id and name the ledger stores.
+pub fn printable(s: str, max: u64) -> bool {
+    !s.is_empty() && s.len() <= max && base.bytes(s).all({ b => (b >= 0x21 && b <= 0x7e) })
+}
+
+/// Whether the usage is one a book can price: its names well formed,
+/// its quantities within `QUANTITY_MAX`.
+pub fn Usage.validate(me: Usage) fails { UsageFault } {
+    let name = match me {
+        .Tokens { model, .. } => Option.Some(model.clone()),
+        .Awake { instance, .. } => Option.Some(instance.clone()),
+        .Key { key, .. } => Option.Some(key.clone()),
+        _ => Option<str>.None,
+    }
+    if name is .Some(n) {
+        if !printable(n, fragment.core.price.limits.NAME_MAX_BYTES) {
+            fail UsageFault.Name
+        }
+    }
+    let largest = match me {
+        .Tokens { input, cached_input, cache_write, output, .. } => std.num.max(std.num.max(std.num.max(input, cached_input), cache_write), output),
+        .Neurons { milli } => milli,
+        .Awake { ms, .. } | .Browser { ms } => ms,
+        .Storage { byte_hours, .. } => byte_hours,
+        .Requests { count } | .DynamicWorkers { count } | .Images { count } => count,
+        .Key { units, .. } => units,
+    }
+    if largest > fragment.core.price.limits.QUANTITY_MAX {
+        fail UsageFault.Quantity
+    }
+}
+

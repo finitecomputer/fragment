@@ -1,0 +1,523 @@
+/// The SimpleX cores' way out: a SOCKS5 proxy on loopback, which every core
+/// connects through (`--socks-proxy`): a computer's (`serve`, through its
+/// API) and a SimpleX door's (images/simplex-door, through its door:
+/// `serve_with`, told how its own relay opens).
+///
+/// Cloudflare Containers reset a TLS hello on 443 that names no server, and
+/// a SimpleX server on 443 takes its protocol only from such a hello
+/// (docs/bridge.md, "SimpleX"), so a core on a computer reaches no XFTP
+/// server straight out, and no file arrives. Each connection a core asks
+/// for goes on one of two ways:
+/// - to a host and port the platform's XFTP relay carries (its view's
+///   `relay`: SimpleX's preset XFTP servers, on 443), through the relay
+///   (`GET /api/computer/relay`), its bytes untouched both ways: the core's
+///   TLS runs end to end, to the server's own certificate;
+/// - to anything else (SMP servers, on 5223), straight out of the computer,
+///   as the core would go itself.
+///
+/// It speaks SOCKS5's CONNECT alone (RFC 1928), with no authentication or
+/// with a user name and password it reads and ignores (RFC 1929: the core
+/// sends some, to keep its sessions apart). What it refuses, it answers
+/// with SOCKS's own reply. At most `SESSIONS_MAX` at once; a session whose
+/// greeting and request take longer than `HANDSHAKE_MS` is dropped. It logs
+/// each relay's host, bytes and time, never what is carried.
+namespace fragment.bridge.simplex.socks
+
+/// Sessions at once, at most: the cores' connections to their servers.
+pub const SESSIONS_MAX: u64 = 64
+/// A session's greeting and request are read within this, or it is dropped.
+pub const HANDSHAKE_MS: u64 = 10_000
+/// A connection straight out is made within this, or refused.
+pub const CONNECT_MS: u64 = 15_000
+/// What is read from a core at a time, and sent on as one frame.
+pub const CHUNK_BYTES: u64 = 16 * 1024
+/// A name in a request is at most this long (RFC 1928: one length byte).
+pub const NAME_MAX_BYTES: u64 = 255
+/// Frames from the relay waiting to be written to the core, at most: past
+/// them the core is not reading, and the session ends.
+pub const DOWN_QUEUE: u64 = 64
+/// A write to either side that takes longer than this ends the session.
+pub const STALL_MS: u64 = 30_000
+
+/// SOCKS5's replies (RFC 1928, section 6).
+namespace fragment.bridge.simplex.socks.reply
+
+pub const SUCCEEDED: u8 = 0
+pub const FAILURE: u8 = 1
+pub const NOT_ALLOWED: u8 = 2
+pub const HOST_UNREACHABLE: u8 = 4
+pub const COMMAND: u8 = 7
+pub const ADDRESS: u8 = 8
+
+namespace fragment.bridge.simplex.socks
+
+/// Where a session asks to go.
+@derive(Eq)
+pub enum Dest {
+    Name(str),
+    V4(std.sys.Ipv4Addr),
+    V6(std.sys.Ipv6Addr),
+}
+
+/// A session's request: where to, and on which port.
+@derive(Eq)
+pub struct Ask {
+    pub dest: Dest,
+    pub port: u16,
+}
+
+/// Through the relay, when it carries this host and port (the host as
+/// its list names it); else straight out.
+pub fn Ask.relayed(me: Ask, offer: Option<fragment.bridge.api.RelayOffer>) -> Option<str> {
+    match (me.dest, offer) {
+        (.Name(host), .Some(o)) => o.carried(host, me.port),
+        _ => .None,
+    }
+}
+
+/// Reads a session's greeting and request from `io`, answering the
+/// greeting: where it asks to go. A refusal is answered on `io` (its reply)
+/// and is the error.
+pub fn handshake(io: net.Stream) -> Ask needs { bridge.All } fails { base.Oops } {
+    let head = some(io, 2, "its greeting")?
+    if head[0] != 5 {
+        fail base.oops("SOCKS version ${head[0]}, not 5")
+    }
+    let methods = some(io, head[1].to_u64(), "its methods")?
+    // a user name and password, when it offers them (the core's), else none
+    let method = if seq.has(methods, 2) {
+        2u8
+    } else if seq.has(methods, 0) {
+        0u8
+    } else {
+        let _ = try io.write_all([5, 0xff])
+        fail base.oops("no method this takes")
+    }
+    io.write_all([5, method]) catch { e => fail base.oops("$e") }
+    if method == 2 {
+        let ver = some(io, 2, "its credentials")?
+        let _ = some(io, ver[1].to_u64(), "its user name")?
+        let len = some(io, 1, "its password")?
+        let _ = some(io, len[0].to_u64(), "its password")?
+        if ver[0] != 1 {
+            let _ = try io.write_all([1, 1])
+            fail base.oops("credentials version ${ver[0]}, not 1")
+        }
+        io.write_all([1, 0]) catch { e => fail base.oops("$e") }
+    }
+    let req = some(io, 4, "its request")?
+    if req[0] != 5 {
+        fail base.oops("SOCKS version ${req[0]}, not 5")
+    }
+    if req[1] != 1 {
+        answer(io, fragment.bridge.simplex.socks.reply.COMMAND)
+        fail base.oops("command ${req[1]}: only CONNECT")
+    }
+    let dest = match req[3] {
+        1 => {
+            let a = some(io, 4, "its address")?
+            Dest.V4(std.sys.Ipv4Addr.from_octets([a[0], a[1], a[2], a[3]]))
+        }
+        3 => {
+            let len = some(io, 1, "its name")?
+            let name = some(io, len[0].to_u64(), "its name")?
+            if !(!name.is_empty() && name.len() <= NAME_MAX_BYTES && name.all({ b => base.is_graphic(b) })) {
+                answer(io, fragment.bridge.simplex.socks.reply.ADDRESS)
+                fail base.oops("a name that is no host's")
+            }
+            Dest.Name(std.text.from_utf8_lossy(name))
+        }
+        4 => {
+            let a = some(io, 16, "its address")?
+            let of = [0u8; 16]
+            for i in 0..16u64 {
+                of[i] = a[i]
+            }
+            Dest.V6(std.sys.Ipv6Addr.from_octets(of))
+        }
+        t => {
+            answer(io, fragment.bridge.simplex.socks.reply.ADDRESS)
+            fail base.oops("address type $t")
+        }
+    }
+    let port = some(io, 2, "its port")?
+    Ask { dest, port: std.bytes.load_u16_be(port, 0) }
+}
+
+/// The next `n` bytes of it, `what` they are.
+priv fn some(io: net.Stream, n: u64, what: str) -> Vec<u8> needs { bridge.All } fails { base.Oops } {
+    let of = Vec.zeroed_u8(n)
+    if n > 0 {
+        io.read_exact(mut of) catch { e => fail base.oops("$what: $e") }
+    }
+    of
+}
+
+/// A request's reply, its bound address none (0.0.0.0:0).
+pub fn answer(io: net.Stream, code: u8) needs { bridge.All } {
+    let _ = try io.write_all([5, code, 0, 1, 0, 0, 0, 0, 0, 0])
+}
+
+/// Serves `listener` until `stop`: each session handshaken, then sent on
+/// by the relay `offer` says (the computer's view's, as last read): through
+/// its API, to what its view's `relay` offers (its computer holds each
+/// relay's place, fragment_core::relay).
+pub fn serve(listener: net.Listener, api: fragment.bridge.api.Api, offer: chan.Watch<Option<fragment.bridge.api.RelayOffer>>, stop: chan.Watch<bool>) needs { bridge.All } {
+    serve_with(listener, stop, { host, port => (Ask { dest: Dest.Name(host.clone()), port }).relayed(offer.get()) }, { host, port => try api.relay(host, port) }, { => {} })
+}
+
+/// Serves `listener` until `stop`: each session handshaken, then sent on
+/// through the platform's XFTP relay when it carries it, else straight out.
+/// The Rust's trait `Relay`, whose implementations are two, is its three
+/// calls here:
+/// - `carried`: the host it carries that a session names on a port (as its
+///   list names it), or none: that session goes straight out;
+/// - `open`: a relay to a host and port, its bytes untouched both ways;
+/// - `done`: a relay `open` gave has ended (what the Rust's `Held` let go).
+pub fn serve_with(listener: net.Listener, stop: chan.Watch<bool>, carried: |str, u16| -> Option<str> from {}, open: |str, u16| -> Result<wsock.Socket, base.Oops> from {}, done: || -> () from {}) needs { bridge.All } {
+    // a fork takes nothing with it: each finds its connection here (as
+    // `http.serve`, whose shape this is)
+    let arrived = chan.Queue.new<net.Stream>(0)
+    let ended = chan.Queue.new<u64>(0)
+    scope {
+        let sessions = Vec.new_linear<(u64, std.tasks.Task<(), std.tasks.NoError>)>()
+        let n = 0u64
+        // bounded by `stop`, and each session by `SESSIONS_MAX`
+        loop {
+            match move came(listener, stop, ended) {
+                .Conn { tcp } => if sessions.len() < SESSIONS_MAX {
+                    n += 1
+                    match arrived.try_send(move tcp) {
+                        .Ok(_) => sessions.push_linear((n, fork { attend(arrived, n, ended, stop, carried, open, done) })),
+                        .Err(.Closed { item }) => item.close(),
+                        .Err(.Full { item }) => item.close(),
+                    }
+                } else {
+                    tcp.close()
+                    fragment.bridge.log.event("simplex.socks_bounded", js.obj([("max", js.of(SESSIONS_MAX))]))
+                }
+                .Ended { n } => joined(mut sessions, n),
+                .Failed => if !task.sleep(ACCEPT_PAUSE_NS) {
+                    break
+                }
+                .Stop => break,
+            }
+        }
+        // each hears the stop too
+        std.tasks.scope_token().cancel()
+        Vec.drain_with(move sessions, { move s => {
+            let (_, t) = move s
+            std.tasks.Task.join_ok(move t)
+        } })
+    }
+    ended.free()
+    arrived.free_with({ move tcp => tcp.close() })
+}
+
+/// An accept that failed (no descriptor left, most likely) is tried again
+/// after this.
+priv const ACCEPT_PAUSE_NS: u64 = 50_000_000
+
+priv enum Came {
+    Conn { tcp: net.Stream },
+    Ended { n: u64 },
+    Failed,
+    Stop,
+}
+
+priv fn came(listener: net.Listener, stop: chan.Watch<bool>, ended: chan.Queue<u64>) -> Came needs { bridge.All } {
+    let got = task.select<Came>({ mut w =>
+        if stop.is(true, w) {
+            .Some(Came.Stop)
+        } else if ended.poll(w) is .Some(.Some(n)) {
+            .Some(Came.Ended { n })
+        } else {
+            match listener.poll(mut w) {
+                .Some(.Ok(tcp)) => .Some(Came.Conn { tcp: move tcp }),
+                .Some(.Err(_)) => .Some(Came.Failed),
+                .None => .None,
+            }
+        }
+    })
+    match move got {
+        .Some(c) => c,
+        .None => Came.Stop,
+    }
+}
+
+priv fn joined(mut sessions: Vec<(u64, std.tasks.Task<(), std.tasks.NoError>)>, n: u64) needs { bridge.All } {
+    for i in 0..sessions.len() {
+        if sessions[i].0 == n {
+            match (try sessions.swap_remove(i)) {
+                .Ok(s) => {
+                    let (_, t) = move s
+                    std.tasks.Task.join_ok(move t)
+                }
+                .Err(_) => {}
+            }
+            return
+        }
+    }
+}
+
+priv fn attend(arrived: chan.Queue<net.Stream>, n: u64, ended: chan.Queue<u64>, stop: chan.Watch<bool>, carried: |str, u16| -> Option<str> from {}, open: |str, u16| -> Result<wsock.Socket, base.Oops> from {}, done: || -> () from {}) needs { bridge.All } {
+    match arrived.recv() {
+        .Some(tcp) => session(move tcp, stop, carried, open, done),
+        .None => {}
+    }
+    let _ = ended.try_send(n)
+}
+
+pub fn session(move tcp: net.Stream, stop: chan.Watch<bool>, carried: |str, u16| -> Option<str> from {}, open: |str, u16| -> Result<wsock.Socket, base.Oops> from {}, done: || -> () from {}) needs { bridge.All } {
+    let late = clock.after(os.ms(HANDSHAKE_MS))
+    tcp.deadline(late)
+    let asked = try handshake(tcp)
+    tcp.deadline(clock.NEVER)
+    let ask = match asked {
+        .Ok(ask) => ask,
+        .Err(e) => {
+            tcp.close()
+            let said = if clock.now() >= late { "no request in time" } else { "$e" }
+            return fragment.bridge.log.event("simplex.socks_refused", js.obj([("error", js.text(said))]))
+        }
+    }
+    let relayed: Option<str> = match ask.dest {
+        .Name(host) => carried(host, ask.port),
+        _ => .None,
+    }
+    match relayed {
+        .Some(host) => match move open(host, ask.port) {
+            .Ok(ws) => {
+                answer(tcp, fragment.bridge.simplex.socks.reply.SUCCEEDED)
+                let t0 = clock.now()
+                let (up, down) = pipe(move tcp, move ws, stop)
+                done()
+                fragment.bridge.log.event("simplex.relay", js.obj([
+                    ("host", js.text(host)),
+                    ("port", js.of(ask.port)),
+                    ("up", js.of(up)),
+                    ("down", js.of(down)),
+                    ("ms", js.of(clock.now().saturating_sub(t0) / 1_000_000)),
+                ]))
+            }
+            .Err(e) => {
+                answer(tcp, fragment.bridge.simplex.socks.reply.NOT_ALLOWED)
+                tcp.close()
+                fragment.bridge.log.event("simplex.relay_refused", js.obj([("host", js.text(host)), ("error", js.text("$e"))]))
+            }
+        }
+        .None => {
+            let until = clock.after(os.ms(CONNECT_MS))
+            let out = match ask.dest {
+                .Name(n) => try net.connect(n, ask.port, until),
+                .V4(a) => try net.connect_to(std.sys.SocketAddr.v4(a, ask.port), until),
+                .V6(a) => try net.connect_to(std.sys.SocketAddr.v6(a, ask.port), until),
+            }
+            match move out {
+                .Ok(out) => {
+                    answer(tcp, fragment.bridge.simplex.socks.reply.SUCCEEDED)
+                    copied(tcp, out, stop)
+                    out.close()
+                }
+                .Err(_) => answer(tcp, fragment.bridge.simplex.socks.reply.HOST_UNREACHABLE),
+            }
+            tcp.close()
+        }
+    }
+}
+
+/// `tokio::io::copy_bidirectional`, or `stop`: each side's bytes to the
+/// other, a side's end told to the other, until both have ended or either
+/// failed. On this one thread, both ways: a session gone straight out is
+/// open as long as its core is, most of it idle, there may be `SESSIONS_MAX`
+/// of them, and a process has about 250 threads for everything.
+priv fn copied(a: net.Stream, b: net.Stream, stop: chan.Watch<bool>) needs { bridge.All } {
+    let (up, down) = (Way.new(), Way.new())
+    // bounded by both ways' ends, or `stop`
+    loop {
+        let on = task.select<bool>({ mut w =>
+            if stop.is(true, w) || (up.over && down.over) {
+                .Some(false)
+            } else {
+                // both are asked each time: neither waits for the other
+                let (u, d) = (up.step(a, b, mut w), down.step(b, a, mut w))
+                if u is .Failed || d is .Failed {
+                    .Some(false)
+                } else if u is .On || d is .On {
+                    .Some(true)
+                } else {
+                    .None
+                }
+            }
+        })
+        if on != .Some(true) {
+            return
+        }
+    }
+}
+
+/// One way of `copied`: what was read and is not yet written.
+priv struct Way {
+    buf: Vec<u8>,
+    at: u64,
+    end: u64,
+    /// Its reader has ended, and its writer has been told.
+    over: bool,
+}
+
+@derive(Copy)
+priv enum Step {
+    /// It went on.
+    On,
+    /// Nothing to do until its side can be read, or written.
+    Waits,
+    Failed,
+}
+
+fn Way.new() -> Way {
+    Way { buf: Vec.zeroed_u8(CHUNK_BYTES), at: 0, end: 0, over: false }
+}
+
+/// `from`'s bytes to `to`, one read or one write of them.
+fn Way.step(mut way: Way, from: net.Stream, to: net.Stream, mut w: task.Wait) -> Step needs { bridge.All } {
+    if way.at < way.end {
+        return match (try to.try_write(way.buf[way.at..way.end])) {
+            .Ok(n) => {
+                way.at += n
+                Step.On
+            }
+            .Err(e) => if e.kind is .WouldBlock {
+                w.writable(to.raw_fd())
+                Step.Waits
+            } else {
+                Step.Failed
+            }
+        }
+    }
+    if way.over {
+        return .Waits
+    }
+    match from.poll_read(mut w, mut way.buf) {
+        .None => .Waits,
+        .Some(.Err(_)) => .Failed,
+        .Some(.Ok(0)) => {
+            way.over = true
+            if (try to.shutdown_write()).is_err() { .Failed } else { .On }
+        }
+        .Some(.Ok(n)) => {
+            way.at = 0
+            way.end = n
+            .On
+        }
+    }
+}
+
+/// A core's connection and the relay's socket, piped both ways until either
+/// ends (or `stop`): the bytes sent up and down. The three ways it can end
+/// are driven at once (Alex's review): the core's bytes up, the relay's
+/// read, and its writes toward the core, which take frames from the read
+/// through a queue of `DOWN_QUEUE` frames. A core that stops reading fills
+/// the queue and ends the session (the relay's read never waits on it), so
+/// the relay's close, the core's own bytes up, and `stop` are each heard
+/// whatever the other side does; a write that takes past `STALL_MS` ends it
+/// too. A relay that closes cleanly first has what it sent before its close
+/// written to the core (its last answer is the core's), within the same
+/// bounds.
+pub fn pipe(move tcp: net.Stream, move ws: wsock.Socket, stop: chan.Watch<bool>) -> (u64, u64) needs { bridge.All } {
+    let (up, down) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+    let queue = chan.Queue.new<Vec<u8>>(DOWN_QUEUE)
+    let ended = chan.Queue.new<End>(0)
+    scope {
+        let a = fork { upward(tcp, ws, up, ended) }
+        let b = fork { read(ws, queue, down, ended) }
+        let c = fork { downward(tcp, queue, ended) }
+        let first = end_of(ended, stop)
+        // closed cleanly: the frames it sent before are written first
+        if first is .Some(.Read { clean: true }) {
+            // bounded by the two others, each of which ends once
+            while end_of(ended, stop) is .Some(.Up) {}
+        }
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+    }
+    queue.free()
+    ended.free()
+    ws.free()
+    tcp.close()
+    (up.load(.Acquire), down.load(.Acquire))
+}
+
+/// Which of a pipe's three ways has ended.
+@derive(Copy)
+priv enum End {
+    Up,
+    /// The relay's frames, and whether it closed cleanly.
+    Read { clean: bool },
+    Down,
+}
+
+/// The next to end, or none on `stop`.
+priv fn end_of(ended: chan.Queue<End>, stop: chan.Watch<bool>) -> Option<End> needs { bridge.All } {
+    base.flat(task.select<Option<End>>({ mut w => if stop.is(true, w) { .Some(.None) } else { ended.poll(w) } }))
+}
+
+/// The core's bytes, up the relay.
+priv fn upward(tcp: net.Stream, ws: wsock.Socket, up: std.sync.Atomic<u64>, ended: chan.Queue<End>) needs { bridge.All } {
+    let buf = Vec.zeroed_u8(CHUNK_BYTES)
+    // bounded by the core's end, a stalled relay (`STALL_MS`), or the pipe's
+    loop {
+        // (not `tcp.read`: its deadline is the writes' toward the core)
+        let got = task.select<Result<u64, os.Error>>({ mut w => tcp.poll_read(mut w, mut buf) })
+        let n = if got is .Some(.Ok(n)) { n } else { 0 }
+        if n == 0 {
+            break
+        }
+        let _ = up.fetch_add(n, .AcqRel)
+        ws.deadline(clock.after(os.ms(STALL_MS)))
+        if (try ws.send(wsock.Message.Binary { bytes: buf[..n].to_vec() })).is_err() {
+            break
+        }
+    }
+    ws.deadline(clock.after(os.ms(STALL_MS)))
+    let _ = try ws.close(.None, "")
+    let _ = ended.try_send(End.Up)
+}
+
+/// The relay's frames, into the queue: never waits on the core; how it
+/// ended, and the queue closed with it (so what it holds drains).
+priv fn read(ws: wsock.Socket, queue: chan.Queue<Vec<u8>>, down: std.sync.Atomic<u64>, ended: chan.Queue<End>) needs { bridge.All } {
+    // bounded by the relay's end, or a full queue (a core not reading)
+    let clean = loop {
+        let next = task.select<Option<Result<wsock.Message, wsock.Error>>>({ mut w => ws.poll(mut w) }) ?? break false
+        match next {
+            .Some(.Ok(.Binary { bytes })) => {
+                let _ = down.fetch_add(bytes.len(), .AcqRel)
+                if queue.try_send(bytes).is_err() {
+                    fragment.bridge.log.event("simplex.relay_stalled", js.obj([("queued", js.of(DOWN_QUEUE))]))
+                    break false
+                }
+            }
+            .Some(.Ok(.Close { .. })) => break true,
+            .None => break true,
+            .Some(.Err(_)) => break false,
+            .Some(.Ok(_)) => {}
+        }
+    }
+    let _ = ended.try_send(End.Read { clean })
+    queue.close()
+}
+
+/// The queue, to the core.
+priv fn downward(tcp: net.Stream, queue: chan.Queue<Vec<u8>>, ended: chan.Queue<End>) needs { bridge.All } {
+    // bounded by the queue's end, or a write that stalls (`STALL_MS`)
+    while queue.recv() is .Some(b) {
+        tcp.deadline(clock.after(os.ms(STALL_MS)))
+        if (try tcp.write_all(b)).is_err() {
+            break
+        }
+    }
+    let _ = try tcp.shutdown_write()
+    let _ = ended.try_send(End.Down)
+}

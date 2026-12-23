@@ -1,0 +1,52 @@
+/// What of an agent's runs is reckoned without the runtime:
+/// `blood test cell -k "runs_on:"`.
+namespace fragment.cell.runs_on
+
+priv fn asked_at(url: str) -> str {
+    without_for(std.url.parse(url) catch { _ => base.broken<std.url.Url>("a test's URL") })
+}
+
+test "runs_on: a call's URL without whom it is for" {
+    assert asked_at("https://f.finite.place/api/x?for=npub1a") == "https://f.finite.place/api/x"
+    assert asked_at("https://f.finite.place/api/x?a=1&for=npub1a&b=two%20words&a=2") == "https://f.finite.place/api/x?a=1&b=two+words&a=2"
+    assert asked_at("https://f.finite.place/api/x") == "https://f.finite.place/api/x"
+}
+
+test "runs_on: which failures pass" {
+    for code in [fragment.proto.ErrorCode.HostFailed, .UpstreamFailed, .NodeFull, .RateLimited, .RegistryUnavailable, .Deploying] {
+        assert passing(code)
+    }
+    for code in [fragment.proto.ErrorCode.InvalidRequest, .Forbidden, .NotFound, .BudgetUsedUp] {
+        assert !passing(code)
+    }
+}
+
+test "runs_on: a list of names is of strings alone" {
+    assert names_in(js.parse(r#"["a","b"]"#)?)? == ["a", "b"]
+    assert names_in(js.parse("null")?)?.is_empty()
+    assert (try names_in(js.parse(r#"["a",1]"#)?)).is_err()
+}
+
+priv fn turn(mandate: Option<str>, now: i64) -> fragment.core.mandate.Turn {
+    turn_of(TurnRow { place: "chat--ab12", asker: "npub1o", mandate: mandate.clone() }, now)
+}
+
+test "runs_on: a turn's mandate holds until its time" {
+    let text = "fm1.npub1a.npub1o.chat--ab12.chat.17.5000.sig"
+    let until = fragment.core.mandate.until_of(text)
+    assert until == .Some(5_000)
+    assert turn(.Some(text.clone()), 5_000).mandate is .Some(held) && held.until == 5_000 && held.text == text
+    assert turn(.Some(text.clone()), 5_001).mandate.is_none()
+    assert turn(.Some("nonsense"), 0).mandate.is_none()
+    assert turn(.None, 0).mandate.is_none() && turn(.None, 0).place == "chat--ab12"
+}
+
+priv fn asked(asker: str, place: str, seq: i64) -> fragment.core.mandate.Turn {
+    turn(.Some("fm1.$asker.npub1a.$place.c$asker.$seq.5000.m"), 0)
+}
+
+test "runs_on: the newest request asked in a place, the last of two as new" {
+    let turns = [asked("x", "p", 4), asked("y", "p", 9), asked("z", "p", 9), asked("w", "other", 50), turn(.None, 0)]
+    assert request_at(turns, "p") == .Some(("cz", 9))
+    assert request_at(turns, "nowhere").is_none()
+}

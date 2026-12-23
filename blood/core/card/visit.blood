@@ -1,0 +1,106 @@
+/// Who is shot and as whom, and whether a shot landed on the app.
+namespace fragment.core.card.visit
+
+/// As whom the renderer opens the page.
+@derive(Copy, Eq)
+pub enum Visitor {
+    /// A public fragment: as anyone sees it.
+    Anyone,
+    /// A link fragment: as anyone holding its share link sees it (what a
+    /// member of it can already see; the card goes to members only).
+    LinkHolder,
+}
+
+/// Why a live is not shot (a deploy's, or one asked for again).
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum Skip {
+    /// A chat or an agent: not an app (the shell's Apps list has no place
+    /// for it).
+    NotAnApp,
+    /// A members-only fragment: an anonymous visitor gets its refusal.
+    MembersOnly,
+    /// Its owner pays for nothing now (a guest), or is past the overdraft.
+    OwnerPays,
+}
+
+pub fn Skip.message(move me: Skip) -> str {
+    match me {
+        .NotAnApp => "a chat or an agent is not an app: it has no card",
+        .MembersOnly => "a members-only fragment's page is not shot: a visitor without an account sees only its refusal (an uploaded card is its members' all the same)",
+        .OwnerPays => "its owner's ledger takes no shot now (a guest pays for nothing; past the overdraft, nothing new is made)",
+    }
+}
+
+/// Whether a fragment of `kind` has a card at all: an app or a brain,
+/// which the shell's Apps list shows. An upload asks only this: it needs
+/// no visitor, so a members-only app takes one.
+pub fn is_app(kind: fragment.proto.FragmentKind) fails { Skip } {
+    match kind {
+        // a kind this build does not know (a newer platform's) has none
+        .Chat | .Agent | .Skills | .Sessions | .Other => fail Skip.NotAnApp,
+        .App | .Brain => {},
+    }
+}
+
+/// Whether a fragment of `kind` and `visibility` is shot, and as whom.
+pub fn visitor(kind: fragment.proto.FragmentKind, visibility: fragment.proto.Visibility) -> Visitor fails { Skip } {
+    is_app(kind)?
+    match visibility {
+        .Members => fail Skip.MembersOnly,
+        .Public => Visitor.Anyone,
+        .Link => Visitor.LinkHolder,
+    }
+}
+
+/// What the renderer opens: the fragment's front page on its own origin,
+/// and for a link holder the share link's token, which it sets as that
+/// origin's `fragview` cookie first (`site::VIEW_COOKIE`). Never
+/// `?view=`, which the page's code could read, and report.
+@derive(Eq)
+pub struct Visit {
+    pub url: str,
+    pub view_token: Option<str>,
+}
+
+/// The visit a shot of `visitor` makes to `origin` (`scheme://host[:port]`).
+pub fn visit(origin: str, visitor: Visitor, view_token: str) -> Visit {
+    assert !origin.ends_with("/") // an origin has no path: {origin}
+    let url = "$origin/"
+    match visitor {
+        .Anyone => Visit { url, view_token: .None },
+        .LinkHolder => {
+            assert !view_token.is_empty() && base.bytes(view_token).all({ b => std.text.is_ascii_alnum(b) }) // a view token is a cookie's value as it is
+            Visit { url, view_token: .Some("$view_token") }
+        }
+    }
+}
+
+/// Why a shot's page is not the app's (`landed`): it went to another
+/// origin. A fragment that went members only while it was shot sends the
+/// shot's visitor, who has no account, to sign in on the platform's origin
+/// (as any signed-out visit to a page it refuses); that page is no card of
+/// it (FIN-359).
+@derive(Eq)
+pub struct Elsewhere {
+    pub origin: str,
+}
+
+pub fn Elsewhere.message(me: Elsewhere) -> str {
+    "the page went to ${me.origin}, not the app's own origin: a sign-in, as for a fragment gone members only"
+}
+
+/// Whether the page a shot of `url` (a `visit`'s) opened is on the app's
+/// own origin, once it loaded at `at` (the page's own URL, as the browser
+/// says). Whatever the app answers there is its page, a 404 included.
+pub fn landed(url: str, at: str) fails { Elsewhere } {
+    let opened = base.sure((try std.url.parse(url)), "a visit's URL parses").origin()
+    let origin = (try std.url.parse(at)).map({ move u => u.origin() })
+    match origin {
+        .Ok(origin) if origin == opened => {},
+        .Ok(origin) => fail Elsewhere { origin: origin.clone() },
+        .Err(_) => fail Elsewhere { origin: "a page with no URL" },
+    }
+}
+

@@ -1,0 +1,323 @@
+/// Folder sync through the real CLI against the cell and code.storage:
+/// an exit code as a script reads it, continuous sync with the change
+/// feed, a viewer's read-only sync, and the event log's tail. What one pass does (conflicts, a
+/// commit whose answer is lost, modes, verify, the mirror source, what
+/// syncs, the mass-deletion guard) is host-tested in cli/src/sync/
+/// against the same code.storage fake, and large files are the `blobs`
+/// section's.
+namespace fragment.e2e.lanes.sync
+
+priv fn code(out: proc.Output) -> i32 needs { e2e.All } {
+    (out.status.code() ?? -1)
+}
+
+priv const TWO_PASSES: str = "two saves are two passes of one head read, one listing, and one commit each"
+
+priv fn folder_sync_create(api: fragment.e2e.api.Api, home: str, keys: fragment.nip98.Keys, s: fragment.e2e.Suite, base: str) -> (str, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let c = s.cli_json(api, home, ["create", s.name(base), "--show-tokens", "--json"])?
+    s.owned(c, keys)?
+    ("${(js.at(c, "name").as_str() ?? "")}", c)
+}
+
+priv fn folder_sync_dir_of(p: str) -> str fails { base.Oops } {
+    "${p}"
+}
+
+priv fn folder_sync_at(s: fragment.e2e.Suite, repo: str, f: str) -> Option<Vec<u8>> needs { e2e.All } fails { base.Oops } {
+    s.file_at(repo, "main", f)?
+}
+
+/// `fragment sync --watch` on `dir`, started: what it says goes to the
+/// file `log`, its stderr alone unless `both`.
+priv fn watching(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, home: str, name: str, dir: str, log: str, both: bool) -> proc.Child needs { e2e.All } fails { base.Oops } {
+    let out = files.create(log) catch { e => fail base.oops("$e") }
+    defer out.close()
+    let to = proc.Stdio.To { fd: out.raw_fd() }
+    s.bare_cli()
+        .args(["sync", name.clone(), "--dir", dir.clone(), "--watch"])
+        .env("HOME", home)
+        .env("FRAGMENT_HOST", api.base)
+        .stdin(proc.Stdio.Null)
+        .stdout(if both { to } else { proc.Stdio.Null })
+        .stderr(to)
+        .spawn() catch { e => fail base.oops("$e") }
+}
+
+pub fn folder_sync(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("sync", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let home = s.dir("sync-home")?
+    s.login(api, home)?
+    let keys = s.cli_keys(home) ?? fail base.oops("the CLI logged in")
+
+    // a both-sides change exits 3 through the process, as a script reads
+    // it (cli/src/sync/ has the rest of a conflict, and each exit code)
+    let (name, c) = folder_sync_create(api, home, keys, s, "sync-conflict")?
+    let dir = s.dir("sync-conflict")?
+    files.write_text(paths.join(dir, "doc.md"), "base") catch { e => fail base.oops("$e") }
+    s.cli(api, home, ["sync", name.clone(), "--dir", folder_sync_dir_of(dir)?])?
+    s.commit(c, [("doc.md", .Some(b"theirs"))])?
+    files.write_text(paths.join(dir, "doc.md"), "ours") catch { e => fail base.oops("$e") }
+    let out = s.cli(api, home, ["sync", name.clone(), "--dir", folder_sync_dir_of(dir)?])?
+    s.ok("a both-sides change exits 3", code(out) == 3, std.text.from_utf8_lossy(out.stdout))
+
+    // a folder pulled, then several files changed and one deleted (as an
+    // rsync from a newer template does), pushes as one commit: the pack
+    // streamed a chunk for the delete, which code.storage refuses
+    let (name, c) = folder_sync_create(api, home, keys, s, "sync-delete")?
+    let repo = "${(js.at(c, "repo").as_str() ?? "")}"
+    let the_files = ["a.md", "b.md", "c.md"]
+    s.commit(c, [("a.md", .Some(b"a")), ("b.md", .Some(b"b")), ("c.md", .Some(b"c")), ("gone.md", .Some(b"gone"))])?
+    let dir = s.dir("sync-delete")?
+    s.cli(api, home, ["sync", name.clone(), "--dir", folder_sync_dir_of(dir)?, "--mode", "pull"])?
+    for f in the_files {
+        files.write_text(paths.join(dir, f), "new $f") catch { e => fail base.oops("$e") }
+    }
+    files.remove_file(paths.join(dir, "gone.md")) catch { e => fail base.oops("$e") }
+    let packs = s.mark(repo)?
+    let out = s.cli(api, home, ["sync", name.clone(), "--dir", folder_sync_dir_of(dir)?, "--mode", "push"])?
+    let landed = folder_sync_at(s, repo, "gone.md")?.is_none()
+    for f in the_files {
+        landed = folder_sync_at(s, repo, f)? == .Some(std.bytes.of_str("new $f")) && landed
+    }
+    let one = s.commits_since(repo, packs)? == 1
+    s.ok("a push of three changed files and one deletion lands as one commit", code(out) == 0 && landed && one, std.text.from_utf8_lossy(out.stderr))
+
+    // a viewer syncs read-only (its token only reads): its mirror pulls,
+    // sends nothing and keeps its edits, named, exiting 5; its push is an
+    // editor's, refused in the host's words
+    let (name, c) = folder_sync_create(api, home, keys, s, "sync-viewer")?
+    let repo = "${(js.at(c, "repo").as_str() ?? "")}"
+    s.commit(c, [("doc.md", .Some(b"theirs"))])?
+    let reader = s.dir("sync-viewer-home")?
+    s.login(api, reader)?
+    let reader_keys = s.cli_keys(reader) ?? fail base.oops("the viewer's CLI logged in")
+    let r = api.share(name, fragment.core.npub.encode(reader_keys.pubkey_hex()), "viewer")?
+    if !(r.status == 200) { fail base.oops("adding the CLI's viewer: $r") }
+    let dir = s.dir("sync-viewer")?
+    let pulled = s.cli(api, reader, ["sync", name.clone(), "--dir", folder_sync_dir_of(dir)?])?
+    let packs = s.mark(repo)?
+    files.write_text(paths.join(dir, "doc.md"), "mine") catch { e => fail base.oops("$e") }
+    files.write_text(paths.join(dir, "new.md"), "new") catch { e => fail base.oops("$e") }
+    let held = s.cli(api, reader, ["sync", name.clone(), "--dir", folder_sync_dir_of(dir)?])?
+    let pushed = s.cli(api, reader, ["sync", name, "--dir", folder_sync_dir_of(dir)?, "--mode", "push"])?
+    let said = "${std.text.from_utf8_lossy(held.stdout)}"
+    let refused = "${std.text.from_utf8_lossy(pushed.stderr)}"
+    s.ok(
+        "a viewer's mirror pulls, sends nothing and keeps its edits, listed as not sent (exit 5); its push is refused as an editor's",
+        code(pulled) == 0
+            && code(held) == 5
+            && said.contains("NOT SENT (2)")
+            && ((try files.read_to_string(paths.join(dir, "doc.md"))) is .Ok(t) && t == "mine")
+            && files.is_file(paths.join(dir, "new.md"))
+            && s.file_at(repo, "main", "doc.md")? == .Some(b"theirs")
+            && s.commits_since(repo, packs)? == 0
+            && code(pushed) != 0
+            && refused.contains("editor"),
+        js.obj([("pulled", js.of(std.text.from_utf8_lossy(pulled.stderr))), ("held", js.of(said)), ("pushed", js.of(refused))]),
+    )
+
+    // continuous: the change feed pulls a remote write; a local edit pushes
+    let (name, c) = folder_sync_create(api, home, keys, s, "sync-watch")?
+    let dir = s.dir("sync-watch")?
+    files.write_text(paths.join(dir, "seed.md"), "seed") catch { e => fail base.oops("$e") }
+    s.cli(api, home, ["sync", name.clone(), "--dir", folder_sync_dir_of(dir)?])?
+    // a file the watcher's first pass pushes, and logs: after that line a
+    // remote write reaches the folder only by the change feed (nothing
+    // changes locally, and the next sweep is a minute away)
+    files.write_text(paths.join(dir, "first.md"), "first") catch { e => fail base.oops("$e") }
+    let log_path = paths.join(s.scratch, "sync-watch-$name.log")
+    let child = watching(s, api, home, name, dir, log_path, true)?
+
+    let first_pass = s.eventually(os.secs(15), { => ((try files.read_to_string(log_path)) is .Ok(t) && t.contains("pushed 1")) })
+    s.commit(c, [("remote.md", .Some(b"from the server"))])?
+    let pulled = s.eventually(os.secs(15), { => ((try files.read_to_string(paths.join(dir, "remote.md"))) is .Ok(t) && t == "from the server") })
+    s.ok("continuous sync pulls a remote write within seconds", first_pass && pulled, ((try files.read_to_string(log_path)).ok() ?? ""))
+    files.write_text(paths.join(dir, "local.md"), "from the client") catch { e => fail base.oops("$e") }
+    let repo = "${(js.at(c, "repo").as_str() ?? "")}"
+    let pushed = s.eventually(os.secs(15), { => s.file_at(repo, "main", "local.md")? == .Some(b"from the client") })
+    s.ok("continuous sync pushes a local edit", pushed, "")
+    // a save is one pass by the watcher (one head read, one listing, one
+    // commit), and the feed's echo of its commit starts none: two saves,
+    // each waited for, so the first's echo has come before the second
+    let counted = s.store_levers()
+    if counted {
+        s.fake()?.take_requests("")
+    }
+    let saved = true
+    for (file, text) in [("second.md", "two"), ("third.md", "three")] {
+        files.write_text(paths.join(dir, file), text) catch { e => fail base.oops("$e") }
+        saved = s.eventually(os.secs(15), { => s.file_at(repo, "main", file)? == .Some(std.bytes.of_str(text)) }) && saved
+    }
+    if counted {
+        let asked = s.fake()?.take_requests("editor:")
+        let expected: Vec<(str, u32)> = [("GET branch", 2), ("GET files/metadata", 2), ("POST commit-pack", 2)]
+        s.ok(TWO_PASSES, saved && asked.pairs() == expected, "${e2e.debug(asked)}")
+    } else {
+        s.ok("(two saves, each pushed by the watcher)", saved, "")
+        s.skip_lever(TWO_PASSES, "request counts")
+    }
+    let err = paths.join(s.scratch, "sync-watch-second-$name.log")
+    let second = watching(s, api, home, name, dir, err, false)?
+    // a watcher that is not refused runs forever: give it ten seconds
+    let exited = s.eventually(os.secs(10), { => ((try second.try_wait()) is .Ok(.Some(_))) })
+    if !exited {
+        let _ = (try second.kill())
+    }
+    let status = second.wait() catch { e => fail base.oops("$e") }
+    let stderr = (try files.read_to_string(err)).ok() ?? ""
+    s.ok("a second watcher on the folder is refused", exited && !status.success() && stderr.contains("another fragment sync"), stderr)
+    let _ = (try child.kill())
+    let _ = (try child.wait())
+
+    // the log a failed sync points to: `fragment events --tail` shows the
+    // newest events once the log outgrows a page (it showed the oldest
+    // page's last few)
+    let (name, _) = folder_sync_create(api, home, keys, s, "sync-events")?
+    let keys = e2e.must(s.cli_keys(home), "the CLI logged in")?
+    let page = fragment.proto.limits.EVENTS_PAGE
+    let rotations = page + 100
+    let refused = 0u64
+    for _ in 0..rotations {
+        let r = api.signed(keys, "POST", "/api/f/$name/rotate", .Some(js.obj([("scopes", js.list([js.text("inbox")]))])))?
+        if r.status != 200 { refused += 1 }
+    }
+    let channels = api.signed(keys, "GET", "/api/f/$name/channels", .None)?
+    let newest = (js.array(js.at(channels.body, "channels")).and_then({ move a => a.find({ c => js.at(c, "name") == js.text("events") }) }).and_then({ move c => js.at(c, "seq").as_i64() }) ?? 0)
+    let tail = s.cli_json(api, home, ["events", name.clone(), "--tail", "5", "--json"])?
+    let ids: Vec<i64> = seq.filter_map(js.items(js.at(tail, "events")), { e => js.at(e, "id").as_i64() })
+    s.ok(
+        "with ${rotations + 1} events, --tail 5 shows the newest five, oldest first",
+        refused == 0 && newest > page.to_i64() && ids == [newest - 4, newest - 3, newest - 2, newest - 1, newest],
+        js.obj([("refused", js.of(refused)), ("newest", js.of(newest)), ("ids", js.of(ids))]),
+    )
+    let bad: Vec<u16> = seq.map(["tail=0", "tail=${page + 1}", "tail=x", "tail=5&since=3"], { q =>
+        (try api.signed(keys, "GET", "/api/f/$name/events?$q", .None)).map({ move r => r.status }).ok() ?? 0
+    })
+    s.ok("a tail outside 1-500, or beside since, is refused", bad == [400, 400, 400, 400], js.of(bad))
+    quiet_poll(mut s, api)?
+}
+
+priv fn quiet_poll_hook(name: str, api: fragment.e2e.api.Api, op: str, ms: Option<i64>) -> std.json.Value needs { e2e.All } {
+    let body = js.obj([("fragment", js.of(name)), ("op", js.of(op)), ("ms", js.of(ms))])
+    ((try api.unsigned("POST", "/api/test/fragment", .Some(body.clone()))).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+// how far off the next pass (`pollAt`) or the alarm (`alarmAt`) is
+priv fn quiet_poll_ahead(alarm: std.json.Value, key: str) -> i64 {
+    e2e.both(js.at(alarm, key).as_i64(), js.at(alarm, "now").as_i64()).map_or(i64.MIN, { move pair => let (at, now) = pair; at - now })
+}
+
+priv fn quiet_poll_read(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, path: str) -> bool needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/f/$name/file?path=$path", .None)) is .Ok(r) && r.status == 200)
+}
+
+priv fn quiet_poll_latest(alarm: std.json.Value, minute: i64) -> Option<i64> {
+    e2e.both(js.at(alarm, "now").as_i64(), js.at(alarm, "soonMs").as_i64()).map({ move pair => let (now, soon) = pair; std.num.max(((minute + 1) * 60_000), now) + soon })
+}
+
+priv fn quiet_poll_asked(repo: str, reads: Option<u32>, s: fragment.e2e.Suite) -> Option<u32> needs { e2e.All } fails { base.Oops } {
+    e2e.both(s.requests(repo, "GET branch")?, reads).map({ move pair => let (now, before) = pair; now - before })
+}
+
+/// The poll backstop (`FRAGMENT_POLL_INTERVAL_S`, cell/src/config.rs): a fragment
+/// whose pins may lag its repo (a storage token was minted for it in the
+/// last day) is polled every interval, so an editor's push through
+/// code.storage syncs within it; one nothing touches is never polled, its
+/// daily pass included, and a refresh leaves it so.
+priv fn quiet_poll(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let name = s.named(api, owner, "quiet")?
+    let c = s.create(api, owner, name)?
+    let repo = "${(js.at(c, "repo").as_str() ?? "")}"
+    let interval = os.secs(fragment.e2e.POLL_S.to_u64())
+    let interval_ms = fragment.e2e.POLL_S.to_i64() * 1000
+    let day_ms: i64 = 24 * 3600 * 1000
+    // the first request reads the branches once: made now, nothing after it
+    // reads them but the poll
+    let requested_minute = fragment.e2e.api.now_s() / 60
+    api.signed(owner, "GET", "/api/f/$name/files", .None)?
+
+    let quiet = s.eventually(interval * 5, { => quiet_poll_ahead(quiet_poll_hook(name, api, "alarm", .None), "pollAt") > day_ms - 60_000 })
+    // the alarm also wakes for the request just counted: at its minute's end
+    // at the latest (cell/src/meter.rs `meter_soon`), when the minute closes
+    // into a meter row on its own. The alarm is read first, then the meter:
+    // a minute still open at the second read was open at the first. No
+    // alarm is armed sooner than `soonMs` after it is (fragment.rs `arm`),
+    // and every arming came before the read: one in the minute's last
+    // `soonMs`, or after its end, is that much later (run 41353476592: the
+    // minute's end + 18 ms, read 1 ms after it)
+    let alarm = quiet_poll_hook(name, api, "alarm", .None)
+    let meter = quiet_poll_hook(name, api, "meter", .None)
+    let open = js.array(js.at(meter, "counted")).and_then({ move c => seq.least(seq.filter_map(c, { m => js.at(m, "minute").as_i64() })) })
+    let armed = match open {
+        .Some(minute) => (e2e.both(js.at(alarm, "alarmAt").as_i64(), quiet_poll_latest(alarm, minute)) is .Some((at, latest)) && at <= latest),
+        // closed already, on its own: its minute is over
+        .None => fragment.e2e.api.now_s() >= (requested_minute + 1) * 60,
+    }
+    s.ok("its request's minute is counted, and its alarm set to close it at the minute's end", armed, js.obj([("alarm", js.of(alarm)), ("meter", js.of(meter))]))
+    // the minute closed now (the `meter-now` lever, docs/api.md) rather than
+    // waited out: its meter batch goes to the ledger and is acknowledged
+    let closed = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("meter-now")), ("sample", js.yes(false))])))?
+    let idle = s.eventually(os.secs(30), { => quiet_poll_ahead(quiet_poll_hook(name, api, "alarm", .None), "alarmAt") > day_ms - 180_000 })
+    let alarm = quiet_poll_hook(name, api, "alarm", .None)
+    s.ok(
+        "a fragment no one pushes to has its next pass, and its alarm, a day away",
+        quiet && closed.status == 200 && idle,
+        alarm,
+    )
+    // macrofiche's reads are not counted (`Suite::requests`): there the
+    // checks below see only that the commit waits
+    let reads = s.requests(repo, "GET branch")?
+    s.unannounced_commit(repo, [("quiet.md", .Some(b"unannounced"))], "unannounced")?
+    e2e.sleep(interval * 4)
+    let quiet_asked = quiet_poll_asked(repo, reads, s)?
+    // a check names what it measured: uncounted, only that the commit waits
+    let counted = reads.is_some()
+    s.ok(
+        match counted {
+            true => "and asks code.storage nothing for four poll intervals: a commit no one announced waits",
+            false => "a commit no one announced waits four poll intervals",
+        },
+        !(quiet_asked is .Some(n) && !(n == 0)) && !quiet_poll_read(api, owner, name, "quiet.md"),
+        "${e2e.debug(quiet_asked)} branch reads",
+    )
+    // its daily pass, brought in by the lever
+    let pass = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("poll-now"))])))?
+    let passed = s.eventually(interval * 5, { => quiet_poll_ahead(quiet_poll_hook(name, api, "alarm", .None), "pollAt") > day_ms - 60_000 })
+    let daily_asked = quiet_poll_asked(repo, reads, s)?
+    s.ok(
+        match counted {
+            true => "its daily pass asks code.storage nothing either",
+            false => "its daily pass comes a day on, and leaves the commit waiting",
+        },
+        pass.status == 200 && passed && !(daily_asked is .Some(n) && !(n == 0)) && !quiet_poll_read(api, owner, name, "quiet.md"),
+        "${e2e.debug(daily_asked)} branch reads, ${e2e.said(quiet_poll_hook(name, api, "alarm", .None))}",
+    )
+    if !counted {
+        s.skip_lever("its branch reads counted, none in four poll intervals nor in its daily pass", "request counts")
+    }
+
+    // an editor who may push through code.storage: a storage token
+    let r = api.signed(owner, "GET", "/api/f/$name/storage-token", .None)?
+    let found = s.eventually(interval * 5, { => quiet_poll_read(api, owner, name, "quiet.md") })
+    let alarm = quiet_poll_hook(name, api, "alarm", .None)
+    s.ok(
+        "a storage token minted brings the poll back to its interval, which finds a commit no one announced",
+        r.status == 200 && found && quiet_poll_ahead(alarm, "pollAt") <= interval_ms,
+        alarm,
+    )
+    let reads = s.requests(repo, "GET branch")?
+    e2e.sleep(interval * 4)
+    if e2e.both(s.requests(repo, "GET branch")?, reads) is .Some((now, before)) {
+        os.line("      busy, ${now - before} branch reads in four poll intervals; quiet, none")
+    }
+    quiet_poll_hook(name, api, "age-outside", .Some(day_ms))
+    let quiet = s.eventually(interval * 5, { => quiet_poll_ahead(quiet_poll_hook(name, api, "alarm", .None), "pollAt") > day_ms - 60_000 })
+    s.ok("a day after the token, its next pass is a day away again", quiet, quiet_poll_hook(name, api, "alarm", .None))
+    s.commit(c, [("announced.md", .Some(b"refreshed"))])?
+    let alarm = quiet_poll_hook(name, api, "alarm", .None)
+    s.ok("a refresh moves the pin and leaves the poll quiet: the move it announced is followed", quiet_poll_read(api, owner, name, "announced.md") && quiet_poll_ahead(alarm, "pollAt") > day_ms - 120_000, alarm)
+
+}

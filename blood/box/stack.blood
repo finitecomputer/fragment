@@ -1,0 +1,190 @@
+/// `fragment-box run`: the box's stack, in the foreground of the unit that
+/// runs it. What `cargo xtask dev --runtime celld --real-agent` runs, from a
+/// release and a config instead of a checkout, with no dev stand-ins:
+///
+/// - OpenBao, the node's secrets backend, on loopback (seam 12);
+/// - the identity door in front of the config's OpenID Connect provider,
+///   on loopback, reached at its public URL (seam 4);
+/// - nothing of the code store's: it is the config's, a service of its own
+///   (seam 5);
+/// - `celld dev` on the release's cell, its computers on the box's
+///   sandcastle engine (seams 1 and 2), behind the front door on the
+///   platform's port, and its SimpleX doors (cell/door.mjs) there too, one
+///   `lite` VM each, when its release names their image (`door_image`).
+///
+/// Nothing a box serves is faked: sign-in is the provider's, the models are
+/// the config's (a slot left on Workers AI fails, as no box has it), there
+/// is no Stripe, and mail fails as celld has no mailer. Apps' jobs reach
+/// public addresses only, twice over: the cell's local egress
+/// (`FRAGMENT_EGRESS_LOCAL`) is never on, so a job's fetch of a private or
+/// loopback address by name or number is refused before it is made; and
+/// celld runs public-only egress (`egress_settings`), so a public name that
+/// resolves to the box's own addresses is refused where it is dialed. The
+/// box's own services the cell calls (the door, the code store, the
+/// platform, the models) are opened to it by host and port alone.
+///
+/// Everything it makes lives in the config's state directory (`State`),
+/// never in the release: a new release, or the one before, runs on the same
+/// data.
+namespace fragment.box.stack
+
+/// The cell's client at the door: its `WORKOS_CLIENT`.
+pub const DOOR_CLIENT: str = "client_fragment_box"
+
+/// The image new computers are pinned to, by its name in the node's config.
+pub const COMPUTER_IMAGE: str = "hermes"
+
+/// How long a start may take: a first start pulls the agents' image (a few
+/// GB) over the box's line, and a start cut short pulls again, so the bound
+/// is a safety net, not a limit: the node says each minute it is still
+/// starting (`devstack::celld::start_within`).
+pub const READY_WITHIN: u64 = 24 * 3600 * 1_000_000_000
+
+/// How often a fragment's pins are checked against its store: the cell's
+/// own default, as on a Cloudflare deployment.
+priv const POLL_INTERVAL_S: u32 = 300
+
+/// A failed job step's first retry: the cell's own default.
+priv const JOB_RETRY_DELAY_S: u32 = 10
+
+/// A new person's plan: a seat, with the month's included credit (no box
+/// sells seats: it has no Stripe).
+priv const DEFAULT_PLAN: str = "seat"
+
+/// The box's state directory and what it holds, each made on first use and
+/// the owner's alone (0700; each secret 0600):
+///
+/// - `secrets/`: the host secret, which seals every person's Vault; the
+///   operator key; the door's secret and its client's;
+/// - `openbao/`: OpenBao's data and its seal key;
+/// - `node/`: the cell's project as celld runs it, every person's data in
+///   `node/.celld/dev`, the release's cell linked in as `node/cell`;
+/// - `logs/`: each start's node log;
+/// - `public-inbox.sock`: the public inbox's socket, while the box runs with
+///   one (`config::PublicInbox`);
+/// - `run.lock`: held by the one `run` on it (`hold_run`).
+///
+/// Back all of it up, with the box stopped. Only `logs/` can be lost.
+pub struct State {
+    pub root: str,
+}
+
+pub fn State.secrets(me: State) -> str {
+    paths.join(me.root, "secrets")
+}
+
+pub fn State.openbao(me: State) -> str {
+    paths.join(me.root, "openbao")
+}
+
+pub fn State.node(me: State) -> str {
+    paths.join(me.root, "node")
+}
+
+pub fn State.logs(me: State) -> str {
+    paths.join(me.root, "logs")
+}
+
+pub fn State.operator_key(me: State) -> str {
+    paths.join(me.secrets(), "operator-key")
+}
+
+pub fn State.public_inbox(me: State) -> str {
+    paths.join(me.root, fragment.box.config.PUBLIC_INBOX_SOCKET)
+}
+
+pub fn State.run_lock(me: State) -> str {
+    paths.join(me.root, "run.lock")
+}
+
+/// One `run` at a time on this state (FIN-1069): its lock, held while
+/// the returned file is, or why not. A second run beside a running box
+/// would share its data (a second OpenBao and celld on it), and its
+/// cleanup removes every computer on the engine named for this state's
+/// node: the running box's. So it is refused before anything starts or
+/// is armed to clean up, never waited on. The lock goes with its
+/// process however it ends, so a start after a crash takes it; its
+/// file is closed across exec, so celld and OpenBao never hold it.
+pub fn State.hold_run(me: State) -> files.File needs { os.All } fails { base.Oops } {
+    let path = me.run_lock()
+    let f = files.Open { create: true, write: true, mode: 0o600, ..files.how() }.open(path) catch { e => fail base.within(e, "open $path") }
+    match (try f.try_lock()) {
+        .Ok(true) => f,
+        .Ok(false) => {
+            f.close()
+            fail base.oops("another fragment-box runs on ${me.root} (it holds $path): two would share its data and its computers. Stop, start and restart Fragment with systemctl")
+        }
+        .Err(e) => {
+            f.close()
+            fail base.within(e, "lock $path")
+        }
+    }
+}
+
+/// Makes its directories, refusing a state directory inside a release
+/// (the release is replaced whole by the next one), and one that others
+/// may read.
+pub fn State.prepare(me: State, release: fragment.box.release.Release) needs { os.All } fails { base.Oops } {
+    let root = me.root.clone()
+    make_dirs(root) catch { e => fail base.within(e, "make $root") }
+    outside_releases(root, release)?
+    // its owner alone runs on it: another user (root, by sudo) would
+    // leave files there its owner can't open, its run's lock among them
+    let meta = files.metadata(root) catch { e => fail base.oops("$e") }
+    owned_by(root, meta.uid, os.uid())?
+    if meta.mode & 0o077 != 0 { fail base.oops("state_dir $root is open to others (mode ${base.fmt((meta.mode & 0o777).to_u64(), "o")}): chmod 700 it, its owner the box's user") }
+    for dir in [me.secrets(), me.openbao(), me.node(), me.logs()] {
+        make_dirs(dir) catch { e => fail base.within(e, "make $dir") }
+    }
+}
+
+/// `dir` and each directory above it that is not there, its owner's alone
+/// (0700).
+priv fn make_dirs(dir: str) needs { os.All } fails { os.Error } {
+    if files.is_dir(dir) { return }
+    if paths.parent(dir) is .Some(above) && !above.is_empty() {
+        make_dirs(above)?
+    }
+    if (try files.create_dir_mode(dir, 0o700)) is .Err(e) && !files.is_dir(dir) {
+        fail e
+    }
+}
+
+/// A secret the box makes for itself (`make`), kept in `secrets/<name>`
+/// (0600) from its first start on: restarts and new releases keep
+/// every Vault, repo and sign-in readable.
+pub fn State.secret(me: State, name: str, make: || -> str) -> str needs { os.All } fails { base.Oops } {
+    let path = paths.join(me.secrets(), name)
+    match (try fragment.box.config.read_secret(path)) {
+        .Ok(s) => return s,
+        .Err(e) => if files.exists(path) { fail e },
+    }
+    let value = base.trim(make())
+    kept(path, value)?
+    // as every later start reads it: trimmed
+    value
+}
+
+/// `value` in a new file at `path`, its owner's alone, on the disk before
+/// it is used.
+priv fn kept(path: str, value: str) needs { os.All } fails { base.Oops } {
+    let f = files.Open { create_new: true, write: true, mode: 0o600, ..files.how() }.open(path) catch { e => fail base.within(e, "make $path") }
+    defer f.close()
+    f.write_all(std.bytes.of_str(value)) catch { e => fail base.oops("$e") }
+    f.sync_all() catch { e => fail base.oops("$e") }
+}
+
+/// Refuses to run on a state directory whose owner (`owner`) isn't the user
+/// this runs as (`me`).
+priv fn owned_by(root: str, owner: u32, me: u32) fails { base.Oops } {
+    if owner != me { fail base.oops("state_dir $root belongs to user $owner, and this runs as user $me: run Fragment as its owner, the service's user (systemctl), never as another or as root, whose files there its owner couldn't open") }
+}
+
+/// Refuses a state directory that is, by any path (a link included), inside
+/// a release or the directory releases are kept in: a release is replaced
+/// whole, and its data would go with it.
+priv fn outside_releases(root: str, release: fragment.box.release.Release) needs { os.All } fails { base.Oops } {
+    let real = files.canonicalize(root) catch { e => fail base.within(e, "resolve $root") }
+    let releases = paths.parent(release.dir) ?? release.dir.clone()
+    if paths.starts_with(real, release.dir) || paths.starts_with(real, releases) { fail base.oops("state_dir $root is inside $releases (as $real): the box's data lives outside every release") }
+}

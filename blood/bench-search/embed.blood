@@ -1,0 +1,236 @@
+/// Embeddings: from an OpenAI-compatible `/v1/embeddings` on this machine
+/// (the shape of the model route's planned embedding slot), or hashed words
+/// for the synthetic fixtures' tests. Vectors are cached by model and input,
+/// so every engine gets the same ones and a second run embeds nothing.
+namespace fragment.bench_search.embed
+
+/// Inputs one request carries.
+priv const BATCH: u64 = 32
+/// A request's wait, at most: a CPU-bound model takes a while for a batch.
+priv const REQUEST_TIMEOUT_NS: u64 = 600_000_000_000
+/// The most of a model's answer that is read; `ureq` has no limit here.
+priv const ANSWER_MAX: u64 = 1 << 30
+
+pub enum Embedder {
+    /// An OpenAI-compatible endpoint, which must be this machine's own.
+    Http { url: std.url.Url, model: str, query_prefix: str },
+    /// Words hashed into `dims` signed buckets: no model, for tests only.
+    Hashed { dims: u64 },
+}
+
+/// An endpoint on this machine, or an error: a private corpus never
+/// leaves it to be embedded. The URL is parsed once, by the parser the
+/// HTTP client uses, and that parse is both checked and called, so the
+/// host checked is the host sent to.
+pub fn Embedder.http(url: str, model: str, query_prefix: str) -> Embedder fails { base.Oops } {
+    let parsed = base.url(url) catch { e => fail base.oops("$url: ${e.says}") }
+    if parsed.scheme != "http" {
+        fail base.oops("$url: an embeddings URL is plain http to this machine")
+    }
+    if !parsed.username().is_empty() || !parsed.password().is_empty() {
+        fail base.oops("$url: an embeddings URL carries no user-info")
+    }
+    let local = match base.host(parsed) {
+        .Some(.Ipv4(ip)) => ip == std.sys.Ipv4Addr.LOCALHOST,
+        .Some(.Ipv6(ip)) => ip == std.sys.Ipv6Addr.LOCALHOST,
+        .Some(.Domain(name)) => name == "localhost",
+        .None => false,
+    }
+    if !local {
+        fail base.oops("$url: embeddings come from a model on this machine (127.0.0.1, localhost or [::1]) only")
+    }
+    Embedder.Http { url: parsed, model: model.clone(), query_prefix: query_prefix.clone() }
+}
+
+pub fn Embedder.id(me: Embedder) -> str {
+    match me {
+        .Http { model, .. } => model.clone(),
+        .Hashed { dims } => "hashed-$dims",
+    }
+}
+
+/// `inputs`' vectors, unit length, and the tokens the model counted.
+priv fn Embedder.embed(me: Embedder, inputs: [str]) -> (Vec<Vec<f32>>, u64) needs { task.All } fails { base.Oops } {
+    match me {
+        .Hashed { dims } => (seq.map(inputs, { t => hashed(t, dims) }), 0),
+        .Http { url: at, model, .. } => {
+            let url = at.href()
+            let c = http.Client.new(http.Options { user_agent: .Some("ureq/2.12.1"), redirects: 5 })
+            defer c.free()
+            let body = js.obj([("model", js.text(model)), ("input", js.of(inputs.to_vec()))])
+            let ask = http.ask("POST", url).header("content-type", "application/json").with(js.bytes_of(body)).timeout(REQUEST_TIMEOUT_NS)
+            let got = c.whole(ask, ANSWER_MAX) catch { e => fail base.oops("$url: $e") }
+            if got.status >= 400 { fail base.oops("$url: $url: status code ${got.status}") }
+            let response = js.decode_bytes<Response>(got.body) catch { e => fail base.oops("$url: ${js.says(e)}") }
+            if response.data.len() != inputs.len {
+                fail base.oops("$url: ${response.data.len()} vectors for ${inputs.len} inputs")
+            }
+            let out: Vec<Vec<f32>> = seq.repeat([], inputs.len)
+            for item in response.data {
+                if item.index >= out.len() { fail base.oops("$url: vector index ${item.index} out of range") }
+                out[item.index] = unit(item.embedding.clone())
+            }
+            (out, match response.usage { .Some(u) => u.prompt_tokens, .None => 0 })
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Item {
+    priv index: u64,
+    priv embedding: Vec<f32>,
+}
+
+@derive(std.Json)
+priv struct Usage {
+    priv prompt_tokens: u64,
+}
+
+@derive(std.Json)
+priv struct Response {
+    priv data: Vec<Item>,
+    priv usage: Option<Usage>,
+}
+
+/// `v.iter().map(|x| x * x).sum::<f32>()`.
+pub fn squares(v: [f32]) -> f32 {
+    // `iter().sum()` of floats starts at -0.0.
+    let sum = -0.0f32
+    for x in v { sum += x * x }
+    sum
+}
+
+priv fn unit(move v: Vec<f32>) -> Vec<f32> {
+    let norm = squares(v).sqrt()
+    if norm > 0.0 {
+        for i in 0..v.len() { v[i] /= norm }
+    }
+    v
+}
+
+priv fn hashed(text: str, dims: u64) -> Vec<f32> {
+    let v = seq.repeat(0.0f32, dims)
+    for w in fragment.bench_search.corpus.words(text) {
+        // the first 16 digits of its sha256, read as one number
+        let n = nums.from_be(std.crypto.sha256(std.bytes.of_str(w))[..8])
+        v[n % dims] += if n >> 63 == 0 { 1.0f32 } else { -1.0f32 }
+    }
+    unit(v)
+}
+
+/// An embedder with its cache, and what it has counted. `free` it: it keeps
+/// a database open.
+pub struct Embeddings {
+    pub embedder: Embedder,
+    priv cache: rusqlite.Connection,
+    pub dims: u64,
+    /// Tokens of every document input the corpus holds (cached ones too).
+    pub document_tokens: u64,
+}
+
+pub fn Embeddings.open(move embedder: Embedder, work: str) -> Embeddings needs { rusqlite.Raw } fails { base.Oops } {
+    let cache = rusqlite.Connection.open(paths.join(work, "embeddings.sqlite3")) catch { e => fail base.oops(e.says) }
+    cache
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS vectors (model TEXT NOT NULL, input TEXT NOT NULL, tokens INTEGER NOT NULL,
+                 vector BLOB NOT NULL, PRIMARY KEY (model, input))",
+        ) catch { e => {
+            let _ = try cache.close()
+            fail base.oops(e.says)
+        } }
+    Embeddings { embedder, cache, dims: 0, document_tokens: 0 }
+}
+
+pub fn Embeddings.free(move me: Embeddings) needs { rusqlite.Raw } {
+    let _ = try me.cache.close()
+}
+
+/// The vectors the cache holds, each key's own.
+priv fn Embeddings.cached(mut me: Embeddings, model: str, keys: [str]) -> Vec<Option<Vec<f32>>> needs { rusqlite.Raw } fails { rusqlite.Error } {
+    let out: Vec<Option<Vec<f32>>> = []
+    let get = me.cache.prepare("SELECT tokens, vector FROM vectors WHERE model = ? AND input = ?")?
+    defer get.finalize()
+    for key in keys {
+        get.query([sql.of(model), sql.of(key)])?
+        if get.next()? is .Some(row) {
+            me.document_tokens += row.get<i64>(0)?.to_u64()
+            out.push(.Some(from_blob(row.get<Vec<u8>>(1)?)))
+        } else {
+            out.push(.None)
+        }
+    }
+    out
+}
+
+/// A text's length as its share of a batch is counted.
+priv fn chars_of(text: str) -> u64 { std.num.max(std.text.char_count(text), 1) }
+
+/// `inputs`' vectors, from the cache or the model.
+pub fn Embeddings.documents(mut me: Embeddings, inputs: [str], progress: bool) -> Vec<Vec<f32>> needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let model = me.embedder.id()
+    let keys: Vec<str> = seq.map(inputs, { t => fragment.bench_search.corpus.sha256_hex(std.bytes.of_str(t)) })
+    let out = me.cached(model, keys) catch { e => fail base.oops(e.says) }
+    let missing: Vec<u64> = seq.range(0, inputs.len).filter({ i => out[i].is_none() })
+    let started = clock.now()
+    let batches = seq.chunks(missing, BATCH)
+    for n in 0..batches.len() {
+        let batch = batches[n].clone()
+        let texts: Vec<str> = batch.map({ i => inputs[i].clone() })
+        let (vectors, tokens) = me.embedder.embed(texts)?
+        // a batch's tokens, shared out by length
+        let chars = 0u64
+        for t in texts { chars += chars_of(t) }
+        me.cache.execute_batch("BEGIN DEFERRED") catch { e => fail base.oops(e.says) }
+        for at in 0..batch.len() {
+            let i = batch[at]
+            let share = (tokens.to_f64() * chars_of(texts[at]).to_f64() / chars.to_f64()).round().to_i64()
+            me.document_tokens += share.to_u64()
+            let put = try me.cache.execute("INSERT OR REPLACE INTO vectors VALUES (?, ?, ?, ?)", [sql.of(model), sql.of(keys[i]), sql.of(share), sql.blob(to_blob(vectors[at]))])
+            if put is .Err(e) {
+                let _ = try me.cache.execute_batch("ROLLBACK")
+                fail base.oops(e.says)
+            }
+            out[i] = .Some(vectors[at].clone())
+        }
+        me.cache.execute_batch("COMMIT") catch { e => fail base.oops(e.says) }
+        if progress && (n % 10 == 9 || (n + 1) * BATCH >= missing.len()) {
+            let done = std.num.min((n + 1) * BATCH, missing.len())
+            fragment.bench_search.say_err("  embedded $done/${missing.len()} new sections (${base.decimals((clock.now() - started).to_f64() / 1e9, 0)}s)")
+        }
+    }
+    let out: Vec<Vec<f32>> = base.must(seq.whole(out), "every input embedded")
+    if !out.is_empty() {
+        me.dims = out[0].len()
+        assert out.all({ v => v.len() == me.dims }) // one model, one dimension
+    }
+    out
+}
+
+/// A question's vector, never cached, and how long the model took (ns).
+pub fn Embeddings.query(me: Embeddings, q: str) -> (Vec<f32>, u64) needs { task.All } fails { base.Oops } {
+    let text = match me.embedder {
+        .Http { query_prefix, .. } => "$query_prefix$q",
+        .Hashed { .. } => q.clone(),
+    }
+    let started = clock.now()
+    let (vectors, _) = me.embedder.embed([text])?
+    (base.must(seq.last(vectors), "one vector"), clock.now() - started)
+}
+
+pub fn to_blob(v: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v {
+        let bits = x.to_bits()
+        out.push((bits & 255).to_u8())
+        out.push((bits >> 8 & 255).to_u8())
+        out.push((bits >> 16 & 255).to_u8())
+        out.push((bits >> 24).to_u8())
+    }
+    out
+}
+
+pub fn from_blob(b: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for at in 0..b.len / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(b, at * 4))) }
+    out
+}

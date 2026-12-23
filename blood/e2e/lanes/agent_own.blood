@@ -1,0 +1,348 @@
+/// A computer per agent (docs/computers.md, "What a computer is";
+/// FIN-1223): an agent made to run alone (the shell's Add for every
+/// runtime but Hermes: cell/shell/agent-runtimes.js `ownComputer`) gets a
+/// computer of its own, named by its agent's key, which runs it alone and
+/// always sleeps. Valid: made by its agent fragment's name, made again the
+/// same; its agent assigned there; listed after its person's own; asleep,
+/// a message in its agent's chat wakes it and its agent answers; their
+/// Settings show it after their own, named by its agent. Invalid:
+/// a bad name, an unknown field, someone else's agent; another agent on
+/// it; its agent moved off it, or onto another; a $200 seat keeps it
+/// awake, or covers its awake time (their own computer's alone: decision
+/// 25). An agent made before its runtime ran alone, on its person's
+/// computer, goes to its own, its chat with it, and back to no other.
+/// Reverse: its agent deleted, it ends, its awake time charged; its
+/// person wiped, it is wiped too (their dry run finds it).
+///
+/// The stub image's scripted runtime stands in for the agent's own
+/// (Claude Code's on a preview): the platform's paths are the same.
+namespace fragment.e2e.lanes.agent_own
+
+pub const SECTION: str = "agent-own"
+
+/// A stub's start, its restore, and its bridge's first follow (computers.rs).
+priv const WAKE: u64 = os.secs(90)
+/// A delete's or a wipe's end reaching the computer it ends.
+priv const ENDED: u64 = os.secs(60)
+
+/// An agent fragment of `owner`'s, labelled `label`, with its channels.
+priv fn agent_of(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, label: str) -> str needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, label)?
+    let made = s.create(api, owner, name)?
+    s.commit(made, [("fragment.json", .Some(fragment.e2e.lanes.computers.AGENT_JSON.to_vec()))])?
+    s.deploy(made)?
+    fragment.e2e.lanes.computers.members_only(api, owner, name)?
+    name
+}
+
+/// Its own computer's making, as the shell's Add asks for it.
+priv fn own_computer(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, agent: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "POST", "/api/computers", .Some(js.obj([("agent", js.of(agent))])))?
+}
+
+/// Its agent assigned to computer `id`.
+priv fn assign(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, id: str, agent: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "PUT", "/api/computers/$id/agents/$agent", .Some(js.obj([])))?
+}
+
+/// The ids of `owner`'s computers as their list says, with `agentsOwn`.
+priv fn listed(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) -> Vec<(str, bool)> needs { e2e.All } {
+    let r = ((try api.signed(owner, "GET", "/api/computers", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+    (js.items(js.at(r, "computers")).map({ c => ("${(js.at(c, "computer").as_str() ?? "")}", js.at(c, "agentsOwn") == js.yes(true)) }))
+}
+
+/// Computer `id`'s view as `owner` reads it, or its status.
+priv fn view(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, id: str) -> (u16, std.json.Value) needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/computers/$id", .None)).map({ move r => (r.status, r.body) }).ok() ?? (0, std.json.Value.Null))
+}
+
+/// Their Settings, as they see them: their own computer's section first,
+/// then their agent's own, named by its agent and said to run it alone,
+/// with its own Restart; shot at 1280 and 390 px, light and dark.
+priv fn settings_show(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, email: str, id: str) needs { e2e.All } fails { base.Oops } {
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for the agent-own section (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let shots = s.dir(SECTION)?
+    let session = api.sign_in(email)?
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    let page = b.open("${api.base}/settings")?
+    let section = "#settings-page [data-computer=${base.quoted(id)}]"
+    let drawn = b.until(page, "/'s computer$/.test(document.querySelector('$section > h2')?.textContent ?? '')", os.secs(30))
+    let seen = b.eval(
+        page,
+        "[[...document.querySelectorAll('#settings-page h2')].map((h) => h.textContent).filter((t) => /computer$/i.test(t)), [...document.querySelectorAll('$section p.muted')].some((p) => p.textContent === 'It runs this agent alone, and sleeps whenever it is idle.'), !!document.querySelector('$section [data-action=restart-ask]')]",
+    )?
+    s.ok(
+        "their Settings show their own computer first, then their agent's own named by its agent, said to run it alone and sleep when idle, with its own Restart",
+        drawn && js.nth(js.nth(seen, 0), 0) == js.text("Computer") && (js.nth(js.nth(seen, 0), 1).as_str() is .Some(h) && std.text.lower(h).starts_with("clio") && h.ends_with("'s computer")) && js.array(js.nth(seen, 0)).map({ move x => x.len() }) == .Some(2) && js.nth(seen, 1) == js.yes(true) && js.nth(seen, 2) == js.yes(true),
+        seen,
+    )
+    b.eval(page, "document.querySelector('$section')?.scrollIntoView({ block: 'start' }), true")?
+    for (width, height, mobile) in [(1280u32, 800u32, false), (390u32, 844u32, true)] {
+        b.viewport(page, width, height, mobile)?
+        for scheme in ["light", "dark"] {
+            b.color_scheme(page, scheme)?
+            e2e.sleep(os.ms(400))
+            b.eval(page, "document.querySelector('$section')?.scrollIntoView({ block: 'start' }), true")?
+            let _ = (try b.screenshot(page, paths.join(shots, "settings-$width-$scheme.png")))
+        }
+    }
+
+}
+
+// ---- a $200 seat keeps their own computer awake, never their agent's own
+priv fn agent_own_refs(entries: Vec<std.json.Value>) -> Vec<str> {
+    seq.filter_map(entries, { e => js.at(e, "ref").as_str().map({ move x => "$x" }) })
+}
+
+priv fn agent_own_found(r: std.json.Value) -> Vec<str> {
+    seq.filter_map(js.items(js.at(js.at(r, "found"), "computers")), { c => js.at(c, "computer").as_str().map({ move x => "$x" }) })
+}
+
+pub fn agent_own(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section(SECTION, [fragment.e2e.needs.Need.Computers, fragment.e2e.needs.Need.Operator, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let wiper = s.wiper.clone() ?? fail base.oops("Need::Operator lends an operator key")
+    let person = api.person()?
+    let email = fragment.e2e.api.Api.email_of(person)
+    let person_id = api.identity(person)?
+    let someone = api.person()?
+
+    // ---- made by its agent fragment's name, made again the same
+    let clio = agent_of(mut s, api, person, "clio")?
+    let made = own_computer(api, person, clio)?
+    let id = "${(js.at(made.body, "computer").as_str() ?? "")}"
+    let again = own_computer(api, person, clio)?
+    s.ok(
+        "an agent's own computer is made by its agent fragment's name: an agent's own (`agentsOwn`), not its person's; made again, the same one",
+        made.status == 200 && js.at(made.body, "agentsOwn") == js.yes(true) && id != fragment.core.computer.which.default_computer_of(person_id) && again.status == 200 && js.at(again.body, "computer") == js.of(id),
+        js.obj([("made", js.of(made.body)), ("again", js.of(again.status))]),
+    )
+    let bad = api.signed(person, "POST", "/api/computers", .Some(js.obj([("agent", js.text("../clio"))])))?
+    let unknown = api.signed(person, "POST", "/api/computers", .Some(js.obj([("agent", js.of(clio)), ("for", js.text("ever"))])))?
+    let theirs = own_computer(api, someone, clio)?
+    s.ok(
+        "a making that names no agent fragment of theirs is refused: a bad name (400), an unknown field (400), someone else's agent (403)",
+        bad.status == 400 && unknown.status == 400 && theirs.status == 403 && listed(api, someone).is_empty(),
+        js.obj([("bad", js.of("$bad")), ("unknown", js.of("$unknown")), ("theirs", js.of("$theirs"))]),
+    )
+
+    // ---- made, before its agent's assign, it is theirs to see: its agent is
+    // named as its computer is made, so an Add cut short there leaves no
+    // computer unlisted (Codex, FIN-1223)
+    let early = listed(api, person)
+    s.ok("made, before its agent is assigned there, their list holds it", early == [(id.clone(), true)], js.twos(early))
+
+    // ---- its agent assigned there: the computer its key names
+    let r = assign(api, person, id, clio)?
+    let clio_id = "${(js.at(js.nth(js.at(r.body, "agents"), 0), "identity").as_str() ?? "")}"
+    s.ok(
+        "its agent is assigned there, alone, and its key names the computer",
+        r.status == 200 && js.array(js.at(r.body, "agents")).map({ move x => x.len() }) == .Some(1) && fragment.core.computer.which.default_computer_of(clio_id) == id,
+        r,
+    )
+
+    // ---- it runs that agent alone, for life
+    let wren = agent_of(mut s, api, person, "wren")?
+    let beside = assign(api, person, id, wren)?
+    let mine = api.signed(person, "POST", "/api/computers", .Some(js.obj([])))?
+    let own = "${(js.at(mine.body, "computer").as_str() ?? "")}"
+    let moved = assign(api, person, own, clio)?
+    let off = api.signed(person, "DELETE", "/api/computers/$id/agents/$clio", .None)?
+    let wren_home = assign(api, person, own, wren)?
+    let (_, still) = view(api, person, id)
+    s.ok(
+        "it runs its agent alone, for life: another agent of theirs is refused there, its agent goes to no other computer of theirs and is never unassigned (409); their other agent runs on their own computer as before",
+        seq.has([403u16, 409], beside.status)
+            && mine.status == 200
+            && own == fragment.core.computer.which.default_computer_of(person_id)
+            && moved.status == 409
+            && off.status == 409
+            && wren_home.status == 200
+            && js.array(js.at(still, "agents")).map({ move a => a.map({ x => js.at(x, "identity").clone() }) }) == .Some([js.of(clio_id)]),
+        js.obj([
+            ("beside", js.of("$beside")),
+            ("moved", js.of("$moved")),
+            ("off", js.of("$off")),
+            ("wren", js.of(wren_home.status)),
+            ("agents", js.of(js.at(still, "agents"))),
+        ]),
+    )
+    let list = listed(api, person)
+    let notices = api.signed(person, "GET", "/api/notices", .None)?
+    s.ok(
+        "their list holds both: their own first, then their agent's own; their notices read whole",
+        list == [(own.clone(), false), (id.clone(), true)] && notices.status == 200,
+        js.obj([("list", js.twos(list)), ("notices", js.of(notices.status))]),
+    )
+
+    // ---- asleep, a message in its agent's chat wakes it, and its agent answers
+    let chat_name = s.named(api, person, "clio-chat")?
+    let chat = s.create(api, person, chat_name)?
+    s.commit(chat, [("fragment.json", .Some(fragment.e2e.lanes.computers.CHAT_JSON.to_vec()))])?
+    s.deploy(chat)?
+    api.signed(person, "PUT", "/api/f/$chat_name/members/$clio_id", .Some(js.obj([("role", js.text("editor"))])))?
+    let (asleep, _) = fragment.e2e.lanes.computers.put_to_sleep(s, api, person, id)
+    let said = api.signed(person, "POST", "/api/f/$chat_name/channels/chat", .Some(js.obj([("id", js.text("own-1")), ("body", js.obj([("text", js.text("hello on your own computer"))]))])))?
+    let answered = said.status == 200 && s.eventually(WAKE, { => !fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, person, chat_name, "chat"), clio_id).is_empty() })
+    let woke = fragment.e2e.lanes.computers.phase(api, person, id)
+    let theirs_slept = fragment.e2e.lanes.computers.phase(api, person, own)
+    s.ok(
+        "asleep, a message in its agent's chat wakes its own computer, and its agent answers from there; their own computer is not woken for it",
+        asleep && answered && woke == "awake" && theirs_slept != "awake" && theirs_slept != "starting",
+        js.obj([("said", js.of(said.status)), ("phase", js.of(woke)), ("their_own", js.of(theirs_slept))]),
+    )
+    settings_show(mut s, api, email, id)?
+
+    let own_before = agent_own_refs(fragment.e2e.lanes.ledger.entries(api, person_id, "awake:$own:"))
+    let seat = api.signed(s.operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(email)), ("kind", js.text("seat_always_on"))])))?
+    let on = seat.status == 200 && s.eventually(os.secs(30), { => js.at(view(api, person, own).1, "alwaysOn") == js.yes(true) })
+    let (_, agents_own) = view(api, person, id)
+    s.ok("a $200 seat keeps their own computer awake, and their agent's own stays one that sleeps", on && js.at(agents_own, "alwaysOn") == js.yes(false), js.obj([("seat", js.of(seat.status)), ("agents_own", js.of(js.at(agents_own, "alwaysOn")))]))
+    let sleeps = api.signed(person, "PUT", "/api/seat", .Some(js.obj([("sleeps", js.yes(true))])))?
+    if !(sleeps.status == 200) { fail base.oops("their seat let sleep again: $sleeps") }
+    // its sleep sends their own computer's awake time under the seat to
+    // their ledger: covered, each row priced and charged nothing
+    let (slept, _) = fragment.e2e.lanes.computers.put_to_sleep(s, api, person, own)
+    let covered = []
+    let sent = s.eventually(os.secs(30), { =>
+        covered = (fragment.e2e.lanes.ledger.entries(api, person_id, "awake:$own:").filter({ e => (js.at(e, "ref").as_str() is .Some(r) && !own_before.any({ b => b == r })) }))
+        !covered.is_empty()
+    })
+    s.ok(
+        "their $200 seat covers their own computer's awake time: its rows under the seat reach their ledger priced, and charged nothing",
+        slept && sent && covered.all({ e => (js.at(js.at(js.at(e, "entry"), "priced"), "charge").as_i64() is .Some(p) && p > 0) && js.at(js.at(e, "entry"), "charge") == js.of(0i64) }),
+        js.obj([("slept", js.of(slept)), ("entries", js.of(covered))]),
+    )
+
+    // ---- an agent made before its runtime ran alone, on its person's own
+    // computer, goes to its own (the shell's move: agent-runtimes.js
+    // `moveAlone`): made, assigned there, then taken off theirs; its chat
+    // wakes its own computer from then, and it answers there; it goes
+    // back to no other
+    let mover = api.person()?
+    let theirs = "${(js.at(api.signed(mover, "POST", "/api/computers", .Some(js.obj([])))?.body, "computer").as_str() ?? "")}"
+    let birch = agent_of(mut s, api, mover, "birch")?
+    let before = assign(api, mover, theirs, birch)?
+    let birch_id = "${(js.at(js.nth(js.at(before.body, "agents"), 0), "identity").as_str() ?? "")}"
+    let birch_chat = s.named(api, mover, "birch-chat")?
+    let made = s.create(api, mover, birch_chat)?
+    s.commit(made, [("fragment.json", .Some(fragment.e2e.lanes.computers.CHAT_JSON.to_vec()))])?
+    s.deploy(made)?
+    api.signed(mover, "PUT", "/api/f/$birch_chat/members/$birch_id", .Some(js.obj([("role", js.text("editor"))])))?
+    // it ran there first, its chat followed (as an existing agent's is),
+    // then that computer slept
+    let said = api.signed(mover, "POST", "/api/f/$birch_chat/channels/chat", .Some(js.obj([("id", js.text("unmoved-1")), ("body", js.obj([("text", js.text("hello on your person's computer"))]))])))?
+    let ran = said.status == 200 && s.eventually(WAKE, { => !fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, mover, birch_chat, "chat"), birch_id).is_empty() })
+    let (slept, _) = fragment.e2e.lanes.computers.put_to_sleep(s, api, mover, theirs)
+    let its = own_computer(api, mover, birch)?
+    let birchs = "${(js.at(its.body, "computer").as_str() ?? "")}"
+    let moved = assign(api, mover, birchs, birch)?
+    // a move cut short here goes on at a page's next load, which reads
+    // their computer first: its fragment refuses that computer now (it runs
+    // on its own), an answer, so nothing there is unread
+    // (agent-runtimes.js `moveAlone` waits out `grantsUnread`)
+    let (_, between) = view(api, mover, theirs)
+    let unread = js.array(js.at(between, "agents")).and_then({ move l => l.find({ a => js.at(a, "fragment") == js.of(birch) }) }).map({ move a => js.at(a, "grantsUnread").clone() })
+    let off = api.signed(mover, "DELETE", "/api/computers/$theirs/agents/$birch", .None)?
+    let list = listed(api, mover)
+    let (_, left) = view(api, mover, theirs)
+    s.ok(
+        "an agent that ran on its person's own computer goes to its own: made by its name, assigned there (theirs then reading nothing of it unread), then taken off theirs; their list holds both, theirs with no agent",
+        before.status == 200
+            && ran
+            && slept
+            && its.status == 200
+            && birchs == fragment.core.computer.which.default_computer_of(birch_id)
+            && moved.status == 200
+            && js.array(js.at(moved.body, "agents")).map({ move a => a.map({ x => js.at(x, "identity").clone() }) }) == .Some([js.of(birch_id)])
+            && unread == .Some(std.json.Value.Null)
+            && off.status == 200
+            && list == [(theirs.clone(), false), (birchs.clone(), true)]
+            && (js.array(js.at(left, "agents")) is .Some(x) && x.is_empty()),
+        js.obj([
+            ("before", js.of(before.status)),
+            ("ran", js.of(ran)),
+            ("slept", js.of(slept)),
+            ("made", js.of("$its")),
+            ("moved", js.of("$moved")),
+            ("unread", js.of(unread)),
+            ("off", js.of("$off")),
+            ("list", js.twos(list)),
+            ("theirs", js.of(js.at(left, "agents"))),
+        ]),
+    )
+    let said = api.signed(mover, "POST", "/api/f/$birch_chat/channels/chat", .Some(js.obj([("id", js.text("moved-1")), ("body", js.obj([("text", js.text("hello from your new computer"))]))])))?
+    let answered = said.status == 200 && s.eventually(WAKE, { => fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, mover, birch_chat, "chat"), birch_id).len() >= 2 })
+    let (woke, stayed) = (fragment.e2e.lanes.computers.phase(api, mover, birchs), fragment.e2e.lanes.computers.phase(api, mover, theirs))
+    let back = assign(api, mover, theirs, birch)?
+    s.ok(
+        "moved, a message in its chat wakes its own computer and it answers from there, their own not woken; it goes back to no other computer (409)",
+        answered && woke == "awake" && stayed != "awake" && stayed != "starting" && back.status == 409,
+        js.obj([("said", js.of(said.status)), ("phase", js.of(woke)), ("theirs", js.of(stayed)), ("back", js.of("$back"))]),
+    )
+
+    // ---- its agent deleted, it ends
+    let rook = agent_of(mut s, api, person, "rook")?
+    let rooks = "${(js.at(own_computer(api, person, rook)?.body, "computer").as_str() ?? "")}"
+    let r = assign(api, person, rooks, rook)?
+    let had = listed(api, person).any({ pair => let (c, _) = pair; c == rooks })
+    // deleted awake, within its first meter's interval: its awake time
+    // since is its person's still (Codex, FIN-1223)
+    let woke = api.signed(person, "POST", "/api/computers/$rooks/wake", .Some(js.obj([])))?
+    let awake = woke.status == 200 && s.eventually(WAKE, { => fragment.e2e.lanes.computers.phase(api, person, rooks) == "awake" })
+    e2e.sleep(os.secs(2))
+    let gone = api.signed(person, "DELETE", "/api/f/$rook", .None)?
+    let ended = s.eventually(ENDED, { => view(api, person, rooks).0 == 404 })
+    let after = listed(api, person)
+    let remade = own_computer(api, person, rook)?
+    s.ok(
+        "its agent deleted, its own computer ends with it: its view 404, gone from their list; a making named by it now is 404",
+        r.status == 200 && had && gone.status == 200 && ended && !after.any({ pair => let (c, _) = pair; c == rooks }) && remade.status == 404,
+        js.obj([("deleted", js.of(gone.status)), ("list", js.twos(after)), ("remade", js.of("$remade"))]),
+    )
+    let metered = fragment.e2e.lanes.ledger.entries(api, person_id, "awake:$rooks:")
+    s.ok(
+        "deleted awake, its own computer's awake time to its end reaches its person's ledger, charged: their $200 seat covers their own computer alone",
+        awake && !metered.is_empty() && metered.all({ e => (js.at(js.at(js.at(js.at(e, "entry"), "row"), "usage"), "ms").as_u64() is .Some(ms) && ms >= 2_000) && (js.at(js.at(e, "entry"), "charge").as_i64() is .Some(c) && c > 0) }),
+        js.obj([("awake", js.of(awake)), ("entries", js.of(metered))]),
+    )
+
+    // ---- its person wiped, it is wiped too: their dry run first, once the
+    // deleted agent's computer is wiped to its end (its view is 404 from its
+    // wipe's mark on, its saves and objects deleted after)
+    let dry: Option<fragment.e2e.api.Reply> = .None
+    let only = s.eventually(ENDED, { =>
+        let r = (try api.signed(wiper, "GET", "/api/people/$email/wipe", .None)).ok()
+        let done = (r is .Some(r) && r.status == 200 && agent_own_found(r.body) == [id.clone()])
+        dry = r
+        done
+    })
+    let dry = dry ?? fail base.oops("the dry run answered")
+    s.ok(
+        "their dry run finds their agent's own computer beside their own (their deleted agent's, once its end is done, not)",
+        only && js.at(js.at(js.at(dry.body, "found"), "computer"), "computer") == js.of(own),
+        js.obj([("computers", js.of(agent_own_found(dry.body))), ("computer", js.of(js.at(js.at(dry.body, "found"), "computer")))]),
+    )
+    let last = std.json.Value.Null
+    for _ in 0..20 {
+        let r = api.signed(wiper, "POST", "/api/people/$email/wipe", .Some(js.obj([("confirm", js.of(person_id))])))?
+        last = r.body
+        if js.at(last, "done") == js.yes(true) {
+            break
+        }
+    }
+    api.wiped(person_id)
+    let destroyed = s.eventually(ENDED, { => view(api, person, id).0 != 200 && view(api, person, own).0 != 200 })
+    let after = api.signed(wiper, "GET", "/api/people/$person_id/wipe", .None)?
+    s.ok(
+        "their wipe takes their agent's own computer too: done, and nothing of theirs found after it",
+        js.at(last, "done") == js.yes(true) && destroyed && js.at(after.body, "found").get_view("computers").is_none() && js.at(js.at(js.at(after.body, "found"), "computer"), "saves") == js.of(0i64) && js.at(js.at(js.at(after.body, "found"), "computer"), "backups") == js.of(0i64),
+        js.obj([("wipe", js.of(last)), ("after", js.of(js.at(after.body, "found")))]),
+    )
+
+}

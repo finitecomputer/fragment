@@ -1,0 +1,143 @@
+namespace fragment.core.levers
+
+priv const SECRET: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+/// Without a secret no fleet has levers; with one, a preview and a local
+/// fleet do, and a deployment of its own never does.
+test "levers are a previews alone" {
+    for fleet in [Fleet.Local, Fleet.Branch, Fleet.OwnDeployment] {
+        assert ((try honoured(.None, fleet)) is .Ok(.None)) // {fleet:?} without a secret
+    }
+    assert ((try honoured(.Some(SECRET), Fleet.Branch)) is .Ok(.Some(_)))
+    assert ((try honoured(.Some(SECRET), Fleet.Local)) is .Ok(.Some(_)))
+    assert (try honoured(.Some(SECRET), Fleet.OwnDeployment)).err() == .Some(Refusal.NotAPreview)
+}
+
+/// A deployment of its own is whatever is neither a branch nor local:
+/// production, which honours no test secret.
+test "a fleet is production unless it says otherwise" {
+    assert fleet_of(false, false) == Fleet.OwnDeployment
+    assert fleet_of(false, true) == Fleet.Local
+    assert fleet_of(true, false) == Fleet.Branch
+    // a rehearsal of a preview on the local node is a branch: its levers are scoped
+    assert fleet_of(true, true) == Fleet.Branch
+    assert (try honoured(.Some(SECRET), fleet_of(false, false))).err() == .Some(Refusal.NotAPreview)
+}
+
+test "a secret is long printable text" {
+    assert (try check(SECRET[..SECRET_BYTES_MIN - 1])).err() == .Some(Refusal.TooShort)
+    assert (try check(SECRET[..SECRET_BYTES_MIN])).is_ok()
+    assert (try check(std.text.repeat("a", SECRET_BYTES_MAX))).is_ok()
+    assert (try check(std.text.repeat("a", SECRET_BYTES_MAX + 1))).err() == .Some(Refusal.TooLong)
+    assert (try check("$SECRET\n")).err() == .Some(Refusal.NotText)
+    assert (try check("${SECRET[..20]} ${SECRET[..20]}")).err() == .Some(Refusal.NotText)
+    assert (try honoured(.Some("short"), Fleet.Branch)).err() == .Some(Refusal.TooShort)
+    // the refusal, and the secret's Debug, never say the secret
+    let secret = base.must((honoured(.Some(SECRET), Fleet.Branch)?), "it is there")
+    assert !"$secret".contains(SECRET[..8])
+    assert !Refusal.NotAPreview.message().contains(SECRET[..8])
+}
+
+/// Only the secret itself is admitted: not a prefix, a longer one, one
+/// of another case, an empty header, or none.
+test "only the secret is admitted" {
+    let secret = base.must((honoured(.Some(SECRET), Fleet.Branch)?), "it is there")
+    assert secret.admits(.Some(SECRET))
+    let cut = SECRET[..SECRET.len() - 1].clone()
+    for wrong in ["", cut.clone(), "${SECRET}0", std.text.upper(SECRET), "1${SECRET[1..]}"] {
+        assert !secret.admits(.Some(wrong.clone())) // {wrong:?}
+    }
+    assert !secret.admits(.None)
+}
+
+test "the compare is whole" {
+    assert constant_time_eq(b"", b"")
+    assert constant_time_eq(b"same bytes", b"same bytes")
+    assert !constant_time_eq(b"same bytes", b"same bytez")
+    assert !constant_time_eq(b"Same bytes", b"same bytes")
+    assert !constant_time_eq(b"short", b"shorter")
+    // every position counts, the last as much as the first
+    let a = [7u8; 32]
+    for i in 0..32 {
+        let b = a
+        b[i] ^= 1
+        assert !constant_time_eq(a, b) // byte {i}
+    }
+}
+
+/// A day's caps hold at their edge: the last person and call fit, the
+/// next is refused and counts nothing; a sign-in of someone known
+/// makes no one new.
+test "a days caps hold at their edge" {
+    let day = admit(Day.default(), true, 5)?
+    assert day == Day { people: 1, paid_calls: 5 }
+    assert admit(day, false, 0)? == day // the same person again, lent nothing: nothing counted
+    let full = Day { people: E2E_PEOPLE_DAILY_MAX, paid_calls: 0 }
+    assert (try admit(full, true, 0)) == .Err(DayFull.People)
+    assert admit(full, false, 3)?.paid_calls == 3 // someone known still signs in
+    let lent = Day { people: 1, paid_calls: E2E_PAID_CALLS_DAILY_MAX - 2 }
+    assert admit(lent, false, 2)?.paid_calls == E2E_PAID_CALLS_DAILY_MAX
+    assert (try admit(lent, false, 3)) == .Err(DayFull.PaidCalls)
+    assert DayFull.People.message().contains("$E2E_PEOPLE_DAILY_MAX")
+}
+
+test "an e2e fragment is labelled so" {
+    assert is_e2e_fragment("e2e-1a2b3c-todo--k3x9")
+    for other in ["todo--k3x9", "my-e2e-todo--k3x9", "e2e--k3x9", "e2e-todo.paul", "e2e-", "e2e-todo"] {
+        assert !is_e2e_fragment(other) // {other}
+    }
+}
+
+/// Goal: on a branch deployment, the fragment levers that add someone
+/// (`member`) or post as them (`records`) name the field that says
+/// who, and no other op does.
+test "a lever that acts for someone names them" {
+    assert acting_for("member") == .Some("who")
+    assert acting_for("records") == .Some("principal")
+    for other in ["members", "legacy-visibility", "legacy-member-kind", "ended", "posted-kept", "", "Member"] {
+        assert acting_for(other) == .None // {other:?}
+    }
+}
+
+/// An agent is reached through its owner; a person is themself.
+test "the person behind an agent is its owner" {
+    assert person_behind("npub1agent", .Some("npub1owner")) == "npub1owner"
+    assert person_behind("npub1person", .None) == "npub1person"
+}
+
+/// Goal: such a lever acts only where both the fragment's owner and the
+/// one it names are e2e people (or theirs); either one real refuses,
+/// the owner first, and the refusal says the rule.
+test "a lever acts for e2e people alone" {
+    assert (try acts_for(true, true)).is_ok()
+    assert base.refusal((try acts_for(false, true))) == NotE2e.Owner
+    assert base.refusal((try acts_for(true, false))) == NotE2e.Person
+    assert base.refusal((try acts_for(false, false))) == NotE2e.Owner
+    for why in [NotE2e.Owner, NotE2e.Person] {
+        assert why.message().contains(E2E_EMAIL_DOMAIN) // {why:?}
+    }
+}
+
+/// Goal: an invite covers its invitee's shell only where everyone is a
+/// developer's test (a local fleet, dev's or the e2e's), never on a
+/// branch deployment, where anyone could so cover anyone they invite,
+/// and never on production; and only one to a `must-answer` fragment.
+test "a must answer invite is a local fleets alone" {
+    for name in ["must-answer-1-0a1b2c--k3x9", "e2e-0a1b2c-must-answer-g--k3x9"] {
+        assert must_answer_invite(.Some(Fleet.Local), name) // {name}
+        assert !must_answer_invite(.Some(Fleet.Branch), name) // {name} on a branch deployment
+        assert !must_answer_invite(.None, name) // {name} without levers
+    }
+    for other in ["todo--k3x9", "must-answer", "todo--must"] {
+        assert !must_answer_invite(.Some(Fleet.Local), other) // {other}
+    }
+}
+
+test "an e2e email is at e2e test" {
+    for ok in ["p-0a1b2c3d4e5f@e2e.test", "operator@e2e.test", "cli-x.y_z@e2e.test", "${std.text.repeat("a", 64)}@e2e.test"] {
+        assert valid_e2e_email(ok) // {ok}
+    }
+    for bad in ["paul@example.com", "p@e2e.test.example.com", "p@E2E.test", "P@e2e.test", "@e2e.test", "p@", "p", "p@@e2e.test", "p q@e2e.test", "p+x@e2e.test", "${std.text.repeat("a", 65)}@e2e.test"] {
+        assert !valid_e2e_email(bad) // {bad}
+    }
+}

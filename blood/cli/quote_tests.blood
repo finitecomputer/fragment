@@ -1,0 +1,89 @@
+namespace fragment.cli.quote
+
+priv fn words(s: str) -> Vec<str> {
+    s.split_whitespace()
+}
+
+priv fn key(name: str, units: Option<u64>, calls: Option<u64>) -> fragment.proto.ledger.Planned {
+    fragment.proto.ledger.Planned.Key(fragment.proto.ledger.PlannedKey { key: name.clone(), units, calls })
+}
+
+/// Goal: the friendly form says what the route takes. Method: the
+/// guide's examples and each amount's spellings.
+test "the friendly form names its items" {
+    assert parse(words("elevenlabs:character 60000chars"))? == [key("elevenlabs:character", .Some(60_000), .None)]
+    assert parse(words("fal 40"))? == [key("fal", .None, .Some(40))]
+    assert parse(words("fal:flux-2-klein-9b 40x 2units"))? == [key("fal:flux-2-klein-9b", .Some(2), .Some(40))]
+    assert parse(words("elevenlabs:character x300 200chars perplexity 7"))? == [key("elevenlabs:character", .Some(200), .Some(300)), key("perplexity", .None, .Some(7))]
+    assert parse(words("elevenlabs:character 60,000chars"))? == parse(words("elevenlabs:character 60_000Chars"))?
+    assert parse(words("cheap 2000in 300cached 500out 40calls"))? == [fragment.proto.ledger.Planned.Model(fragment.proto.ledger.PlannedModel { model: "cheap", input: 2_000, cached_input: 300, cache_write: 0, output: 500, calls: .Some(40) })]
+    assert parse(words("medium 10out"))? == [fragment.proto.ledger.Planned.Model(fragment.proto.ledger.PlannedModel { model: "medium", input: 0, cached_input: 0, cache_write: 0, output: 10, calls: .None })]
+    assert parse([])? == [] // nothing: what is left, alone
+    // a part with no units is the platform's to name (`no_units`), not a guess here
+    assert parse(words("elevenlabs:character"))? == [key("elevenlabs:character", .None, .None)]
+}
+
+/// Invalid: an amount before any name, one named twice, units and
+/// tokens at once, calls out of bounds, a number that is none.
+test "the friendly form refuses what it cannot read" {
+    for bad in ["40 fal", "fal 4 5", "fal 4chars 5px", "cheap 10in 5chars", "fal 0", "fal 1000001x", "fal 99999999999999999999chars", "fal 4ch-ars"] {
+        assert (try parse(words(bad))).is_err() // {bad}
+    }
+    assert (try parse(seq.repeat("fal", fragment.proto.ledger.QUOTE_ITEMS_MAX + 1))).is_err()
+}
+
+priv fn ledger(balance: i64, standing: fragment.proto.ledger.Standing) -> fragment.proto.ledger.LedgerStatus {
+    fragment.proto.ledger.LedgerStatus {
+        plan: fragment.proto.ledger.Plan.Seat,
+        seat: fragment.proto.ledger.SeatState.Active,
+        month: "2026-11",
+        balance_micros: balance,
+        included_micros: std.num.max(balance, 0),
+        included_granted_micros: 50_000_000,
+        purchased_micros: 0,
+        reserved_micros: 0,
+        available_micros: balance + 2_000_000,
+        overdraft_micros: 2_000_000,
+        standing,
+        price_book: 9,
+        fragments: [],
+    }
+}
+
+priv fn priced(each: i64, calls: u64) -> fragment.proto.ledger.Quoted {
+    fragment.proto.ledger.Quoted { priced_as: .None, each_micros: .Some(each), calls, charge_micros: .Some(each * calls.to_i64()), unknown: .None }
+}
+
+/// Goal: the one line Paul asked for ("about $4.80; you have $95.40
+/// left this month"), and what it leaves out said. Method: a priced
+/// job, one with an unknown item, and an owing payer.
+test "the answer is one line a person can say" {
+    let asked = [key("elevenlabs:character", .Some(60_000), .None)]
+    let q = fragment.proto.ledger.Quote { items: [priced(4_800_000, 1)], total_micros: 4_800_000, left_micros: 95_400_000, ledger: ledger(95_400_000, fragment.proto.ledger.Standing.Ok) }
+    assert said(asked, q) == ["about $4.80; you have $95.40 left this month"]
+    let asked = [key("elevenlabs:character", .Some(200), .Some(300)), key("nope", .None, .None)]
+    let unknown = fragment.proto.ledger.Quoted { priced_as: .None, each_micros: .None, calls: 1, charge_micros: .None, unknown: .Some(fragment.proto.ledger.Unquoted.NoPrice) }
+    let q = fragment.proto.ledger.Quote { items: [priced(24_000, 300), unknown], total_micros: 7_200_000, left_micros: 0, ledger: ledger(-3_000_000, fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit }) }
+    let lines = said(asked, q)
+    assert lines[0] == "about $7.20 for what is priced; you owe $3.00"
+    assert lines[1] == "  elevenlabs:character\t300 × $0.024"
+    assert lines[2].starts_with("  nope: not priced here") // {lines:?}
+    assert lines[3] == "(now: agents and AI are stopped (no_credit))"
+    // nothing asked: what is left, alone, in cents never above it
+    let q = fragment.proto.ledger.Quote { items: [], total_micros: 0, left_micros: 49_996_801, ledger: ledger(49_996_801, fragment.proto.ledger.Standing.Ok) }
+    assert said([], q) == ["you have $49.99 left this month"]
+    // and what is owed in cents never below it
+    let q = fragment.proto.ledger.Quote { items: [], total_micros: 0, left_micros: 0, ledger: ledger(-3_000_001, fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit }) }
+    assert said([], q)[0] == "you owe $3.01"
+}
+
+/// The tool's items are the route's: each example of the guide's, as
+/// the friendly form parses it, reads back as the route's type.
+test "the tools items are the routes" {
+    let t = fragment.core.tools.quote()
+    assert js.at(t, "name").as_str() == .Some(fragment.core.tools.QUOTE)
+    let items = parse(words("elevenlabs:character 60000chars cheap 2000in 500out 40x"))?
+    let back: fragment.proto.ledger.QuoteAsk = js.read(js.obj([("items", js.of(items))]))?
+    assert back.items == items
+    assert js.items(js.at(js.at(js.at(js.at(js.at(t, "inputSchema"), "properties"), "items"), "items"), "oneOf")).len() == 3
+}

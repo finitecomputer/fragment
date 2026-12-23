@@ -1,0 +1,285 @@
+/// Fragments, and their git at the run's store (main.rs `Suite`).
+namespace fragment.e2e
+
+/// Records who owns a fragment made some other way than `create` (the
+/// CLI, the shell), so `commit` and `deploy` act as them.
+pub fn Suite.owned(me: Suite, created: std.json.Value, keys: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let name = e2e.must(js.at(created, "name").as_str(), "created.name")?
+    me.owners.with({ mut owners =>
+        let _ = owners.insert(name.clone(), keys.clone())
+    })
+}
+
+/// Creates a fragment signed by `keys`, its owner.
+pub fn Suite.create(me: Suite, api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.create(keys, name)?
+    if r.status != 200 {
+        fail base.oops("create $name: $r")
+    }
+    me.owned(r.body, keys)?
+    r.body
+}
+
+/// A commit on main by another writer: a push through the fake (or a
+/// commit pack to macrofiche), then its owner's `refresh`, as the CLI
+/// pushes and refreshes. Hosted, its owner's commit through the files
+/// route (`POST /api/f/{name}/files`: one commit, main moved at once),
+/// since a preview's git is real.
+pub fn Suite.commit(me: Suite, created: std.json.Value, changes: [(str, Option<Vec<u8>>)]) -> str needs { e2e.All } fails { base.Oops } {
+    if !me.hosted() {
+        let sha = me.unannounced_commit(me.repo_of(created)?, changes, "e2e commit")?
+        me.refresh(created)?
+        return sha
+    }
+    let files: Vec<std.json.Value> = seq.map(changes, { pair =>
+        let (path, bytes) = pair
+        match bytes {
+            .None => js.obj([("path", js.of(path)), ("delete", js.yes(true))]),
+            .Some(bytes) => match (try std.text.from_utf8(bytes)) {
+                .Ok(text) => js.obj([("path", js.of(path)), ("text", js.of(text))]),
+                .Err(_) => js.obj([
+                    ("path", js.of(path)),
+                    ("base64", js.of(base64.encode(bytes))),
+                ]),
+            },
+        }
+    })
+    let r = me.as_owner(created, "files", js.obj([("files", js.list(files)), ("message", js.text("e2e commit"))]))?
+    js.at(r, "commit").as_str() ?? fail e2e.broke("a commit answers its sha: ${std.json.encode(r)}")
+}
+
+/// Moves live to main's tip through the fake (on macrofiche, live
+/// created there or merged to it), then refreshes (a ref move as
+/// `fragment rollback` makes one). Hosted, its owner's deploy (`POST
+/// /api/f/{name}/deploy`), which installs the app at once.
+pub fn Suite.deploy(me: Suite, created: std.json.Value) -> str needs { e2e.All } fails { base.Oops } {
+    if !me.hosted() {
+        let repo = me.repo_of(created)?
+        let tip = match me.store {
+            .None => {
+                let tip = e2e.must(me.fake()?.branch(repo, "main"), "main has a commit")?
+                me.fake()?.set_branch(repo, "live", tip)
+                tip
+            }
+            .Some(store) => store.go_live(repo, "e2e deploy") catch { e => fail e2e.broke("a deploy of $repo: $e") },
+        }
+        me.refresh(created)?
+        return tip
+    }
+    let r = me.as_owner(created, "deploy", js.obj([("note", js.text("e2e deploy"))]))?
+    js.at(r, "live").as_str() ?? fail e2e.broke("a deploy answers live: ${std.json.encode(r)}")
+}
+
+/// Deletes live through the fake, then refreshes: the fragment runs no
+/// code. Local, on the fake only: the contract deletes no branch
+/// (`store_levers`).
+pub fn Suite.undeploy(me: Suite, created: std.json.Value) needs { e2e.All } fails { base.Oops } {
+    e2e.hold(!me.hosted(), "live is deleted through the fake")?
+    me.fake()?.delete_branch(me.repo_of(created)?, "live")
+    me.refresh(created)?
+}
+
+/// A commit on main of `repo` that nothing announces: only a refresh or
+/// the poll finds it. Local only.
+pub fn Suite.unannounced_commit(me: Suite, repo: str, changes: [(str, Option<Vec<u8>>)], message: str) -> str needs { e2e.All } fails { base.Oops } {
+    match me.store {
+        .None => me.fake()?.external_commit(repo, "main", changes, message),
+        .Some(store) => (store.commit(repo, "main", changes, message) catch { e => fail e2e.broke("a commit on $repo: $e") }).1,
+    }
+}
+
+/// Whether the code.storage fake's levers are the lanes': a local run
+/// whose git is the fake in this process. Its levers are an outage, a
+/// held, failed or sabotaged call, latency, a branch deleted or moved
+/// anywhere, and counts of the requests it answered; on macrofiche a
+/// check that pulls one is a skip that says which (`skip_lever`).
+pub fn Suite.store_levers(me: Suite) -> bool {
+    me.store.is_none()
+}
+
+/// A check that pulls the fake's `lever`, on macrofiche: a skip.
+pub fn Suite.skip_lever(mut me: Suite, label: str, lever: str) needs { e2e.All } {
+    let store = match me.store {
+        .Some(s) => s.label.clone(),
+        .None => "the code store",
+    }
+    me.skip(label, "it pulls the code.storage fake's $lever, and the node's git is in $store (${fragment.e2e.store.CODESTORE_VAR}; docs/self-host.md, seam 5)")
+}
+
+/// The code store's API base, as the node and the CLI reach it.
+pub fn Suite.store_url(me: Suite) -> str needs { e2e.All } fails { base.Oops } {
+    match me.store {
+        .Some(store) => store.url.clone(),
+        .None => me.fake.node()?.url.clone(),
+    }
+}
+
+/// macrofiche's REST API, on a run whose git lives there.
+pub fn Suite.external_store(me: Suite) -> Option<view fragment.e2e.store.External> from { me } {
+    match me.store {
+        .Some(store) => .Some(store),
+        .None => .None,
+    }
+}
+
+/// A file's bytes on a branch (or at a commit) of `repo`, as the store
+/// holds them.
+pub fn Suite.file_at(me: Suite, repo: str, at: str, path: str) -> Option<Vec<u8>> needs { e2e.All } fails { base.Oops } {
+    match me.store {
+        .None => me.fake()?.file_at(repo, at, path),
+        .Some(store) => store.file(repo, at, path) catch { e => fail e2e.broke("$e") },
+    }
+}
+
+/// A branch's head in `repo`, as the store holds it.
+pub fn Suite.head(me: Suite, repo: str, branch: str) -> Option<str> needs { e2e.All } fails { base.Oops } {
+    match me.store {
+        .None => me.fake()?.branch(repo, branch),
+        .Some(store) => store.head(repo, branch) catch { e => fail e2e.broke("$e") },
+    }
+}
+
+/// Every path on a branch of `repo`, as the store holds it (none when
+/// the branch is absent).
+pub fn Suite.paths(me: Suite, repo: str, branch: str) -> Vec<str> needs { e2e.All } fails { base.Oops } {
+    match me.store {
+        .None => me.fake()?.paths(repo, branch),
+        .Some(store) => store.paths(repo, branch) catch { e => fail e2e.broke("$e") },
+    }
+}
+
+/// The url form of the repo named `name`, as the store lists it.
+pub fn Suite.repo_url(me: Suite, name: str) -> Option<str> needs { e2e.All } fails { base.Oops } {
+    match me.store {
+        .None => me.fake()?.repo_url(name),
+        .Some(store) => store.repo_url(name) catch { e => fail e2e.broke("$e") },
+    }
+}
+
+/// Whether `repo` was deleted at the store.
+pub fn Suite.repo_deleted(me: Suite, repo: str) -> bool needs { e2e.All } fails { base.Oops } {
+    match me.store {
+        .None => me.fake()?.repo_deleted(repo),
+        .Some(store) => store.deleted(repo) catch { e => fail e2e.broke("$e") },
+    }
+}
+
+/// A repo whose url form is its name, `name`, with `files` committed on
+/// main: one made before the platform named repos as it does now. The
+/// fake makes it by its lever; macrofiche's url form is its name, so it
+/// is made through the API, as any writer makes one.
+pub fn Suite.seed_repo(me: Suite, name: str, files: [(str, Vec<u8>)]) needs { e2e.All } fails { base.Oops } {
+    let .Some(store) = me.store else { return me.fake()?.seed_repo(name, files) }
+    let url = store.create_repo(name) catch { e => fail e2e.broke("$e") }
+    e2e.hold(url == name, "macrofiche's url form is a repo's name")?
+    let changes: Vec<(str, Option<Vec<u8>>)> = seq.map(files, { pair => (pair.0.clone(), .Some(pair.1.clone())) })
+    let _ = store.commit(name, "main", changes, "seed") catch { e => fail e2e.broke("$e") }
+}
+
+/// `n` empty repos made after every existing one (a busy org, so a
+/// lookup by name must page). On macrofiche, made as the cell makes
+/// one, named for the run.
+pub fn Suite.seed_filler(me: Suite, n: u64) needs { e2e.All } fails { base.Oops } {
+    let .Some(store) = me.store else { return me.fake()?.seed_filler(n) }
+    for i in 0..n {
+        let _ = store.create_repo("filler-${me.run}-$i") catch { e => fail e2e.broke("$e") }
+    }
+}
+
+/// The requests to `repo` on one route (`"GET branch"`) the store has
+/// answered, from every caller: the fake counts them; macrofiche's are
+/// not counted here (`None`: a check of a count is a skip).
+pub fn Suite.requests(me: Suite, repo: str, route: str) -> Option<u32> fails { base.Oops } {
+    if me.store.is_none() { .Some(me.fake()?.requests(repo, route)) } else { .None }
+}
+
+/// Where every repo stands now, to count the commit packs after it:
+/// on the fake, its global count (every repo's packs, answered or not);
+/// on macrofiche, which counts no requests, `repo`'s main.
+pub fn Suite.mark_global(me: Suite, repo: str) -> Mark needs { e2e.All } fails { base.Oops } {
+    match me.store {
+        .None => Mark.Global(me.fake()?.commit_pack_count()),
+        .Some(_) => Mark.Head(me.head(repo, "main")?),
+    }
+}
+
+/// Where `repo`'s main stands now, to count the commits after it
+/// (`commits_since`).
+pub fn Suite.mark(me: Suite, repo: str) -> Mark needs { e2e.All } fails { base.Oops } {
+    match me.store {
+        .None => Mark.Packs(me.fake()?.requests(repo, "POST commit-pack")),
+        .Some(_) => Mark.Head(me.head(repo, "main")?),
+    }
+}
+
+/// The commits `repo` took since `mark`: on the fake, the commit packs
+/// sent since (`repo`'s, or every repo's for `mark_global`), answered
+/// or not; on macrofiche, which counts no requests, the commits on main
+/// past the marked head.
+pub fn Suite.commits_since(me: Suite, repo: str, mark: Mark) -> u64 needs { e2e.All } fails { base.Oops } {
+    match (mark, me.store) {
+        (.Packs(n), .None) => (me.fake()?.requests(repo, "POST commit-pack") - n).to_u64(),
+        (.Global(n), .None) => (me.fake()?.commit_pack_count() - n).to_u64(),
+        (.Head(marked), .Some(store)) => {
+            // no main yet, as at the mark: nothing taken. A main the
+            // mark saw and the store no longer has is a fault, never
+            // "no commits"
+            if me.head(repo, "main")?.is_none() {
+                e2e.hold(marked.is_none(), "$repo's main, at ${base.quoted_some(marked)} when marked, is gone")?
+                return 0
+            }
+            let history = store.history(repo, "main") catch { e => fail e2e.broke("$e") }
+            let at = match marked {
+                .None => Option.Some(history.len()),
+                .Some(sha) => history.find_index({ c => c == sha }),
+            }
+            at ?? fail e2e.broke("$repo's main moved more than ${fragment.e2e.store.HISTORY_MAX} commits past ${base.quoted_some(marked)}")
+        }
+        _ => fail e2e.broke("a mark is the store's that made it"),
+    }
+}
+
+/// The repo `created` names; a chat's, made after its create answers
+/// (docs/api.md, Names: `""` until then), the one its storage token
+/// names, which as a writer of the repo makes it first.
+pub fn Suite.repo_of(me: Suite, created: std.json.Value) -> str needs { e2e.All } fails { base.Oops } {
+    if js.at(created, "repo").as_str() is .Some(repo) && !repo.is_empty() {
+        return repo
+    }
+    let name = e2e.must(js.at(created, "name").as_str(), "created.name")?
+    let owner = me.owner_of(name)?
+    let r = me.api().signed(owner, "GET", "/api/f/$name/storage-token", .None) catch { e => fail e2e.broke("$name's storage token: $e") }
+    match js.at(r.body, "repo").as_str() {
+        .Some(repo) if !repo.is_empty() => repo,
+        _ => fail e2e.broke("$name's storage token names its repo: $r"),
+    }
+}
+
+/// Whoever `create` or `owned` recorded.
+priv fn Suite.owner_of(me: Suite, name: str) -> fragment.nip98.Keys fails { base.Oops } {
+    me.owners.with({ mut owners => owners.get(name) }) ?? fail e2e.broke("$name's owner is recorded by Suite::create or Suite::owned")
+}
+
+/// The owner's `refresh` after a move through the fake; one that fails
+/// (a code.storage outage a test makes) is the test's to see, as the
+/// CLI only warns.
+pub fn Suite.refresh(me: Suite, created: std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let _ = try me.call_as_owner(created, "refresh", js.obj([]))
+}
+
+/// `POST /api/f/{name}/{route}`, signed by the owner `create` or
+/// `owned` recorded.
+pub fn Suite.call_as_owner(me: Suite, created: std.json.Value, route: str, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let name = e2e.must(js.at(created, "name").as_str(), "created.name")?
+    let owner = me.owner_of(name)?
+    me.api().signed(owner, "POST", "/api/f/$name/$route", .Some(body.clone()))?
+}
+
+/// A hosted run's `POST /api/f/{name}/{route}` as its owner: a git move
+/// as a local run makes it through the fake.
+pub fn Suite.as_owner(me: Suite, created: std.json.Value, route: str, body: std.json.Value) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let name = e2e.must(js.at(created, "name").as_str(), "created.name")?
+    let r = me.call_as_owner(created, route, body) catch { e => fail e2e.broke("$route $name: $e") }
+    e2e.hold(r.status == 200, "$route $name: $r")?
+    r.body
+}

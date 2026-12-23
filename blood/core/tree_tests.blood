@@ -1,0 +1,56 @@
+namespace fragment.core.tree
+
+priv fn entry(path: str, last_commit: str) -> fragment.core.codestorage.TreeEntry {
+    fragment.core.codestorage.TreeEntry { path: base.sure((try fragment.proto.RepoPath.parse(path)), "a repo path"), size: 10, mode: "100644", last_commit_sha: last_commit.clone() }
+}
+
+priv fn held(listing: [fragment.core.codestorage.TreeEntry]) -> sorted.Map<str, Indexed> {
+    let out: sorted.Map<str, Indexed> = sorted.Map.new()
+    for e in listing {
+        out.insert("${e.path}", Indexed { size: e.size, mode: e.mode.clone(), last_commit: e.last_commit_sha.clone() })
+    }
+    out
+}
+
+/// Goal: a one-file commit on a large tree writes one row (the audit's
+/// case: 10,000 row writes for a one-file commit on 5,000 files).
+/// Method: a 5,000-file index, then listings with one file changed,
+/// added, removed, re-moded, and nothing changed.
+test "a move writes only what changed" {
+    let before: Vec<fragment.core.codestorage.TreeEntry> = seq.range(0, 5000).map({ i => entry("data/${base.fmt(i, "04")}.txt", "c1") })
+    let prior = held(before)
+
+    let changed = before.clone()
+    changed[42].last_commit_sha = "c2"
+    let d = diff(prior, changed)
+    assert (d.upserts.len(), d.removed.len()) == (1, 0)
+    assert d.paths() == ["data/0042.txt"]
+
+    let added = before.clone()
+    added.push(entry("new.md", "c2"))
+    let d = diff(prior, added)
+    assert (d.upserts.len(), d.removed.len(), d.paths()) == (1, 0, ["new.md"])
+
+    let removed: Vec<fragment.core.codestorage.TreeEntry> = before.filter({ e => e.path.as_str() != "data/4999.txt" })
+    let d = diff(prior, removed)
+    assert (d.upserts.len(), d.removed) == (0, ["data/4999.txt"])
+
+    let moded = before.clone()
+    moded[7].mode = "100755"
+    assert diff(prior, moded).upserts.len() == 1 // a mode change is a change
+
+    assert diff(prior, before) == TreeDiff.default() // the same tree writes nothing
+}
+
+/// Goal: the first pin writes the whole tree, and a branch emptied
+/// removes it all. Method: an empty index against a listing, and back.
+test "from and to nothing" {
+    let listing = [entry("a", "c1"), entry("b", "c1")]
+    let empty: sorted.Map<str, Indexed> = sorted.Map.new()
+    let d = diff(empty, listing)
+    assert (d.upserts.len(), d.removed.len()) == (2, 0)
+    let prior = held(listing)
+    let d = diff(prior, [])
+    assert d.paths() == ["a", "b"]
+    assert (d.upserts.len(), d.removed) == (0, ["a", "b"])
+}

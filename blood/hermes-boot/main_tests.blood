@@ -1,0 +1,334 @@
+namespace fragment.hermes_boot
+
+pub fn multi_agent(work_is_b: bool) -> fragment.bridge.runtime.Agent {
+    let tag_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let tag_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    fragment.bridge.runtime.Agent {
+        fragment: "juniper--k3x9",
+        identity: "npub1juniper",
+        name: "Juniper",
+        owner: "npub1paul",
+        credentials: [
+            fragment.bridge.runtime.Credential {
+                provider: "google",
+                kind: "connection",
+                env: ["GOOGLE_OAUTH_ACCESS_TOKEN"],
+                placeholder: "fcx_google_$tag_a",
+                hosts: ["www.googleapis.com"],
+                model_base: .None,
+                account_id: .Some("data_a"),
+                account: .Some("a@acme.com"),
+                nickname: .Some(if work_is_b { "Archive" } else { "Work" }),
+                default: true,
+                access: .Some("write"),
+                granted: ["gmail"],
+            },
+            fragment.bridge.runtime.Credential {
+                provider: "google",
+                kind: "connection",
+                env: [],
+                placeholder: "fcx_google_$tag_b",
+                hosts: ["www.googleapis.com"],
+                model_base: .None,
+                account_id: .Some("data_b"),
+                account: .Some("b@acme.com"),
+                nickname: .Some(if work_is_b { "Work" } else { "Personal" }),
+                default: false,
+                access: .Some("write"),
+                granted: ["gmail"],
+            },
+        ],
+        key: .None,
+        runtime: .None,
+        claude: fragment.bridge.runtime.ClaudeSettings.default(),
+    }
+}
+
+/// The image's `gws` as a shell of the agent's runs it, asking for "Work".
+priv fn run_gws(gws: str, agent: str, connections: str, ready: str) -> proc.Output needs { bridge.All } fails { os.Error } {
+    proc.Command.new(gws).env("FRAGMENT_AS_AGENT", agent).env("FRAGMENT_CONNECTIONS_FILE", connections).env("FRAGMENT_READY_FILE", ready).env("GOOGLE_ACCOUNT", "Work").output()?
+}
+
+test "failed connections refresh clears stale catalog and retries cleanly" {
+    provide { bridge.Host } {
+        let home = paths.join(os.temp_dir(), "hermes-boot-conn-refresh-${os.pid()}")
+        let _ = try files.remove_dir_all(home)
+        let a1 = multi_agent(false)
+        let dir = fragment.bridge.runtime.relay.wire.profile_dir(home, a1.fragment)
+        files.create_dir_all(dir)?
+
+        // Initial write succeeds: Work -> A and FRAGMENT_CONNECTIONS_FILE is exported.
+        assert write_credentials(a1, home, .None)
+        let conn_path = paths.join(dir, fragment.hermes_boot.hermes.CONNECTIONS_FILE)
+        let env_path = paths.join(dir, ".env")
+        let sh_path = paths.join(dir, fragment.hermes_boot.hermes.CREDENTIALS_FILE)
+        let cat1 = js.parse(files.read_to_string(conn_path)?)?
+        assert js.at(js.nth(js.at(js.at(cat1, "providers"), "google"), 0), "nickname") == js.text("Work")
+        assert files.read_to_string(env_path)?.contains("FRAGMENT_CONNECTIONS_FILE=")
+        assert files.read_to_string(sh_path)?.contains("export FRAGMENT_CONNECTIONS_FILE=")
+
+        // Move Work from A to B while blocking connections.json replacement via a
+        // directory at its temp path (fails std::fs::write with EISDIR even as root).
+        let a2 = multi_agent(true)
+        let blocker = paths.with_extension(conn_path, "fragment-tmp")
+        files.create_dir(blocker)?
+
+        let failed: sorted.Set<str> = sorted.Set.new()
+        let ok = write_credentials(a2, home, .None)
+        assert !ok // failed replacement must report false
+        record_credentials_result(mut failed, a2.fragment, ok)
+        assert failed.contains(a2.fragment)
+        assert !files.exists(conn_path) // stale connections.json must be removed on refresh failure
+        assert !files.read_to_string(env_path)?.contains("FRAGMENT_CONNECTIONS_FILE=") // .env omits stale catalog path
+        assert files.read_to_string(sh_path)?.contains("unset FRAGMENT_CONNECTIONS_FILE\n") // credentials.sh unsets stale catalog path
+
+        // Next poll with unchanged agent list still schedules a retry via failed_connections.
+        let change = fragment.hermes_boot.agents.diff([a2.clone()], [a2.clone()])
+        assert change.is_empty()
+        retry_failed_connections(mut change, [a2.clone()], mut failed)
+        assert change.credentials.len() == 1
+        assert change.credentials[0].fragment == a2.fragment
+
+        // Clear the failure and retry: fresh Work -> B catalog is written and env restored.
+        files.remove_dir(blocker)?
+        let ok = write_credentials(a2, home, .None)
+        assert ok // retry must succeed
+        record_credentials_result(mut failed, a2.fragment, ok)
+        assert failed.is_empty()
+        let cat2 = js.parse(files.read_to_string(conn_path)?)?
+        assert js.at(js.nth(js.at(js.at(cat2, "providers"), "google"), 0), "nickname") == js.text("Archive")
+        assert js.at(js.nth(js.at(js.at(cat2, "providers"), "google"), 1), "nickname") == js.text("Work")
+        assert js.at(js.nth(js.at(js.at(cat2, "providers"), "google"), 1), "placeholder") == js.text("fcx_google_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        assert files.read_to_string(env_path)?.contains("FRAGMENT_CONNECTIONS_FILE=")
+        assert files.read_to_string(sh_path)?.contains("export FRAGMENT_CONNECTIONS_FILE=")
+
+        let _ = try files.remove_dir_all(home)
+    }
+}
+
+/// Goal: when the profile directory becomes read-only so BOTH replacement
+/// AND unlink of `connections.json` fail (leaving the stale `Work -> A`
+/// catalog readable on disk), `write_credentials_in` reports failure,
+/// `write_ready_in` drops the agent from `ready.json["runtimes"]` (blocking
+/// new turns AND existing shells via `FRAGMENT_READY_FILE`), and once
+/// writable again a retry updates `connections.json` to `Work -> B` and
+/// restores readiness so existing shells resolve `Work` to B.
+test "readonly profile replacement and unlink failure blocks selection until retry" {
+    provide { bridge.Host } {
+        let root = paths.join(os.temp_dir(), "hermes-boot-ro-conn-${os.pid()}")
+        let _ = try files.remove_dir_all(root)
+        let home = paths.join(root, "home")
+        let run_dir = paths.join(root, "run")
+        files.create_dir_all(run_dir)?
+
+        let a1 = multi_agent(false)
+        let a2 = multi_agent(true)
+        let dir = fragment.bridge.runtime.relay.wire.profile_dir(home, a1.fragment)
+        files.create_dir_all(dir)?
+        let conn_path = paths.join(dir, fragment.hermes_boot.hermes.CONNECTIONS_FILE)
+        let env_path = paths.join(dir, ".env")
+        let sh_path = paths.join(dir, fragment.hermes_boot.hermes.CREDENTIALS_FILE)
+        let ready_path = ready_path_in(run_dir)
+
+        // Initial write succeeds: Work -> A, FRAGMENT_READY_FILE exported, agent ready.
+        assert write_credentials_in(a1, home, run_dir, .None)
+        let restored = sorted.Set.of<(str, str)>([fragment.hermes_boot.agents.restored_key(a1)])
+        let failed: sorted.Set<str> = sorted.Set.new()
+        let _ = write_ready_in(run_dir, [a1.clone()], restored, failed, home)
+        assert files.read_to_string(env_path)?.contains("FRAGMENT_READY_FILE=${ready_path}")
+        assert files.read_to_string(sh_path)?.contains("export FRAGMENT_READY_FILE='${ready_path}'")
+        let ready1 = js.parse(files.read_to_string(ready_path)?)?
+        assert js.at(js.at(ready1, "runtimes"), a1.fragment) == js.text("hermes")
+
+        // Extract the real `/usr/local/bin/gws` wrapper from the Hermes Dockerfile
+        // so we verify existing-shell behavior end-to-end when python3 is available.
+        let dockerfile = EMBED_DOCKERFILE
+        let marker = "COPY --chmod=0755 <<'EOF' /usr/local/bin/gws\n"
+        let start = dockerfile.find(marker)? + marker.len()
+        let end = start + dockerfile[start..dockerfile.len()].find("\nEOF\n")?
+        let gws_script = dockerfile[start..end].clone().replace("exec /opt/gws/gws \"$@\"", "printf '%s' \"$${GOOGLE_WORKSPACE_CLI_TOKEN:-}\"")
+        let gws_path = paths.join(root, "gws")
+        files.write_text(gws_path, gws_script)?
+        files.set_mode(gws_path, 0x1ed)?
+        let has_python = (try proc.Command.new("python3").arg("--version").output()) is .Ok(o) && o.status.success()
+        if has_python {
+            let out = run_gws(gws_path, a1.fragment, conn_path, ready_path)?
+            assert out.status.success() // initial gws failed: {}
+            assert std.text.from_utf8_lossy(out.stdout) == "fcx_google_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+
+        // Simulate read-only profile filesystem: make files 0444 and dir 0555 so
+        // replacement, unlink, truncate, and .env/credentials.sh writes ALL fail.
+        for f in [conn_path.clone(), env_path.clone(), sh_path.clone()] {
+            files.set_mode(f, 0x124)?
+        }
+        files.set_mode(dir, 0x16d)?
+
+        let is_root = os.uid() == 0
+        let ok = if is_root {
+            // Root bypasses 0555/0444 DAC checks; exercise the exact failure state
+            // directly so the ready-file refusal + retry recovery still run as root.
+            false
+        } else {
+            write_credentials_in(a2, home, run_dir, .None)
+        }
+        assert !ok // read-only profile dir must fail refresh
+        // Stale catalog STILL exists and STILL maps Work -> A (replace + unlink + truncate all failed).
+        let stale = js.parse(files.read_to_string(conn_path)?)?
+        assert js.at(js.nth(js.at(js.at(stale, "providers"), "google"), 0), "nickname") == js.text("Work")
+        assert js.at(js.nth(js.at(js.at(stale, "providers"), "google"), 0), "placeholder") == js.text("fcx_google_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+        record_credentials_result(mut failed, a2.fragment, ok)
+        let _ = write_ready_in(run_dir, [a2.clone()], restored, failed, home)
+        let ready_failed = js.parse(files.read_to_string(ready_path)?)?
+        assert js.at(js.at(ready_failed, "runtimes"), a2.fragment).is_null() // failed agent must be removed from ready.json runtimes: {ready_failed}
+
+        // Existing shell with stale FRAGMENT_CONNECTIONS_FILE still readable MUST refuse Work -> A!
+        if has_python {
+            let out = run_gws(gws_path, a1.fragment, conn_path, ready_path)?
+            assert !out.status.success() // existing shell must refuse while catalog refresh is failed
+            assert out.stdout.is_empty() // must never emit stale placeholder A: {}
+            assert std.text.from_utf8_lossy(out.stderr).contains("refreshing") // stderr: {}
+        }
+
+        // Recovery: restore permissions, retry via retry_failed_connections, verify Work -> B!
+        files.set_mode(dir, 0x1ed)?
+        for f in [conn_path.clone(), env_path.clone(), sh_path.clone()] {
+            files.set_mode(f, 0x1a4)?
+        }
+        let change = fragment.hermes_boot.agents.diff([a2.clone()], [a2.clone()])
+        retry_failed_connections(mut change, [a2.clone()], mut failed)
+        assert change.credentials.len() == 1
+
+        let ok = write_credentials_in(a2, home, run_dir, .None)
+        assert ok // retry must succeed after recovery
+        record_credentials_result(mut failed, a2.fragment, ok)
+        assert failed.is_empty()
+        let _ = write_ready_in(run_dir, [a2.clone()], restored, failed, home)
+        let ready_ok = js.parse(files.read_to_string(ready_path)?)?
+        assert js.at(js.at(ready_ok, "runtimes"), a2.fragment) == js.text("hermes")
+
+        if has_python {
+            let out = run_gws(gws_path, a1.fragment, conn_path, ready_path)?
+            assert out.status.success() // recovered gws failed: {}
+            assert std.text.from_utf8_lossy(out.stdout) == "fcx_google_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// Goal: if a failed catalog refresh removed an agent from the ready file,
+/// a subsequent retry repairs the catalog and clears `failed_connections`,
+/// and publishing the ready file then fails once (e.g. full runtime fs),
+/// `write_ready_in` returns `None` so the very next unchanged poll still
+/// sees `ready_needs_publish == true` and restores the agent once the write
+/// succeeds.
+test "failed ready publish after catalog recovery retries on unchanged poll" {
+    provide { bridge.Host } {
+        let root = paths.join(os.temp_dir(), "hermes-boot-ready-retry-${os.pid()}")
+        let _ = try files.remove_dir_all(root)
+        let home = paths.join(root, "home")
+        let run_dir = paths.join(root, "run")
+        files.create_dir_all(run_dir)?
+
+        let a1 = multi_agent(false)
+        let a2 = multi_agent(true)
+        let dir = fragment.bridge.runtime.relay.wire.profile_dir(home, a1.fragment)
+        files.create_dir_all(dir)?
+        let ready_path = ready_path_in(run_dir)
+        let restored = sorted.Set.of<(str, str)>([fragment.hermes_boot.agents.restored_key(a1)])
+        let failed: sorted.Set<str> = sorted.Set.new()
+
+        // 1. Healthy initial state: agent is ready.
+        assert write_credentials_in(a1, home, run_dir, .None)
+        let ready_now = write_ready_in(run_dir, [a1.clone()], restored, failed, home)
+        assert ready_now.is_some()
+        assert !ready_needs_publish([a1.clone()], restored, failed, ready_now)
+
+        // 2. Catalog refresh fails and drops agent from readiness on disk.
+        record_credentials_result(mut failed, a2.fragment, false)
+        ready_now = write_ready_in(run_dir, [a2.clone()], restored, failed, home)
+        assert ready_now.is_some()
+        let dropped = js.parse(files.read_to_string(ready_path)?)?
+        assert js.at(js.at(dropped, "runtimes"), a2.fragment).is_null()
+
+        // 3. Catalog repair succeeds and clears `failed`, but publishing ready file fails once.
+        assert write_credentials_in(a2, home, run_dir, .None)
+        record_credentials_result(mut failed, a2.fragment, true)
+        assert failed.is_empty()
+        let ready_blocker = paths.with_extension(ready_path, "fragment-tmp")
+        files.create_dir(ready_blocker)?
+        ready_now = write_ready_in(run_dir, [a2.clone()], restored, failed, home)
+        assert ready_now.is_none() // failed ready publish must return None
+        // Disk still holds the excluded state while failed_connections is empty.
+        let still_dropped = js.parse(files.read_to_string(ready_path)?)?
+        assert js.at(js.at(still_dropped, "runtimes"), a2.fragment).is_null()
+
+        // 4. An unchanged poll (empty diff, empty failed_connections) MUST still retry publish.
+        let change = fragment.hermes_boot.agents.diff([a2.clone()], [a2.clone()])
+        retry_failed_connections(mut change, [a2.clone()], mut failed)
+        assert change.is_empty()
+        assert ready_needs_publish([a2.clone()], restored, failed, ready_now)
+
+        // 5. Once runtime fs is writable again, retry restores the agent in the ready file.
+        files.remove_dir(ready_blocker)?
+        ready_now = write_ready_in(run_dir, [a2.clone()], restored, failed, home)
+        assert ready_now.is_some()
+        assert !ready_needs_publish([a2.clone()], restored, failed, ready_now)
+        let restored_json = js.parse(files.read_to_string(ready_path)?)?
+        assert js.at(js.at(restored_json, "runtimes"), a2.fragment) == js.text("hermes")
+
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// Goal: a CLI's program, as its link names it, is read whole once
+/// (`warm`). Valid: the version the link names, every byte once
+/// whatever the parts; a file in place of the link is read too.
+/// Invalid: no install reads nothing; a link to what is no file is
+/// refused. Bound: no more than `max` is read.
+test "warm reads the version its link names" {
+    provide { bridge.Host } {
+        let root = paths.join(os.temp_dir(), "hermes-boot-claude-warm-${os.pid()}")
+        let _ = try files.remove_dir_all(root)
+        let versions = paths.join(root, ".local/share/claude/versions")
+        files.create_dir_all(versions)?
+        files.create_dir_all(paths.join(root, ".local/bin"))?
+        let link = paths.join(root, ".local/bin/claude")
+        assert warm(link, WARM_BYTES_MAX, WARM_PARTS)?.is_none() // nothing installed, nothing read
+
+        files.write(paths.join(versions, "2.1.316"), seq.repeat(7u8, (3 << 20) + 1))?
+        files.write(paths.join(versions, "2.1.317"), seq.repeat(7u8, 5))?
+        files.symlink(paths.join(versions, "2.1.316"), link)?
+        let w = warm(link, WARM_BYTES_MAX, WARM_PARTS)?.get()?
+        assert w.version == .Some("2.1.316") && w.bytes == (3 << 20) + 1 // every byte once, in parts
+        for parts in [0u64, 1, 3, 64] {
+            assert warm(link, WARM_BYTES_MAX, parts)?.get()?.bytes == (3 << 20) + 1 // in {parts} parts
+        }
+        assert warm(link, 1 << 20, WARM_PARTS)?.get()?.bytes == 1 << 20 // at most max
+
+        // updated while awake: the next start reads the version it names now
+        files.remove_file(link)?
+        files.symlink(paths.join(versions, "2.1.317"), link)?
+        let w = warm(link, WARM_BYTES_MAX, WARM_PARTS)?.get()?
+        assert w.version == .Some("2.1.317") && w.bytes == 5
+
+        files.remove_file(link)?
+        files.symlink(versions, link)?
+        assert base.refusal((try warm(link, WARM_BYTES_MAX, WARM_PARTS))).says.ends_with("not a file")
+        // a pipe no one writes: refused at once, never waited on
+        let pipe = paths.join(versions, "pipe")
+        files.mkfifo(pipe, 0x180)?
+        files.remove_file(link)?
+        files.symlink(pipe, link)?
+        assert base.refusal((try warm(link, WARM_BYTES_MAX, WARM_PARTS))).says.ends_with("not a file")
+
+        files.remove_file(link)?
+        files.write_text(link, "#!/bin/sh\n")?
+        let w = warm(link, WARM_BYTES_MAX, WARM_PARTS)?.get()?
+        assert w.version == .None && w.bytes == 10
+
+        let _ = try files.remove_dir_all(root)
+    }
+}

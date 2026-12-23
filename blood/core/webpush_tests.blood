@@ -1,0 +1,133 @@
+namespace fragment.core.webpush
+
+/// RFC 8291 section 5's example, base64url as the RFC prints it (its
+/// line breaks removed): the sender's key and salt, the receiver's
+/// public key and auth secret, the plaintext, and the body a push
+/// service receives. crates/fakes decrypts the same body.
+priv const RFC_SENDER_SECRET: str = "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"
+priv const RFC_SALT: str = "DGv6ra1nlYgDCS1FRnbzlw"
+priv const RFC_RECEIVER_PUBLIC: str = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"
+priv const RFC_AUTH: str = "BTBZMqHH6r4Tts7J_aSIgg"
+priv const RFC_PLAINTEXT: [u8; 41] = b"When I grow up, I want to be a watermelon"
+priv const RFC_BODY: str = "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"
+
+priv fn rfc_subscription() -> Subscription {
+    Subscription { endpoint: "https://push.example.net/push/JzLQ3raZJfFBR0aqvOMsLrt54w4rJUsV", p256dh: RFC_RECEIVER_PUBLIC, auth: RFC_AUTH }
+}
+
+priv fn rfc_ephemeral() -> Ephemeral {
+    let bytes = base.sure(try base64.decode_url(RFC_SENDER_SECRET), "the RFC's own")
+    assert bytes.len() == 32
+    let secret = [0u8; 32]
+    for i in 0..32 {
+        secret[i] = bytes[i]
+    }
+    Ephemeral.draw({ => secret })
+}
+
+/// Goal: a push is encrypted as RFC 8291 says, byte for byte, so a real
+/// browser can read it (a round trip through our own decrypt passed
+/// with a wrong HKDF label on both sides). Method: section 5's example,
+/// its body written out.
+test "the rfc 8291 example encrypts to its body" {
+    let bytes = base64.decode_url(RFC_SALT)?
+    assert bytes.len() == 16
+    let salt = [0u8; 16]
+    for i in 0..16 {
+        salt[i] = bytes[i]
+    }
+    let body = encrypt(rfc_subscription(), RFC_PLAINTEXT, rfc_ephemeral(), salt)?
+    assert base64.encode_url(body) == RFC_BODY
+}
+
+test "what encrypt refuses" {
+    let ephemeral = rfc_ephemeral()
+    assert (try encrypt(rfc_subscription(), [0u8; 3800], ephemeral, [5u8; 16])).is_ok()
+    assert (try encrypt(rfc_subscription(), [0u8; 3801], ephemeral, [5u8; 16])).is_err()
+    for (p256dh, auth) in [("nope", RFC_AUTH), (RFC_SENDER_SECRET, RFC_AUTH), (RFC_RECEIVER_PUBLIC, "nope!"), (RFC_RECEIVER_PUBLIC, RFC_SALT[..20].clone())] {
+        let sub = Subscription { endpoint: "https://push.example.net/x", p256dh: p256dh.clone(), auth: auth.clone() }
+        assert (try encrypt(sub, b"x", ephemeral, [5u8; 16])).is_err() // {p256dh} {auth}
+    }
+}
+
+/// Zero and all-ones are both out of range for P-256 (all-ones is past
+/// the group order): a draw of either is drawn again, and the first
+/// draw in range is the key.
+test "a key draw skips out of range bytes" {
+    let draws = [[0u8; 32], [0xffu8; 32], [3u8; 32], [4u8; 32]]
+    let taken = 0u64
+    let ephemeral = Ephemeral.draw({ =>
+        taken += 1
+        draws[taken - 1]
+    })
+    assert taken == 3 // two draws out of range, the third taken
+    assert uncompressed(ephemeral.v0.public_key()) == uncompressed(fragment.crypto.SecretKey.from_slice([3u8; 32])?.public_key())
+    let next = 0u64
+    let vapid = Vapid.draw({ =>
+        next += 1
+        draws[next - 1]
+    })
+    assert vapid.to_bytes() == [3u8; 32]
+}
+
+/// Draws that are all out of range; one past the bound would be a bad
+/// index, another trap than the one this test wants.
+priv fn drawn_out() {
+    let draws = [[0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32]]
+    let taken = 0u64
+    let _ = Ephemeral.draw({ =>
+        taken += 1
+        draws[taken - 1] // drew past the bound
+    })
+}
+
+test "a key draw stops after its bound" {
+    assert DRAWS_MAX == 4
+    provide { std.test.TrapChild } { std.test.expect_trap_kind(.AssertionFailed, { => drawn_out() }) }
+}
+
+/// A token's claims, once its signature verifies under `vapid`'s key.
+priv fn verified_claims(vapid: Vapid, auth: str) -> std.json.Value {
+    let (t, k) = base.must(base.split_once(base.must((try auth.strip_prefix("vapid t=")).ok(), "it is there"), ", k="), "it is there")
+    assert k == vapid.public_key()
+    let (signing_input, sig) = base.must(base.rsplit_once(t, "."), "it is there")
+    let key = base.sure(try fragment.crypto.VerifyingKey.from_sec1_bytes(unsealed(k)), "a point")
+    let sig = base.sure(try fragment.crypto.Signature.from_slice(unsealed(sig)), "a signature")
+    assert (try key.verify(std.bytes.of_str(signing_input), sig)).is_ok()
+    base.sure(try js.parse_bytes(unsealed(signing_input.split(".")[1])), "it is JSON")
+}
+
+priv fn unsealed(text: str) -> Vec<u8> {
+    base.sure(try base64.decode_url(text), "it is base64url")
+}
+
+test "vapid tokens verify" {
+    let vapid = base.must(Vapid.from_bytes([11u8; 32]), "it is there")
+    let tokens = Tokens.new(vapid, "https://fragment.club", 1_790_000_000)
+    let claims = verified_claims(vapid, tokens.authorization("https://fcm.googleapis.com/fcm/send/xyz")?)
+    assert js.at(claims, "aud") == shape.of("https://fcm.googleapis.com")
+    assert js.at(claims, "exp") == shape.of(1_790_000_000i64 + 12 * 3600)
+    assert js.at(claims, "sub") == shape.of("https://fragment.club")
+    assert (try tokens.authorization("not a url")).is_err()
+    assert base.must(Vapid.from_bytes(vapid.to_bytes()), "it loads").public_key() == vapid.public_key()
+}
+
+/// Five subscriptions on three push services (the same host on another
+/// port is another origin): three signatures, and each subscription's
+/// token names its own service.
+test "one push signs once per push service" {
+    let vapid = base.must(Vapid.from_bytes([11u8; 32]), "it is there")
+    let tokens = Tokens.new(vapid, "https://fragment.club", 1_790_000_000)
+    let endpoints = [
+        ("https://fcm.googleapis.com/fcm/send/a", "https://fcm.googleapis.com"),
+        ("https://updates.push.services.mozilla.com/wpush/v2/b", "https://updates.push.services.mozilla.com"),
+        ("https://fcm.googleapis.com/fcm/send/c", "https://fcm.googleapis.com"),
+        ("https://fcm.googleapis.com:8443/fcm/send/d", "https://fcm.googleapis.com:8443"),
+        ("https://updates.push.services.mozilla.com/wpush/v2/e", "https://updates.push.services.mozilla.com"),
+    ]
+    for (endpoint, audience) in endpoints {
+        let auth = "${tokens.authorization(endpoint)?}"
+        assert js.at(verified_claims(vapid, auth), "aud") == js.text(audience) // {endpoint}
+    }
+    assert tokens.by_audience.len() == 3 // one signature per push service, not per subscription
+}

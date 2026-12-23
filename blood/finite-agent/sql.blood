@@ -1,0 +1,89 @@
+/// Synchronous SQL storage seam compatible with Cloudflare Durable Object
+/// SQLite (`SqlStorage`) and host `rusqlite` tests.
+namespace fragment.finite_agent.sql
+
+@derive(Eq)
+pub enum Val {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(str),
+}
+
+pub fn Val.int(me: Val) -> i64 fails { base.Oops } {
+    match me {
+        .Int(v) => v,
+        // Durable Object SQLite surfaces numbers through JS doubles.
+        .Real(v) => {
+            if v.abs() < 9.0e15 && v.trunc() == v { return v.to_i64() }
+            fail base.oops("expected integer, got ${me.shown()}")
+        }
+        _ => fail base.oops("expected integer, got ${me.shown()}"),
+    }
+}
+
+pub fn Val.opt_int(me: Val) -> Option<i64> fails { base.Oops } {
+    match me {
+        .Null => .None,
+        _ => .Some(me.int()?),
+    }
+}
+
+pub fn Val.text(me: Val) -> str fails { base.Oops } {
+    match me {
+        .Text(v) => v.clone(),
+        _ => fail base.oops("expected text, got ${me.shown()}"),
+    }
+}
+
+pub fn Val.opt_text(me: Val) -> Option<str> fails { base.Oops } {
+    match me {
+        .Null => .None,
+        _ => .Some(me.text()?),
+    }
+}
+
+/// `{:?}`.
+priv fn Val.shown(me: Val) -> str {
+    match me {
+        .Null => "Null",
+        .Int(v) => "Int($v)",
+        .Real(v) => "Real(${js.of(v).encode()})",
+        .Text(v) => "Text(${base.quoted(v)})",
+    }
+}
+
+/// Minimal synchronous SQLite seam implemented by Durable Object SQLite on
+/// `wasm32` and `rusqlite` in host tests.
+pub service Sql {
+    /// Execute one parameterized SQL statement and return its rows (empty for writes).
+    fn query(sql: str, params: [Val]) -> Vec<Vec<Val>> fails { base.Oops };
+
+    /// Execute one validated single-statement read-only SQL query and return
+    /// up to `max_rows` rows as JSON objects keyed by column name.
+    fn query_readonly_json(sql: str, params: [Val], max_rows: u64) -> Vec<std.json.Value> fails { base.Oops };
+
+    /// Run `body` inside a single atomic transaction (`transactionSync` on DOs).
+    fn atomically(body: () -> Result<(), base.Oops>) fails { base.Oops };
+}
+
+/// Validate that an agent-supplied SQL string is a single read-only SELECT / WITH
+/// statement with no stacked statements, PRAGMAs, or mutation keywords.
+pub fn validate_readonly_sql(sql: str) -> str fails { base.Oops } {
+    let trimmed = base.trimmed(base.cut_end(base.trimmed(sql), ";"))
+    if trimmed.is_empty() {
+        fail base.oops("empty SQL query")
+    }
+    if trimmed.contains(";") {
+        fail base.oops("only a single SQL statement is allowed in memory.sql")
+    }
+    if trimmed.contains("--") || trimmed.contains("/*") {
+        fail base.oops("SQL comments are not allowed in memory.sql")
+    }
+    let first = (seq.first(base.words(trimmed)) ?? "").ascii_upper_str()
+    if first != "SELECT" && first != "WITH" {
+        fail base.oops("memory.sql is read-only (only SELECT / WITH queries are allowed)")
+    }
+    trimmed
+}
+

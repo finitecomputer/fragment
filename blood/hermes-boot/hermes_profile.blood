@@ -1,0 +1,366 @@
+namespace fragment.hermes_boot.hermes
+
+/// An agent's profile config: its name and its owner's home (`told`), its model, through
+/// the model intercept, as that agent (`x-fragment-agent` on every call,
+/// the main model's and the auxiliary ones'), a route's by its model's id (`ModelIds`), saying its
+/// route (`TIER_HEADER`), how hard it thinks (`Reasoning`), and its vision model (the route's `vision`); and what
+/// its terminal is given: who it is
+/// (`PROFILE_ENV`) and every credential's environment variable the
+/// deployment may give it (`credential_env`, the guest view's: Hermes reads
+/// the list once per gateway, so it names them all, held now or not, and
+/// each value is the profile's `.env`'s, read again at every turn). Hermes
+/// never passes a name it keeps for its own providers' keys (left out of
+/// the passthrough list, which otherwise warns at every turn)
+/// (`PERPLEXITY_API_KEY`, `XAI_API_KEY`, `ELEVENLABS_API_KEY`, …: its
+/// `_HERMES_PROVIDER_ENV_BLOCKLIST`), so the terminal also sources the
+/// profile's credentials file (`credentials_sh`) as its shell starts.
+pub fn profile_config(agent: fragment.bridge.runtime.Agent, name: str, role: Option<str>, home: fragment.bridge.api.Home, team: [Teammate], main: MainModel, reasoning: fragment.bridge.api.Reasoning, route: Route, credential_env: [str], credentials_file: str) -> str {
+    let base = untailed(route.base)
+    let reasoning = main.reasoning(reasoning)
+    let y = ""
+    y.push("# Written by hermes-boot for ${agent.fragment} (model ${main.name()}) at every boot, and when its model, its reasoning, its name, its role or its home changes.\n")
+    // its name, its role and its home, at every turn; a route's guidance and its one retry
+    // and its reasoning (below) beside it, in its one `agent` mapping
+    y.push("agent:\n  system_prompt: ${q(told(name, role, agent.fragment, home, team))}\n")
+    // A route agent's prompt is the one its routes were validated on, named
+    // `cheap` and `medium` (canary rounds 1 to 4): Hermes adds guidance for
+    // a model's family by a substring of its name, and named by its id a
+    // GLM, DeepSeek or Qwen gets two blocks those names never did, its
+    // tool-use enforcement (`agent.tool_use_enforcement`, "auto": its
+    // `TOOL_USE_ENFORCEMENT_MODELS`) and its execution discipline
+    // (`agent.execution_guidance`, "auto": its `EXECUTION_GUIDANCE_MODELS`;
+    // v0.21.7's `agent/system_prompt.py`, `_guidance_parts`). Given both,
+    // canary round 5's GLM, on OpenRouter, ran every command through
+    // `execute_code`. Both are off, so the id changes what `/model` and the
+    // prompt's `Model:` line say, and no guidance: every model's own blocks
+    // (finishing the job, parallel calls) stand. Revisit after launch. An
+    // owner's own model was always named by its id: Hermes' choice for it
+    // stands.
+    if main is .Route(_) {
+        y.push("  tool_use_enforcement: false\n  execution_guidance: false\n  api_max_retries: 1\n")
+    }
+    // how hard it thinks, whatever its model: each call's `reasoning_effort`
+    y.push("  reasoning_effort: ${q(reasoning.name())}\n")
+    match main {
+        .Route(r) => {
+            y.push("model:\n  provider: \"custom\"\n  base_url: ${q("$base/v1")}\n  default: ${q(r.id)}\n")
+            // The guest holds no credential: the intercept strips auth and adds its own.
+            y.push("  api_key: \"fragment-model\"\n  context_length: 262144\n")
+        }
+        // Its owner's model, at its provider (OpenAI's chat-completions
+        // shape): its key the provider's placeholder, which the swap
+        // replaces on the way out. Its context length is Hermes' to find
+        // (the provider's own metadata).
+        .Own { fast, .. } => {
+            y.push("model:\n  provider: \"custom\"\n  base_url: ${q(fast.base)}\n  default: ${q(fast.id)}\n")
+            y.push("  api_key: ${q(fast.placeholder)}\n")
+        }
+    }
+    // On every call, the main model's and the auxiliary ones': the route
+    // reads it, and the swap sends no `x-fragment-` header to a provider.
+    // A route agent's says its route too: an id two routes run is its
+    // route's, and so are its `vision` and its Deep's slot.
+    y.push("  default_headers:\n    x-fragment-agent: ${q(agent.fragment)}\n")
+    if main is .Route(r) {
+        y.push("    $TIER_HEADER: ${q(r.name)}\n")
+    }
+    // The managed skills and the platform skill's view (skills.rs), below
+    // the profile's own `skills/`: an agent's own wins, and a managed one
+    // over the platform's, which leaves the view for it.
+    let dirs: Vec<str> = seq.map(fragment.hermes_boot.skills.EXTERNAL_DIRS, { d => q(d) })
+    y.push("skills:\n  external_dirs: [${std.text.join(dirs, ", ")}]\n")
+    // Capable models see pixels directly. The managed image plugin treats
+    // this backend as a fallback for text-only/unknown models, retaining
+    // each active agent's metering header for the describing call.
+    // Memory and skill reviews are on. The image plugin forks our external
+    // skills into the active profile before writes; Hermes retains its guards.
+    y.push("plugins:\n  enabled: [fragment-skill-fork, fragment-deploy-wait, fragment-activity, fragment-native-images, fragment-ask, fragment-checkout]\nauxiliary:\n  background_review: { enabled: true }\n  vision:\n    provider: \"custom\"\n    base_url: ${q("$base/v1")}\n    model: ${q(VISION_MODEL)}\n    api_key: \"fragment-model\"\n")
+    // Its ears (decision 9: a voice memo is one the agent transcribes
+    // itself): Hermes' speech-to-text, which a voice note a person attaches
+    // gets before its turn, on the route's `whisper` (Workers AI's Whisper),
+    // OpenAI's transcription shape through the intercept, metered to the
+    // agent's owner. Hermes' STT client takes a base URL and a key and sends
+    // no header of ours, so its key names the agent (`agent:<name>`, which
+    // the intercept reads and sends no further). No language: Whisper
+    // detects it (Hermes' own default, `en`, mangles every other).
+    y.push("stt:\n  provider: \"openai\"\n  language: \"\"\n  openai:\n    base_url: ${q("$base/v1")}\n    api_key: ${q("agent:${agent.fragment}")}\n    model: ${q(TRANSCRIBE_MODEL)}\n")
+    // A route's stall (Paul, 2026-10-09: a time-based fallback "only if
+    // time-based fallback is built into hermes"; it is): Hermes' own stale
+    // detector kills a call that streams nothing for `STALE_TIMEOUT_S`
+    // (this model's alone: `vision`, whose answers are whole and slower,
+    // keeps Hermes' default), tries it once more (`STREAM_RETRIES`), then,
+    // its one retry spent (`api_max_retries`, in `agent` above), switches to its
+    // `fallback_providers`: its route's fallback, by its id
+    // (`stall_fallback`), through the intercept as the agent (its key names
+    // the agent; this call carries no header of ours, so its route is not
+    // said: the id names its slot). The next turn starts on its route again
+    // (Hermes' `restore_primary_runtime`). The route itself falls back when
+    // a model answers 429 or a 5xx (cell/src/models.rs); this is for a call
+    // that answers nothing. An owner's own model has none, and nor has a
+    // route whose fallback is its own model.
+    if main is .Route(r) {
+        if stall_fallback(r) is .Some(fallback) {
+            y.push("fallback_providers:\n  - provider: \"custom\"\n    base_url: ${q("$base/v1")}\n    model: ${q(fallback)}\n    api_key: ${q("agent:${agent.fragment}")}\n")
+        }
+    }
+    // Native Hermes owns child creation, results and lifetime. A pinned
+    // model needs its own fallback chain: it must never inherit Fast's.
+    // request_overrides changes only the child's output cap; Hermes has
+    // no delegation.max_tokens setting. Older cells name no Deep slot,
+    // so their children continue to inherit the parent's route.
+    // independent_completions: each background child ends (its
+    // subagent_stop, which takes it from its chat's set) and reports as it
+    // finishes, not when the last of its batch does (Paul, 2026-11-07);
+    // a `group` of tasks the model asks for ends and reports as one.
+    // gateway_mode background: a child runs after its parent's turn, as
+    // on v0.21, and its result comes back as a turn of its own. Hermes'
+    // `auto` (v0.23) would join it inside the parent's turn on a chat with
+    // interim messages off, ours: the turn, its keepalive and its card
+    // would wait out the whole child.
+    y.push("delegation:\n  max_concurrent_children: 3\n  independent_completions: true\n  gateway_mode: \"background\"\n")
+    if main is .Route(r) {
+        if r.deep is .Some(deep) {
+            y.push("  model: ${q(deep.id)}\n  reasoning_effort: ${q((deep.reasoning ?? fragment.bridge.api.Reasoning.Max).name())}\n  request_overrides:\n    max_tokens: $DEEP_MAX_TOKENS\n")
+            let fallback: Option<str> = match deep.fallback {
+                .Some(f) if f != deep.id => .Some(f.clone()),
+                _ => .None,
+            }
+            if fallback is .Some(fallback) {
+                y.push("  fallback_providers:\n    - provider: \"custom\"\n      base_url: ${q("$base/v1")}\n      model: ${q(fallback)}\n      api_key: ${q("agent:${agent.fragment}")}\n")
+            } else {
+                y.push("  fallback_providers: []\n")
+            }
+        }
+    }
+    if main is .Own { fast, deep } {
+        let (deep, effort) = match deep {
+            .Some(pair) => pair.clone(),
+            .None => (fast.clone(), reasoning),
+        }
+        y.push("  provider: \"custom\"\n  base_url: ${q(deep.base)}\n  api_key: ${q(deep.placeholder)}\n  model: ${q(deep.id)}\n  reasoning_effort: ${q(effort.name())}\n  fallback_providers: []\n  request_overrides:\n    max_tokens: $DEEP_MAX_TOKENS\n")
+    }
+    y.push(provider_config(main, route))
+    // Stored selections, never inferred by Hermes from credential presence.
+    // Only placeholders actually held by this agent count: the catalog's
+    // credential_env also includes providers it cannot currently use.
+    let vars = credential_vars(agent)
+    if offers(vars, "FIRECRAWL_API_KEY") {
+        // Full-page extraction, unlike Perplexity's query-relevant snippets.
+        y.push("web:\n  backend: \"firecrawl\"\n  search_backend: \"firecrawl\"\n  extract_backend: \"firecrawl\"\n")
+    } else if offers(vars, "PERPLEXITY_API_KEY") {
+        // Search remains usable on a deployment offering only Perplexity;
+        // leave extraction's selection untouched.
+        y.push("web:\n  search_backend: \"perplexity\"\n")
+    }
+    if offers(vars, "FAL_KEY") {
+        y.push("image_gen:\n  provider: \"fal\"\n  model: \"fal-ai/flux-2/klein/9b\"\n")
+    }
+    if offers(vars, "ELEVENLABS_API_KEY") {
+        y.push("tts:\n  provider: \"elevenlabs\"\n")
+    }
+    // XAI_API_KEY enables Hermes' separate x_search, not a web backend.
+    // Its browser: Hermes' browser_exec (v0.23: its built-in browser_*
+    // tools are gone, FIN-305), headed, on the agent's desktop, so the
+    // screen shows it, running the image's own Chromium (`CHROMIUM`). The
+    // desktop's Browser icon runs the same executable on the same profile
+    // (Hermes' `bot_desktop.browser`), and whichever starts first, the
+    // other attaches to it: one browser, one profile, one Chromium release,
+    // never Hermes' Chrome for Testing.
+    y.push("browser:\n  headed: true\n  executable_path: ${q(CHROMIUM)}\n")
+    if offers(vars, "BROWSER_USE_API_KEY") {
+        // Without this Hermes auto-detects the offered key and sends the
+        // agent's browser to the cloud. Cloud browsing is opt-in through
+        // BU_NAME=remote browser-harness; the desktop stays local.
+        y.push("  cloud_provider: \"local\"\n")
+    }
+    // Its terminal acts as the agent: the fragment CLI and the skills' helpers
+    // read these from the profile's `.env` (`profile_env`), which Hermes passes
+    // only to the commands of this profile's turns. Its shell's start files are
+    // Hermes' own three, then the agent's credentials.
+    let passed: Vec<str> = seq.map(PROFILE_ENV, { s => "$s" })
+    for e in seq.keep(credential_env, { e => env_name_ok(e) && !provider_env_blocked(e) }) {
+        if !passed.contains(e) {
+            passed.push(e.clone())
+        }
+    }
+    // Its commands' `HOME` is its profile's own home (`HOME_MODE`): Hermes
+    // reads a served profile's home mode from its config alone since v0.23,
+    // and its default, `auto`, gave every agent the gateway's `HOME` where
+    // it sees no container, as on Cloudflare Containers.
+    y.push("terminal:\n  home_mode: ${q(HOME_MODE)}\n  env_passthrough: [${std.text.join(passed.map({ k => q(k) }), ", ")}]\n")
+    let init: Vec<str> = [q("~/.profile"), q("~/.bash_profile"), q("~/.bashrc"), q(credentials_file)]
+    y.push("  shell_init_files: [${std.text.join(init, ", ")}]\n")
+    // Its commands run in the agent's work directory, which the computer
+    // saves on its own (the seam: docs/computers.md, "Data and the restore gate"), never
+    // in Hermes' home (left unset, the gateway's own home, /data/hermes)
+    y.push("  cwd: ${q("${work_dir(agent.fragment)}")}\n")
+    y
+}
+
+/// Whether one of `vars` is named `env`.
+priv fn offers(vars: [(str, str)], env: str) -> bool {
+    vars.any({ pair => pair.0 == env })
+}
+
+/// Text one line of a `.env` holds as it is.
+priv fn line_safe(v: str) -> bool {
+    !v.is_empty() && std.bytes.of_str(v).all({ b => b > 0x20 && b < 0x7f && b != '"' && b != '\'' && b != '\\' && b != '#' })
+}
+
+/// Hermes v0.23.2's `_HERMES_PROVIDER_ENV_BLOCKLIST`, read from the pinned
+/// image's `tools/environments/local_env_policy.py`, plus its dynamic
+/// `_is_hermes_internal_secret` rule (GHSA-rhgp-j443-p4rf; its `HERMES_*`
+/// names are refused as every `HERMES_*` name is, `env_name_ok`). The Docker lane
+/// checks the snapshot against the image, so a new pin cannot silently
+/// change the policy. Only sandbox registration is filtered: native tools
+/// still read the profile's `.env` through Hermes' secret scope, and the
+/// terminal's shell still sources `credentials.sh`.
+pub const PROVIDER_ENV_BLOCKLIST: str = EMBED_PROVIDER_ENV_BLOCKLIST_TXT
+
+priv fn provider_env_blocked(name: str) -> bool {
+    PROVIDER_ENV_BLOCKLIST.lines().any({ n => n == name })
+        || (name.starts_with("AUXILIARY_") && (name.ends_with("_API_KEY") || name.ends_with("_BASE_URL")))
+        || (name.starts_with("GATEWAY_RELAY_") && ["_SECRET", "_KEY", "_TOKEN"].any({ suffix => name.ends_with(suffix) }))
+}
+
+/// What a profile's terminal knows of the agent it runs (cli/GUIDE.md, "As
+/// an agent"): the agent fragment its computer signs as, the person it acts
+/// for (its owner), and the path to its multi-account connections catalog.
+/// Hermes passes these from the profile's `.env` to its terminal's commands
+/// (`terminal.env_passthrough`, scoped per profile under one gateway), so
+/// each agent's commands act as that agent alone.
+pub const PROFILE_ENV: [str; 4] = ["FRAGMENT_AS_AGENT", "FRAGMENT_FOR", "FRAGMENT_CONNECTIONS_FILE", "FRAGMENT_READY_FILE"]
+
+/// The profile's credentials file, which its terminal's shell sources.
+pub const CREDENTIALS_FILE: str = "credentials.sh"
+
+/// The profile's multi-account connections catalog (placeholders only),
+/// pointed to by `FRAGMENT_CONNECTIONS_FILE`.
+pub const CONNECTIONS_FILE: str = "connections.json"
+
+/// An environment variable's name a credential may be given in: upper
+/// case, and not one of the profile's own.
+priv fn env_name_ok(name: str) -> bool {
+    name.len() >= 1 && name.len() <= 64
+        && std.bytes.of_str(name).all({ b => std.text.is_ascii_upper(b) || std.text.is_ascii_digit(b) || b == '_' })
+        && !std.text.is_ascii_digit(std.bytes.of_str(name)[0])
+        && !name.starts_with("FRAGMENT_")
+        && !name.starts_with("HERMES_")
+}
+
+/// A placeholder, as the platform makes one: `fcx_`/`fck_`, a provider and
+/// a tag, nothing a line or a shell would read as more.
+priv fn placeholder_ok(p: str) -> bool {
+    (p.starts_with("fcx_") || p.starts_with("fck_")) && p.len() <= 128 && std.bytes.of_str(p).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-' })
+}
+
+/// The agent's credentials as `(name, placeholder)`, each in every
+/// environment variable it names, in the platform's order; one the
+/// platform sent out of shape is left out (and the name first given wins).
+pub fn credential_vars(agent: fragment.bridge.runtime.Agent) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for c in agent.credentials {
+        if !placeholder_ok(c.placeholder) {
+            continue
+        }
+        for e in c.env.filter({ e => env_name_ok(e) }) {
+            if !out.any({ pair => let (n, _) = pair; n == e }) {
+                out.push((e.clone(), c.placeholder.clone()))
+            }
+        }
+    }
+    out
+}
+
+/// A profile's `.env`: who the agent is, and its credentials, each a
+/// placeholder (the computer holds no credential: the swap fills them on
+/// the way to their providers).
+pub fn profile_env(agent: fragment.bridge.runtime.Agent) -> str {
+    profile_env_at(agent, .None, .None)
+}
+
+/// A profile's `.env`, exporting `FRAGMENT_CONNECTIONS_FILE` when
+/// `connections` is given and `FRAGMENT_READY_FILE` when `ready` is given.
+pub fn profile_env_at(agent: fragment.bridge.runtime.Agent, connections: Option<str>, ready: Option<str>) -> str {
+    assert line_safe(agent.fragment) && line_safe(agent.owner) // an agent's fragment and owner are names: {agent:?}
+    let e = "# The profile of ${agent.fragment}; the computer holds no credential, only placeholders.\n${PROFILE_ENV[0]}=${agent.fragment}\n${PROFILE_ENV[1]}=${agent.owner}\n"
+    if connections is .Some(path) {
+        assert line_safe(path) // connections path must be line-safe: {path:?}
+        e.push("${PROFILE_ENV[2]}=$path\n")
+    }
+    if ready is .Some(path) {
+        assert line_safe(path) // ready path must be line-safe: {path:?}
+        e.push("${PROFILE_ENV[3]}=$path\n")
+    }
+    for (name, placeholder) in credential_vars(agent) {
+        e.push("$name=$placeholder\n")
+    }
+    e
+}
+
+/// The profile's credentials for its terminal's shell (`CREDENTIALS_FILE`,
+/// sourced as a session's shell starts): each exported under its name.
+pub fn credentials_sh(agent: fragment.bridge.runtime.Agent) -> str {
+    credentials_sh_at(agent, .None, .None)
+}
+
+/// The profile's credentials for its terminal's shell, exporting
+/// `FRAGMENT_CONNECTIONS_FILE` when `connections` is given and
+/// `FRAGMENT_READY_FILE` when `ready` is given.
+pub fn credentials_sh_at(agent: fragment.bridge.runtime.Agent, connections: Option<str>, ready: Option<str>) -> str {
+    let s = "# Written by hermes-boot: ${agent.fragment}'s credentials, placeholders the computer's swap fills.\n"
+    if connections is .Some(path) {
+        assert !path.is_empty() && !path.contains("'") && !path.contains("\n") // connections path must be shell-safe: {path:?}
+        s.push("export ${PROFILE_ENV[2]}='$path'\n")
+    } else {
+        s.push("unset ${PROFILE_ENV[2]}\n")
+    }
+    if ready is .Some(path) {
+        assert !path.is_empty() && !path.contains("'") && !path.contains("\n") // ready path must be shell-safe: {path:?}
+        s.push("export ${PROFILE_ENV[3]}='$path'\n")
+    }
+    for (name, placeholder) in credential_vars(agent) {
+        s.push("export $name='$placeholder'\n")
+    }
+    s
+}
+
+/// The default profile (the gateway's own, no agent's): it runs no turns,
+/// so its model is a name every deployment's route takes, `fallback`, and
+/// a call of it, naming no agent, is refused at the intercept.
+pub fn default_config(model_base: str) -> str {
+    let base = untailed(model_base)
+    "# Written by hermes-boot: the gateway's own profile runs no agent's turns.\nmodel:\n  provider: \"custom\"\n  base_url: ${q("$base/v1")}\n  default: ${q(FALLBACK_MODEL)}\n  api_key: \"fragment-model\"\n  context_length: 262144\n"
+}
+
+/// The gateway's Relay settings (Hermes' `gateway/relay/__init__.py`): with
+/// the id and secret pinned it provisions nothing; the URL turns the relay
+/// platform on.
+pub fn gateway_env(listen: str, gateway_id: str, secret: str) -> str {
+    assert secret.len() >= 32 // a Relay secret of 32 characters or more
+    // RELAY_HOME_CHANNEL: Hermes asks each new session's first message to
+    // `/sethome` (its `_hmwa_first_contact_notes`) unless this is set to
+    // anything; v0.21.7 reads no relay home from it (none of its env steps
+    // is relay's), and refuses `/sethome` for relay. An agent's home is the
+    // platform's (its agent.json's `home`), told to it beside its name
+    // (`told_home`): Hermes' own would reach nothing of ours, as its
+    // multiplexed gateway reads a relay home from its launch profile alone,
+    // and nothing an agent's tools do delivers there.
+    // GATEWAY_MULTIPLEX_PROFILES: one gateway serves every profile. Said
+    // outright, because left to its default Hermes stays standalone in an s6
+    // container with no per-profile gateway slots, which this image has none
+    // of by design.
+    // HERMES_AUTO_CONTINUE_FRESHNESS: one second, so no message after a
+    // restart is wrapped in Hermes' recovery notes (the boot's clean-exit
+    // receipt already discards the turns a restart cut short, which the
+    // bridge ends: docs/chat-records.md; the boot settles them in their
+    // sessions, SETTLE_CUT_TURNS, and the bridge tells the next turn what was
+    // cut instead, from the journal).
+    // HERMES_GATEWAY_MAX_STARTS: 0, so Hermes' respawn-storm breaker is off.
+    // It counts gateway starts in the home, which a save keeps, so six wakes
+    // in two minutes would sleep the seventh 10-40 s before it answers; the
+    // Computer DO already paces a computer's restarts.
+    // HERMES_STREAM_RETRIES: `STREAM_RETRIES`, so a stalled call reaches its
+    // fallback after two stale timeouts (`profile_config`).
+    "GATEWAY_RELAY_URL=http://$listen\nGATEWAY_RELAY_ID=$gateway_id\nGATEWAY_RELAY_SECRET=$secret\nHERMES_GATEWAY_BUSY_INPUT_MODE=queue\nHERMES_GATEWAY_NO_SUPERVISE=1\nGATEWAY_MULTIPLEX_PROFILES=true\nRELAY_HOME_CHANNEL=none\nHERMES_AUTO_CONTINUE_FRESHNESS=1\nHERMES_GATEWAY_MAX_STARTS=0\nHERMES_STREAM_RETRIES=$STREAM_RETRIES\n"
+}

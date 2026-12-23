@@ -1,0 +1,460 @@
+/// What the Workers AI fake makes and hears: images, icons, videos, a
+/// voice memo's words, and texts' embeddings.
+namespace fragment.fakes.workers_ai
+
+/// A text's embedding as the fake makes it: its words (lowercased runs of
+/// letters and digits) hashed into signed buckets, unit length, so texts
+/// sharing words are near and others near orthogonal. No model's space:
+/// the e2e's, to check that vectors come back where they were sent.
+pub fn embedding(text: str, dims: u64) -> Vec<f32> {
+    let v: Vec<f32> = seq.repeat(0f32, dims)
+    for word in base.split_where(text, { c => !std.text.is_alphanumeric(c) }) {
+        if word.is_empty() {
+            continue
+        }
+        let h = std.crypto.sha256(std.bytes.of_str(base.lower(word)))
+        let n = std.bytes.load_u64_le(h, 0)
+        v[n % dims] += if n >> 63 == 0 { 1.0f32 } else { -1.0f32 }
+    }
+    let sum = 0f32
+    for x in v {
+        sum += x * x
+    }
+    let norm = sum.sqrt()
+    if norm == 0.0f32 {
+        v[0] = 1.0f32
+        return v
+    }
+    seq.map(v, { x => x / norm })
+}
+
+/// The texts an embeddings call asks for: Workers AI's `text` or OpenAI's
+/// `input`, a string or strings.
+fn texts_of(v: std.json.Value) -> Option<Vec<str>> {
+    if v.as_str() is .Some(t) {
+        return .Some([t.clone()])
+    }
+    let texts: Vec<str> = []
+    for t in js.array(v)? {
+        texts.push(t.as_str()?)
+    }
+    .Some(texts)
+}
+
+/// The images a chat's messages carry (`image_url` parts' URLs), or why a
+/// part is none.
+fn images_of(body: std.json.Value) -> Vec<str> fails { base.Oops } {
+    let urls: Vec<str> = []
+    for m in js.items(js.at(body, "messages")) {
+        for part in js.items(js.at(m, "content")) {
+            if js.word(part, "type") != "image_url" {
+                continue
+            }
+            let url = js.at(js.at(part, "image_url"), "url").as_str() ?? fail base.oops("an image_url part has image_url.url, a string")
+            let _ = image_bytes_of(url)?
+            urls.push(url.clone())
+        }
+    }
+    urls
+}
+
+/// Why a chat call's images are refused: a part that is no image, or an
+/// image sent to a model that reads none (`TAKES_IMAGES`).
+fn image_refusal(model: str, body: std.json.Value) -> Option<str> {
+    match (try images_of(body)) {
+        .Err(why) => .Some(why.says),
+        .Ok(images) => if !images.is_empty() && !seq.has(TAKES_IMAGES, model) {
+            .Some("$model takes no image input: send images to a model that reads them")
+        } else {
+            .None
+        },
+    }
+}
+
+/// A `data:` URL's head and what follows its comma.
+fn data_url(url: str) -> Option<(str, str)> {
+    match (try url.strip_prefix("data:")) {
+        .Ok(rest) => base.split_once(rest, ","),
+        .Err(_) => .None,
+    }
+}
+
+/// An image's bytes from its `data:` URL, if it is base64 of an image.
+fn image_bytes_of(url: str) -> Vec<u8> fails { base.Oops } {
+    let (head, data) = data_url(url) ?? fail base.oops("an image_url is a data: URL (a fetched URL is the hosted lane's)")
+    if !head.starts_with("image/") || !head.ends_with(";base64") {
+        fail base.oops("an image_url's data: URL is base64 of an image, not ${base.quoted(head)}")
+    }
+    let bytes = base64.decode(base.trimmed(data)) catch { e => fail base.oops("an image_url's data is not base64: $e") }
+    if kind_of(bytes).is_none() {
+        fail base.oops("an image_url's data is no PNG, JPEG, GIF or WebP")
+    }
+    bytes
+}
+
+/// An image's kind, by its first bytes, as a model detects it.
+fn kind_of(b: [u8]) -> Option<str> {
+    if b.starts_with(PNG_MAGIC) {
+        .Some("PNG")
+    } else if b.starts_with([0xFFu8, 0xD8, 0xFF]) {
+        .Some("JPEG")
+    } else if b.starts_with(b"GIF8") {
+        .Some("GIF")
+    } else if b.len() >= 12 && b[..4] == b"RIFF" && b[8..12] == b"WEBP" {
+        .Some("WebP")
+    } else {
+        .None
+    }
+}
+
+/// How every PNG begins.
+const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+/// What a model says of an image (a `data:` URL): `I see an image, a
+/// 1280x800 PNG` (its size, when its header tells it), or of so many bytes.
+pub fn describe_image(url: str) -> str {
+    let .Ok(bytes) = try image_bytes_of(url) else { return "$SEEN I cannot read" }
+    let kind = kind_of(bytes) ?? "image"
+    let size: Option<(u64, u64)> = if kind == "PNG" && bytes.len() >= 24 && bytes[12..16] == b"IHDR" {
+        .Some((nums.from_be(bytes[16..20]), nums.from_be(bytes[20..24])))
+    } else if kind == "JPEG" {
+        match fragment.core.media.jpeg_size(bytes) { .Some((w, h)) => .Some((w.to_u64(), h.to_u64())), .None => .None }
+    } else {
+        .None
+    }
+    match size {
+        .Some((w, h)) => "$SEEN, a ${w}x$h $kind",
+        .None => "$SEEN, a $kind of ${bytes.len()} bytes",
+    }
+}
+
+/// The size an image prompt draws at: 1536×1024 (six tiles) for one
+/// naming "wide", else the model's 1024×1024.
+pub fn image_size(prompt: str) -> (u16, u16) {
+    if prompt.contains("wide") {
+        (1536, 1024)
+    } else {
+        (1024, 1024)
+    }
+}
+
+/// `n` bytes of a prompt, over and over (none of an empty one).
+fn filler(prompt: str, n: u64) -> Vec<u8> {
+    let said = std.bytes.of_str(prompt)
+    if said.is_empty() {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity(n + said.len())
+    while out.len() < n {
+        out.append_cloned(said)
+    }
+    out.truncate(n)
+    out
+}
+
+/// The bytes an image prompt draws: a JPEG's head (SOI, APP0, SOF0 of
+/// `image_size`, a scan's start), then the prompt as filler. One naming
+/// "large" is over 1 MiB (a blob), one naming "mid" is 300 KiB (between
+/// an app's write limit and a blob's size: bug 1's), any other 2 KiB. One
+/// naming "png" is a PNG instead, which the platform refuses.
+pub fn image_bytes(prompt: str) -> Vec<u8> {
+    let n = if prompt.contains("large") {
+        1024 * 1024 + 4096
+    } else if prompt.contains("mid") {
+        300 * 1024
+    } else {
+        2048
+    }
+    if prompt.contains("png") {
+        return seq.joined(PNG_MAGIC, filler(prompt, n))
+    }
+    let (width, height) = image_size(prompt)
+    let head: Vec<u8> = [
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0,
+        0xFF, 0xC0, 0x00, 0x11, 8,
+        (height >> 8).to_u8(), (height & 0xFF).to_u8(), (width >> 8).to_u8(), (width & 0xFF).to_u8(),
+        3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1, 0xFF, 0xDA, 0x00, 0x0C,
+    ]
+    seq.joined(head, filler(prompt, n))
+}
+
+/// 16 kHz, 16-bit mono PCM: 32,000 bytes a second.
+const WAV_BYTES_PER_SECOND: u32 = 32_000
+
+fn le16(n: u64) -> Vec<u8> {
+    [(n & 0xFF).to_u8(), ((n >> 8) & 0xFF).to_u8()]
+}
+
+fn le32(n: u64) -> Vec<u8> {
+    seq.joined(le16(n & 0xFFFF), le16(n >> 16))
+}
+
+/// A WAV of `seconds` of silence that says `words` (in a chunk of its own,
+/// `said`, which the fake reads as what was spoken): a voice memo for a
+/// test.
+pub fn spoken_wav(words: str, seconds: u32) -> Vec<u8> {
+    let said = std.bytes.of_str(words)
+    if said.len() % 2 == 1 {
+        said.push(0)
+    }
+    let data = (seconds * WAV_BYTES_PER_SECOND).to_u64()
+    let w: Vec<u8> = Vec.with_capacity(52 + said.len() + data)
+    w.append_cloned(b"RIFF".to_vec())
+    w.append_cloned(le32(4 + 24 + 8 + said.len() + 8 + data))
+    w.append_cloned(b"WAVEfmt ".to_vec())
+    w.append_cloned(le32(16))
+    w.append_cloned(le16(1)) // PCM
+    w.append_cloned(le16(1)) // mono
+    w.append_cloned(le32(16_000))
+    w.append_cloned(le32(WAV_BYTES_PER_SECOND.to_u64()))
+    w.append_cloned(le16(2))
+    w.append_cloned(le16(16))
+    w.append_cloned(b"said".to_vec())
+    w.append_cloned(le32(words.len()))
+    w.append_cloned(said)
+    w.append_cloned(b"data".to_vec())
+    w.append_cloned(le32(data))
+    w.append_cloned(seq.repeat(0u8, data))
+    w
+}
+
+/// What a WAV says (its `said` chunk) and how long it is (its data at its
+/// byte rate); any other audio says nothing, and lasts its bytes at 16 kbps.
+pub fn heard(audio: [u8]) -> (str, f64) {
+    let otherwise = ("$NO_WORDS", audio.len().to_f64() / 2_000.0)
+    if audio.len() < 12 || audio[..4] != b"RIFF" || audio[8..12] != b"WAVE" {
+        return otherwise
+    }
+    let words = Option<str>.None
+    let rate = Option<u64>.None
+    let data = Option<u64>.None
+    let at = 12u64
+    // bounded by the audio: each pass moves past one chunk
+    while at + 8 <= audio.len() {
+        let id = audio[at..at + 4]
+        let len = std.bytes.load_u32_le(audio, at + 4).to_u64()
+        let body = audio[at + 8..std.num.min(at + 8 + len, audio.len())]
+        if id == b"fmt " && body.len() >= 12 {
+            rate = .Some(std.bytes.load_u32_le(body, 8).to_u64())
+        } else if id == b"said" {
+            words = .Some(std.text.from_utf8_lossy(body))
+        } else if id == b"data" {
+            data = .Some(body.len())
+        }
+        at += 8 + len + len % 2
+    }
+    match (rate, data) {
+        (.Some(r), .Some(d)) if r > 0 => (words ?? "$NO_WORDS", d.to_f64() / r.to_f64()),
+        _ => otherwise,
+    }
+}
+
+/// Whisper's answer to `input`, as its catalog's output schema says.
+fn transcription_answer(input: std.json.Value, log_id: str) -> fragment.fakes.http.Response {
+    let .Some(audio) = js.at(input, "audio").as_str() else { return problem(400, "Type mismatch of '/audio', 'undefined' not in 'string'") }
+    let .Ok(bytes) = try base64.decode(audio) else { return problem(400, "audio is base64") }
+    let (text, duration) = heard(bytes)
+    let answer = js.obj([
+        ("text", js.text(text)),
+        ("word_count", js.of(base.words(text).len())),
+        ("transcription_info", js.obj([
+            ("language", js.text(js.at(input, "language").as_str() ?? "en")),
+            ("language_probability", js.of(0.99f64)),
+            ("duration", js.of(duration)),
+            ("duration_after_vad", js.of(duration)),
+        ])),
+        ("segments", js.list([js.obj([("start", js.of(0.0f64)), ("end", js.of(duration)), ("text", js.text(text))])])),
+        ("vtt", js.text("WEBVTT\n\n00:00.000 --> 00:${base.padded(base.fixed(duration, 3), 6)}\n$text\n")),
+    ])
+    fragment.fakes.http.Response.json(200, answer).with_header("cf-aig-log-id", log_id)
+}
+
+/// An MP4 box: its length, its kind, its body.
+fn boxed(kind: [u8], body: [u8]) -> Vec<u8> {
+    let out = nums.be32((body.len() + 8).to_u32())
+    out.append_cloned(kind.to_vec())
+    out.append_cloned(body.to_vec())
+    out
+}
+
+/// The bytes a video prompt makes, `seconds` long: an MP4 (its `ftyp`, its
+/// media data, then its `moov` with a movie header of that length, as a
+/// muxer that writes it last does). One naming "small" is 2 KiB (kept in
+/// git), any other past 1 MiB (a blob); one naming "png" is a PNG instead,
+/// which the platform refuses.
+pub fn video_bytes(prompt: str, seconds: u32) -> Vec<u8> {
+    if prompt.contains("png") {
+        return seq.joined(PNG_MAGIC, filler(prompt, 2048))
+    }
+    let mvhd: Vec<u8> = seq.repeat(0u8, 12)
+    mvhd.append_cloned(nums.be32(1000))
+    mvhd.append_cloned(nums.be32(seconds * 1000))
+    mvhd.append_cloned(seq.repeat(0u8, 80))
+    let pad = if prompt.contains("small") { 2048 } else { 1024 * 1024 + 4096 }
+    let out = boxed(b"ftyp", b"isom\0\0\0\0isomiso2mp41")
+    out.append_cloned(boxed(b"mdat", filler(prompt, pad)))
+    out.append_cloned(boxed(b"moov", boxed(b"mvhd", mvhd)))
+    out
+}
+
+/// Whether `v` names nothing (no string), or one of these.
+fn none_or(v: std.json.Value, of: [str]) -> bool {
+    match v.as_str() { .Some(said) => seq.has(of, said), .None => true }
+}
+
+/// The video model's answer to `input`, as the binding answers a catalog
+/// model raw, held to its catalog's input schema: a prompt naming "fails"
+/// ends `Failed`, with no video; one naming "gone" is at a URL that answers
+/// 404.
+fn video_answer(mut s: State, input: std.json.Value, log_id: str) -> fragment.fakes.http.Response {
+    let prompt = js.at(input, "prompt").as_str() ?? ""
+    let length = std.text.char_count(prompt)
+    if length < 1 || length > 2500 {
+        return problem(400, "prompt is a string of 1 to 2500 characters")
+    }
+    let seconds = js.at(input, "duration").as_u64() ?? 0
+    if seconds < 3 || seconds > 15 {
+        return problem(400, "duration is an integer from 3 to 15")
+    }
+    if !none_or(js.at(input, "resolution"), ["720P", "1080P"]) || !none_or(js.at(input, "ratio"), ["16:9", "9:16", "1:1", "4:3", "3:4"]) {
+        return problem(400, "resolution is 720P or 1080P; ratio is 16:9, 9:16, 1:1, 4:3 or 3:4")
+    }
+    if prompt.contains("fails") {
+        return fragment.fakes.http.Response.json(200, js.obj([
+            ("state", js.text("Failed")),
+            ("result", js.obj([])),
+            ("gatewayMetadata", js.obj([("keySource", js.text("Unified"))])),
+        ])).with_header("cf-aig-log-id", log_id)
+    }
+    s.videos.push(if prompt.contains("gone") { [] } else { video_bytes(prompt, seconds.to_u32()) })
+    let url = "${s.base}/video/${s.videos.len() - 1}.mp4"
+    fragment.fakes.http.Response.json(200, js.obj([
+        ("state", js.text("Completed")),
+        ("result", js.obj([("video", js.text(url))])),
+        ("gatewayMetadata", js.obj([("keySource", js.text("Unified"))])),
+    ])).with_header("cf-aig-log-id", log_id)
+}
+
+/// A video this fake made, at its URL (an emptied one is gone: 404).
+fn video_served(s: State, path: str) -> fragment.fakes.http.Response {
+    if (try path.strip_suffix(".mp4")) is .Ok(named) && nums.read_u64(named) is .Some(n) && n < s.videos.len() && !s.videos[n].is_empty() {
+        return fragment.fakes.http.Response.bytes(200, "video/mp4", s.videos[n].clone())
+    }
+    problem(404, "no such video")
+}
+
+/// The image model's answer to `input`, as the binding answers it raw.
+fn image_answer(input: std.json.Value, log_id: str) -> fragment.fakes.http.Response {
+    let .Some(prompt) = js.at(input, "prompt").as_str() else { return problem(400, "Type mismatch of '/prompt', 'undefined' not in 'string'") }
+    fragment.fakes.http.Response.json(200, js.obj([("image", js.text(base64.encode(image_bytes(prompt))))])).with_header("cf-aig-log-id", log_id)
+}
+
+/// The subject named when `body` asks an icon's (its system message one
+/// of `icon::subject_input`'s, with a hint or without): the hint its maker
+/// asked for (the user message's "Its maker asks for: …"), else
+/// `ICON_SUBJECT`. `None` for any other chat.
+pub fn icon_subject(body: std.json.Value) -> Option<str> {
+    let messages = js.items(js.at(body, "messages"))
+    if messages.is_empty() {
+        return .None
+    }
+    let hints: [Option<str>; 2] = [.None, .Some("x")]
+    let asked = false
+    for hint in hints {
+        asked = asked || js.nth(js.at(fragment.core.icon.subject_input("", .None, hint), "messages"), 0) == messages[0]
+    }
+    if !asked {
+        return .None
+    }
+    let said = match seq.find(seq.reversed(messages), { m => js.word(m, "role") == "user" }) { .Some(m) => text_of(js.at(m, "content")), .None => "" }
+    if base.split_once(said, fragment.core.icon.ASKS) is .Some((_, h)) && !base.trimmed(h).is_empty() {
+        return .Some(base.trimmed(h))
+    }
+    .Some("$ICON_SUBJECT")
+}
+
+fn drawn_side(n: u64) -> bool {
+    n >= DRAWN_SIDE_MIN && n <= DRAWN_SIDE_MAX
+}
+
+/// What the icon model draws for `prompt`, `width` × `height`: a PNG whose
+/// alpha holds its object, already cut out (the module's doc). The object
+/// is a disc of a colour `seed` picks, outlined, its radius 30 to 37% of
+/// the shorter side as `seed` says, centred well inside its frame; or,
+/// when the subject drawn (`icon::prompt`'s, after "The object:") names a
+/// square, a filled square half the shorter side across: a tile.
+pub fn icon_drawing(prompt: str, width: u32, height: u32, seed: u64) -> Vec<u8> {
+    let colours: [[u8; 3]; 5] = [[214, 48, 49], [9, 132, 227], [0, 184, 148], [253, 150, 68], [108, 92, 231]]
+    assert drawn_side(width.to_u64()) && drawn_side(height.to_u64()) // a drawing's sides are its model's
+    // the prompt's style says "no rounded square": only its subject counts
+    let subject = match base.rsplit_once(prompt, base.trimmed_start(fragment.core.icon.OBJECT)) { .Some((_, subject)) => subject, .None => prompt.clone() }
+    let tile = subject.contains("square")
+    let fill = colours[seed % 5]
+    let outline: [u8; 3] = [fill[0] / 3, fill[1] / 3, fill[2] / 3]
+    let side = std.num.min(width, height).to_f64()
+    let (cx, cy) = (width.to_f64() / 2.0, height.to_f64() / 2.0)
+    let r = side * (0.30 + (seed % 8).to_f64() * 0.01)
+    let rgba: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4)
+    // bounded: width × height ≤ 1920², its sides asserted above
+    for y in 0..height {
+        for x in 0..width {
+            let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let (colour, alpha) = if tile {
+                let inside = (px - cx).abs() <= side / 4.0 && (py - cy).abs() <= side / 4.0
+                (fill, if inside { 255u8 } else { 0u8 })
+            } else {
+                // its edge one pixel of coverage, as a cutout's is
+                let d = std.f64.hypot(px - cx, py - cy)
+                let alpha = ((r - d + 0.5).clamp(0.0, 1.0) * 255.0).round().to_u8()
+                (if d > r - side / 80.0 { outline } else { fill }, alpha)
+            }
+            if alpha == 0 {
+                rgba.push(0)
+                rgba.push(0)
+                rgba.push(0)
+            } else {
+                rgba.push(colour[0])
+                rgba.push(colour[1])
+                rgba.push(colour[2])
+            }
+            rgba.push(alpha)
+        }
+    }
+    base.sure((try fragment.formats.png.encode(width, height, .Rgba, rgba)), "its pixels are its size's")
+}
+
+/// A drawing's side as its input names it (the model's own when it names
+/// none), or none that its model draws.
+fn side_of(v: std.json.Value) -> Option<u32> {
+    if v.is_null() {
+        return .Some(DRAWN_SIDE_DEFAULT)
+    }
+    let n = v.as_u64()?
+    if drawn_side(n) { .Some(n.to_u32()) } else { .None }
+}
+
+/// The icon model's answer to `input` (`{prompt, width?, height?, seed?}`):
+/// `{"image": <base64>}` of `icon_drawing`, and what it cost.
+fn icon_answer(input: std.json.Value, log_id: str) -> fragment.fakes.http.Response {
+    let .Some(prompt) = js.at(input, "prompt").as_str() else { return problem(400, "Type mismatch of '/prompt', 'undefined' not in 'string'") }
+    let (.Some(width), .Some(height)) = (side_of(js.at(input, "width")), side_of(js.at(input, "height"))) else { return problem(400, "width and height are each 256 to 1920") }
+    let image = base64.encode(icon_drawing(prompt, width, height, js.at(input, "seed").as_u64() ?? 0))
+    fragment.fakes.http.Response.json(200, js.obj([("image", js.text(image))])).with_header("cf-aig-log-id", log_id).with_header("cf-ai-neurons", DRAWN_NEURONS)
+}
+
+/// Workers AI's text embeddings (BGE-M3's schema): `{text}` in, `{shape,
+/// data, pooling}` out, no usage (Workers AI reports none for them).
+fn embeddings_answer(input: std.json.Value, log_id: str) -> fragment.fakes.http.Response {
+    let .Some(texts) = texts_of(js.at(input, "text")) else { return problem(400, "Type mismatch of '/text', not a string or an array of strings") }
+    let data = seq.map(texts, { t => vector_json(embedding(t, EMBEDDING_DIMENSIONS)) })
+    fragment.fakes.http.Response.json(200, js.obj([
+        ("shape", js.list([js.of(data.len()), js.of(EMBEDDING_DIMENSIONS)])),
+        ("data", js.list(data)),
+        ("pooling", js.text("cls")),
+    ])).with_header("cf-aig-log-id", log_id)
+}
+
+/// A vector as `serde_json` keeps one in a `Value`: each number the f64 it is.
+fn vector_json(v: [f32]) -> std.json.Value {
+    js.list(seq.map(v, { x => js.of(x.to_f64()) }))
+}

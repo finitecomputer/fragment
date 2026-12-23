@@ -1,0 +1,76 @@
+namespace fragment.xtask.image.disk
+
+/// Goal: an image is measured for a platform we build, named outright:
+/// Cloudflare's unless the caller names arm64; any other is refused
+/// before Docker is asked anything. Valid: no flag, either platform.
+/// Invalid: another platform, a flag without one, another flag.
+test "a measure names its platform" {
+    provide { task.Host } {
+        assert CLOUDFLARE == "linux/amd64"
+        let err = "${base.refusal((try share("fragment-hermes:test", "linux/riscv64")))}"
+        assert err.contains("a platform is one of") // {err}
+        let bads: Vec<Vec<str>> = [["t", "--platform"], ["t", "--arch", "linux/arm64"], [], ["t", "--platform", "linux/arm64", "x"]]
+        for bad in bads {
+            assert "${base.refusal((try run(bad)))}".starts_with("usage:") // {bad:?}
+        }
+        assert "${base.refusal((try run(["t", "--platform", "linux/s390x"])))}".contains("a platform is one of")
+    }
+}
+
+/// Goal: the disk is a computer's, as production's `df` reads it.
+test "the disk is a computers" {
+    assert disk_bytes() == 20_000_002_048
+}
+
+/// Goal: what `stat -f` says read as bytes used; anything else an error.
+/// Valid, invalid (too few, not numbers, more available than blocks).
+test "a measure is read from stat" {
+    assert used("4882813 4146400 4096\n")? == (4_882_813 - 4_146_400) * 4096
+    for bad in ["", "1 2", "1 2 3 4", "a b c", "1 2 4096"] {
+        assert (try used(bad)).is_err() // {bad:?}
+    }
+}
+
+/// Goal: a measure's line, within its budget and past it, as the Rust's
+/// `image disk` said it on Boat (2026-12-23) of the stub.
+test "a measure says its share and what remains" {
+    assert line(586_833_920, 3_000_000_000, disk_bytes()) == "image disk: 586833920 bytes of a fresh computer's 20000002048-byte disk (0.59 GB; budget 3000000000 bytes, IMAGE_DISK_MAX; remaining bytes: 2413166080)"
+    assert line(3_000_000_001, 3_000_000_000, disk_bytes()).contains("(3.00 GB; ") && line(3_000_000_001, 3_000_000_000, disk_bytes()).ends_with("remaining bytes: -1)")
+}
+
+/// Goal (Codex on #1422): the measure lets its loop device go however
+/// it ends, and writes the image's files to a disk of a computer's size;
+/// (master run 44919840464) on a kernel that has not loaded btrfs too.
+test "the measure lets its loop device go" {
+    provide { task.Host } {
+        let s = script(disk_bytes())
+        let trap = s.find("trap '")?
+        assert trap > s.find("losetup \"$$dev\"")? && trap < s.find("mkfs.btrfs")? // set once the device is attached, before anything can fail
+        assert s.contains("umount /m 2> /dev/null || :; losetup -d \"$$dev\" 2> /dev/null || :") // each step of the trap runs, under set -e, whether the mount was made or not (Codex on #1422)
+        assert s.contains("truncate -s 20000002048 ") && s.contains("compress=zstd:3")
+        assert (try run([])).is_err() && (try run(["a", "b"])).is_err()
+        assert s.contains("set -ex;") && s.contains("tar -x -C /m/image -f -; cat > /dev/null;") // it says where it stopped, and reads its input to its end
+        let (attach, mkfs, mount) = (s.find("losetup \"$$dev\" /disk.img")?, s.find("mkfs.btrfs -q -f \"$$dev\"")?, s.find("mount -t btrfs -o compress=zstd:3 \"$$dev\" /m")?)
+        assert attach < mkfs && mkfs < mount && !s.contains("mkfs.btrfs -q -f /disk.img") // made on the device once attached, which loads btrfs on a kernel that has not (GitHub's ubuntu-26.04), and mounted as btrfs by name
+    }
+}
+
+/// Goal (master run 44919840464: "docker export … failed (signal: 13
+/// (SIGPIPE)): its share is not measured", the helper's reason never
+/// shown): a helper that failed is reported with its own stderr, whatever
+/// the export did; an export that failed under a helper that answered is
+/// reported as the export's; both fine, fine. Valid, both orders of
+/// failure, a long stderr cut at a character.
+test "a failed measure says why" {
+    let helper: Option<str> = .Some("+ losetup -f\nlosetup: cannot find an unused loop device (exit status: 1)")
+    let sigpipe: Option<str> = .Some("signal: 13 (SIGPIPE)")
+    let e = "${base.refusal((try judged("img", helper, sigpipe)))}"
+    assert e.contains("losetup: cannot find an unused loop device") && e.contains("SIGPIPE") && e.starts_with("the disk's measure of img failed") // {e}
+    let e = "${base.refusal((try judged("img", .None, sigpipe)))}"
+    assert e.starts_with("docker export of img failed (signal: 13 (SIGPIPE)) though its measure answered") // {e}
+    assert (try judged("img", .None, .None)).is_ok()
+    // the cut lands inside `é` (two bytes): it moves on to the character after (Codex on #1441)
+    let long = "${std.text.repeat("a", 10)}é${std.text.repeat("b", TAIL_BYTES - 1)}"
+    assert tail(long) == std.text.repeat("b", TAIL_BYTES - 1) // cut at a character
+    assert tail("short") == "short"
+}

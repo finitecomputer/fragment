@@ -1,0 +1,238 @@
+/// A question's buttons: sent, remembered, tapped, and taken off once it
+/// closed.
+namespace telegram
+
+// Telegram's limit on one plain `sendMessage`.
+const TEXT_MAX: u64 = 4096
+// A question with buttons is one message, which its buttons need: words
+// past it are cut, said so.
+const MORE_NOTE: str = "(The rest is in the chat.)"
+// Questions whose buttons it remembers, the newest kept: a tap on an older
+// one's says it is closed.
+const CARDS_MAX: i64 = 64
+// A button's label, in characters, and a tap's answer (`answerCallbackQuery`
+// shows at most 200).
+const LABEL_MAX: u64 = 64
+const TAP_SAID_MAX: u64 = 200
+// What a tap is answered with, but its own question's answer.
+const NOT_YOURS: str = "Only the Telegram account paired with your agent answers its questions."
+const TAP_CLOSED: str = "This question is closed."
+const TAP_ELSEWHERE: str = "Answer this one in your agent's chat in Finite."
+
+/// The cards kept: the newest CARDS_MAX still open and the newest
+/// CARDS_MAX closed, so closures (most of them of questions never shown
+/// with buttons) never push out a card still open.
+fn prune() needs { app.Host } fails { base.Oops } {
+    for which in ["closed IS NULL", "closed IS NOT NULL"] { let _ = app.sql("DELETE FROM cards WHERE n IN (SELECT n FROM cards WHERE $which ORDER BY n DESC LIMIT -1 OFFSET ?)", [app.of(CARDS_MAX)])? }
+}
+
+@derive(app.Shape)
+struct Asking {
+    agent: str, turn: str, prompt: str,
+    options: std.json.Value,
+    @app.Shape(omit_empty) expires: Option<std.json.Value> = .None,
+    @app.Shape(omit_empty) chat: Option<std.json.Value> = .None,
+    @app.Shape(omit_empty) message: Option<std.json.Value> = .None,
+}
+@derive(app.Shape) struct Card { n: i64, closed: bool }
+@derive(app.Shape) struct CardRow { n: i64, chat: Option<i64>, message: Option<i64>, closed: Option<str> }
+
+fn int(v: Option<std.json.Value>) -> Option<i64> { (v ?? return .None).as_i64() }
+
+@inline(never)
+fn card_row(agent: str, turn: str, prompt: str) -> Option<CardRow> needs { app.Host } fails { base.Oops } {
+    app.sql("SELECT n, chat, message, closed FROM cards WHERE agent = ? AND turn = ? AND prompt = ?", [app.of(agent), app.of(turn), app.of(prompt)])?.first<CardRow>()?
+}
+
+/// A question sent with buttons (`ask`): remembered once by its card
+/// (its agent, turn and prompt), the message it went in once sent;
+/// answers its number and whether the card closed meanwhile.
+fn card(it: Asking, _: app.Call) -> Card needs { app.Host } fails { base.Oops } {
+    if !it.options.is_array() { fail base.oops("a card names its agent, turn, prompt and options") }
+    let kept: Vec<applib.Button> = []
+    for o in seq.first_of(js.items(it.options), 8) { kept.push(applib.Button { id: app.cut(app.string(o, "id"), 32), label: app.cut(app.string(o, "label"), 200) }) }
+    let row = card_row(it.agent, it.turn, it.prompt)? ?? {
+        let _ = app.sql("INSERT INTO cards (agent, turn, prompt, options, expires, chat) VALUES (?, ?, ?, ?, ?, ?)", [app.of(it.agent), app.of(it.turn), app.of(it.prompt), app.of(app.json(kept)), app.of(int(it.expires)), app.of(int(it.chat))])?
+        prune()?
+        card_row(it.agent, it.turn, it.prompt)? ?? base.broken("a card just kept is there")
+    }
+    if int(it.message) is .Some(message) { let _ = app.sql("UPDATE cards SET message = ? WHERE n = ?", [app.of(message), app.of(row.n)])? }
+    Card { n: row.n, closed: row.closed.is_some() }
+}
+
+@derive(app.Shape) struct Tap { n: i64, i: i64, agent: str, @app.Shape(omit_empty) chat: Option<std.json.Value>, @app.Shape(omit_empty) message: Option<std.json.Value> }
+@derive(app.Shape) struct Picked { agent: str, turn: str, prompt: str, option: str, label: str }
+@derive(app.Shape) struct Tapped { @app.Shape(omit_empty) card: Option<Picked> = .None, @app.Shape(omit_empty) why: Option<str> = .None }
+@derive(app.Shape) struct Asked { agent: str, turn: str, prompt: str, options: str, expires: Option<i64>, chat: Option<i64>, message: Option<i64>, tapped: Option<str>, closed: Option<str> }
+
+fn untapped(why: str) -> Tapped { Tapped { why: .Some(why.clone()) } }
+
+/// Whether `given` is what a row holds: its null, or its number.
+fn is_held(held: Option<i64>, given: Option<std.json.Value>) -> bool {
+    app.same(.Some(match held { .Some(n) => app.number(n), .None => std.json.Value.Null }), given)
+}
+
+/// A tap on button `i` of card `n`, on the message in `chat` it went in,
+/// for the agent bound now: taken once, while its card is open, unexpired
+/// and not tapped already; answers the card's answer, or `why` not
+/// (`answered`, `expired`, or another way it closed; `gone`: no such card
+/// or button here, or its number another connector's, on another message).
+fn tap(it: Tap, _: app.Call) -> Tapped needs { app.Host } fails { base.Oops } {
+    let row = app.sql("SELECT agent, turn, prompt, options, expires, chat, message, tapped, closed FROM cards WHERE n = ?", [app.of(it.n)])?.first<Asked>()? ?? return untapped("gone")
+    if row.agent != it.agent || !is_held(row.chat, it.chat) { return untapped("gone") }
+    // shown, its message not kept yet (`ask` keeps it once Telegram
+    // answers): its owner taps again, and not on another message for it
+    if row.message.is_none() && row.closed.is_none() { return untapped("not sent yet") }
+    if !is_held(row.message, it.message) { return untapped("gone") }
+    if row.closed is .Some(how) { return untapped(how) }
+    if row.tapped.is_some() { return untapped("answered") }
+    if row.expires is .Some(at) { if app.now() >= at { return untapped("expired") } }
+    if it.i < 0 { return untapped("gone") }
+    let o = js.nth(app.value(row.options)?, it.i.to_u64())
+    if o.is_null() { return untapped("gone") }
+    let (option, label) = (applib.word(o, "id") ?? "", applib.word(o, "label") ?? "")
+    let _ = app.sql("UPDATE cards SET tapped = ? WHERE n = ?", [app.of(option), app.of(it.n)])?
+    Tapped { card: .Some(Picked { agent: row.agent, turn: row.turn, prompt: row.prompt, option, label }) }
+}
+
+@derive(app.Shape) struct Closure { agent: str, turn: str, prompt: str, @app.Shape(omit_empty) outcome: Option<str> }
+
+/// A card closed (`card_closed`): no tap counts after; answers where its
+/// buttons are, the first time alone. One not shown yet (its question's
+/// run comes after) is kept closed, so it is never asked.
+fn close(it: Closure, _: app.Call) -> Place needs { app.Host } fails { base.Oops } {
+    let nowhere = Place { chat: .None, message: .None }
+    let outcome = app.cut(it.outcome.clone() ?? "undefined", 32)
+    let row = card_row(it.agent, it.turn, it.prompt)? ?? {
+        let _ = app.sql("INSERT INTO cards (agent, turn, prompt, options, closed) VALUES (?, ?, ?, '[]', ?)", [app.of(it.agent), app.of(it.turn), app.of(it.prompt), app.of(outcome)])?
+        prune()?
+        return nowhere
+    }
+    if row.closed.is_some() { return nowhere }
+    let _ = app.sql("UPDATE cards SET closed = ? WHERE n = ?", [app.of(outcome), app.of(row.n)])?
+    prune()?
+    Place { chat: row.chat, message: row.message }
+}
+
+/// `s` in at most LABEL_MAX characters, cut said so.
+fn shortened(s: str) -> str { if app.points(s) <= LABEL_MAX { s.clone() } else { "${app.first_points(s, LABEL_MAX - 1)}…" } }
+
+/// A question its owner answers with a button (`buttoned`): remembered
+/// first (`card`: a button names it by a number, within Telegram's 64
+/// bytes of `callback_data`), then sent, one button an option, then its
+/// message remembered, so it goes once the card closes (`card_closed`); a
+/// card closed meanwhile loses its buttons at once. An answer to
+/// `message`, as a reply is. Its words are cut within one message, which
+/// its buttons need.
+fn ask(job: app.Job, api: str, paired: Theirs, record: std.json.Value, turn: str, prompt: str, q: applib.Buttoned, message: Option<i64>) -> i64 needs { app.Host } fails { base.Oops, applib.Refused } {
+    let expires = match whole(js.at(record, "body"), "expiresAt") { .Some(at) => app.number(at), .None => std.json.Value.Null }
+    let kept = Asking { agent: applib.word(record, "principal") ?? "", turn: turn.clone(), prompt: prompt.clone(), options: app.value(app.json(q.buttons))?, expires: .Some(expires), chat: .Some(app.number(paired.chat)) }
+    let it = job.call<Asking, Card>("card", kept)?
+    // closed before it came (its closure's run went first): nothing to ask
+    if it.closed { return 0 }
+    // a label too long for a button: every option numbered, in full in its
+    // words, so no two buttons read the same
+    let long = q.buttons.any({ o => app.points(o.label) > LABEL_MAX })
+    let text = q.text.clone()
+    let keys: Vec<Vec<Key>> = []
+    if long { text.push("\n") }
+    for i in 0..q.buttons.len() {
+        let label = if long { "${i + 1}. ${q.buttons[i].label}" } else { q.buttons[i].label.clone() }
+        if long { text.push("\n$label") }
+        keys.push([Key { text: shortened(label), callback_data: "q:${it.n}:$i" }])
+    }
+    let more = "\n\n$MORE_NOTE"
+    if app.points(text) > TEXT_MAX { text = "${app.first_points(text, TEXT_MAX - more.len())}$more" }
+    let shown = send(job, api, Message { chat_id: paired.chat, text, reply_markup: .Some(Markup { inline_keyboard: keys }), reply_parameters: answering(message) })?
+    kept.message = .Some(match shown { .Some(id) => app.number(id), .None => std.json.Value.Null })
+    let closed = job.call<Asking, Card>("card", kept)?.closed
+    if closed && shown is .Some(id) { unbutton(job, api, .Some(paired.chat), id) }
+    1
+}
+
+@derive(app.Shape) struct Unbuttoned { chat_id: Option<i64>, message_id: i64, reply_markup: Markup }
+
+/// A question's buttons taken off its message, once it closed: nothing
+/// more to press. Telegram refusing it (the message deleted) is no failure.
+fn unbutton(job: app.Job, api: str, chat: Option<i64>, message: i64) needs { app.Host } {
+    let _ = try telegram(job, api, "editMessageReplyMarkup", .Body(app.json(Unbuttoned { chat_id: chat, message_id: message, reply_markup: Markup { inline_keyboard: [] } })))
+}
+
+/// A card the agent closed (answered here or in the chat, expired or
+/// stopped): its buttons go, so none is pressed for nothing.
+fn card_closed(job: app.Job, record: std.json.Value) -> Mirrored needs { app.Host } fails { base.Oops } {
+    let b = js.at(record, "body")
+    let turn = applib.word(b, "turn") ?? return unsent("not a card's closure")
+    let prompt = applib.word(b, "prompt") ?? return unsent("not a card's closure")
+    let at = job.call<Closure, Place>("close", Closure { agent: applib.word(record, "principal") ?? "", turn, prompt, outcome: .Some(applib.word(b, "outcome") ?? "closed") })?
+    let message = at.message ?? return unsent("no buttons shown")
+    unbutton(job, route_of(job)?.api, at.chat, message)
+    Mirrored { sent: 0, unbuttoned: .Some(true) }
+}
+
+@derive(app.Shape) struct TapSaid { callback_query_id: str, @app.Shape(omit_empty) text: Option<str> }
+@derive(app.Shape) struct Pressed { kind: str, prompt: str, option: str, agent: str, turn: str, relayed: std.json.Value }
+
+fn answer_tap(job: app.Job, api: str, id: str, text: str) needs { app.Host } {
+    let _ = try telegram(job, api, "answerCallbackQuery", .Body(app.json(TapSaid { callback_query_id: id.clone(), text: .Some(app.first_points(text, TAP_SAID_MAX)) })))
+}
+
+/// A tap on one of a question's buttons (`callback_query`), from the
+/// account paired alone: the question's answer, as pressing it in the chat
+/// sends it (`prompt_response`, relayed as its owner's), taken once
+/// (`tap`); one already answered, closed or expired says so. Every tap is
+/// answered (`answerCallbackQuery`), so Telegram stops showing it pending.
+fn tapped(job: app.Job, update_id: i64, q: std.json.Value) -> Outcome needs { app.Host } fails { base.Oops } {
+    let id = applib.word(q, "id") ?? return ignored("not a tap")
+    let from = js.at(q, "from")
+    let user = whole(from, "id") ?? return ignored("not a tap")
+    if app.truthy(js.at(from, "is_bot")) { return ignored("not a tap") }
+    let (m, chat) = (js.at(q, "message"), app.held(js.at(js.at(q, "message"), "chat"), "id"))
+    if !job.call<Update, Fresh>("seen", Update { update: update_id, chat: chat.clone() })?.fresh { return ignored("taken already") }
+    let r = route_of(job)?
+    let theirs = match r.paired { .Some(p) => p.user == user && is_held(.Some(p.chat), chat), .None => false }
+    if !theirs {
+        answer_tap(job, r.api, id, NOT_YOURS)
+        return ignored("not its owner's")
+    }
+    let door = job.door.clone() ?? {
+        answer_tap(job, r.api, id, "This chat isn't linked to your agent.")
+        return ignored("not linked")
+    }
+    // a bridge that takes no answer through a door (an older one, its
+    // computer not restarted since): not sent, so none is said sent
+    if !takes(r.menu, door, "prompt_response") {
+        answer_tap(job, r.api, id, TAP_ELSEWHERE)
+        return ignored("its agent takes no taps yet")
+    }
+    let took = match button_of(applib.word(q, "data") ?? "") {
+        .Some((n, i)) => job.call<Tap, Tapped>("tap", Tap { n, i, agent: door.to.clone(), chat, message: app.held(m, "message_id") })?,
+        .None => untapped("closed"),
+    }
+    let c = took.card.clone() ?? {
+        let why = took.why ?? "undefined"
+        answer_tap(job, r.api, id, match why { "answered" => "This question was already answered.", "expired" => "This question has expired.", "not sent yet" => "One moment: tap it again.", _ => TAP_CLOSED })
+        return ignored("a question $why")
+    }
+    job.say("chat", Pressed { kind: "prompt_response", prompt: c.prompt, option: c.option.clone(), agent: c.agent, turn: c.turn, relayed: door.relayed.clone() }, "prompt_response")?
+    answer_tap(job, r.api, id, "Sent: ${c.label}")
+    Outcome { answered: .Some(c.option) }
+}
+
+/// A button's card and place in it (`q:<n>:<i>`), as `ask` names them.
+fn button_of(data: str) -> Option<(i64, i64)> {
+    if !data.starts_with("q:") { return .None }
+    let colon = app.find(data, ":", 2) ?? return .None
+    .Some((count(data[2..colon], 15) ?? return .None, count(data[colon + 1..], 2) ?? return .None))
+}
+
+/// One to `max` digits, as a number.
+fn count(s: str, max: u64) -> Option<i64> {
+    if s.is_empty() || s.len() > max { return .None }
+    let n = 0i64
+    for c in std.bytes.of_str(s) {
+        if c < 48 || c > 57 { return .None }
+        n = n * 10 + (c - 48).to_i64()
+    }
+    .Some(n)
+}

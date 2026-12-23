@@ -1,0 +1,411 @@
+/// The lock read back: its facts by the shape and route they are of, and
+/// what one set of them breaks of another (lock.blood's table).
+namespace fragment.xtask.wire.lock
+
+/// A route's facts, by what they say of it.
+@derive(Eq)
+priv struct RouteFacts {
+    priv at: str,
+    priv shapes: sorted.Map<str, str>,
+    priv accepts: sorted.Set<str>,
+}
+
+priv fn RouteFacts.new() -> RouteFacts {
+    RouteFacts { at: "", shapes: sorted.Map.new(), accepts: sorted.Set.new() }
+}
+
+@derive(Eq)
+priv struct TypeFacts {
+    priv direction: Option<fragment.xtask.wire.openapi.Direction>,
+    priv kind: str,
+    priv open: bool,
+    priv extends: Option<str>,
+    priv branches: Option<str>,
+    priv fields: sorted.Map<str, (bool, str)>,
+    priv values: sorted.Set<str>,
+    /// The value its reader reads one it does not know as (`#[serde(other)]`).
+    priv other: Option<str>,
+}
+
+priv fn TypeFacts.new() -> TypeFacts {
+    TypeFacts { direction: .None, kind: "", open: false, extends: .None, branches: .None, fields: sorted.Map.new(), values: sorted.Set.new(), other: .None }
+}
+
+pub struct Facts {
+    priv routes: sorted.Map<str, RouteFacts>,
+    priv types: sorted.Map<str, TypeFacts>,
+    /// `(path, kind)` → its value (`""` for `unique`).
+    priv bounds: sorted.Map<(str, str), str>,
+}
+
+priv const BOUND_KINDS: [str; 9] = ["range", "length", "items", "props", "unique", "pattern", "format", "multiple", "default"]
+
+/// A lock's facts: what `project` writes, read back, each of a shape a
+/// `type` line declares.
+pub fn parse(text: str) -> Facts fails { base.Oops } {
+    let f = facts(text)?
+    // a fact is of a shape the lock declares: one of another's would go
+    // uncompared (a dotted name read back as a field of a shape of its own)
+    for (name, t) in f.types.entries_view() {
+        if t.direction.is_none() { fail base.oops("wire.lock: facts of `$name`, which no `type` line declares") }
+        if t.other is .Some(v) && !t.values.contains(v) {
+            fail base.oops("wire.lock: `other $name $v`, of a value `$name` does not have")
+        }
+    }
+    for ((path, kind), _) in f.bounds.entries_view() {
+        if !f.types.contains(path) && field_of(path, f).is_none() {
+            fail base.oops("wire.lock: `bound $path $kind`, of no shape or field a line declares")
+        }
+    }
+    f
+}
+
+/// One line of the lock, alone (a retirement's): that it is a fact.
+pub fn parse_fact(line: str) fails { base.Oops } {
+    let _ = facts(line)?
+}
+
+fn facts(text: str) -> Facts fails { base.Oops } {
+    let f = Facts { routes: sorted.Map.new(), types: sorted.Map.new(), bounds: sorted.Map.new() }
+    let n = 0u64
+    for line in text.lines() {
+        n += 1
+        let line = base.trimmed_end(line)
+        if line.is_empty() || line.starts_with("#") { continue }
+        if !f.read(line) { fail base.oops("wire.lock line $n: ${base.quoted(line)} is no fact") }
+    }
+    f
+}
+
+/// `line.splitn(4, ' ')`.
+priv fn in_four(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let rest = line.clone()
+    while words.len() < 3 && base.split_once(rest, " ") is .Some((word, after)) {
+        words.push(word)
+        rest = after
+    }
+    words.push(rest)
+    words
+}
+
+/// One fact, kept: whether the line is one.
+priv fn Facts.read(mut f: Facts, line: str) -> bool {
+    let words = in_four(line)
+    if words.len() < 3 { return false }
+    let (what, name, third) = (words[0].clone(), words[1].clone(), words[2].clone())
+    let fourth: Option<str> = if words.len() == 4 { .Some(words[3].clone()) } else { .None }
+    match (what, fourth) {
+        ("route", .Some(rest)) => {
+            f.routes.edit(name, RouteFacts.new(), { mut r =>
+                if std.bytes.of_str(third).all({ b => b >= 0x41 && b <= 0x5a }) { r.at = "$third $rest" }
+                else if third == "accepts" { let _ = r.accepts.insert(rest.clone()) }
+                else { let _ = r.shapes.insert(third.clone(), rest.clone()) }
+            })
+        }
+        ("type", .Some(kind)) => {
+            let direction = fragment.xtask.wire.openapi.Direction.parse(third)
+            if direction.is_none() { return false }
+            f.types.edit(name, TypeFacts.new(), { mut t =>
+                t.direction = direction
+                t.kind = base.cut_end(kind, " open")
+                t.open = kind.ends_with(" open")
+            })
+        }
+        ("field", .Some(typed)) => {
+            let .Some((owner, field)) = base.rsplit_once(name, ".") else { return false }
+            if !(third is "required" | "optional") { return false }
+            f.types.edit(owner, TypeFacts.new(), { mut t => let _ = t.fields.insert(field.clone(), (third == "required", typed.clone())) })
+        }
+        ("value", .None) => { f.types.edit(name, TypeFacts.new(), { mut t =>
+            let _ = t.values.insert(third.clone())
+        }) }
+        ("other", .None) => { f.types.edit(name, TypeFacts.new(), { mut t => t.other = .Some(third.clone()) }) }
+        ("extends", .None) => { f.types.edit(name, TypeFacts.new(), { mut t => t.extends = .Some(third.clone()) }) }
+        ("branches", .None) => { f.types.edit(name, TypeFacts.new(), { mut t => t.branches = .Some(third.clone()) }) }
+        ("bound", value) => {
+            if !seq.has(BOUND_KINDS, third) { return false }
+            let value = value ?? ""
+            if third is "range" | "length" | "items" | "props" && Range.parse(value).is_none() { return false }
+            let _ = f.bounds.insert((name, third), value)
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// A fact this change breaks, and why an older client would feel it.
+@derive(Eq)
+pub struct Breach {
+    /// The lock's line it is about (master's, or this change's).
+    pub fact: str,
+    pub why: str,
+}
+
+priv fn type_line(name: str, t: TypeFacts) -> str {
+    let dir = match t.direction { .Some(d) => d.as_str(), .None => "both" }
+    "type $name $dir ${t.kind}${opened(t.open)}"
+}
+
+priv fn field_line(name: str, f: str, held: (bool, str)) -> str {
+    "field $name.$f ${if held.0 { "required" } else { "optional" }} ${held.1}"
+}
+
+priv fn split_null(t: str) -> (str, bool) {
+    (base.cut_end(t, "|null"), t.ends_with("|null"))
+}
+
+/// Each shape as a reader reads it: one that extends another (a `$ref`
+/// beside its own fields, as schemars writes a newtype variant) holds the
+/// other's fields, branches, bounds and inner shapes too, its own first.
+/// So a shape written inline in one release and by reference in the next
+/// compares by what it holds, not by how it is written.
+priv fn resolved(facts: Facts) -> Facts {
+    let f = facts.clone()
+    for name in facts.types.keys() {
+        let seen: sorted.Set<str> = sorted.Set.new()
+        let next = f.types.at(name).extends.clone()
+        while next is .Some(from) {
+            if !seen.insert(from.clone()) { break }
+            f.take_in(name, from)
+            next = match f.types.get_view(from) { .Some(t) => t.extends.clone(), .None => .None }
+        }
+    }
+    f
+}
+
+/// Whether `name` is `from` or within it.
+priv fn inside(name: str, from: str) -> bool {
+    name == from || name.starts_with("$from.")
+}
+
+/// What `from` holds, copied to where `name` lacks it.
+priv fn Facts.take_in(mut f: Facts, name: str, from: str) {
+    let direction = f.types.at(name).direction
+    let copies = seq.keep(f.types.pairs(), { t => inside(t.0, from) })
+    for (n, t) in copies {
+        let first = TypeFacts.new()
+        first.direction = direction
+        first.kind = t.kind.clone()
+        first.open = t.open
+        f.types.edit("$name${n[from.len()..n.len()]}", first, { mut target =>
+            for (field, held) in t.fields.entries_view() {
+                if !target.fields.contains(field) { let _ = target.fields.insert(field.clone(), held.clone()) }
+            }
+            for v in t.values.items_view() { let _ = target.values.insert(v.clone()) }
+            if target.other.is_none() { target.other = t.other.clone() }
+            if target.branches.is_none() { target.branches = t.branches.clone() }
+        })
+    }
+    let bounds = seq.keep(f.bounds.pairs(), { b => inside(b.0.0, from) })
+    for (held, v) in bounds {
+        let key = ("$name${held.0[from.len()..held.0.len()]}", held.1.clone())
+        if !f.bounds.contains(key) { let _ = f.bounds.insert(key, v.clone()) }
+    }
+}
+
+/// The breaches found, but those retired.
+priv struct Found {
+    priv out: Vec<Breach>,
+    priv retired: sorted.Set<str>,
+}
+
+priv fn Found.breach(mut me: Found, fact: str, why: str) {
+    if !me.retired.contains(fact) { me.out.push(Breach { fact: fact.clone(), why: why.clone() }) }
+}
+
+/// What `head` breaks of `held`, but those `retired` names: each shape as
+/// its readers read it (`resolved`).
+pub fn breaches(held: Facts, head: Facts, retired: sorted.Set<str>) -> Vec<Breach> {
+    let (was, now) = (resolved(held), resolved(head))
+    let found = Found { out: [], retired: retired.clone() }
+    for (op, r) in was.routes.entries_view() {
+        match now.routes.get_view(op) {
+            .Some(n) => route_breaches(mut found, op, r, n),
+            .None => found.breach("route $op ${r.at}", "the route is gone: an older client still calls it"),
+        }
+    }
+    for (name, t) in was.types.entries_view() {
+        if now.types.get_view(name) is .Some(n) { type_breaches(mut found, name, t, n) }
+    }
+    let keys: sorted.Set<(str, str)> = sorted.Set.of(seq.joined(was.bounds.keys(), now.bounds.keys()))
+    for (path, kind) in keys.items_view() { bound_breaches(mut found, path, kind, was, now) }
+    let Found { out, .. } = move found
+    out
+}
+
+priv fn route_breaches(mut found: Found, op: str, was: RouteFacts, now: RouteFacts) {
+    if now.at != was.at {
+        found.breach("route $op ${was.at}", "the route moved: an older client calls it where it was")
+    }
+    for scheme in was.accepts.items_view() {
+        if !now.accepts.contains(scheme) {
+            found.breach("route $op accepts $scheme", "the route no longer takes this credential: an older client still sends it")
+        }
+    }
+    for slot in ["path", "query", "request", "takes", "response", "bytes", "sends", "receives"] {
+        match (was.shapes.get(slot), now.shapes.get(slot)) {
+            (.Some(a), .Some(b)) if a == b => {}
+            (.Some(a), _) => found.breach("route $op $slot $a", "the route's shape changed: an older client sends or reads the one it had"),
+            (.None, .Some(b)) => found.breach("route $op $slot $b", "the route takes or answers a shape it did not: an older client neither sends nor expects it"),
+            (.None, .None) => {}
+        }
+    }
+}
+
+priv fn type_breaches(mut found: Found, name: str, was: TypeFacts, now: TypeFacts) {
+    let dir = direction(was, now)
+    let read = dir.reads_as_out()
+    let written = dir.reads_as_in()
+    if base.trim_end(was.kind, " closed") != base.trim_end(now.kind, " closed") {
+        found.breach(type_line(name, was), "the shape is another kind now: an older client decodes the kind it was")
+        return
+    }
+    let closed_was = was.kind.ends_with(" closed")
+    let closed_now = now.kind.ends_with(" closed")
+    // an old reader refuses what it does not know until its line is retired
+    let old_reader_closed = closed_was && !found.retired.contains(type_line(name, was))
+    if written && closed_now && !closed_was {
+        found.breach(type_line(name, now), "it refuses fields it does not know now: an older client that sends one is refused")
+    }
+    if read && closed_was && !closed_now {
+        found.breach(type_line(name, was), "it no longer refuses fields it does not know, but its older readers still do: retire this line once they are gone")
+    }
+    if read && now.open && !was.open {
+        found.breach(type_line(name, now), "it is open now, but an older client reads it closed: a value it does not know fails it")
+    }
+    if was.branches != now.branches {
+        let how = was.branches.clone() ?? now.branches.clone() ?? ""
+        found.breach("branches $name $how", "its branches are told apart another way now: an older client tells them apart the way it did")
+    }
+    for (f, was_f) in was.fields.entries_view() { field_breaches(mut found, name, f, was_f, now, read, written) }
+    for (f, now_f) in now.fields.entries_view() {
+        if was.fields.contains(f) { continue }
+        if now_f.0 && written {
+            found.breach(field_line(name, f, now_f), "a new required field: an older client does not send it")
+        } else if read && (old_reader_closed || closed_now) {
+            found.breach(field_line(name, f, now_f), "a new field of a closed shape: an older client that refuses fields it does not know fails on it")
+        }
+    }
+    // a reader that read an unknown value as one no longer does: an older
+    // client that sends one is refused, and so is a value it was open to
+    if was.other is .Some(v) && now.other != .Some(v.clone()) {
+        found.breach("other $name $v", "a reader no longer reads a value it does not know as this one: an older client that sends one is refused, and a new value it took is a break")
+    }
+    for v in was.values.items_view() {
+        if !now.values.contains(v) { found.breach("value $name $v", "the value or branch is gone: an older client sends or expects it") }
+    }
+    if read && !now.open {
+        for v in now.values.items_view() {
+            if !was.values.contains(v) { found.breach("value $name $v", "a new value or branch of a closed shape: an older client fails on one it does not know") }
+        }
+    }
+}
+
+priv fn field_breaches(mut found: Found, name: str, f: str, was: (bool, str), shape: TypeFacts, read: bool, written: bool) {
+    let line = field_line(name, f, was)
+    let .Some(now) = shape.fields.get(f) else {
+        found.breach(line, "the field is gone (removed or renamed): an older client sends or reads it")
+        return
+    }
+    if now.1 != was.1 {
+        let ((core_was, null_was), (core_now, null_now)) = (split_null(was.1), split_null(now.1))
+        if core_was != core_now {
+            found.breach(line, "the field's type changed: an older client sends or reads the type it had")
+            return
+        }
+        if null_now && read {
+            found.breach(line, "the field may be null now: an older client reads it as never null")
+            return
+        }
+        if null_was && written {
+            found.breach(line, "the field refuses null now: an older client that sends null is refused")
+            return
+        }
+    }
+    if was.0 && !now.0 && read {
+        found.breach(line, "the field may be absent now: an older client reads it as always there")
+    } else if !was.0 && now.0 && written {
+        found.breach(line, "the field is required now: an older client that leaves it out is refused")
+    }
+}
+
+/// A bound's range; `open`, where it holds none.
+priv fn range_or(v: Option<str>, open: str) -> Range {
+    Range.parse(v ?? "") ?? base.must(Range.parse(open), "an open range parses")
+}
+
+priv fn bound_breaches(mut found: Found, path: str, kind: str, base_facts: Facts, head: Facts) {
+    let key = (path.clone(), kind.clone())
+    let (was, now) = (base_facts.bounds.get(key), head.bounds.get(key))
+    if was == now { return }
+    let v = base.must(if was.is_some() { was.clone() } else { now.clone() }, "one of them holds it")
+    let fact = "bound $path $kind${if v.is_empty() { "" } else { " $v" }}"
+    let .Some((owner_name, dir)) = owner(path, base_facts, head) else {
+        found.breach(fact, "a bound of a shape the lock does not name changed")
+        return
+    }
+    // a shape or field new in this change has no older client
+    let .Some(t) = base_facts.types.get_view(owner_name) else { return }
+    if path.starts_with("$owner_name.") {
+        let rest = path[owner_name.len() + 1..path.len()]
+        let field = match base.split_once(rest, ".") { .Some((first, _)) => first, .None => rest.clone() }
+        if !t.fields.contains(field) { return }
+    }
+    let (read, written) = (dir.reads_as_out(), dir.reads_as_in())
+    match kind {
+        "range" | "length" | "items" | "props" => {
+            let open = if kind == "range" { ".." } else { "0.." }
+            let (was_r, now_r) = (range_or(was, open), range_or(now, open))
+            if read && !was_r.holds(now_r) {
+                found.breach(fact, "the bound is wider now: an older client reads a value it does not take")
+            } else if written && !now_r.holds(was_r) {
+                found.breach(fact, "the bound is narrower now: an older client sends a value the cell no longer takes")
+            }
+        }
+        "default" => {
+            // it changes what leaving the field out means, where it may be left out
+            // only a field may be left out; one master holds as required never was
+            if field_of(path, base_facts) is .Some((false, _)) {
+                found.breach(fact, "the default changed: an older client that leaves the field out, or reads it left out, means the one it had")
+            }
+        }
+        _ => {
+            // pattern, format, multiple, unique: none is the widest; others compare only as equal
+            match (was, now) {
+                (.Some(_), .None) => if read { found.breach(fact, "the bound is gone: an older client reads a value it does not take") },
+                (.None, .Some(_)) => if written { found.breach(fact, "a new bound: an older client sends a value the cell no longer takes") },
+                (.Some(_), .Some(_)) => found.breach(fact, "the bound changed: an older client sends or reads values of the one it had"),
+                (.None, .None) => {}
+            }
+        }
+    }
+}
+
+/// Who writes a shape, as master and this change say: both, where they
+/// differ, so the stricter rules hold.
+priv fn direction(was: TypeFacts, now: TypeFacts) -> fragment.xtask.wire.openapi.Direction {
+    let both = fragment.xtask.wire.openapi.Direction.Both
+    let d = was.direction ?? both
+    if d == (now.direction ?? both) { d } else { both }
+}
+
+/// The shape a bound's path is in, and who writes it: its longest prefix
+/// either lock names as a type.
+priv fn owner(path: str, was: Facts, head: Facts) -> Option<(str, fragment.xtask.wire.openapi.Direction)> {
+    let at = path.clone()
+    loop {
+        match (was.types.get_view(at), head.types.get_view(at)) {
+            (.Some(a), .Some(b)) => return .Some((at.clone(), direction(a, b))),
+            (.Some(t), .None) | (.None, .Some(t)) => return .Some((at.clone(), t.direction ?? fragment.xtask.wire.openapi.Direction.Both)),
+            (.None, .None) => {}
+        }
+        at = base.rsplit_once(at, ".")?.0
+    }
+}
+
+/// The field a bound's path is, as `facts` holds it: `<type>.<field>`.
+priv fn field_of(path: str, facts: Facts) -> Option<(bool, str)> {
+    let (name, field) = base.rsplit_once(path, ".")?
+    match facts.types.get_view(name) { .Some(t) => t.fields.get(field), .None => .None }
+}

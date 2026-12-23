@@ -1,0 +1,103 @@
+/// An object's storage: its keys, its alarm, and what is done at once.
+namespace worker
+
+@derive(Copy)
+pub struct Storage { js: JsValue }
+
+pub fn Storage.raw(s: Storage) -> JsValue { s.js }
+
+pub fn Storage.sql(s: Storage) -> SqlStorage needs { Host } {
+    SqlStorage { js: s.js.field("sql") }
+}
+
+pub fn Storage.get<T: shape.Serde>(s: Storage, key: str) -> Option<T> needs { Host } fails { base.Oops } {
+    let v = s.js.call_wait("get", [JsValue.from_str(key)]) catch { e => fail e.oops() }
+    if v.is_undefined() { return .None }
+    .Some(v.read<T>()?)
+}
+
+pub fn Storage.put<T: shape.Serde>(s: Storage, key: str, value: T) needs { Host } fails { base.Oops } {
+    s.put_raw(key, JsValue.of(value))?
+}
+
+pub fn Storage.put_raw(s: Storage, key: str, value: JsValue) needs { Host } fails { base.Oops } {
+    s.js.tell_wait("put", [JsValue.from_str(key), value])?
+}
+
+/// A put that holds back no answer (`allowUnconfirmed`).
+pub fn Storage.put_unconfirmed(s: Storage, key: str, value: JsValue) needs { Host } fails { base.Oops } {
+    let options = JsValue.object()
+    put(options, "allowUnconfirmed", JsValue.TRUE)
+    s.js.tell_wait("put", [JsValue.from_str(key), value, options])?
+}
+
+/// Whether there was one.
+pub fn Storage.delete(s: Storage, key: str) -> bool needs { Host } fails { base.Oops } {
+    let had = s.js.call_wait("delete", [JsValue.from_str(key)]) catch { e => fail e.oops() }
+    had.as_bool() ?? fail base.oops("Promise did not return bool")
+}
+
+pub fn Storage.delete_all(s: Storage) needs { Host } fails { base.Oops } {
+    s.js.tell_wait("deleteAll", [])?
+}
+
+/// The keys from `prefix` on, with their values, in order, at most `limit`.
+pub fn Storage.list<T: shape.Serde>(s: Storage, prefix: str, limit: u64) -> Vec<(str, T)> needs { Host } fails { base.Oops } {
+    let options = JsValue.object()
+    put(options, "prefix", JsValue.from_str(prefix))
+    put(options, "limit", JsValue.from_f64(limit.to_f64()))
+    let found = s.js.call_wait("list", [options]) catch { e => fail e.oops() }
+    let pairs = found.items() catch { e => fail e.oops() }
+    let out: Vec<(str, T)> = []
+    for pair in pairs {
+        let key = pair.at(0) catch { e => fail e.oops() }
+        let value = pair.at(1) catch { e => fail e.oops() }
+        out.push((key.as_string() ?? "", value.read<T>()?))
+    }
+    out
+}
+
+/// When an alarm rings.
+@derive(Copy)
+pub enum ScheduledTime { At(f64), After(f64) }
+
+/// At this moment.
+pub fn ScheduledTime.new(date: Date) -> ScheduledTime { .At(date.ms) }
+
+/// So long from now.
+pub fn ScheduledTime.after(d: std.time.Duration) -> ScheduledTime {
+    .After((d.ns / 1_000_000).to_f64())
+}
+
+/// The moment the alarm is set for, milliseconds since 1970; none while its
+/// handler runs, too.
+pub fn Storage.get_alarm(s: Storage) -> Option<i64> needs { Host } fails { base.Oops } {
+    let at = s.js.call_wait("getAlarm", []) catch { e => fail e.oops() }
+    at.as_f64().map({ move ms => ms.to_i64() })
+}
+
+/// Sets the object's one alarm, in the place of the one that was set.
+pub fn Storage.set_alarm(s: Storage, when: ScheduledTime) needs { Host } fails { base.Oops } {
+    let at = match when { .At(ms) => ms, .After(ms) => Host.now() + ms }
+    s.js.tell_wait("setAlarm", [JsValue.from_f64(at)])?
+}
+
+pub fn Storage.delete_alarm(s: Storage) needs { Host } fails { base.Oops } {
+    s.js.tell_wait("deleteAlarm", [])?
+}
+
+/// Runs `f` as one transaction (`transactionSync`): all it writes, or, when
+/// it answers `.Err`, nothing: `storage.transaction_sync({ => try work() })`.
+/// `f` may not wait: that stops the program. The failure is the runtime's,
+/// the commit's included; `f`'s own is in the answer.
+pub fn Storage.transaction_sync<R, E>(s: Storage, f: () -> Result<R, E> from {}) -> Result<R, E> needs { Host } fails { base.Oops } {
+    let answer: Option<Result<R, E>> = .None
+    let code = Host.transaction(s.js.id, |_i: u32, _c: std.ffi.Ctx| -> u32 {
+        let ran = f()
+        let good = ran.is_ok()
+        answer = .Some(ran)
+        if good { 1u32 } else { 0u32 }
+    }, std.ffi.Ctx.null())
+    if code == FAILED { fail thrown() }
+    answer ?? broken("transactionSync returned without running its callback")
+}

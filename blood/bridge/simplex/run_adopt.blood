@@ -1,0 +1,231 @@
+/// An owner's old SimpleX conversation (FIN-463): its stage set aside, read,
+/// and its link bound to it.
+namespace fragment.bridge.simplex.run
+
+/// The move's routine named `f`'s stage: its SimpleX identity, if the
+/// stage holds one, set aside (`stage::take_aside`), off this loop,
+/// with nothing run. Not while its link is bound or being bound, nor a
+/// stage set aside already or under way.
+fn Manager.set_aside(mut me: Manager, f: str, stage_id: str) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    let have = me.slots[i].staged is .Some(st) && st.stage == stage_id
+    if me.slots[i].staging || have || !(me.slots[i].saved.link.phase is .Off) || me.slots[i].adopting.is_some() || !fragment.bridge.simplex.stage.stage_ok(stage_id) {
+        return
+    }
+    if (try fragment.bridge.simplex.stage.begin(me.slots[i].dir, stage_id)) is .Err(e) {
+        fragment.bridge.log.event("simplex.stage_unkept", js.obj([("agent", js.text(f)), ("error", js.text("$e"))]))
+        return
+    }
+    me.slots[i].staged = .None
+    me.slots[i].staging = true
+    fragment.bridge.log.event("simplex.staging", js.obj([("agent", js.text(f)), ("stage", js.text(stage_id))]))
+    me.jobs.go(Job.SetsAside { agent: f.clone(), stage: stage_id.clone(), dir: me.slots[i].dir.clone() })
+}
+
+fn sets_aside(w: Works, agent: str, stage_id: str, dir: str) needs { bridge.All } {
+    let tries = 0u32
+    // bounded: SET_ASIDE_TRIES, then the bridge's next start
+    loop {
+        tries += 1
+        let result = try fragment.bridge.simplex.stage.take_aside(w.h.api, agent, stage_id, dir)
+        if result is .Err(.Transient(why)) && tries < SET_ASIDE_TRIES {
+            let said = fragment.bridge.simplex.wire.cut(why, 200).clone()
+            fragment.bridge.log.event("simplex.stage_retry", js.obj([("agent", js.text(agent)), ("try", js.of(tries)), ("why", js.text(said))]))
+            if !rested(w.stop, os.ms(SET_ASIDE_RETRY_MS)) {
+                return
+            }
+            continue
+        }
+        let _ = tell(w.h.tx, Msg.SetAside { agent: agent.clone(), stage: stage_id.clone(), result })
+        return
+    }
+}
+
+/// A set-aside's end: kept whole, or (no identity in it, or one not
+/// whole, or the stage gone) let go; one the platform did not answer
+/// is tried again at the bridge's next start (`stage::pending`).
+fn Manager.set_aside_ended(mut me: Manager, f: str, stage_id: str, result: Result<fragment.bridge.simplex.stage.Staged, fragment.bridge.simplex.stage.Refusal>) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    me.slots[i].staging = false
+    // the routine waiting on it goes on, whatever the end
+    let waiting = std.mem.replace(mut me.slots[i].waiting, Vec.new_linear<chan.Answer<()>>())
+    Vec.drain_with(move waiting, { move a => { let _ = a.send(()) } })
+    match result {
+        .Ok(staged) => {
+            if me.slots[i].saved.link.phase is .Off {
+                fragment.bridge.log.event("simplex.staged", js.obj([("agent", js.text(f)), ("stage", js.text(stage_id))]))
+                me.slots[i].staged = .Some(staged.clone())
+            } else {
+                // a link made meanwhile: nothing of it to keep
+                fragment.bridge.simplex.stage.forget(me.slots[i].dir)
+            }
+        }
+        .Err(.Transient(why)) => {
+            let said = fragment.bridge.simplex.wire.cut(why, 200).clone()
+            fragment.bridge.log.event("simplex.stage_unread", js.obj([("agent", js.text(f)), ("stage", js.text(stage_id)), ("why", js.text(said))]))
+        }
+        .Err(why) => {
+            let said = fragment.bridge.simplex.wire.cut("$why", 300).clone()
+            fragment.bridge.log.event("simplex.stage_let_go", js.obj([("agent", js.text(f)), ("stage", js.text(stage_id)), ("why", js.text(said))]))
+            fragment.bridge.simplex.stage.forget(me.slots[i].dir)
+        }
+    }
+}
+
+/// An adoption's ticket taken (`nonce`): its staged identity read in
+/// maintenance mode, within `MAINT_MS_MAX`, while no core of its runs.
+/// One not whole, or not its owner's, is let go, its owner told; one
+/// whose core did not run stays, to be tried again.
+fn Manager.adopt_read(mut me: Manager, f: str, nonce: str) -> View needs { bridge.All } fails { Refused } {
+    let i = me.slot(f) ?? fail Refused.new(404, "no agent $f runs on this computer")
+    if !(me.slots[i].adopting is .Some((n, .None)) && n == nonce) {
+        fail Refused.new(409, "another link or an unlink was started meanwhile: start again from your Settings")
+    }
+    let staged = me.slots[i].staged.clone() ?? fail Refused.new(404, "there is no SimpleX chat from your old agent to keep: link SimpleX instead")
+    // no core of its own runs on what it is about to replace, nor under a hold
+    if fragment.bridge.marker.held(me.hold) {
+        me.slots[i].adopting = .None
+        fail Refused.new(503, "this computer is saving: try again in a moment")
+    }
+    me.stop_core(f)
+    match (try me.read_in_maintenance(i, staged.owner)) {
+        .Ok(a) => {
+            fragment.bridge.log.event("simplex.adopt_read", js.obj([
+                ("agent", js.text(f)),
+                ("stage", js.text(staged.stage)),
+                ("newest", js.of(a.newest)),
+                ("leftovers", js.of(a.leftovers.len())),
+            ]))
+            me.slots[i].adopting = .Some((nonce.clone(), .Some(a)))
+            me.slots[i].view(true, .None)
+        }
+        .Err(.Invalid(why)) => {
+            let said = fragment.bridge.simplex.wire.cut(why, 300).clone()
+            fragment.bridge.log.event("simplex.adopt_refused", js.obj([("agent", js.text(f)), ("stage", js.text(staged.stage)), ("why", js.text(said))]))
+            me.slots[i].adopting = .None
+            me.slots[i].staged = .None
+            fragment.bridge.simplex.stage.forget(me.slots[i].dir)
+            me.slots[i].note = .Some("Your old SimpleX chat could not be kept. Link SimpleX to start a new one.")
+            fail Refused.new(422, "your old SimpleX chat could not be kept: link SimpleX instead")
+        }
+        .Err(.Failed(why)) => {
+            let said = fragment.bridge.simplex.wire.cut(why, 300).clone()
+            fragment.bridge.log.event("simplex.adopt_failed", js.obj([("agent", js.text(f)), ("stage", js.text(staged.stage)), ("why", js.text(said))]))
+            me.slots[i].adopting = .None
+            fail Refused.new(502, "SimpleX could not read your old chat just now: try again from your Settings")
+        }
+    }
+}
+
+/// An adoption's door key, registered: kept, the staged identity placed
+/// as the core's databases, its link bound to the owner's contact (its
+/// start this computer's, so no rollback is read into it), the staged
+/// copy let go, and its core started.
+fn Manager.adopted(mut me: Manager, f: str, nonce: str, key: fragment.bridge.simplex.door.Key) -> View needs { bridge.All } fails { Refused } {
+    let generation = me.generation()
+    let i = me.slot(f) ?? fail Refused.new(404, "no agent $f runs on this computer")
+    // only the adoption under way, once read, binds; any other leaves it be
+    let read: Option<Adoption> = match me.slots[i].adopting {
+        .Some((n, .Some(a))) if n == nonce && (me.slots[i].saved.link.phase is .Off) => .Some(a.clone()),
+        _ => .None,
+    }
+    let a = read ?? fail Refused.new(409, "another link or an unlink was started meanwhile: start again from your Settings")
+    me.slots[i].adopting = .None
+    // its key, then its intent, each whole, before anything is placed:
+    // from here on it is finished, whatever stops it midway
+    if (try commits(me.slots[i].dir, key, a)) is .Err(e) {
+        fragment.bridge.log.event("simplex.adopt_uncommitted", js.obj([("agent", js.text(f)), ("error", js.text("$e"))]))
+        fragment.bridge.simplex.door.Key.forget(me.slots[i].dir)
+        fail Refused.new(500, "SimpleX could not keep your old chat: $e")
+    }
+    me.slots[i].door = .Some(key.clone())
+    me.slots[i].tried_again()
+    me.slots[i].committing = .Some(a)
+    me.finish_adoption(f, generation) catch { e => fail Refused.new(500, "SimpleX is still keeping your old chat (${e.says}): it tries again by itself") }
+    me.tick()
+    base.must(me.view(f, .None), "its slot")
+}
+
+priv fn commits(dir: str, key: fragment.bridge.simplex.door.Key, a: Adoption) needs { bridge.All } fails { os.Error } {
+    key.store(dir)?
+    fragment.bridge.simplex.stage.commit(dir, a)?
+}
+
+/// The start this computer is at, as last read.
+fn Manager.generation(me: Manager) -> u64 {
+    match me.computer {
+        .Some(c) => c.generation,
+        .None => 0,
+    }
+}
+
+/// An adoption committed, finished: its core stopped (none runs on what
+/// is replaced), the staged databases placed as its own, its link bound
+/// to the owner's contact at this start's generation and written (an
+/// error is returned, the intent kept to try again, never a link said
+/// bound that its file does not hold), and only then the staged copy
+/// and the intent let go. Each step may run again: a link already bound
+/// to that contact is only let go of its copy.
+fn Manager.finish_adoption(mut me: Manager, f: str, generation: u64) needs { bridge.All } fails { base.Oops } {
+    let i = me.slot(f) ?? return
+    let a = me.slots[i].committing.clone() ?? return
+    me.stop_core(f)
+    if me.slots[i].saved.link.contact() != .Some(a.owner) {
+        match (try me.bind_adopted(i, a, generation)) {
+            .Ok(actions) => {
+                for act in actions {
+                    me.act(f, act)
+                }
+                me.publish_relaying()
+            }
+            .Err(e) => {
+                let said = fragment.bridge.simplex.wire.cut(e.says, 300).clone()
+                fragment.bridge.log.event("simplex.adopt_unfinished", js.obj([("agent", js.text(f)), ("error", js.text(said))]))
+                me.slots[i].commit_at = .Some(clock.after(os.ms(COMMIT_RETRY_MS)))
+                fail e
+            }
+        }
+    }
+    fragment.bridge.simplex.stage.forget(me.slots[i].dir)
+    me.slots[i].staged = .None
+    me.slots[i].committing = .None
+    me.slots[i].commit_at = .None
+    fragment.bridge.log.event("simplex.adopted", js.obj([("agent", js.text(f)), ("newest", js.of(a.newest)), ("leftovers", js.of(a.leftovers.len()))]))
+}
+
+/// Its databases placed, and its link bound and written: what the link asks.
+priv fn Manager.bind_adopted(mut me: Manager, i: u64, a: Adoption, generation: u64) -> Vec<fragment.bridge.simplex.link.Action> needs { bridge.All } fails { base.Oops } {
+    if !(me.slots[i].saved.link.phase is .Off) {
+        fail base.oops("its link is bound to another contact")
+    }
+    fragment.bridge.simplex.stage.place(me.slots[i].dir) catch { e => fail base.oops("its databases: $e") }
+    let next = me.slots[i].saved.clone()
+    next.generation = std.num.max(next.generation, generation)
+    let actions = next.link.apply(fragment.bridge.simplex.link.Input.Adopt { owner: a.owner, name: a.name.clone(), newest: a.newest, leftovers: a.leftovers.clone() })
+    store(me.slots[i].dir, next) catch { e => fail base.oops("its link: $e") }
+    me.slots[i].saved = next
+    actions
+}
+
+/// Each adoption committed and not finished, tried again when due.
+fn Manager.finish_adoptions(mut me: Manager) needs { bridge.All } {
+    let generation = me.generation()
+    let now = clock.now()
+    let due: Vec<str> = []
+    for i in 0..me.slots.len() {
+        if me.slots[i].committing.is_some() && passed(me.slots[i].commit_at, now) {
+            due.push(me.slots[i].agent.fragment.clone())
+        }
+    }
+    for f in due {
+        let _ = try me.finish_adoption(f, generation)
+    }
+}
+
+/// Whether what was put off to `at` is due (`is_none_or(|t| now >= t)`).
+fn passed(at: Option<u64>, now: u64) -> bool {
+    match at {
+        .Some(t) => now >= t,
+        .None => true,
+    }
+}

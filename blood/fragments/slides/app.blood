@@ -1,0 +1,11 @@
+/// A deck: notes on its pages are the package `notes` (the doc's too; a
+/// note's anchor is its page, `p1` for the first). Who presents live posts
+/// their page to the `present` channel, which fragment.json lets editors
+/// and up post to, and the page script (live/slides-live.js) follows; no
+/// code of the app's runs for it.
+namespace slides
+
+@export("app")
+pub fn main() needs { app.Host } {
+    app.serve({ mut ops => notes.with(mut ops) })
+}

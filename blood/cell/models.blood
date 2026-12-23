@@ -1,0 +1,925 @@
+/// The model route (docs/cloudflare-v1.md, decision 23; "Lessons from
+/// cloudflare/agents" 7 and 8; spike S4): one OpenAI-shaped chat
+/// completion on a route's model, metered on its payer's ledger.
+///
+/// Every call goes through the pipe (crate::pipe): gated beside it, then
+/// made, bounded (`fragment_core::models`: the route's model, the capped
+/// `max_tokens`, its `reasoning_effort` clamped, none of the client's
+/// headers), and charged after its answer, never in its way: its last,
+/// cumulative usage (input less what was cached) as one meter row under a
+/// reference of its own (`aig:<hex>`). A call the model refused or that
+/// never reached it used nothing, and is charged nothing; one that
+/// reported no usage (its stream broke) is charged nothing too, said aloud.
+/// A stream is charged at its `[DONE]`, not at its end: the gateway has held
+/// one open ~150 s after its answer. Nothing of the request or its answer
+/// is kept: only the usage, on the ledger, and the call's timing on its
+/// `model.settled` line (`first_ms`, `ms`, `calls`).
+///
+/// A call whose model fails before answering anything (not reached, 429,
+/// or a 5xx; on an OpenAI-compatible API, where the key is the platform's,
+/// also 401, 402, 403 or 404: `fragment_core::models::falls_back`, a 401 or
+/// 402 logged aloud as `model.platform-key`) is made once more, the same,
+/// on its slot's own fallback (`fragment_core::models::Models::
+/// fallback_of`, `Tries`), however the call named the slot: the one its
+/// slot's config names, if any (an image only to one that reads images:
+/// `fallback_for_input`). It is logged as `model.fallback`, and
+/// charged as the fallback's. Not a race: the fallback is called only
+/// after the model failed. An answer that began is final, and the
+/// fallback's failure is passed through as any. A transcription has none.
+///
+/// Where a model runs is the deployment's (`FRAGMENT_MODELS`, config.rs;
+/// decision 61), on one of two kinds of upstream, one input:
+/// - Workers AI (`workers_ai`). Production calls the Worker's `AI` binding
+///   through the deployment's AI Gateway (`AI_GATEWAY_ID`), its logs off
+///   and its metadata opaque ids (`opaque`). Dev and the e2e set
+///   `FRAGMENT_AI_URL` instead, and the same input is POSTed to
+///   `<url>/run/<model>`, its answer read the same way: a lower-rung fake
+///   at the vendor boundary (crates/fakes, `workers_ai`), never product
+///   proof. A job's image step calls its model here (`run`), and a
+///   transcription slot on Workers AI its own.
+/// - An OpenAI-compatible API (`openai`, OpenRouter's or Finite
+///   Private's): the same input, the slot's own fields over the client's
+///   (its config's `body`: OpenRouter's provider routing) and its model's
+///   id, POSTed to `<base_url>/chat/completions` with the key bound for the
+///   call's slot (keys.rs) as its bearer token, and no metadata (its limit
+///   is its key's). Its answers are OpenAI's shape already, its usage the
+///   whole call's wherever a chunk carries it (`Stream::on`). The e2e's is
+///   the same fake's OpenAI-compatible face.
+///
+/// A job's text step makes a route's call the same way, streamed, falling
+/// back the same, unmetered here (`streamed`: ai.rs meters it).
+///
+/// Who calls: an agent, `POST /api/models/v1/chat/completions` (`route`),
+/// signed by the agent (its computer's model intercept signs it), `for`
+/// naming whom it acts for and `fragment` the turn's fragment; `complete`
+/// is the call itself. The payer is the agent's owner (decision 36).
+/// A call names a route (the deployment's `models.routes`, by its name),
+/// `vision`: its route's vision model, for a runtime's calls about an
+/// image (Hermes' screenshots), or `fallback`: its route's fallback, for a
+/// runtime's own switch when its model stalls (Hermes'
+/// `fallback_providers`), each metered the same way; or a slot by its
+/// model's own id (`Models::named`: the slot of the route its
+/// `x-fragment-tier` says, when that slot runs it, else the first that
+/// does), which `GET /api/models/v1/models` lists (`list_route`).
+/// A fragment someone else owns is asked whether it is still open under its
+/// cap first (decision 26).
+///
+/// Transcription (decision 9: a voice memo is one the agent transcribes
+/// itself): `POST /api/models/v1/audio/transcriptions`, OpenAI's multipart
+/// shape, `model` the route's `whisper` (`transcription_route`), runs on
+/// the deployment's transcription slot (`models.transcription`): a Workers
+/// AI model on the same transport, sent Whisper's input, or an
+/// OpenAI-compatible API, sent OpenAI's form at `<base_url>/audio/
+/// transcriptions` with the slot's key; charged at the length its model
+/// heard, at the slot's price (`fragment_core::transcribe`). A deployment
+/// that names none transcribes nothing. It names no fragment: its agent's
+/// owner pays, under no fragment's cap, as a call through the model
+/// intercept does.
+///
+/// Decisions: `POST /api/models/v1/decide` (`decide_route`), a job's
+/// `ai.decide` input with its media inline, on the Clef family
+/// (fragment_core::decide) over the same transport, from the same caller
+/// as `route`, charged at the input tokens it counted; no fallback (a
+/// decision's answer is its model's).
+namespace fragment.cell.models
+
+/// An unstreamed answer, or a refusal, read whole: at most `MAX_TOKENS`
+/// of text and its JSON.
+priv const ANSWER_MAX_BYTES: u64 = 8 * 1024 * 1024
+/// A refusal passed on: what a client reads of one (a message, not a
+/// document).
+priv const REFUSAL_MAX_CHARS: u64 = 4096
+
+/// The fragment a call is spent in: its name and owner, and whether the
+/// spender is that owner, or an agent of theirs acting for them (caps
+/// stop everyone else's: decision 26).
+pub struct InFragment {
+    pub name: str,
+    pub owner: str,
+    pub by_owner: bool,
+}
+
+/// One model call: who pays, which agent makes it, where, on which route's
+/// slot, the client's OpenAI-shaped body, and whether it streams.
+pub struct ModelCall {
+    /// The person whose ledger pays: the agent's owner.
+    pub payer: str,
+    /// The agent making the call (its identity), when one does.
+    pub agent: Option<str>,
+    pub fragment: Option<InFragment>,
+    pub named: fragment.core.models.Named,
+    /// The route its caller runs on (its `x-fragment-tier`), by its place
+    /// in `Models::routes`: whose `vision` and `fallback` it runs
+    /// (`Models::route_for`).
+    pub route: Option<u64>,
+    pub body: std.json.Value,
+    pub stream: bool,
+}
+
+// Work a call leaves to finish after its answer has started (its charge),
+// on the router's `Context` or a Durable Object's `State`:
+// `fragment.cell.later.Background`.
+
+/// The opaque id the AI Gateway's metadata carries for an identity: the
+/// first 16 hex of its SHA-256, never a name or an email (spike S4: the
+/// gateway keeps a metadata row per call even with its logs off).
+pub fn opaque(identity: str) -> str {
+    let digest = std.crypto.sha256(base.bytes(identity))
+    std.enc.hex_str(digest[..8])
+}
+
+priv fn refused(why: fragment.core.models.Refusal) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.invalid(why.message())
+}
+
+/// A call's charge, after its answer: its bill (crate::pipe), and the
+/// call's timing for its log line.
+pub struct Charge {
+    priv env: worker.Env,
+    priv bill: fragment.cell.pipe.Bill,
+    /// The model whose answer the call's is (the fallback's, when it fell back).
+    priv model: str,
+    /// What the call named: a route, an alias, a slot, `whisper` or `decide`.
+    priv name: str,
+    /// When its first try was made: its log line says how long it took.
+    priv t0: i64,
+    /// Its tries (a second when the first fell back).
+    priv calls: u32,
+    /// When the model began to answer, ms after `t0`: a stream's first
+    /// data line, or an answer read whole's status.
+    priv first_ms: Option<i64>,
+}
+
+/// The call's end, charged through the pipe (`pipe::settle`): its
+/// usage, priced by the payer's ledger, or none, charged nothing. Its
+/// log line says its timing (docs/api.md, Models: a latency lane
+/// reads it).
+pub fn Charge.charge(me: Charge, usage: Option<fragment.core.price.usage.Usage>, log_id: Option<str>) needs { worker.Host } {
+    let ms = fragment.cell.js.now_ms() - me.t0
+    // one line per event: `wrangler tail` drops lines (lesson 14)
+    worker.console_log(shape.text(js.obj([
+        ("event", js.text("model.settled")),
+        ("ref", shape.of(me.bill.reference)),
+        ("logId", shape.of(log_id)),
+        ("tier", shape.of(me.name)),
+        ("model", shape.of(me.model)),
+        ("usage", shape.of(usage)),
+        ("first_ms", shape.of(me.first_ms)),
+        ("ms", shape.of(ms)),
+        ("calls", shape.of(me.calls)),
+    ])))
+    fragment.cell.pipe.settle(me.env, [(me.bill.clone(), usage.clone())])
+}
+
+/// `charge`, as work after the answer.
+priv fn Charge.later(move me: Charge, after: fragment.cell.later.Background, usage: Option<fragment.core.price.usage.Usage>, log_id: Option<str>) needs { worker.Host } {
+    after.later(.Charge { charge: me, usage: usage.clone(), log_id: log_id.clone() })
+}
+
+/// Asks the pipe's gate whether `payer` may make an agent's call
+/// (`pipe::gate`, beside it), and the call's charge.
+priv fn gate(env: worker.Env, payer: str, agent: Option<str>, frag: Option<InFragment>, model: str, name: str, after: fragment.cell.later.Background) -> Charge needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let frag = fragment.cell.pipe.gate(env, payer, frag, after)?
+    let bill = fragment.cell.pipe.Bill { payer: payer.clone(), reference: "aig:${fragment.cell.js.random_hex(16)}", agent: agent.clone(), fragment: frag, computer: .None }
+    Charge { env: env.clone(), bill, model: model.clone(), name: name.clone(), t0: fragment.cell.js.now_ms(), calls: 1, first_ms: .None }
+}
+
+/// The bytes `body` encodes to: a body `route` read within the cap may
+/// write longer (`1e-5` is `0.00001`).
+priv fn encoded_len(body: std.json.Value) -> u64 {
+    shape.text(body).len()
+}
+
+/// A refusal of the model's, passed on as it came: the call used nothing,
+/// and is charged nothing.
+priv fn passed(status: u16, move text: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let resp = (worker.Response.ok(text) catch { e => fail e.cell() }).with_status(status)
+    resp.headers_mut().set("content-type", "application/json") catch { e => fail e.cell() }
+    resp
+}
+
+/// One model call, metered (the module's doc): its answer as the client
+/// reads it, OpenAI's shape. It is charged by `after`, after its answer
+/// (a stream's at its `[DONE]`, whether or not the client read it to its
+/// end).
+pub fn complete(env: worker.Env, call: ModelCall, after: fragment.cell.later.Background) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cfg = fragment.cell.config.Config.from_env(env)
+    let body_bytes = encoded_len(call.body)
+    if body_bytes > fragment.core.models.MODEL_BODY_MAX_BYTES {
+        fail fragment.cell.error.CellError.too_large("a model call", body_bytes, fragment.core.models.MODEL_BODY_MAX_BYTES)
+    }
+    let model = cfg.models.capped_for(call.named, call.route)
+    let bounded = fragment.core.models.bound(model, call.body, call.stream) catch { e => fail refused(e) }
+    let charge = gate(env, call.payer, call.agent, call.fragment, bounded.model.id(), cfg.models.name_of(call.named), after)?
+    let meta = Metadata { user_id: opaque(call.payer), agent_id: call.agent.clone().map({ move a => opaque(a) }) }
+    // as its slot falls back, however the call named it (#589's review)
+    let fallback = cfg.models.fallback_for_input(bounded.model.slot, bounded.input)
+    let (answer, model, calls) = tried(env, cfg, bounded, fallback, meta)
+    charge.model = model.id()
+    charge.calls = calls
+    // its stream is read as the API that answered streams
+    let api = model.upstream.clone()
+    let model = model.id()
+    // not reached, or refused: it used nothing, and nothing is charged
+    let upstream = answer?
+    let status = upstream.status_code()
+    let log_id = upstream.headers().get("cf-aig-log-id") catch { e => fail e.cell() }
+    if status != 200 {
+        return passed(status, bounded_text(upstream))?
+    }
+    if !bounded.stream {
+        charge.first_ms = .Some(fragment.cell.js.now_ms() - charge.t0)
+        let bytes = match (try read_whole(upstream)) {
+            .Ok(b) => b,
+            .Err(e) => {
+                // what it used is unknown
+                charge.later(after, .None, log_id)
+                fail e
+            }
+        }
+        let usage = (try js.parse_bytes(bytes)).ok().and_then({ move v => api.used(model, js.at(v, "usage")) })
+        charge.later(after, usage, log_id)
+        let resp = worker.Response.from_bytes(bytes) catch { e => fail e.cell() }
+        resp.headers_mut().set("content-type", "application/json") catch { e => fail e.cell() }
+        return resp
+    }
+    let source = match upstream.body() {
+        .Stream(source) => source,
+        _ => {
+            charge.later(after, .None, log_id)
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "the model's stream had no body")
+        }
+    }
+    // One reader, read to its end: each chunk is read once, the client sent
+    // its lines in OpenAI's shape (`Stream`) as they come, and the call
+    // metered from the same lines, so a client that goes away mid-answer
+    // does not leave the call uncharged. The call is charged at its
+    // `[DONE]`, where its usage is whole: a gateway has held a stream open
+    // ~150 s past it, and a charge at the stream's end came that late, or
+    // was cut with the Worker's waitUntil. The stream is read on to its
+    // end after `[DONE]` while the charge is made, as it always was, and
+    // the client's answer ends with it, never waiting on the charge.
+    let client = worker.Pipe.new()
+    after.later(.Read(Reading { source, to_client: client.writer, api, model, charge, log_id }))
+    let resp = worker.Response.from_stream(client.body) catch { e => fail e.cell() }
+    resp.headers_mut().set("content-type", "text/event-stream") catch { e => fail e.cell() }
+    resp.headers_mut().set("cache-control", "no-cache") catch { e => fail e.cell() }
+    resp
+}
+
+/// A model's stream and what reads it to its end (`complete`).
+pub struct Reading {
+    priv source: worker.ReadableStream,
+    priv to_client: worker.PipeWriter,
+    priv api: fragment.core.models.Upstream,
+    priv model: str,
+    priv charge: Charge,
+    priv log_id: Option<str>,
+}
+
+/// The read past the answer: `complete` says why it is one reader's.
+pub fn Reading.run(move me: Reading) needs { worker.Host } {
+    let (api, to_client) = (me.api, me.to_client)
+    let stream = fragment.core.models.Stream.default().on(api)
+    let bytes = worker.ByteStream.from(me.source) catch { e => base.broken("a body is a stream: $e") }
+    let (broke, ended) = (false, false)
+    // bounded by the model's answer: at most the tier's max_tokens,
+    // then its `[DONE]` or the stream's end
+    while !stream.done() {
+        match (try bytes.next()) {
+            .Ok(.Some(c)) => {
+                let out: Option<Vec<u8>> = .Some([])
+                stream.push(c, mut out)
+                // a client gone away is sent nothing more, and the call read on
+                if out is .Some(lines) && !lines.is_empty() { let _ = to_client.send(lines) }
+            }
+            .Ok(.None) => {
+                ended = true
+                break
+            }
+            .Err(e) => {
+                to_client.fail_with(e)
+                broke = true
+                break
+            }
+        }
+        if me.charge.first_ms.is_none() && stream.began() {
+            me.charge.first_ms = .Some(fragment.cell.js.now_ms() - me.charge.t0)
+        }
+    }
+    if !broke && !stream.done() {
+        let out: Option<Vec<u8>> = .Some([])
+        stream.finish(mut out)
+        if out is .Some(lines) && !lines.is_empty() { let _ = to_client.send(lines) }
+    }
+    let usage: Option<fragment.core.price.usage.Usage> = if broke { .None } else { stream.usage().and_then({ move u => api.used(me.model, u) }) }
+    let (charge, log_id) = (me.charge, me.log_id)
+    let _done = worker.join({ => charge.charge(usage, log_id) }, { =>
+        // bounded by the stream's end: nothing after `[DONE]` is the answer's
+        while stream.done() && !ended && !broke {
+            match (try bytes.next()) {
+                .Ok(.Some(_)) => {}
+                .Ok(.None) => break,
+                .Err(e) => {
+                    to_client.fail_with(e)
+                    broke = true
+                }
+            }
+        }
+        if !broke { to_client.close() }
+    })
+}
+
+/// A job's text step's call (ai.rs): one bounded, streamed call of a route,
+/// where the deployment runs it, unmetered, falling back as `complete`'s
+/// does, the same request (its tools too) to the fallback model.
+pub struct Streamed {
+    /// The answer that is the call's, its body unread: a refusal's to read
+    /// whole, a 200's to read to its `[DONE]`.
+    pub answer: worker.Response,
+    pub log_id: Option<str>,
+    /// The model whose answer it is: its caller meters it as that model's.
+    pub model: str,
+    /// Where that model runs: its stream is read as that API streams
+    /// (`Stream::on`).
+    pub upstream: fragment.core.models.Upstream,
+    /// Its tries (a second when the first fell back).
+    pub calls: u32,
+}
+
+/// `Streamed`'s call; the caller keeps what it bought before it settles.
+pub fn streamed(env: worker.Env, bounded: fragment.core.models.Bounded, payer: str, agent: Option<str>) -> Streamed needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert bounded.stream // a step's call streams: its answer is read as it comes
+    let cfg = fragment.cell.config.Config.from_env(env)
+    let meta = Metadata { user_id: opaque(payer), agent_id: agent.clone().map({ move a => opaque(a) }) }
+    // a step names its route: it falls back as that route's slot does
+    let fallback = cfg.models.fallback_for_input(bounded.model.slot, bounded.input)
+    let (answer, model, calls) = tried(env, cfg, bounded, fallback, meta)
+    let answer = answer?
+    let log_id = answer.headers().get("cf-aig-log-id") catch { e => fail e.cell() }
+    Streamed { answer, log_id, model: model.id(), upstream: model.upstream, calls }
+}
+
+/// A bounded call made on its model, then, when that one fails before
+/// answering anything, once more on `fallback` (`Tries`: at most two
+/// tries, the second only after the first failed): the answer that is the
+/// call's, its body unread, the model whose answer it is, and the tries.
+priv fn tried(env: worker.Env, cfg: fragment.cell.config.Config, bounded: fragment.core.models.Bounded, fallback: Option<fragment.core.models.Model>, meta: Metadata) -> (Result<worker.Response, fragment.cell.error.CellError>, fragment.core.models.Model, u32) needs { worker.Host } {
+    let tries = fragment.core.models.Tries.new(bounded.model.clone(), fallback.clone())
+    // the input again with a smaller cap, when the fallback's is
+    let lowered: Option<std.json.Value> = .None
+    let calls = 0u32
+    // bounded by `Tries`: a second try at most
+    loop {
+        let model = tries.model()
+        let t0 = fragment.cell.js.now_ms()
+        calls += 1
+        let answer = if lowered is .Some(input) { try transport(env, cfg, model, input, meta) } else { try transport(env, cfg, model, bounded.input, meta) }
+        let status: Option<u16> = if answer is .Ok(resp) { .Some(resp.status_code()) } else { .None }
+        // the platform's own key refused or its credit spent, on any try (a
+        // fallback's own key too): every call to it falls back, or fails
+        // where it has none, until someone fixes it
+        if status is .Some(s) && fragment.core.models.key_alarm(model.upstream, s) is .Some(alarm) {
+            worker.console_error(shape.text(js.obj([
+                ("event", js.text("model.platform-key")),
+                ("model", shape.of(model.id())),
+                ("status", shape.of(status)),
+                ("alarm", shape.of(alarm)),
+            ])))
+        }
+        let done = if status is .Some(s) { fragment.core.models.Tried.Answered(s) } else { fragment.core.models.Tried.Unreached }
+        let .Some(next) = tries.after(done) else { return (answer, model, calls) }
+        // its answer read and let go, as before (an unread body holds its
+        // connection); its status logged, never the vendor's words, which
+        // may echo the input (FIN-1108)
+        if answer is .Ok(failed) {
+            let _said = bounded_text(failed)
+        }
+        worker.console_log(shape.text(js.obj([
+            ("event", js.text("model.fallback")),
+            ("from", shape.of(model.id())),
+            ("to", shape.of(next.id())),
+            ("status", shape.of(status)),
+            ("ms", shape.of(fragment.cell.js.now_ms() - t0)),
+        ])))
+        // Deep may fall back to Fast: its smaller cap still holds. Never
+        // raise the caller's count, and copy the prompt only on this path.
+        let cap = (cfg.models.opts(next.slot).max_tokens ?? fragment.core.models.MAX_TOKENS)
+        if bounded.max_tokens > cap {
+            let input = lowered ?? bounded.input.clone()
+            js.put(mut input, "max_tokens", shape.of(cap))
+            lowered = .Some(input)
+        }
+    }
+}
+
+/// One call of a Workers AI model with its input, unmetered and read whole
+/// (a job's image or decision step: ai.rs, whose caller bounds the input and meters
+/// it).
+pub fn run(env: worker.Env, model: str, input: std.json.Value, payer: str, agent: Option<str>) -> (u16, Vec<u8>, Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let meta = Metadata { user_id: opaque(payer), agent_id: agent.clone().map({ move a => opaque(a) }) }
+    let resp = workers_ai(env, fragment.cell.config.Config.from_env(env), model, input, meta)?
+    let status = resp.status_code()
+    let log_id = resp.headers().get("cf-aig-log-id") catch { e => fail e.cell() }
+    let bytes = read_whole(resp)?
+    (status, bytes, log_id)
+}
+
+/// One call of a Workers AI model whose input is a multipart form, its
+/// `fields` (an icon's drawing: crate::icon), unmetered and read whole,
+/// with the neurons Workers AI said it cost (`cf-ai-neurons`). Through
+/// the binding without the gateway (`js::ai_run_form`); in dev and the
+/// e2e, the fields as JSON to the fake, as `run` sends its input.
+pub fn run_form(env: worker.Env, model: str, fields: std.json.Value, payer: str) -> (u16, Vec<u8>, Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cfg = fragment.cell.config.Config.from_env(env)
+    let resp = match cfg.ai_url {
+        .Some(_) => workers_ai(env, cfg, model, fields, Metadata { user_id: opaque(payer), agent_id: .None })?,
+        .None => {
+            let fields = (js.object(fields) ?? fail fragment.cell.error.CellError.host("a form's fields are an object"))
+            fragment.cell.js.ai_run_form(env.raw(), model, fields) catch { _ => fail unanswered("run-form") }
+        }
+    }
+    let status = resp.status_code()
+    let neurons = resp.headers().get("cf-ai-neurons") catch { e => fail e.cell() }
+    let bytes = read_whole(resp)?
+    (status, bytes, neurons)
+}
+
+/// The AI Gateway's metadata for a call: opaque ids only.
+priv struct Metadata {
+    priv user_id: str,
+    priv agent_id: Option<str>,
+}
+
+/// Makes a bounded call on `model`, where the deployment runs it.
+priv fn transport(env: worker.Env, cfg: fragment.cell.config.Config, model: fragment.core.models.Model, input: std.json.Value, meta: Metadata) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match model.upstream {
+        .WorkersAi { model } => workers_ai(env, cfg, model, input, meta)?,
+        .Openai { base_url, model: id, body, .. } => openai(env, model.slot, base_url, "/chat/completions", fragment.core.models.openai_request(input, id, body))?,
+    }
+}
+
+/// Makes a bounded call on an OpenAI-compatible API: `body` (the input, the
+/// slot's own fields and the model's id: `openai_request`; an embeddings
+/// call's `embed::request`), POSTed to `<base_url><path>` with the key
+/// bound for the call's slot (`keys::model_key`) as its bearer token, and
+/// nothing of the client's or of the payer's. A key the deployment does
+/// not bind is a model not reached (its call falls back), said in the log
+/// without it.
+priv fn openai(env: worker.Env, slot: str, base_url: str, path: str, body: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let key = fragment.cell.keys.model_key(env, slot)?
+    keyed(key, base_url, path, body)?
+}
+
+/// `openai`, its key read already.
+priv fn keyed(key: str, base_url: str, path: str, body: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    keyed_as(key, base_url, path, "application/json", worker.JsValue.from_str(body))?
+}
+
+/// `keyed`'s call, its body `body` of `content_type` (a transcription's
+/// form: `transcribe::openai_form`). A redirect is never followed: the
+/// platform's key and the call's body go only to the API its slot names,
+/// never on to wherever that API points (a fetch that follows one sends
+/// both), and the redirect is that API's answer, a refusal as any other.
+/// `manual`, as workerd takes no `error` (it throws as the request is
+/// made).
+priv fn keyed_as(key: str, base_url: str, path: str, content_type: str, body: worker.JsValue) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let h = worker.Headers.new()
+    h.set("content-type", content_type) catch { e => fail e.cell() }
+    h.set("authorization", "Bearer $key") catch { e => fail e.cell() }
+    let init = worker.RequestInit.new()
+    init.with_method(worker.Method.Post)
+    init.with_headers(h)
+    init.with_body(.Some(body))
+    init.with_redirect(worker.RequestRedirect.Manual)
+    let req = worker.Request.new_with_init("$base_url$path", init) catch { e => fail e.cell() }
+    worker.Fetch.Request(req).send() catch { _ => fail unanswered("fetch") }
+}
+
+/// Makes a bounded call: `input` to Workers AI's `model`, through the AI
+/// binding and the deployment's gateway, or, in dev and the e2e, to the
+/// fake at `FRAGMENT_AI_URL`.
+priv fn workers_ai(env: worker.Env, cfg: fragment.cell.config.Config, model: str, input: std.json.Value, meta: Metadata) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let metadata = js.obj([("user_id", shape.of(meta.user_id))])
+    if meta.agent_id is .Some(agent) {
+        js.put(mut metadata, "agent_id", shape.of(agent))
+    }
+    // GLM caches a prefix per session: an agent's calls share theirs (lesson 8)
+    let headers = match meta.agent_id {
+        .Some(agent) => js.obj([("x-session-affinity", shape.of(agent))]),
+        .None => js.obj([]),
+    }
+    if cfg.ai_url is .Some(url) {
+        // the lower rung: the binding's input, to a fake at the vendor boundary
+        let h = worker.Headers.new()
+        h.set("content-type", "application/json") catch { e => fail e.cell() }
+        h.set("x-fragment-ai-metadata", shape.text(metadata)) catch { e => fail e.cell() }
+        if meta.agent_id is .Some(agent) {
+            h.set("x-session-affinity", agent) catch { e => fail e.cell() }
+        }
+        let init = worker.RequestInit.new()
+        init.with_method(worker.Method.Post)
+        init.with_headers(h)
+        init.with_body(.Some(worker.JsValue.from_str(shape.text(input))))
+        let req = worker.Request.new_with_init("$url/run/$model", init) catch { e => fail e.cell() }
+        return worker.Fetch.Request(req).send() catch { _ => fail unanswered("fetch") }
+    }
+    let .Some(gateway) = cfg.ai_gateway_id else {
+        fail fragment.cell.error.CellError.host("this deployment has no model route: set AI_GATEWAY_ID (its AI Gateway)")
+    }
+    let options = js.obj([
+        ("gateway", js.obj([("id", shape.of(gateway)), ("metadata", shape.of(metadata)), ("collectLog", js.yes(false))])),
+        ("extraHeaders", shape.of(headers)),
+    ])
+    fragment.cell.js.ai_run(env.raw(), model, input, options) catch { _ => fail unanswered("run") }
+}
+
+/// A model call that got no answer: its line says which call (status 0:
+/// none came), never the binding's exception or the fetch's failure,
+/// whose words may echo what was sent (FIN-1108); the refusal says only
+/// that (docs/security/error-responses.md).
+priv fn unanswered(call: str) -> fragment.cell.error.CellError needs { worker.Host } {
+    fragment.cell.error.vendor_said("models", call, 0, "")
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "the model did not answer")
+}
+
+/// An answer's body, at most `ANSWER_MAX_BYTES` (read no further).
+pub fn read_whole(resp: worker.Response) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let answer = resp.clone()
+    match fragment.cell.cs.read_answer(mut answer, ANSWER_MAX_BYTES)? {
+        (_, true) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "the model's answer is over $ANSWER_MAX_BYTES bytes"),
+        (bytes, false) => bytes,
+    }
+}
+
+/// A refusal's body as text, cut to what a client reads (and read no further).
+priv fn bounded_text(resp: worker.Response) -> str needs { worker.Host } {
+    let answer = resp.clone()
+    let bytes: Vec<u8> = match (try fragment.cell.cs.read_answer(mut answer, 4 * REFUSAL_MAX_CHARS)) {
+        .Ok((bytes, _)) => bytes,
+        .Err(_) => [],
+    }
+    base.first_chars(std.text.from_utf8_lossy(bytes), REFUSAL_MAX_CHARS)
+}
+
+/// `POST /api/models/v1/chat/completions[?fragment=<name>]`: an agent's
+/// model call, signed by the agent (`for` names whom it acts for), its
+/// `model` one of the route's names (a route's, `vision`, `fallback`) or a
+/// model's id, read with the route its `x-fragment-tier` says
+/// (`Models::named`). Its owner pays; `fragment` (one the agent is in) is
+/// where the turn is, for that fragment's cap.
+pub fn route(req: worker.Request, env: worker.Env, url: std.url.Url, after: fragment.cell.later.Background) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let body = fragment.cell.read_body(req, fragment.core.models.MODEL_BODY_MAX_BYTES)?
+    let caller = caller(env, req, url, body)?
+    let v: std.json.Value = js.parse_bytes(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+    let models = fragment.cell.config.Config.from_env(env).models
+    let tier = req.headers().get(fragment.core.models.TIER_HEADER) catch { e => fail e.cell() }
+    let route: Option<u64> = match tier {
+        .None => .None,
+        .Some(t) => .Some((models.route_named(base.trim(t)) ?? fail fragment.cell.error.CellError.invalid("${fragment.core.models.TIER_HEADER} names ${models.unknown_route().message()}"))),
+    }
+    let named = match js.object(v).and_then({ move o => o.get("model") }) {
+        .None | .Some(.Null) => named_slot(models, .None, route)?,
+        .Some(.Str { value: m }) => named_slot(models, .Some(m), route)?,
+        .Some(_) => fail fragment.cell.error.CellError.invalid(models.unknown().message()),
+    }
+    let stream = js.is_true(v, "stream")
+    let call = ModelCall { payer: caller.owner.clone(), agent: .Some(caller.agent.clone()), fragment: caller.in_fragment(), named, route, body: v, stream }
+    complete(env, call, after)?
+}
+
+/// The slot a call's `model` names (`Models.named`), or its refusal.
+priv fn named_slot(models: fragment.core.models.Models, model: Option<str>, route: Option<u64>) -> fragment.core.models.Named fails { fragment.cell.error.CellError } {
+    models.named(model, route) catch { e => fail fragment.cell.error.CellError.invalid(e.message()) }
+}
+
+/// `GET /api/models/v1/models`: the ids an agent's call may name, OpenAI's
+/// list (`Models::listed`), nothing of where each runs. Signed by an agent,
+/// as the route's other calls are; a computer's guest asks its model
+/// intercept (`GET /v1/models`), which answers it itself.
+pub fn list_route(req: worker.Request, env: worker.Env, url: std.url.Url) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let agent = fragment.cell.signer_for(env, req, url, [])?
+    if agent.identity.kind != fragment.proto.IdentityKind.Agent {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "the model route is an agent's: its owner pays for its calls")
+    }
+    worker.Response.from_json(fragment.cell.config.Config.from_env(env).models.listed()) catch { e => fail e.cell() }
+}
+
+/// Who calls an agent's route (`route`, `decide_route`): the signer, an
+/// agent (`for` names whom it acts for); its owner, who pays; and the
+/// fragment `fragment` names, one it is in, where the call is spent.
+priv struct Caller {
+    priv agent: str,
+    priv owner: str,
+    /// The fragment named: its name, its owner, and whether that owner
+    /// spends there (the agent as itself, or for its owner, in its owner's).
+    priv fragment: Option<(str, str, bool)>,
+}
+
+priv fn Caller.in_fragment(me: Caller) -> Option<InFragment> {
+    me.fragment.clone().map({ move pair => let (name, owner, by_owner) = pair; InFragment { name, owner, by_owner } })
+}
+
+/// The caller of an agent's route, checked: signed by an agent, naming at
+/// most one `fragment`, one it is in.
+priv fn caller(env: worker.Env, req: worker.Request, url: std.url.Url, body: [u8]) -> Caller needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let agent = fragment.cell.signer_for(env, req, url, body)?
+    if agent.identity.kind != fragment.proto.IdentityKind.Agent {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "the model route is an agent's: its owner pays for its calls")
+    }
+    let owner = (agent.identity.owner.clone() ?? fail fragment.cell.error.CellError.host("an agent without an owner"))
+    let fragments = forms.of_url(url).filter({ pair => let (k, _) = pair; k == "fragment" }).map({ pair => let (_, v) = pair; v.clone() })
+    let named = seq.first(fragments)
+    if fragments.len() > 1 {
+        fail fragment.cell.error.CellError.invalid("`fragment` is named once")
+    }
+    let .Some(name) = named else { return Caller { agent: agent.identity.id.clone(), owner, fragment: .None } }
+    if !fragment.proto.valid_fragment_name(name) {
+        fail fragment.cell.error.CellError.invalid("`fragment` is a fragment's name, <label>--<suffix>")
+    }
+    let answer = fragment.cell.fragment.pass(env, name, fragment.cell.fragment.calls.Whose { principal: agent.identity.id.clone() })?
+    if answer.status_code() != 200 {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no fragment $name")
+    }
+    let whose = fragment.cell.read_json<fragment.cell.fragment.calls.Owned>(answer) catch { e => fail e.cell() }
+    if !whose.member {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a model call names a fragment its agent is in, and it is not in $name")
+    }
+    // the owner's own: the agent acting as itself, or for its owner, in its owner's fragment
+    let for_owner = !(agent.acting_for is .Some(asker) && !(fragment.core.permit.owner_is(asker, owner)))
+    let by_owner = fragment.core.permit.owner_is(whose.owner, owner) && for_owner
+    Caller { agent: agent.identity.id.clone(), owner, fragment: .Some((name, whose.owner, by_owner)) }
+}
+
+/// `POST /api/models/v1/decide[?fragment=<name>]`: an agent's decision
+/// (docs/api.md, Models), its body a job's `ai.decide` input with its
+/// media inline (fragment_core::decide), checked as a step is before
+/// anything is sent; its caller, payer and fragment `route`'s. It is
+/// charged, after its answer, at the input tokens the model counted
+/// (output is free). Its answer is the step's, `{model, answers, usage}`.
+/// A call the model refuses is charged nothing and its refusal passed
+/// through; an answer that does not answer what was asked is charged (it
+/// was paid for) and answered 502.
+pub fn decide_route(req: worker.Request, env: worker.Env, url: std.url.Url, after: fragment.cell.later.Background) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let body = fragment.cell.read_body(req, fragment.core.models.MODEL_BODY_MAX_BYTES)?
+    let caller = caller(env, req, url, body)?
+    let asked: std.json.Value = js.parse_bytes(body) catch { e => fail fragment.cell.error.CellError.invalid("a decision is JSON: ${js.says(e)}") }
+    let call = fragment.core.decide.bound(asked, fragment.core.decide.Asker.Agent) catch { why => fail fragment.cell.error.CellError.invalid(why.message()) }
+    let model = call.model
+    let charge = gate(env, caller.owner, .Some(caller.agent.clone()), caller.in_fragment(), model.id(), DECIDE, after)?
+    let input = call.input([])
+    let answered = try run(env, model.id(), input, caller.owner, .Some(caller.agent))
+    // not reached: it used nothing, and nothing is charged
+    let (status, bytes, log_id) = answered?
+    charge.first_ms = .Some(fragment.cell.js.now_ms() - charge.t0)
+    if status != 200 {
+        return passed(status, base.first_chars(std.text.from_utf8_lossy(bytes), REFUSAL_MAX_CHARS))?
+    }
+    let response: std.json.Value = (try js.parse_bytes(bytes)).ok() ?? std.json.Value.Null
+    // it answered, so it was paid for: its usage
+    charge.later(after, call.usage(response), log_id)
+    match (try call.answer(response)) {
+        .Ok(answer) => worker.Response.from_json(answer) catch { e => fail e.cell() },
+        .Err(fault) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "${fault.message()}: the call is charged"),
+    }
+}
+
+/// What a decision's log lines name it (`Charge::name`).
+priv const DECIDE: str = "decide"
+
+/// `POST /api/models/v1/embeddings[?fragment=<name>]`: an agent's
+/// embeddings (fragment_core::embed), OpenAI's shape, on the deployment's
+/// embeddings slot; its caller, payer and fragment `route`'s. Checked
+/// before anything is sent (`embed::bound`), charged after its answer at
+/// its input tokens, and answered with its vectors' space.
+pub fn embeddings_route(req: worker.Request, env: worker.Env, url: std.url.Url, after: fragment.cell.later.Background) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let body = fragment.cell.read_body(req, fragment.core.embed.BODY_MAX_BYTES)?
+    let caller = caller(env, req, url, body)?
+    let asked: std.json.Value = js.parse_bytes(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+    let slot = fragment.cell.config.Config.from_env(env).models.embeddings
+    let bounded = fragment.core.embed.bound(asked, slot) catch { why => fail fragment.cell.error.CellError.invalid(why.message()) }
+    match embedded(env, bounded.inputs, caller.owner, .Some(caller.agent.clone()), caller.in_fragment(), after, mut fragment.cell.js.Laps.start())? {
+        .Vectors { vectors, usage } => worker.Response.from_json(fragment.core.embed.reply(slot, bounded.format, vectors, usage)) catch { e => fail e.cell() },
+        .Refused { status, text, .. } => passed(status, text)?,
+    }
+}
+
+/// What an embeddings call came to: the inputs' vectors (unit length, in
+/// the slot's space) and the usage charged for them, or the model's
+/// refusal as it came (it used nothing, and nothing is charged).
+pub enum Embedding {
+    Vectors { vectors: Vec<Vec<f32>>, usage: Option<fragment.core.price.usage.Usage> },
+    /// The model's refusal; a 429 names how long to wait
+    /// (`embed::retry_after_ms`).
+    Refused { status: u16, text: str, retry_after_ms: Option<u64> },
+}
+
+/// `inputs` (bounded: `embed::bound`) embedded on the deployment's
+/// embeddings slot, metered to `payer` as a model call is (`gate`, then
+/// charged after its answer at its input tokens); refused, 403, on a
+/// deployment that embeds nothing (`Models::embeddings_refused`: its routes
+/// are private and its slot is not). An answer that is not
+/// the slot's (another count, another length) is charged, as it was paid
+/// for, and refused 502: a vector of another space is never passed on.
+/// `laps` takes its waits: `gate`, `key` and `embed` (who does not ask
+/// gives one to let go: `mut fragment.cell.js.Laps.start()`).
+pub fn embedded(env: worker.Env, inputs: [str], payer: str, agent: Option<str>, frag: Option<InFragment>, after: fragment.cell.later.Background, mut laps: fragment.cell.js.Laps) -> Embedding needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cfg = fragment.cell.config.Config.from_env(env)
+    if cfg.models.embeddings_refused() is .Some(why) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, why)
+    }
+    let slot = cfg.models.embeddings
+    let t0 = fragment.cell.js.now_ms()
+    let charge = gate(env, payer, agent, frag, slot.upstream.model(), fragment.core.embed.EMBEDDINGS, after)?
+    laps.took("gate", fragment.cell.js.now_ms() - t0)
+    let request = fragment.core.embed.request(slot, inputs)
+    let meta = Metadata { user_id: opaque(payer), agent_id: agent.clone().map({ move a => opaque(a) }) }
+    let t0 = fragment.cell.js.now_ms()
+    let answered = match slot.upstream {
+        .WorkersAi { model } => try workers_ai(env, cfg, model, request, meta),
+        .Openai { base_url, .. } => {
+            let key = fragment.cell.keys.model_key(env, fragment.core.embed.EMBEDDINGS)?
+            laps.took("key", fragment.cell.js.now_ms() - t0)
+            t0 = fragment.cell.js.now_ms()
+            try keyed(key, base_url, "/embeddings", shape.text(request))
+        }
+    }
+    // not reached: it used nothing, and nothing is charged
+    let upstream = answered?
+    charge.first_ms = .Some(fragment.cell.js.now_ms() - charge.t0)
+    let status = upstream.status_code()
+    let log_id = upstream.headers().get("cf-aig-log-id") catch { e => fail e.cell() }
+    if status != 200 {
+        let header = upstream.headers().get("retry-after") catch { e => fail e.cell() }
+        let text = bounded_text(upstream)
+        laps.took("embed", fragment.cell.js.now_ms() - t0)
+        let retry_after_ms = base.then(status == 429, { => fragment.core.embed.retry_after_ms(header, text) })
+        return Embedding.Refused { status, text, retry_after_ms }
+    }
+    let bytes = match (try read_whole(upstream)) {
+        .Ok(b) => b,
+        .Err(e) => {
+            // what it used is unknown
+            charge.later(after, .None, log_id)
+            fail e
+        }
+    }
+    laps.took("embed", fragment.cell.js.now_ms() - t0)
+    let response: std.json.Value = (try js.parse_bytes(bytes)).ok() ?? std.json.Value.Null
+    let usage = fragment.core.embed.usage_of(slot, inputs, response)
+    charge.later(after, usage.clone(), log_id)
+    match (try fragment.core.embed.answer(slot, inputs.len(), response)) {
+        .Ok(vectors) => Embedding.Vectors { vectors, usage },
+        .Err(fault) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "${fault.message()}: the call is charged"),
+    }
+}
+
+/// `POST /api/models/v1/audio/transcriptions`: an agent's transcription
+/// (the module's doc), signed by the agent; OpenAI's multipart shape, its
+/// `model` `whisper`, run on the deployment's transcription slot. Its owner
+/// pays, after its answer. A deployment that names no slot answers 404, one
+/// with a private route and a slot that is not private 403
+/// (`Models::transcription_refused`), and audio past
+/// `transcribe::AUDIO_MAX_BYTES` is 413, before anything is sent.
+pub fn transcription_route(req: worker.Request, env: worker.Env, url: std.url.Url, after: fragment.cell.later.Background) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let body = fragment.cell.read_body(req, fragment.core.transcribe.BODY_MAX_BYTES)?
+    let agent = fragment.cell.signer_for(env, req, url, body)?
+    if agent.identity.kind != fragment.proto.IdentityKind.Agent {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "the model route is an agent's: its owner pays for its calls")
+    }
+    let owner = (agent.identity.owner.clone() ?? fail fragment.cell.error.CellError.host("an agent without an owner"))
+    let cfg = fragment.cell.config.Config.from_env(env)
+    let .Some(slot) = cfg.models.transcription else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "this deployment transcribes nothing: its models name no transcription slot (models.transcription)")
+    }
+    // a private route's memo goes to a private model, or nowhere
+    if cfg.models.transcription_refused() is .Some(why) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, why)
+    }
+    let content_type = (req.headers().get("content-type") catch { e => fail e.cell() }) ?? ""
+    let boundary = fragment.core.multipart.boundary(content_type) catch { e => fail fragment.cell.error.CellError.invalid(e.message()) }
+    let parts = fragment.core.multipart.parts(body, boundary) catch { e => fail fragment.cell.error.CellError.invalid(e.message()) }
+    let bounded = match (try fragment.core.transcribe.bound(parts, body)) {
+        .Ok(b) => b,
+        .Err(.TooLarge(n)) => fail fragment.cell.error.CellError.too_large("the audio", n, fragment.core.transcribe.AUDIO_MAX_BYTES),
+        .Err(why) => fail fragment.cell.error.CellError.invalid(why.message()),
+    }
+    let format = bounded.format
+    let sent = match slot.upstream {
+        .WorkersAi { model } => Sent.WorkersAi { model: model.clone(), input: fragment.core.transcribe.workers_ai_input(bounded, body) },
+        .Openai { base_url, .. } => {
+            // the platform's own: 128 random bits no audio carries
+            let boundary = "fragment-${fragment.cell.js.random_hex(16)}"
+            let form = (fragment.core.transcribe.openai_form(slot, bounded, body, boundary) ?? fail fragment.cell.error.CellError.host("a form's boundary was found in its audio: send it again"))
+            Sent.Openai { base_url: base_url.clone(), content_type: "multipart/form-data; boundary=$boundary", form }
+        }
+    }
+    let model = slot.upstream.model()
+    let charge = gate(env, owner, .Some(agent.identity.id.clone()), .None, model, fragment.core.transcribe.WHISPER, after)?
+    let meta = Metadata { user_id: opaque(owner), agent_id: .Some(opaque(agent.identity.id)) }
+    let (answer, calls) = transcribed(env, cfg, model, sent, meta)
+    charge.calls = calls
+    // not reached: it used nothing, and nothing is charged
+    let upstream = answer?
+    charge.first_ms = .Some(fragment.cell.js.now_ms() - charge.t0)
+    let status = upstream.status_code()
+    let log_id = upstream.headers().get("cf-aig-log-id") catch { e => fail e.cell() }
+    if status != 200 {
+        let refused = passed(status, bounded_text(upstream))?
+        if status == 429 {
+            // its client's own retry waits for capacity, not half a second
+            refused.headers_mut().set("retry-after", "${fragment.core.transcribe.RETRY_AFTER_S}") catch { e => fail e.cell() }
+        }
+        return refused
+    }
+    let answer = match (try read_whole(upstream)) {
+        .Ok(b) => b,
+        .Err(e) => {
+            // what it used is unknown
+            charge.later(after, .None, log_id)
+            fail e
+        }
+    }
+    let heard: std.json.Value = (try js.parse_bytes(answer)).ok() ?? std.json.Value.Null
+    // its shape, never its words (`transcribe::shape`): logged, and told
+    // the client (`ANSWER_SHAPE_HEADER`)
+    let said = fragment.core.transcribe.shape(heard)
+    worker.console_log(shape.text(js.obj([
+        ("event", js.text("model.transcribed")),
+        ("ref", shape.of(charge.bill.reference)),
+        ("shape", shape.of(said)),
+        ("bytes", shape.of(answer.len())),
+    ])))
+    charge.later(after, fragment.core.transcribe.usage_of(slot, heard), log_id)
+    let .Some((kind, out)) = fragment.core.transcribe.answer(format, heard) else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "the model's transcription carried no text")
+    }
+    let resp = worker.Response.from_bytes(out) catch { e => fail e.cell() }
+    resp.headers_mut().set("content-type", kind) catch { e => fail e.cell() }
+    resp.headers_mut().set(ANSWER_SHAPE_HEADER, shape.text(said)) catch { e => fail e.cell() }
+    resp
+}
+
+/// A transcription as its slot is sent it: Whisper's input to a Workers
+/// AI model, or OpenAI's form to an OpenAI-compatible API.
+priv enum Sent {
+    WorkersAi { model: str, input: std.json.Value },
+    Openai { base_url: str, content_type: str, form: Vec<u8> },
+}
+
+/// The slot's model's answer to a transcription, and the tries it took: a
+/// first try that failed fast for want of capacity (`transcribe::again`: a
+/// 429, a 5xx, a 408 or no answer, within `AGAIN_WITHIN_MS`) is made once
+/// more after `AGAIN_AFTER_MS`, and the second's answer is final. A failed
+/// try used nothing and is charged nothing. Workers AI's speech recognition
+/// takes 720 calls a minute an account (developers.cloudflare.com/workers-ai/
+/// platform/limits, read 2026-10-22); what it refuses past that, or when
+/// short of capacity, is a passing 429. Not AI Gateway's own retries: its
+/// Retry Requests setting is the gateway's, so it would hold back a chat
+/// call's fallback too, and the binding's options name no retry, nor its
+/// docs which failures it retries. An OpenAI-compatible API's key is read
+/// once, before the first try: a deployment that binds none has its call
+/// not reached, charged nothing.
+priv fn transcribed(env: worker.Env, cfg: fragment.cell.config.Config, model: str, sent: Sent, meta: Metadata) -> (Result<worker.Response, fragment.cell.error.CellError>, u32) needs { worker.Host } {
+    let key = match sent {
+        .Openai { .. } => match (try fragment.cell.keys.model_key(env, fragment.core.transcribe.TRANSCRIPTION)) {
+            .Ok(k) => k,
+            .Err(e) => return (.Err(e), 0),
+        },
+        .WorkersAi { .. } => "",
+    }
+    let t0 = fragment.cell.js.now_ms()
+    let first = try send(env, cfg, sent, key, meta)
+    let status: Option<u16> = if first is .Ok(resp) { .Some(resp.status_code()) } else { .None }
+    let ms = fragment.cell.js.now_ms() - t0
+    if !fragment.core.transcribe.again(status, ms) {
+        return (first, 1)
+    }
+    // its status alone: never its body (an answer whose headers came fast
+    // can still stall its body, and a read of it would hold back the second
+    // try past what its client waits: Alex's review of #520), its error's
+    // words or the gateway's log of the call, which holds what was said
+    // (FIN-1108)
+    worker.console_log(shape.text(js.obj([
+        ("event", js.text("model.transcribe-again")),
+        ("model", shape.of(model)),
+        ("status", shape.of(status)),
+        ("ms", shape.of(ms)),
+    ])))
+    worker.Delay.from(std.time.millis(fragment.core.transcribe.AGAIN_AFTER_MS.to_i64()))
+    (try send(env, cfg, sent, key, meta), 2)
+}
+
+/// One try of a transcription (`transcribed`), where its slot runs: `key`
+/// an OpenAI-compatible API's.
+priv fn send(env: worker.Env, cfg: fragment.cell.config.Config, sent: Sent, key: str, meta: Metadata) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match sent {
+        .WorkersAi { model, input } => workers_ai(env, cfg, model, input, meta)?,
+        .Openai { base_url, content_type, form } => keyed_as(key, base_url, fragment.core.transcribe.OPENAI_PATH, content_type, worker.JsValue.from_bytes(form))?,
+    }
+}
+
+/// A transcription's answer names the shape of the model's own (its
+/// top-level keys, and a `usage` of scalars), never its words: how the
+/// hosted lane sees what Workers AI answers (docs/api.md).
+pub const ANSWER_SHAPE_HEADER: str = "x-fragment-answer-shape"

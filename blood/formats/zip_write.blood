@@ -1,0 +1,167 @@
+/// Writing an archive: `ZipWriter`, over bytes in memory.
+namespace fragment.formats.zip
+
+/// How a file is written.
+@derive(Copy)
+pub struct SimpleFileOptions { priv method: CompressionMethod, priv modified: DateTime, priv large: bool }
+
+/// Deflated, dated 1980-01-01.
+pub fn SimpleFileOptions.default() -> SimpleFileOptions {
+    SimpleFileOptions { method: .Deflated, modified: DateTime { datepart: 33, timepart: 0 }, large: false }
+}
+
+pub fn SimpleFileOptions.compression_method(o: SimpleFileOptions, method: CompressionMethod) -> SimpleFileOptions {
+    SimpleFileOptions { method, ..o }
+}
+
+pub fn SimpleFileOptions.last_modified_time(o: SimpleFileOptions, modified: DateTime) -> SimpleFileOptions {
+    SimpleFileOptions { modified, ..o }
+}
+
+/// Whether the file's sizes are written as zip64, however small it is.
+pub fn SimpleFileOptions.large_file(o: SimpleFileOptions, large: bool) -> SimpleFileOptions {
+    SimpleFileOptions { large, ..o }
+}
+
+priv struct Written { name: str, options: SimpleFileOptions, start: u64, crc32: u32, compressed_size: u64, size: u64 }
+
+pub struct ZipWriter {
+    priv out: Vec<u8>,
+    priv files: Vec<Written>,
+    priv names: Set<str>,
+    /// The file being written: its bytes so far.
+    priv open: Option<(str, SimpleFileOptions)>,
+    priv data: Vec<u8>,
+}
+
+pub fn ZipWriter.new() -> ZipWriter {
+    ZipWriter { out: [], files: [], names: Set.new(), open: .None, data: [] }
+}
+
+/// Ends the file before, and starts one of this name.
+pub fn ZipWriter.start_file(mut w: ZipWriter, name: str, options: SimpleFileOptions) fails { Error } {
+    w.finish_file()?
+    if name.len() + 30 >= 0xffff { fail invalid("ZipLocalBlock + filename + extra fields must be less than 64KiB when combined") }
+    if w.names.contains(name) { fail invalid("Duplicate filename: EscapeAscii { .. }") }
+    if options.method is .Unsupported(_) { fail unsupported("Unsupported compression") }
+    w.names.insert(name.clone())
+    w.open = .Some((name.clone(), options))
+}
+
+/// Puts bytes on the end of the file started last.
+pub fn ZipWriter.write_all(mut w: ZipWriter, bytes: [u8]) fails { Error } {
+    if w.open is .None && bytes.len() > 0 { fail Error { says: "No file has been started" } }
+    w.data.push_bytes(bytes)
+}
+
+priv const FULL: u64 = 0xffff_ffff
+
+priv fn ZipWriter.finish_file(mut w: ZipWriter) fails { Error } {
+    let Some((name, options)) = std.mem.replace(mut w.open, .None) else { return }
+    let data = std.mem.take(mut w.data)
+    if data.len() >= FULL && !options.large { fail Error { says: "Large file option has not been set" } }
+    let packed: Vec<u8> = if options.method is .Deflated { fragment.formats.flate.deflate(data, fragment.formats.flate.DEFAULT) } else { [] }
+    let bytes = if options.method is .Deflated { packed.view_of() } else { data.view_of() }
+    let file = Written { name, options, start: w.out.len(), crc32: std.hash.crc32(data), compressed_size: bytes.len(), size: data.len() }
+    w.out.push_bytes(b"PK\x03\x04")
+    file.common(mut w.out)
+    put16(mut w.out, if options.large { 20 } else { 0 })
+    w.out.push_bytes(std.bytes.of_str(file.name))
+    if options.large { file.sizes64(mut w.out) }
+    w.out.push_bytes(bytes)
+    w.files.push(file)
+}
+
+/// What a file's two headers share: from the version that reads it to its
+/// name's length.
+priv fn Written.common(f: Written, mut out: Vec<u8>) {
+    put16(mut out, f.version())
+    // the name is UTF-8, said only where that makes a difference
+    put16(mut out, if std.bytes.is_ascii(std.bytes.of_str(f.name)) { 0 } else { 0x800 })
+    put16(mut out, if f.options.method is .Deflated { 8 } else { 0 })
+    put16(mut out, f.options.modified.timepart.to_u64())
+    put16(mut out, f.options.modified.datepart.to_u64())
+    put32(mut out, f.crc32.to_u64())
+    put32(mut out, if f.options.large { FULL } else { f.compressed_size })
+    put32(mut out, if f.options.large { FULL } else { f.size })
+    put16(mut out, f.name.len())
+}
+
+priv fn Written.version(f: Written) -> u64 {
+    if f.options.large { 45 } else if f.options.method is .Deflated { 20 } else { 10 }
+}
+
+/// The zip64 field's sizes. (A central header's has the offset too, where
+/// that needs it.)
+priv fn Written.sizes64(f: Written, mut out: Vec<u8>) {
+    put16(mut out, 1)
+    put16(mut out, 16)
+    put64(mut out, f.size)
+    put64(mut out, f.compressed_size)
+}
+
+priv fn Written.central(f: Written, mut out: Vec<u8>) {
+    let far = f.start >= FULL
+    out.push_bytes(b"PK\x01\x02")
+    // made on Unix, by this version
+    put16(mut out, 3 << 8 | f.version())
+    f.common(mut out)
+    let extra: u64 = (if f.options.large { 16 } else { 0 }) + (if far { 8 } else { 0 })
+    put16(mut out, if extra > 0 { extra + 4 } else { 0 })
+    // no comment, the first disk, no internal attributes
+    out.push_bytes([0u8; 6])
+    put32(mut out, 0o100644 << 16)
+    put32(mut out, std.num.min(f.start, FULL))
+    out.push_bytes(std.bytes.of_str(f.name))
+    if extra == 0 { return }
+    put16(mut out, 1)
+    put16(mut out, extra)
+    if f.options.large {
+        put64(mut out, f.size)
+        put64(mut out, f.compressed_size)
+    }
+    if far { put64(mut out, f.start) }
+}
+
+/// Ends the last file and writes the directory: the archive whole.
+pub fn ZipWriter.finish(move w: ZipWriter) -> Vec<u8> fails { Error } {
+    let w = move w
+    w.finish_file()?
+    let ZipWriter { out, files, .. } = move w
+    let start = out.len()
+    let version: u64 = 10
+    for file in files {
+        file.central(mut out)
+        version = std.num.max(version, file.version())
+    }
+    let size = out.len() - start
+    let count = files.len()
+    let is64 = count > 0xffff || std.num.max(size, start) > FULL
+    if is64 {
+        out.push_bytes(b"PK\x06\x06")
+        put64(mut out, 44)
+        put16(mut out, version)
+        put16(mut out, version)
+        out.push_bytes([0u8; 8])
+        put64(mut out, count)
+        put64(mut out, count)
+        put64(mut out, size)
+        put64(mut out, start)
+        out.push_bytes(b"PK\x06\x07")
+        put32(mut out, 0)
+        put64(mut out, start + size)
+        put32(mut out, 1)
+    }
+    out.push_bytes(b"PK\x05\x06")
+    out.push_bytes([0u8; 4])
+    put16(mut out, std.num.min(count, 0xffff))
+    put16(mut out, std.num.min(count, 0xffff))
+    put32(mut out, if is64 { FULL } else { size })
+    put32(mut out, std.num.min(start, FULL))
+    put16(mut out, 0)
+    out
+}
+
+priv fn put16(mut out: Vec<u8>, v: u64) { out.push((v & 255).to_u8()); out.push((v >> 8 & 255).to_u8()) }
+priv fn put32(mut out: Vec<u8>, v: u64) { put16(mut out, v & 0xffff); put16(mut out, v >> 16 & 0xffff) }
+priv fn put64(mut out: Vec<u8>, v: u64) { put32(mut out, v & FULL); put32(mut out, v >> 32) }

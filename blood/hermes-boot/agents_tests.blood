@@ -1,0 +1,192 @@
+namespace fragment.hermes_boot.agents
+
+priv fn agent(label: str) -> fragment.bridge.runtime.Agent {
+    fragment.bridge.runtime.Agent { fragment: "$label--k3x9", identity: "npub1$label", name: "$label", owner: "npub1paul", credentials: [], key: .None, runtime: .None, claude: std.Default.default() }
+}
+
+priv fn named(label: str, runtime: Option<str>) -> fragment.bridge.runtime.Agent {
+    let a = agent(label)
+    a.runtime = runtime.clone()
+    a
+}
+
+priv fn names(agents: [fragment.bridge.runtime.Agent]) -> Vec<str> {
+    seq.map(agents, { a => a.fragment.clone() })
+}
+
+/// Valid: an agent assigned while it runs is added, one unassigned is
+/// removed (each agent's screen comes and goes with it: the screens
+/// file is written with the ready file).
+test "a change is what was added and removed" {
+    let c = diff([agent("juniper")], [agent("juniper"), agent("maple")])
+    assert (names(c.added), names(c.removed)) == (["maple--k3x9"], [])
+    let c = diff([agent("juniper"), agent("maple")], [agent("maple")])
+    assert (names(c.added), names(c.removed)) == ([], ["juniper--k3x9"])
+    // the first run: a computer started before its first agent was made
+    let c = diff([], [agent("juniper")])
+    assert names(c.added) == ["juniper--k3x9"]
+    let c = diff([agent("juniper")], [])
+    assert names(c.removed) == ["juniper--k3x9"]
+}
+
+/// Goal (FIN-258): Hermes runs an agent naming no runtime or its own,
+/// and only those have a profile; every agent is in the ready file, each
+/// ready for its runtime once its own files are restored for it
+/// (FIN-542). Valid: one switched to Claude leaves Hermes as a removed
+/// agent does, and is ready for Claude only once its files are restored
+/// for it; one switched back is added. Invalid: a runtime no one runs is not
+/// Hermes'. Replay: the same runtimes again are no change.
+test "hermes runs only the agents that name it" {
+    let set = [named("juniper", .None), named("maple", .Some("hermes")), named("rowan", .Some("claude")), named("oak", .Some("nobody-runs-this"))]
+    assert names(hermes(set)) == ["juniper--k3x9", "maple--k3x9"]
+    let restored = sorted.Set.of(seq.map(set, { a => restored_key(a) }))
+    assert ready_file(set, restored) == r#"{"agents":["juniper--k3x9","maple--k3x9","rowan--k3x9","oak--k3x9"],"runtimes":{"juniper--k3x9":"hermes","maple--k3x9":"hermes","oak--k3x9":"nobody-runs-this","rowan--k3x9":"claude"}}"# // every agent the bridge may run, on its runtime
+
+    assert clis_of(set) == ["claude"] // a Claude agent is one whose agent.json names claude
+    assert clis_of(set[0..2]).is_empty() && clis_of([named("oak", .Some("nobody-runs-this"))]).is_empty() // no CLI for Hermes or a runtime no one runs
+    let all = [named("hazel", .Some("codex")), named("rowan", .Some("claude")), named("ash", .Some("codex")), named("fern", .Some("antigravity"))]
+    assert clis_of(all) == ["claude", "codex", "antigravity"] // each once
+    assert (bin_of("claude"), bin_of("codex"), bin_of("antigravity"), bin_of("hermes")) == (.Some("claude"), .Some("codex"), .Some("agy"), .None) // each its program
+
+    let switched = [named("juniper", .Some("claude")), named("maple", .Some("hermes"))]
+    let c = diff(hermes(set[0..2]), hermes(switched))
+    assert (names(c.added), names(c.removed)) == ([], ["juniper--k3x9"]) // to Claude: its profile goes
+    assert ready_file(switched, restored) == r#"{"agents":["juniper--k3x9","maple--k3x9"],"runtimes":{"maple--k3x9":"hermes"}}"# // to Claude: ready for none until its files are restored
+    let ready = sorted.Set.of<(str, str)>([("juniper--k3x9", "claude"), ("maple--k3x9", "hermes")])
+    assert ready_file(switched, ready) == r#"{"agents":["juniper--k3x9","maple--k3x9"],"runtimes":{"juniper--k3x9":"claude","maple--k3x9":"hermes"}}"# // then ready for Claude
+    let c = diff(hermes(switched), hermes(set[0..2]))
+    assert (names(c.added), names(c.removed)) == (["juniper--k3x9"], []) // back to Hermes: its profile again
+    assert diff(hermes(set), hermes(set)).is_empty() // replay
+}
+
+/// Replay: the same set read again is no change, nor is an agent the
+/// platform describes anew (its fragment is its profile), nor another
+/// order (each agent's screen is its own, whichever is first).
+test "the same agents again are no change" {
+    let set = [agent("juniper"), agent("maple")]
+    assert diff(set, set).is_empty()
+    assert diff([], []).is_empty()
+    let renamed = agent("juniper")
+    renamed.name = "Juniper"
+    assert diff([agent("juniper")], [renamed]).is_empty()
+    let c = diff([agent("juniper"), agent("maple"), agent("oak")], [agent("juniper"), agent("oak"), agent("maple")])
+    assert c.is_empty() // {c:?}
+    let c = diff([agent("juniper"), agent("maple")], [agent("maple"), agent("juniper")])
+    assert c.is_empty() // a new first agent changes nothing: {c:?}
+}
+
+priv fn with(label: str, placeholder: str) -> fragment.bridge.runtime.Agent {
+    let a = agent(label)
+    a.credentials = [fragment.bridge.runtime.Credential {
+        provider: "google",
+        kind: "connection",
+        env: ["GOOGLE_OAUTH_ACCESS_TOKEN"],
+        placeholder: placeholder.clone(),
+        hosts: ["www.googleapis.com"],
+        model_base: .None,
+        account_id: .None,
+        account: .None,
+        nickname: .None,
+        default: false,
+        access: .None,
+        granted: [],
+    }]
+    a
+}
+
+/// Valid and replay: an agent whose credentials changed is named so,
+/// added and removed ones are not; the same credentials again are no
+/// change.
+test "a change of credentials rewrites the profile alone" {
+    let c = diff([agent("juniper"), agent("maple")], [with("juniper", "fcx_google_a"), agent("maple")])
+    assert (names(c.credentials), c.added.is_empty(), c.removed.is_empty()) == (["juniper--k3x9"], true, true) // connected
+    let c = diff([with("juniper", "fcx_google_a")], [agent("juniper")])
+    assert names(c.credentials) == ["juniper--k3x9"] // disconnected
+    assert diff([with("juniper", "fcx_google_a")], [with("juniper", "fcx_google_a")]).is_empty()
+    let c = diff([agent("juniper")], [agent("juniper"), with("oak", "fcx_google_b")])
+    assert c.credentials.is_empty() && names(c.added) == ["oak--k3x9"] // a new agent's profile is written whole anyway
+}
+
+/// Goal (FIN-542): a Claude agent's own files sync too, where its
+/// runtime keeps them: its working folder and Claude Code's memory for
+/// it, never a profile; a Codex or Antigravity agent's in its working
+/// folder; a Hermes agent's in its profile; a runtime no one runs,
+/// nowhere.
+test "each runtime keeps its own files where it reads them" {
+    let home = "/data/hermes"
+    assert places(named("juniper", .None), home) == [fragment.hermes_boot.sync.Place.hermes("/data/hermes/profiles/juniper--k3x9")]
+    let rowan = places(named("rowan", .Some("claude")), home)
+    let roots = seq.map(rowan, { p => p.root.clone() })
+    assert roots == ["/data/work/rowan--k3x9", "/data/hermes/.claude/projects/-data-work-rowan--k3x9/memory"]
+    assert places(named("hazel", .Some("codex")), home) == [fragment.hermes_boot.sync.Place.work("/data/work/hazel--k3x9")]
+    assert places(named("fern", .Some("antigravity")), home) == [fragment.hermes_boot.sync.Place.work("/data/work/fern--k3x9")]
+    assert places(named("oak", .Some("nobody-runs-this")), home).is_empty()
+}
+
+/// Goal (FIN-542): an agent switched back to Hermes while a restore of
+/// its Claude files runs waits alone: it stays Claude's (ready for none,
+/// its turns held), and no profile of it is written, until that restore
+/// ended; an agent assigned meanwhile, and one switched to Claude, go
+/// on. Valid: once the restore ended, it is Hermes' and its profile is
+/// written. Invalid: one coming back as Hermes' while a stale restore
+/// of its runs is not here yet.
+test "a switch back to hermes waits alone for its restore" {
+    let before = [named("rowan", .Some("claude")), named("maple", .None), named("hazel", .Some("claude"))]
+    let read: Vec<fragment.bridge.runtime.Agent> = [named("rowan", .None), named("maple", .Some("claude")), named("hazel", .Some("claude")), named("oak", .None)]
+    let running = sorted.Set.of<str>(["rowan--k3x9", "maple--k3x9"])
+    let now = until_restored(before, read.clone(), running)
+    assert seq.map(now, { a => (a.fragment.clone(), runtime_of(a)) }) == [("rowan--k3x9", "claude"), ("maple--k3x9", "claude"), ("hazel--k3x9", "claude"), ("oak--k3x9", "hermes")]
+    let c = diff(hermes(before), hermes(now))
+    assert (names(c.added), names(c.removed)) == (["oak--k3x9"], ["maple--k3x9"]) // oak's profile now, maple leaves Hermes; rowan's waits
+    let restored = sorted.Set.of<(str, str)>([("hazel--k3x9", "claude"), ("oak--k3x9", "hermes")])
+    let file = fragment.bridge.ready.parse(std.bytes.of_str(ready_file(now, restored)))?
+    assert fragment.bridge.ready.unready(read, file).list() == ["maple--k3x9", "rowan--k3x9"] // rowan held as Hermes', maple until restored; hazel and oak (its profile served) run
+    // its restore ended: Hermes' now, its profile written
+    let later = until_restored(now, read.clone(), sorted.Set.of<str>(["maple--k3x9"]))
+    assert names(diff(hermes(now), hermes(later)).added) == ["rowan--k3x9"]
+    // a stale restore of one not here before: not here yet
+    assert until_restored([], [named("rowan", .None)], sorted.Set.of<str>(["rowan--k3x9"])).is_empty()
+}
+
+test "an agent listed twice is a platform bug" {
+    provide { std.r#test.TrapChild } {
+        std.r#test.expect_trap_msg("diff", { => let _ = diff([], [agent("juniper"), agent("juniper")]) })
+    }
+}
+
+/// Goal (FIN-542): every agent is named, each ready for its runtime only
+/// once it is: a Hermes agent once the gateway serves its profile (a
+/// turn relayed before is refused, and lost), another once its files
+/// are restored.
+test "the ready file names every agent in order" {
+    let served = sorted.Set.of<(str, str)>([restored_key(agent("maple"))])
+    assert ready_file([agent("maple"), agent("juniper")], served) == r#"{"agents":["maple--k3x9","juniper--k3x9"],"runtimes":{"maple--k3x9":"hermes"}}"# // juniper's profile not served yet: ready for none
+    assert ready_file([], sorted.Set.new<(str, str)>()) == r#"{"agents":[],"runtimes":{}}"#
+    // what the bridge reads of it: each agent ready for its runtime
+    let rowan = fragment.bridge.runtime.Agent { runtime: .Some("claude"), ..agent("rowan") }
+    let file = ready_file([agent("maple"), rowan.clone()], sorted.Set.of<(str, str)>([restored_key(rowan), restored_key(agent("maple"))]))
+    let read = fragment.bridge.ready.parse(std.bytes.of_str(file))?
+    assert read.runs(agent("maple")) && read.runs(rowan) && !read.runs(agent("rowan"))
+    let file = ready_file([agent("maple"), rowan.clone()], served)
+    let read = fragment.bridge.ready.parse(std.bytes.of_str(file))?
+    assert fragment.bridge.ready.unready([agent("maple"), rowan.clone()], read).list() == ["rowan--k3x9"] // not restored: its turns wait
+    // switched to Hermes before it was ever restored: not ready for
+    // Hermes either until a file written after its profile says so
+    assert !read.runs(agent("rowan")) // no entry is ready for no runtime
+}
+
+/// The gateway's answer says whether it serves the new profiles; an
+/// answer without the list (pending, or not multiplexed) says nothing.
+test "a rescan answer names what it does not serve" {
+    let answer = js.obj([
+        ("multiplex", js.yes(true)),
+        ("added", js.list([js.text("maple--k3x9")])),
+        ("removed", js.list([])),
+        ("served_profiles", js.list([js.text("default"), js.text("juniper--k3x9"), js.text("maple--k3x9")])),
+    ])
+    assert unserved([agent("juniper"), agent("maple")], answer).is_empty()
+    let answer = js.obj([("multiplex", js.yes(true)), ("served_profiles", js.list([js.text("default"), js.text("juniper--k3x9")]))])
+    assert unserved([agent("juniper"), agent("maple")], answer) == ["maple--k3x9"]
+    assert unserved([agent("maple")], js.obj([("multiplex", js.yes(true)), ("pending", js.yes(true)), ("served_profiles", js.list([js.text("default")]))])).is_empty()
+    assert unserved([agent("maple")], js.obj([("multiplex", js.yes(true))])).is_empty()
+}

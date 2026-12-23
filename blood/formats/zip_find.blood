@@ -1,0 +1,291 @@
+/// Finding and reading an archive's central directory: `ZipArchive`'s
+/// `get_metadata` and `find_central_directory_end`.
+namespace fragment.formats.zip
+
+/// A record that starts with its own number: the crate's name of it, how
+/// long it is with that number, and what it says when another is there.
+priv struct Block { magic: u32, size: u64, name: str, wrong: str }
+
+priv const LOCAL: Block = Block { magic: 0x0403_4b50, size: 30, name: "ZipLocalEntryBlock", wrong: "Invalid local file header" }
+priv const CENTRAL: Block = Block { magic: 0x0201_4b50, size: 46, name: "ZipCentralEntryBlock", wrong: "Invalid Central Directory header" }
+priv const EOCD: Block = Block { magic: 0x0605_4b50, size: 22, name: "Zip32CDEBlock", wrong: "Invalid Central Directory End header" }
+priv const LOCATOR64: Block = Block { magic: 0x0706_4b50, size: 20, name: "Zip64CDELocatorBlock", wrong: "Invalid ZIP64 End of Central Directory Locator header" }
+priv const EOCD64: Block = Block { magic: 0x0606_4b50, size: 56, name: "Zip64CDEBlock", wrong: "Invalid ZIP64 Central Directory End header" }
+
+/// `n` bytes from `at` (`read_exact`), or .None where the file ends first.
+priv fn exact(at: u64, n: u64, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> Option<Vec<u8>> fails { Error } {
+    let got = match read(at, n) {
+        .Ok(got) => got,
+        .Err(e) => fail Error { says: "i/o error: ${e.says}" },
+    }
+    if got.len() == n { .Some(got) } else { .None }
+}
+
+priv fn block(kind: Block, at: u64, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> Vec<u8> fails { Error } {
+    let b = exact(at, kind.size, read)? ?? fail invalid("Unexpected end of zip::format::blocks::${kind.name}")
+    if std.bytes.load_u32_le(b, 0) != kind.magic { fail invalid(kind.wrong) }
+    b
+}
+
+/// The bytes looked through at a time.
+priv const WINDOW: u64 = 1024
+
+/// `MagicFinder<Backwards>`: every place in `[from, to)` where a number
+/// is, from the last to the first. Two windows may share what lies near
+/// `from`, and a place there is then found twice.
+priv struct Backwards {
+    magic: u32,
+    from: u64,
+    to: u64,
+    cursor: u64,
+    window: Vec<u8>,
+    /// How much of `window` is still to be looked through; .None before it is read.
+    left: Option<u64>,
+}
+
+priv fn Backwards.new(magic: u32, from: u64, to: u64) -> Backwards {
+    Backwards { magic, from, to, cursor: std.num.max(if to > WINDOW { to - WINDOW } else { 0 }, from), window: [], left: .None }
+}
+
+priv fn Backwards.next(mut f: Backwards, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> Option<u64> fails { Error } {
+    while f.cursor >= f.from && f.cursor < f.to {
+        if f.left is .None {
+            f.window = exact(f.cursor, std.num.min(WINDOW, f.to - f.cursor), read)? ?? return .None
+            f.left = .Some(f.window.len())
+        }
+        let end = f.left ?? 0
+        while end >= 4 {
+            end -= 1
+            if std.bytes.load_u32_le(f.window, end - 3) == f.magic {
+                f.left = .Some(end - 3)
+                return .Some(f.cursor + end - 3)
+            }
+        }
+        f.left = .None
+        if f.cursor <= f.from {
+            f.from = f.to
+            break
+        }
+        // a number may lie across two windows
+        f.cursor = std.num.max(if f.cursor + 3 > WINDOW { f.cursor + 3 - WINDOW } else { 0 }, f.from)
+    }
+    .None
+}
+
+/// `MagicPositionCache`: the places of a number in `[0, scanned)`, in order,
+/// kept so that no part is looked through twice.
+priv struct Places { magic: u32, scanned: u64, found: Vec<u64> }
+
+priv const SCAN: u64 = 64 * 1024
+
+priv fn Places.scan(mut p: Places, to: u64, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) fails { Error } {
+    let at = p.scanned
+    while at < to {
+        let n = std.num.min(SCAN, to - at)
+        let Some(window) = exact(at, n, read)? else { break }
+        let i: u64 = 0
+        while i + 4 <= n {
+            i = std.bytes.find_byte(window, i, n, 'P')
+            if i + 4 > n { break }
+            if std.bytes.load_u32_le(window, i) == p.magic { p.found.push(at + i); i += 4 } else { i += 1 }
+        }
+        at += SCAN - 3
+    }
+    p.scanned = std.num.max(p.scanned, to)
+}
+
+/// The first of them in `[from, to)`.
+priv fn Places.first(mut p: Places, from: u64, to: u64, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> Option<u64> fails { Error } {
+    p.scan(to, read)?
+    for at in p.found { if at >= from { return if at < to { .Some(at) } else { .None } } }
+    .None
+}
+
+/// What the end of an archive says of its directory.
+priv struct End {
+    offset: u64,
+    /// Where the archive starts.
+    archive: u64,
+    files: u64,
+    /// More than `files`: the zip64 end contradicts itself.
+    here: u64,
+    disk: u32,
+    directory_disk: u32,
+}
+
+priv struct Finder { offset: ArchiveOffset, len: u64, ends: Backwards, entries: Places, ends64: Places }
+
+/// Whether `magic` is at `at`, all of it before `to`.
+priv fn is_at(magic: u32, at: u64, to: u64, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> bool fails { Error } {
+    if at + 4 > to { return false }
+    match exact(at, 4, read)? { .Some(b) => std.bytes.load_u32_le(b, 0) == magic, .None => false }
+}
+
+/// The next archive end, from the last on, that could be one. Fails with
+/// what was wrong with the last seen when there is no more.
+priv fn Finder.next(mut f: Finder, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> End fails { Error } {
+    let problem: Option<Error> = .None
+    while true {
+        let Some(at) = f.ends.next(read)? else { break }
+        let found: Result<End, Error> = try f.end_at(at, problem, read)
+        match found {
+            .Ok(end) => return end,
+            .Err(e) => problem = .Some(e),
+        }
+    }
+    fail problem ?? invalid("Could not find EOCD")
+}
+
+priv fn Finder.end_at(mut f: Finder, at: u64, problem: Option<Error>, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> End fails { Error } {
+    // a record that is not whole says so only where nothing was wrong before
+    let b = whole_end(at, read) catch { e => fail problem.clone() ?? e }
+    if std.bytes.load_u16_le(b, 20).to_u64() + at + 22 > f.len { fail invalid("Invalid EOCD comment length") }
+    let files = std.bytes.load_u16_le(b, 10)
+    let size = std.bytes.load_u32_le(b, 12)
+    let offset = std.bytes.load_u32_le(b, 16).to_u64()
+    if files == 0xffff || size == 0xffff_ffff || offset == 0xffff_ffff {
+        if at >= LOCATOR64.size {
+            let found: Result<Vec<u8>, Error> = try block(LOCATOR64, at - LOCATOR64.size, read)
+            if found is .Ok(locator) { return f.end64(at - LOCATOR64.size, locator, read)? }
+        }
+    }
+    let end = End {
+        offset,
+        archive: 0,
+        // not the count of the whole archive: the crate takes this disk's
+        files: std.bytes.load_u16_le(b, 8).to_u64(),
+        here: 0,
+        disk: std.bytes.load_u16_le(b, 4).to_u32(),
+        directory_disk: std.bytes.load_u16_le(b, 6).to_u32(),
+    }
+    if files == 0 {
+        // an empty directory ends where its end starts
+        if offset > at { fail invalid("Invalid CDFH offset in EOCD") }
+        end.archive = at - offset
+        return end
+    }
+    if offset >= at { fail invalid("Invalid CDFH offset in EOCD") }
+    // the first entry at or after where it should be says where the archive starts
+    let first: Option<u64> = match f.offset {
+        .Known(n) => {
+            let guess = std.num.min(offset.saturating_add(n), at)
+            if is_at(CENTRAL.magic, guess, at, read)? { .Some(guess) } else { .None }
+        }
+        .Detect => f.entries.first(offset, at, read)?,
+    }
+    end.archive = (first ?? fail invalid("No CDFH found")) - offset
+    end
+}
+
+/// The end's record, its comment read too.
+priv fn whole_end(at: u64, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> Vec<u8> fails { Error } {
+    let b = block(EOCD, at, read)?
+    let comment = std.bytes.load_u16_le(b, 20).to_u64()
+    if comment > 0 && exact(at + 22, comment, read)? is .None { fail invalid("EOCD comment exceeds file boundary") }
+    b
+}
+
+/// The zip64 end that `locator`, at `at`, names.
+priv fn Finder.end64(mut f: Finder, at: u64, locator: [u8], read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> End fails { Error } {
+    let disk = std.bytes.load_u32_le(locator, 4)
+    let from = std.bytes.load_u64_le(locator, 8)
+    if from >= at { fail invalid("Invalid EOCD64 Locator CD offset") }
+    if std.bytes.load_u32_le(locator, 16) > 1 { fail invalid("Multi-disk ZIP files are not supported") }
+    if f.offset is .Known(n) {
+        let guess = std.num.min(from.saturating_add(n), at)
+        if is_at(EOCD64.magic, guess, at, read)? {
+            if end64_at(guess, from, at, disk, read) is .Some(end) { return end }
+        }
+        fail invalid("Could not find EOCD64")
+    }
+    f.ends64.scan(at, read)?
+    let seen = false
+    for place in f.ends64.found {
+        if place < from || place >= at { continue }
+        if end64_at(place, from, at, disk, read) is .Some(end) { return end }
+        seen = true
+    }
+    fail invalid(if seen { "Invalid EOCD64: inconsistent number of files" } else { "Could not find EOCD64" })
+}
+
+/// The zip64 end at `place`, when it is whole, up to its locator, and agrees
+/// with it.
+priv fn end64_at(place: u64, from: u64, locator: u64, disk: u32, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> Option<End> {
+    let read_block: Result<Vec<u8>, Error> = try block(EOCD64, place, read)
+    let b = read_block.ok()?
+    let size = std.bytes.load_u64_le(b, 4)
+    if size < 40 || size.saturating_add(12) != locator - place { return .None }
+    if size > 44 {
+        let more: Result<Option<Vec<u8>>, Error> = try exact(place + 56, size - 44, read)
+        if (more.ok()?) is .None { return .None }
+    }
+    if std.bytes.load_u32_le(b, 20) != disk { return .None }
+    let files = std.bytes.load_u64_le(b, 32)
+    let offset = std.bytes.load_u64_le(b, 48)
+    if place < files.saturating_mul(46).saturating_add(offset) { return .None }
+    .Some(End { offset, archive: place - from, files, here: std.bytes.load_u64_le(b, 24), disk: std.bytes.load_u32_le(b, 16), directory_disk: disk })
+}
+
+/// A directory's records read so far, kept for when two ends name one
+/// directory (`CentralDirectoryChain`).
+priv struct Chain { start: u64, next: u64, records: Vec<Central>, broken: Option<Error> }
+
+/// `get_metadata`: the entries the last archive end that holds good names.
+priv fn find_entries(offset: ArchiveOffset, len: u64, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> Vec<Entry> fails { Error } {
+    // a comment is 64 KiB at most; the rest is the crate's own record of an end
+    let from: u64 = if len > 65_572 { len - 65_572 } else { 0 }
+    let finder = Finder {
+        offset,
+        len,
+        ends: Backwards.new(EOCD.magic, from, len),
+        entries: Places { magic: CENTRAL.magic, scanned: 0, found: [] },
+        ends64: Places { magic: EOCD64.magic, scanned: 0, found: [] },
+    }
+    let chains: Vec<Chain> = []
+    let last: Option<Error> = .None
+    while true {
+        let end = finder.next(read) catch { e => fail last ?? e }
+        let entries: Result<Vec<Entry>, Error> = try read_entries(end, mut chains, read)
+        match entries {
+            .Ok(entries) => return entries,
+            .Err(e) => last = .Some(e),
+        }
+    }
+    base.broken("an archive's ends run out")
+}
+
+priv fn read_entries(end: End, mut chains: Vec<Chain>, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> Vec<Entry> fails { Error } {
+    if end.here > end.files { fail invalid("ZIP64 footer indicates more files on this disk than in the whole archive") }
+    let start = end.offset.checked_add(end.archive) ?? fail invalid("Invalid central directory size or offset")
+    if end.disk != end.directory_disk { fail unsupported("Support for multi-disk files is not implemented") }
+    let c: u64 = 0
+    while c < chains.len() && chains[c].start != start { c += 1 }
+    if c == chains.len() { chains.push(Chain { start, next: start, records: [], broken: .None }) }
+    if chains[c].records.len() < end.files {
+        if chains[c].broken is .Some(e) { fail e.clone() }
+        while chains[c].records.len() < end.files {
+            let record = central_at(chains[c].next, read) catch {
+                e => {
+                    chains[c].broken = .Some(e.clone())
+                    fail e
+                },
+            }
+            chains[c].next = record.at + 46 + fields_len(record)
+            chains[c].records.push(record)
+        }
+    }
+    let records = seq.drain_first(mut chains[c].records, end.files)
+    let entries: Vec<Entry> = Vec.with_capacity(records.len())
+    for record in records {
+        let entry = entry_of(record, read) catch {
+            e => {
+                chains[c].broken = .Some(e.clone())
+                chains[c].next = record.at
+                fail e
+            },
+        }
+        entry.header_start = entry.header_start.checked_add(end.archive) ?? fail invalid("Archive header is too large")
+        entries.push(entry)
+    }
+    entries
+}

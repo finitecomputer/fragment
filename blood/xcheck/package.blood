@@ -1,0 +1,1 @@
+Package { name: "fragment.xcheck", entry: "fragment.xcheck.main", deps: [Dep { name: "fragment.nip98", source: .Path { path: "../nip98" } }] }

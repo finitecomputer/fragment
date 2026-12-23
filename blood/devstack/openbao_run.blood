@@ -1,0 +1,272 @@
+///! OpenBao's process from its start to its end, what its logs tell, and
+///! the renewals of the cell's token while the stack runs.
+namespace fragment.devstack.openbao
+
+/// How the stack runs its OpenBao.
+pub struct Options {
+    /// The state directory (`prepare`).
+    pub dir: str,
+    /// Its port on 127.0.0.1.
+    pub port: u16,
+    /// Every request in `audit.log` (its secrets HMAC'd, as OpenBao's audit
+    /// devices keep them). It grows without end: the e2e's, never dev's.
+    pub audit: bool,
+}
+
+/// OpenBao, running: this process's child, stopped when this is freed.
+pub struct OpenBao {
+    bin: str,
+    opts: Options,
+    at: Layout,
+    /// None or one: none once it is down.
+    child: Vec<child.Child>,
+    /// Whether the child ended by itself and said so (`exited`).
+    gone: std.sync.Atomic<bool>,
+    starts: u32,
+}
+
+/// Starts it on its state (made on first use), and waits until it is
+/// unsealed and initialised: until the stack's AppRole logs in.
+pub fn OpenBao.start(stack: fragment.devstack.Stack, bin: str, opts: Options) -> (OpenBao, u64) needs { task.All } fails { OpenBaoError } {
+    let at = prepare(opts.dir)?
+    let bao = OpenBao { bin: bin.clone(), opts: opts.clone(), at, child: [], gone: std.sync.Atomic.new(false), starts: 0 }
+    let took = bao.up(stack) catch { e => {
+        bao.free()
+        fail e
+    } }
+    (move bao, took)
+}
+
+/// Where it is, for the fleet's secrets.
+pub fn OpenBao.target(me: OpenBao) -> Target {
+    Target { addr: "http://127.0.0.1:${me.opts.port}", mount: MOUNT.clone(), layout: me.at.clone() }
+}
+
+pub fn OpenBao.layout(me: OpenBao) -> Layout {
+    me.at.clone()
+}
+
+pub fn OpenBao.running(me: OpenBao) -> bool {
+    me.child.len() == 1 && !me.gone.load(.SeqCst)
+}
+
+/// Its exit, once its process has exited by itself (reaped, and no
+/// longer `running`); `None` while it runs, or once it is down.
+pub fn OpenBao.exited(me: OpenBao) -> Option<proc.Status> needs { task.All } {
+    if me.gone.load(.SeqCst) {
+        return .None
+    }
+    let status = if me.child.len() == 1 { me.child[0].try_wait() } else { Option<proc.Status>.None }
+    if status.is_some() {
+        me.gone.store(true, .SeqCst)
+    }
+    status
+}
+
+/// Starts it again on the same state, after `down`: unsealed by its
+/// static seal, never initialised again.
+pub fn OpenBao.up(mut me: OpenBao, stack: fragment.devstack.Stack) -> u64 needs { task.All } fails { OpenBaoError } {
+    assert !me.running() // one OpenBao at a time on a state
+    // the pinned bytes, at every start: nothing else is run as the secrets server
+    pinned_bytes(me.bin, this_tarball()?)?
+    let layout = prepare(me.at.dir)?
+    let config = render_config(layout, me.opts.port, me.opts.audit)?
+    let tmp = paths.with_extension(layout.config(), "hcl.new")
+    let _ = try files.remove_file(tmp)
+    let f = files.Open { write: true, create_new: true, mode: 0o600, ..files.how() }.open(tmp) catch { e => fail io_error("create $tmp", e) }
+    let written = try f.write_all(std.bytes.of_str(config))
+    f.close()
+    (move written)? catch { e => fail io_error("write $tmp", e) }
+    files.rename(tmp, layout.config()) catch { e => fail io_error("move $tmp to ${layout.config()}", e) }
+    me.starts += 1
+    let log_path = layout.log()
+    let log = files.Open { create: true, append: true, mode: 0o600, ..files.how() }.open(log_path) catch { e => fail io_error("open $log_path", e) }
+    let t0 = os.Instant.now()
+    let begun = try begun(me, stack, layout, log)
+    log.close()
+    me.holds(.Some((move begun)?))
+    if (try me.wait_ready(t0)) is .Err(e) {
+        let _ = try me.down()
+        fail e
+    }
+    t0.elapsed()
+}
+
+/// Its process, writing to `log`.
+priv fn begun(me: OpenBao, stack: fragment.devstack.Stack, layout: Layout, log: files.File) -> child.Child needs { task.All } fails { OpenBaoError } {
+    log.write_all(std.bytes.of_str("== fragment: start ${me.starts} of OpenBao ${fragment.devstack.openbao_release.OPENBAO_VERSION} on 127.0.0.1:${me.opts.port}\n")) catch { e => fail io_error("write ${layout.log()}", e) }
+    // nothing from this environment: every setting is the config's
+    let cmd = proc.Command.new(me.bin).arg("server").arg("-config=${layout.config()}").env_clear().env("HOME", layout.dir)
+    let cmd = cmd.stdin(.Null).stdout(.To { fd: log.raw_fd() }).stderr(.To { fd: log.raw_fd() })
+    // gone with the process that started it: its state may be a run's,
+    // in RAM (`shm`)
+    fragment.devstack.spawn(stack, cmd.dies_with_parent(), child.How {}) catch { e => fail io_error("start ${me.bin}", e) }
+}
+
+/// Its child from here on, the one before let go.
+priv fn OpenBao.holds(mut me: OpenBao, move next: Option<child.Child>) needs { task.All } {
+    match me.child.try_pop() {
+        .Some(c) => c.free(),
+        .None => {}
+    }
+    match move next {
+        .Some(c) => me.child.push_linear(move c),
+        .None => {}
+    }
+    me.gone.store(false, .SeqCst)
+}
+
+priv fn OpenBao.wait_ready(mut me: OpenBao, t0: os.Instant) needs { task.All } fails { OpenBaoError } {
+    let target = me.target()
+    let sealed_since: Option<os.Instant> = .None
+    // bounded by READY_TIMEOUT
+    loop {
+        if me.exited() is .Some(status) {
+            fail me.failed("exited ($status) before it was ready")
+        }
+        if (try target.admin_token()) is .Ok(_) {
+            return
+        }
+        let sealed = (try target.call("GET", "sys/health", .None, .None, "its health")) is .Ok((_, h)) && js.is_true(h, "initialized") && js.is_true(h, "sealed")
+        if sealed {
+            let since = sealed_since ?? os.Instant.now()
+            sealed_since = .Some(since)
+            if since.elapsed() > SEALED_GRACE {
+                fail me.failed("stays sealed: its seal key, ${me.at.seal_key()}, does not open ${me.at.data()}")
+            }
+        } else {
+            sealed_since = .None
+        }
+        if t0.elapsed() > READY_TIMEOUT {
+            fail me.failed("was not ready (initialised, unsealed, the stack's AppRole logging in) after ${READY_TIMEOUT / 1_000_000_000}s")
+        }
+        if !task.sleep(os.ms(50)) {
+            fail me.failed("was not waited for: the run is ending")
+        }
+    }
+}
+
+priv fn OpenBao.failed(me: OpenBao, detail: str) -> OpenBaoError needs { os.All } {
+    OpenBaoError.Start { detail: detail.clone(), log: me.at.log(), tail: tail(me.at.log()) }
+}
+
+/// Stops it: SIGTERM, as an operator's stop; SIGKILL past `STOP_TIMEOUT`.
+pub fn OpenBao.down(mut me: OpenBao) needs { task.All } fails { OpenBaoError } {
+    // its own PID: this process started it
+    let stopped = if me.child.len() == 1 { fragment.devstack.stopped(me.child[0], STOP_TIMEOUT) } else { true }
+    me.holds(.None)
+    if !stopped {
+        fail me.failed("did not stop within ${STOP_TIMEOUT / 1_000_000_000}s, and was killed")
+    }
+}
+
+/// Its end, wherever its keeper leaves it.
+pub fn OpenBao.free(move me: OpenBao) needs { task.All } {
+    let _ = try me.down()
+    let OpenBao { child, .. } = move me
+    Vec.drain_with(move child, { move c => c.free() })
+}
+
+/// The last lines of a log, for an error.
+priv fn tail(log: str) -> str needs { os.All } {
+    let lines = std.text.lines(fragment.devstack.read_log(log))
+    std.text.join(seq.after(lines, if lines.len() > 20 { lines.len() - 20 } else { 0 }), "\n")
+}
+
+/// How many times OpenBao has initialised its state, from its log: once,
+/// on its first start, whatever starts followed.
+pub fn initialisations(layout: Layout) -> u64 needs { os.All } fails { OpenBaoError } {
+    let log = files.read_to_string(layout.log()) catch { e => fail io_error("read ${layout.log()}", e) }
+    std.text.split(log, "successful mount: namespace=\"\" path=$MOUNT/").len() - 1
+}
+
+/// What an audit log holds (`Options::audit`).
+@derive(Copy, Eq)
+pub struct Audited {
+    /// Every request OpenBao took.
+    pub requests: u64,
+    /// The reads of a secret under the mount by a token with the cell's
+    /// policy: the node's, for the cell.
+    pub cell_reads: u64,
+    pub bytes: u64,
+}
+
+/// The audit log's counts: one JSON object per line, a request's and then
+/// its response's.
+pub fn audited(layout: Layout) -> Audited needs { os.All } fails { OpenBaoError } {
+    let path = layout.audit()
+    let text = files.read_to_string(path) catch { e => fail io_error("read $path", e) }
+    let a = Audited { requests: 0, cell_reads: 0, bytes: text.len() }
+    for line in std.text.lines(text) {
+        let entry = js.parse(line) catch { e => fail OpenBaoError.BadFile { path, detail: "a line that is not JSON: ${js.says(e)}" } }
+        if js.word(entry, "type") != "request" {
+            continue
+        }
+        a.requests += 1
+        let policies = js.items(js.at(js.at(entry, "auth"), "policies"))
+        let asked = js.at(entry, "request")
+        if policies.any({ p => p == js.text(CELL_POLICY) }) && js.word(asked, "operation") == "read" && js.word(asked, "path").starts_with("$MOUNT/data/") {
+            a.cell_reads += 1
+        }
+    }
+    a
+}
+
+/// Renews the cell's token every `every` while the stack runs, so a stack
+/// up for longer than its period keeps reading; stopped when freed.
+pub struct Renewer {
+    stop: chan.Watch<bool>,
+    ended: chan.Asked<()>,
+}
+
+/// A renewer's work, the stack's to do.
+struct Renewing {
+    target: Target,
+    every: u64,
+    stop: chan.Watch<bool>,
+    ended: chan.Answer<()>,
+}
+
+fn Renewing.free(move r: Renewing) {
+    let Renewing { target: _, every: _, stop, ended } = move r
+    stop.free()
+    let _ = ended.send(())
+}
+
+pub fn Renewer.start(stack: fragment.devstack.Stack, target: Target, every: u64) -> Renewer {
+    let stop = chan.Watch.new(false)
+    let (told, ended) = chan.once<()>()
+    stack.jobs.go(.Renew(Renewing { target: target.clone(), every, stop: stop.share(), ended: move told }))
+    Renewer { stop: move stop, ended: move ended }
+}
+
+fn renews(move r: Renewing) needs { task.All } {
+    // bounded: until the stack frees its renewer
+    loop {
+        let next = clock.after(r.every)
+        let stopped = task.select<bool>({ mut w => if r.stop.is(true, w) {
+            .Some(true)
+        } else if w.at(next) {
+            .Some(false)
+        } else {
+            .None
+        } })
+        if stopped != .Some(false) {
+            break
+        }
+        match (try r.target.renew_cell_token()) {
+            .Ok(true) => {}
+            .Ok(false) => os.warn("OpenBao: the cell's token has lapsed or is gone; start the stack again for a new one"),
+            .Err(e) => os.warn("OpenBao: renewing the cell's token failed, tried again in ${r.every / 1_000_000_000}s: $e"),
+        }
+    }
+    r.free()
+}
+
+/// Returns once its last renewal is done.
+pub fn Renewer.free(move me: Renewer) needs { task.All } {
+    let Renewer { stop, ended } = move me
+    let _ = stop.set(true)
+    let _ = ended.recv()
+    stop.free()
+}

@@ -1,0 +1,213 @@
+namespace fragment.core.seat_log
+
+priv const ANN: str = "npub1ann"
+/// 2026-12-01T00:00:00Z.
+priv const DEC: i64 = 1_796_083_200_000
+
+priv fn seat(person: Option<str>, comped: bool, good: bool) -> Seat {
+    Seat { person: person.clone(), kind: fragment.proto.org.SeatKind.SeatAlwaysOn, comped, good }
+}
+
+priv fn entry(at: i64, id: str, from: Option<Seat>, to: Option<Seat>, since: i64) -> Entry {
+    let person = base.either(to.clone(), from.clone()).and_then({ move s => s.person.clone() })
+    Entry { at, seat: "$id", detail: Detail { by: By.Admin, person, from: from.clone(), to: to.clone(), since, org: .None } }
+}
+
+priv fn december() -> fragment.core.ledger.Month {
+    base.must(fragment.core.ledger.Month.parse("2026-12"), "it is there")
+}
+
+/// Valid: each change a path makes is called as it is.
+test "each change is named" {
+    let offered = seat(.None, true, true)
+    let held = seat(.Some(ANN), true, true)
+    let paid = seat(.Some(ANN), false, true)
+    let lapsed = seat(.Some(ANN), false, false)
+    let sleeping = held.clone()
+    sleeping.kind = fragment.proto.org.SeatKind.Seat
+    let moved = Move { from: "org-a", to: "org-b" }
+    let cases: Vec<(str, Option<Seat>, Option<Seat>, Option<Move>, Option<Action>)> = [
+        ("org-a", .None, .Some(offered.clone()), .None, .Some(Action.Offered)),
+        ("org-a", .None, .Some(held.clone()), .None, .Some(Action.Added)),
+        ("org-a", .Some(offered.clone()), .Some(held.clone()), .None, .Some(Action.Accepted)),
+        ("org-b", .Some(offered.clone()), .Some(held.clone()), .Some(moved.clone()), .Some(Action.MovedIn)),
+        ("org-b", .None, .Some(held.clone()), .Some(moved.clone()), .Some(Action.MovedIn)),
+        ("org-a", .Some(held.clone()), .None, .Some(moved.clone()), .Some(Action.MovedOut)),
+        ("org-a", .Some(offered.clone()), .None, .Some(moved.clone()), .Some(Action.Removed)),
+        ("org-a", .Some(paid.clone()), .Some(held.clone()), .None, .Some(Action.Comped)),
+        ("org-a", .Some(held.clone()), .Some(paid.clone()), .None, .Some(Action.Paid)),
+        ("org-a", .Some(held.clone()), .Some(sleeping.clone()), .None, .Some(Action.Kind)),
+        ("org-a", .Some(paid.clone()), .Some(lapsed.clone()), .None, .Some(Action.Lapsed)),
+        ("org-a", .Some(lapsed.clone()), .Some(paid.clone()), .None, .Some(Action.Restored)),
+        ("org-a", .Some(held.clone()), .None, .None, .Some(Action.Removed)),
+        ("org-a", .Some(offered.clone()), .None, .None, .Some(Action.Removed)),
+    ]
+    for (org, from, to, moved, want) in cases {
+        assert action(org, from, to, moved, By.Person) == want // {from:?} → {to:?} in {org}
+    }
+    // an offer staff take for its person (a comp for someone signed in)
+    // is given, not accepted: acceptance is the person's own yes
+    assert action("org-a", .Some(offered.clone()), .Some(held.clone()), .None, By.Staff) == .Some(Action.Added)
+    assert action("org-a", .Some(offered), .Some(held), .None, By.Admin) == .Some(Action.Added)
+    for a in Action.ALL {
+        assert Action.parse(a.as_str()) == .Some(a)
+        assert a.as_str().starts_with("seat-")
+    }
+    assert Action.parse("seat-sold") == .None
+}
+
+/// Replay: a seat as it was is no change, so a step done again logs
+/// nothing; a change named once whatever else it did.
+test "a seat as it was is no change" {
+    let held = seat(.Some(ANN), true, true)
+    assert action("org-a", .Some(held.clone()), .Some(held.clone()), .None, By.Person) == .None
+    assert action("org-a", .None, .None, .None, By.Staff) == .None
+    // accepted while its org's mark made it a comp: one entry, an accept
+    assert action("org-a", .Some(seat(.None, false, true)), .Some(held), .None, By.Person) == .Some(Action.Accepted)
+}
+
+/// A detail is kept as JSON and read back the same; a move's other org
+/// only when there is one.
+test "a detail reads back" {
+    let d = Detail { by: By.Stripe, person: .Some(ANN.clone()), from: .Some(seat(.Some(ANN), false, true)), to: .Some(seat(.Some(ANN), false, false)), since: DEC, org: .None }
+    let text = shape.text(d)
+    assert !text.contains("\"org\"") // {text}
+    assert text.contains("\"by\":\"stripe\"") && text.contains("\"kind\":\"seat_always_on\"") // {text}
+    assert shape.decode<Detail>(text)? == d
+}
+
+priv fn day(d: i64) -> i64 {
+    DEC + (d - 1) * fragment.core.ledger.DAY_MS
+}
+
+/// The month's seats held, day by day, from the log alone: an offer
+/// counts from the day it is accepted, a removal on its own day, a lapse
+/// not, a seat made before its history began from its row's time, and a
+/// month under way not past now.
+test "seats held each day rebuild from the log" {
+    let hour = 3_600_000i64
+    let (offer, held) = (seat(.None, true, true), seat(.Some(ANN), true, true))
+    let entries = [
+        // a: offered on the 2nd, accepted on the 5th, removed on the 20th
+        entry(day(2), "a", .None, .Some(offer.clone()), day(2)),
+        entry(day(5) + 9 * hour, "a", .Some(offer.clone()), .Some(held.clone()), day(2)),
+        entry(day(20) + 15 * hour, "a", .Some(held.clone()), .None, day(2)),
+        // b: held since November, before the history began; its first
+        // entry, its kind, on the 10th; still held
+        entry(day(10), "b", .Some(held.clone()), .Some(Seat { kind: fragment.proto.org.SeatKind.Seat, ..held.clone() }), DEC - 30 * fragment.core.ledger.DAY_MS),
+        // c: paid, lapsed on the 8th, paid again on the 12th
+        entry(DEC - 5 * fragment.core.ledger.DAY_MS, "c", .None, .Some(seat(.Some("npub1c"), false, true)), DEC - 5 * fragment.core.ledger.DAY_MS),
+        entry(day(8) + hour, "c", .Some(seat(.Some("npub1c"), false, true)), .Some(seat(.Some("npub1c"), false, false)), DEC - 5 * fragment.core.ledger.DAY_MS),
+        entry(day(12), "c", .Some(seat(.Some("npub1c"), false, false)), .Some(seat(.Some("npub1c"), false, true)), DEC - 5 * fragment.core.ledger.DAY_MS),
+        // d: offered and never accepted
+        entry(day(3), "d", .None, .Some(offer.clone()), day(3)),
+        // e: added and removed within the hour on the 31st
+        entry(day(31) + hour, "e", .None, .Some(held.clone()), day(31)),
+        entry(day(31) + 2 * hour, "e", .Some(held.clone()), .None, day(31)),
+    ]
+    let month = december()
+    let by_day = held_by_day(entries, month, i64.MAX)
+    assert by_day.len() == 31 // December has 31 days
+    assert by_day[1 - 1].list() == ["b", "c"]
+    assert by_day[4 - 1].list() == ["b", "c"] // an offer is not held
+    assert by_day[5 - 1].list() == ["a", "b", "c"] // held from the day it is accepted
+    assert by_day[8 - 1].list() == ["a", "b", "c"] // held for part of the day it lapsed
+    assert by_day[9 - 1].list() == ["a", "b"] // lapsed: not held
+    assert by_day[12 - 1].list() == ["a", "b", "c"] // paid again
+    assert by_day[20 - 1].list() == ["a", "b", "c"] // held on the day it ends
+    assert by_day[21 - 1].list() == ["b", "c"]
+    assert by_day[31 - 1].list() == ["b", "c", "e"] // an hour is a day
+    let days = by_day.map({ s => s.len() }).fold(0u64, { sum, x => sum + x })
+    assert days == 16 + 31 + 28 + 1 // a's 16 days, b's 31, c's 28, e's 1
+    // the month under way: nothing past now
+    let so_far = held_by_day(entries, month, day(6) + hour)
+    assert seq.first_of(so_far.map({ s => s.len() }), 7) == [2, 2, 2, 2, 3, 3, 0]
+    // an earlier month: b, from its row's time
+    let november = base.must(fragment.core.ledger.Month.parse("2026-11"), "a month")
+    let nov = held_by_day(entries, november, i64.MAX)
+    assert nov.len() == 30
+    assert nov[0].len() == 1 // b only
+    assert nov[29].list() == ["b", "c"]
+}
+
+/// The days of the month a seat was held on, from 1.
+priv fn days_of(by_day: Vec<sorted.Set<str>>, seat: str) -> Vec<u64> {
+    seq.range(1, 32).filter({ d => by_day[d - 1].contains(seat) })
+}
+
+/// Two changes in one millisecond, in the log's order, keep the day
+/// the seat was held; a change at midnight exactly belongs to the day
+/// it begins.
+test "ties and midnight" {
+    let held = seat(.Some(ANN), true, true)
+    let entries = [
+        // a: held and removed in the same millisecond on the 3rd
+        entry(day(3) + 5, "a", .None, .Some(held.clone()), day(3)),
+        entry(day(3) + 5, "a", .Some(held.clone()), .None, day(3)),
+        // b: held from midnight of the 10th exactly, removed at midnight of the 12th exactly
+        entry(day(10), "b", .None, .Some(held.clone()), day(10)),
+        entry(day(12), "b", .Some(held.clone()), .None, day(10)),
+        // c: removed at the month's last millisecond, held since November
+        entry(DEC + 31 * fragment.core.ledger.DAY_MS - 1, "c", .Some(held.clone()), .None, DEC - fragment.core.ledger.DAY_MS),
+    ]
+    let by_day = held_by_day(entries, december(), i64.MAX)
+    assert days_of(by_day, "a") == [3] // a hold of no length keeps its day
+    assert days_of(by_day, "b") == [10, 11] // from the day that begins at its midnight, not the day it ends at midnight
+    assert days_of(by_day, "c") == seq.range(1, 32)
+    // a seat that changes at the next month's first millisecond is no day of this one
+    let january = held_by_day([entry(DEC + 31 * fragment.core.ledger.DAY_MS, "d", .None, .Some(seat(.Some(ANN), true, true)), DEC + 31 * fragment.core.ledger.DAY_MS)], december(), i64.MAX)
+    assert january.all({ s => s.is_empty() })
+}
+
+/// The month's days are UTC calendar days, leap years included.
+test "a months days" {
+    assert december().days().0 * fragment.core.ledger.DAY_MS == DEC
+    assert days_in("2028-02").1 - days_in("2028-02").0 == 29
+    assert days_in("2027-02").1 - days_in("2027-02").0 == 28
+    assert days_in("1970-01").0 == 0
+}
+
+priv fn days_in(label: str) -> (i64, i64) {
+    base.must(fragment.core.ledger.Month.parse(label), "a month").days()
+}
+
+/// The registry's guard: every statement that writes a seat's row or
+/// its org's standing, as the registry writes them, and none that only
+/// reads them or writes another table.
+test "writes seats finds every write" {
+    let writes = [
+        "INSERT INTO org_members (id, org, person, email, admin, seat, comped, sleeps, added_at, added_by) VALUES (?, ?, NULL, ?, ?, ?, ?, 0, ?, ?)",
+        "UPDATE org_members SET seat = ?, comped = ?, until_ms = NULL WHERE id = ?",
+        "DELETE FROM org_members WHERE org = ?",
+        "UPDATE org_members SET comped = 1 WHERE org = ? AND seat IS NOT NULL AND comped = 0 RETURNING person",
+        "INSERT INTO orgs (id, name, created_at, created_by, status) VALUES (?, ?, ?, ?, NULL)",
+        "DELETE FROM orgs WHERE id = ?",
+        "UPDATE orgs SET customer = NULL, subscription = NULL,\n             status = NULL WHERE id = ? AND subscription = ?",
+        "update orgs set synced_at = ? where id = ?",
+        "INSERT OR IGNORE INTO org_members (id) VALUES (?)",
+        "UPDATE OR REPLACE orgs SET name = ?",
+        "REPLACE INTO orgs(id) VALUES (?)",
+        "Update Org_Members SET seat = NULL",
+        "DELETE FROM \"org_members\" WHERE id = ?",
+        "UPDATE `orgs` SET status = ?",
+        "INSERT INTO [org_members] (id) VALUES (?)",
+    ]
+    for q in writes {
+        assert writes_seats(q) // {q}
+    }
+    let others = [
+        "SELECT m.id FROM org_members m WHERE m.org = ?",
+        "SELECT subscription, status FROM orgs WHERE id = ?",
+        "INSERT INTO org_governance (org, request, at, actor, action, subject, detail) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO org_payers (org, person, subscription) VALUES (?, ?, ?)",
+        "DELETE FROM org_content_offers WHERE org = ?",
+        "INSERT INTO plan_syncs (person, since, due, tries) VALUES (?, ?, ?, 0) ON CONFLICT (person) DO UPDATE SET since = excluded.since",
+        "DELETE FROM quantity_syncs WHERE org = ?",
+        "UPDATE org_content SET admin = 0 WHERE org = ? AND person = ?",
+        "SELECT COUNT(*) AS n FROM sessions WHERE identity = ?",
+        "DELETE FROM sessions WHERE hash IN (SELECT hash FROM orgs)",
+    ]
+    for q in others {
+        assert !writes_seats(q) // {q}
+    }
+}

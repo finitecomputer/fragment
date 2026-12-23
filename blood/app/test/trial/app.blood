@@ -1,0 +1,211 @@
+/// The trial app: it asks for everything an app can. Its twin is `app.mjs`;
+/// the last operations are its own, for what only a Wasm module can do wrong.
+namespace trial
+
+@export("app")
+pub fn main() needs { app.Host } {
+    app.serve({ mut ops =>
+        ops.start({ => try start() })
+        ops.mutation("write", { it, call => try write(it, call) })
+        ops.mutation("refuse", { it, call => try refuse(it, call) })
+        ops.mutation("undeclared", { it, call => try undeclared(it, call) })
+        ops.query("count", { it, call => try count(it, call) })
+        ops.query("read", { it, call => try read(it, call) })
+        ops.query("find", { it, call => try find(it, call) })
+        ops.query("publish_in_query", { it, call => try undeclared_kind(it, call) })
+        ops.job("walk", { it, job => try walk(it, job) })
+        ops.job("caught", { it, job => try caught(it, job) })
+        ops.job("sends", { it, job => try sends(it, job) })
+        ops.fetch({ request => try route(request) })
+        ops.mutation("overflow", { it, call => try overflow(it, call) })
+        ops.mutation("deep", { it, call => try deep(it, call) })
+        ops.mutation("wait_in_mutation", { it, call => try waits(it, call) })
+        ops.mutation("badly", { it, call => try badly(it, call) })
+        ops.query("slow", { it, call => try slow(it, call) })
+    })
+}
+
+@derive(app.Shape) struct Nothing {}
+@derive(app.Shape) struct New { text: str, size: Option<f64> }
+@derive(app.Shape) struct Made { id: i64, size: Option<f64>, by: str, agent: Option<str>, role: str }
+@derive(app.Shape) struct Id { id: i64 }
+@derive(app.Shape) struct Note { id: i64, text: str }
+@derive(app.Shape) struct Title { title: str }
+@derive(app.Shape) struct How { how: str }
+@derive(app.Shape) struct Caught { @app.Shape(omit_empty) caught: Option<str> }
+@derive(app.Shape) struct Count { n: i64 }
+@derive(app.Shape) struct Path { path: str }
+@derive(app.Shape) struct Read { text: Option<str>, size: Option<u64>, listed: Vec<app.File>, stat: Option<app.Stat> }
+
+fn start() needs { app.Host } fails { base.Oops } {
+    let _ = app.sql("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, text TEXT, size REAL, raw BLOB); CREATE INDEX IF NOT EXISTS by_text ON notes(text)", [])?
+}
+
+fn write(it: New, call: app.Call) -> Made needs { app.Host } fails { base.Oops } {
+    let raw: Vec<u8> = [1, 2, 255]
+    let made = app.sql("INSERT INTO notes (text, size, raw) VALUES (?, ?, ?) RETURNING id", [app.of(it.text), app.of(it.size), app.of(raw)])?.one<Id>()?
+    call.publish("activity", Note { id: made.id, text: it.text.clone() }, "note")?
+    call.push("*", Title { title: it.text.clone() })?
+    call.write("notes/${made.id}.md", it.text)?
+    call.write_bytes("notes/${made.id}.bin", [0, 200, 255])?
+    call.remove("old.md")?
+    Made { id: made.id, size: it.size, by: call.principal.clone(), agent: call.agent.clone(), role: call.role.clone() }
+}
+
+fn refuse(it: How, call: app.Call) -> Caught needs { app.Host } fails { base.Oops } {
+    let _ = app.sql("INSERT INTO notes (text) VALUES ('never')", [])?
+    if it.how == "own" { fail base.oops("not today") }
+    if it.how == "sql" { let _ = app.sql("SELECT nothing FROM nowhere", [])? }
+    if it.how == "kind" { call.publish("activity", 1i64, "Not a kind")? }
+    if it.how == "path" { call.write("../up", "x")? }
+    if it.how == "caught" {
+        if (try call.publish("nowhere", 1i64)) is .Err(e) { return Caught { caught: .Some(e.says.clone()) } }
+    }
+    if it.how == "one" { let _ = app.sql("SELECT id FROM notes WHERE id < 0", [])?.one<Id>()? }
+    if it.how == "many" { let _ = app.sql("SELECT 1 AS id UNION SELECT 2", [])?.one<Id>()? }
+    Caught { caught: .None }
+}
+
+fn undeclared(_: Nothing, call: app.Call) -> Option<Nothing> needs { app.Host } fails { base.Oops } {
+    call.publish("nowhere", Nothing {})?
+    .None
+}
+
+fn undeclared_kind(_: Nothing, call: app.Call) -> Option<Nothing> needs { app.Host } fails { base.Oops } {
+    call.publish("activity", Nothing {})?
+    .None
+}
+
+fn notes() -> i64 needs { app.Host } fails { base.Oops } {
+    app.sql("SELECT count(*) AS n FROM notes", [])?.one<Count>()?.n
+}
+
+fn count(_: Nothing, _: app.Call) -> Count needs { app.Host } fails { base.Oops } {
+    Count { n: notes()? }
+}
+
+fn read(it: Path, _: app.Call) -> Read needs { app.Host } fails { base.Oops } {
+    let text = app.read(it.path)?
+    let bytes = app.read_bytes(it.path)?
+    Read { text, size: bytes.map({ move b => b.len() }), listed: app.list("a/")?, stat: app.stat(it.path)? }
+}
+
+@derive(app.Shape) struct Ask { q: str }
+@derive(app.Shape) struct Section { text: str }
+@derive(app.Shape) struct Source { source: str, revision: str, fence: i64, sections: Vec<Section> }
+@derive(app.Shape) struct Answers { semantic: str }
+@derive(app.Shape) struct Status { chunks: i64 }
+@derive(app.Shape) struct Found { semantic: Option<str>, chunks: Option<i64>, code: Option<str>, fence: Option<i64>, why: Option<str> }
+
+fn find(it: Ask, _: app.Call) -> Found needs { app.Host } fails { base.Oops } {
+    match (try asks(it)) {
+        .Ok(found) => found.clone(),
+        .Err(e) => {
+            let f = app.fault()?
+            Found { semantic: .None, chunks: .None, code: f.code.clone(), fence: f.fence, why: .Some(e.says.clone()) }
+        }
+    }
+}
+
+fn asks(it: Ask) -> Found needs { app.Host } fails { base.Oops } {
+    let _ = app.search<Source, std.json.Value>("upsert", Source { source: "s", revision: "1", fence: 2, sections: [Section { text: it.q.clone() }] })?
+    let found = app.search<Ask, Answers>("query", it)?
+    let status = app.search<Nothing, Status>("status", Nothing {})?
+    Found { semantic: .Some(found.semantic.clone()), chunks: .Some(status.chunks), code: .None, fence: .None, why: .None }
+}
+
+@derive(app.Shape) struct Steps { n: i64 }
+@derive(app.Shape) struct Nth { i: i64 }
+@derive(app.Shape) struct Sum { sum: i64 }
+@derive(app.Shape) struct Walked { sum: i64, seq: i64, files: u64, text: Option<str>, sha: Option<str>, members: u64, via: str, to: Option<str>, relayed: Option<std.json.Value> }
+
+fn walk(it: Steps, job: app.Job) -> Walked needs { app.Host } fails { base.Oops } {
+    let sum = 0i64
+    for i in 0..it.n { sum += job.call<Nth, Count>("count", Nth { i })?.n }
+    job.sleep(10)?
+    let posted = job.publish("activity", Sum { sum }, "sum")?
+    let files = job.list_files("a/")?
+    let text = job.read_file("a/b")?
+    let stat = job.stat_file("a/b")?
+    let _ = job.write_files([
+        app.Write { path: "x", text: "1", expect: .Absent },
+        app.Write { path: "y", text: "2", expect: .Sha("sha") },
+        app.Write { path: "z", text: "3" },
+    ])?
+    let members = job.members<std.json.Value>()?
+    let relayed = job.door.clone().map({ move d => d.relayed.clone() })
+    Walked {
+        sum, seq: posted.seq, files: files.len(), text, sha: stat.map({ move s => s.sha.clone() }), members: members.len(), via: job.via.clone(),
+        to: job.door.clone().map({ move d => d.to.clone() }), relayed: relayed.clone(),
+    }
+}
+
+@derive(app.Shape) struct HandOn { hand_on: bool }
+@derive(app.Shape) struct Said { @app.Shape(omit_empty) said: Option<str> }
+
+fn caught(it: HandOn, job: app.Job) -> Said needs { app.Host } fails { base.Oops } {
+    match (try job.tell("refuse", How { how: "own" })) {
+        .Ok(_) => Said { said: .None },
+        .Err(e) => {
+            if it.hand_on { fail e.clone() }
+            Said { said: .Some(e.says.clone()) }
+        }
+    }
+}
+
+@derive(app.Shape) struct Prompt { prompt: str, max_tokens: i64 }
+@derive(app.Shape) struct Heard { text: str }
+@derive(app.Shape) struct Sent { ok: bool, status: i64, kind: Option<str>, body: str, blob: Option<str>, heard: str }
+
+fn sends(_: Nothing, job: app.Job) -> Sent needs { app.Host } fails { base.Oops } {
+    let r = job.fetch(app.Fetch { url: "https://example.com/a", method: "POST", headers: [("x-key", "{{KEY}}"), ("content-type", "application/json")], body: .Some("{\"a\":[1,\"é\"]}") })?
+    let kept = job.fetch(app.Fetch { url: "https://example.com/b", keep: true, kind: .Some("image/png") })?
+    let form = app.Form { fields: [("chat", "1")], field: "photo", blob: "abc", name: "p.png", kind: .Some("image/png") }
+    let _ = job.fetch(app.Fetch { url: "https://example.com/c", method: "POST", form: .Some(form) })?
+    let heard = job.ai<Prompt, Heard>("text", Prompt { prompt: "hi", max_tokens: 5 })?
+    Sent { ok: r.ok(), status: r.status, kind: r.header("content-type"), body: r.body.clone(), blob: kept.blob.map({ move b => b.sha256.clone() }), heard: heard.text.clone() }
+}
+
+fn route(request: app.Request) -> app.Response needs { app.Host } fails { base.Oops } {
+    let path = request.url.replace("http://it", "")
+    if path == "/none" { return app.Response { status: 204 } }
+    if path == "/no" { fail base.oops("no route") }
+    let n = notes()?
+    let a = request.header("x-a") ?? "null"
+    app.said(201, "${request.method} $path $n $a", [("content-type", "text/plain"), ("x-n", "$n")])
+}
+
+/// A sum past the largest integer: Blood traps, and what was written goes.
+fn overflow(it: Id, _: app.Call) -> Id needs { app.Host } fails { base.Oops } {
+    let _ = app.sql("INSERT INTO notes (text) VALUES ('never')", [])?
+    Id { id: 9_223_372_036_854_775_807 + it.id }
+}
+
+fn down(n: u64) -> u64 {
+    let held = [n; 64]
+    if n == 0 { return held[63] }
+    down(n - 1) + held[n % 64]
+}
+
+/// A stack that never ends.
+fn deep(it: Id, _: app.Call) -> Id needs { app.Host } fails { base.Oops } {
+    let _ = app.sql("INSERT INTO notes (text) VALUES ('never')", [])?
+    Id { id: (down(it.id.to_u64()) % 1000).to_i64() }
+}
+
+fn waits(it: Path, _: app.Call) -> Option<str> needs { app.Host } fails { base.Oops } {
+    let _ = app.sql("INSERT INTO notes (text) VALUES ('never')", [])?
+    app.read(it.path)?
+}
+
+fn badly(_: Nothing, _: app.Call) -> Id needs { app.Host } fails { base.Oops } {
+    let _ = app.sql("INSERT INTO notes (text) VALUES ('never')", [])?
+    app.broken("a promise of its own")
+}
+
+/// Reads a file `n` times, one after the other.
+fn slow(it: Steps, _: app.Call) -> Count needs { app.Host } fails { base.Oops } {
+    let n = 0i64
+    for _ in 0..it.n { if app.read("a/b")? is .Some(_) { n += 1 } }
+    Count { n }
+}

@@ -1,0 +1,130 @@
+namespace files_tests
+
+/// A folder of a test's own.
+priv fn scratch(of: str) -> str needs { os.All } {
+    let at = paths.join(os.temp_dir(), "os-$of-${os.pid()}")
+    let _ = try files.remove_dir_all(at)
+    files.create_dir_all(at) catch { e => base.broken<()>("$at: $e") }
+    at
+}
+
+priv fn says<T: ?Discard>(got: Result<T, os.Error>) -> str {
+    match got {
+        .Ok(_) => "fine",
+        .Err(e) => "$e",
+    }
+}
+
+test "files are written, read, moved and gone" {
+    provide { os.Host } {
+        let dir = scratch("files")
+        let a = paths.join(dir, "a")
+        files.write_text(a, "hello")?
+        assert files.read_to_string(a)? == "hello"
+        files.write_text(a, "hi")?
+        let m = files.metadata(a)?
+        assert m.is_file() && m.len == 2
+        files.set_mode(a, 0x180)?
+        assert files.metadata(a)?.mode == 0x180
+        files.set_modified(a, 1_700_000_000_123_000_000)?
+        assert files.metadata(a)?.modified == 1_700_000_000_123_000_000
+        let b = paths.join(dir, "deep/er/b")
+        files.create_dir_all(base.must(paths.parent(b), "a parent"))?
+        files.create_dir_all(base.must(paths.parent(b), "a parent"))?
+        assert files.copy(a, b)? == 2
+        assert files.metadata(b)?.mode == 0x180
+        files.rename(b, paths.join(dir, "c"))?
+        assert !files.exists(b)
+        files.symlink("c", paths.join(dir, "l"))?
+        assert files.is_symlink(paths.join(dir, "l")) && files.is_file(paths.join(dir, "l"))
+        assert files.read_link(paths.join(dir, "l"))? == "c"
+        assert files.canonicalize(paths.join(dir, "l"))? == paths.join(files.canonicalize(dir)?, "c")
+        let names: Vec<str> = files.read_dir(dir)?.map({ e => e.name.clone() })
+        names.sort()
+        assert names == ["a", "c", "deep", "l"]
+        // a folder goes with what a link in it names left alone
+        files.symlink(a, paths.join(dir, "deep/out"))?
+        files.remove_dir_all(paths.join(dir, "deep"))?
+        assert files.exists(a) && !files.exists(paths.join(dir, "deep"))
+        files.remove_file(a)?
+        files.remove_dir_all(dir)?
+        assert !files.exists(dir)
+    }
+}
+
+priv fn added(at: str, more: str) needs { os.All } fails { os.Error } {
+    let f = files.Open { append: true, ..files.how() }.open(at)?
+    defer f.close()
+    f.write_all(std.bytes.of_str(more))?
+}
+
+test "an open file reads, writes and is cut where it is told" {
+    provide { os.Host } {
+        let dir = scratch("open")
+        let at = paths.join(dir, "f")
+        let f = files.Open { read: true, write: true, create: true, ..files.how() }.open(at)?
+        defer f.close()
+        f.write_all(std.bytes.of_str("0123456789"))?
+        f.seek_to(2)?
+        let four = Vec.filled<u8>(4, 0)
+        f.read_exact(mut four)?
+        assert std.text.from_utf8_lossy(four) == "2345"
+        f.write_all_at(std.bytes.of_str("ab"), 0)?
+        f.set_len(5)?
+        f.sync_all()?
+        f.seek_to(0)?
+        assert f.read_most(3)? == std.bytes.of_str("ab2")
+        assert f.read_all()? == std.bytes.of_str("34")
+        assert says(try f.read_exact(mut four)) == "failed to fill whole buffer"
+        added(at, "!")?
+        assert files.read_to_string(at)? == "ab234!"
+        files.remove_dir_all(dir)?
+    }
+}
+
+test "what fails says what Rust's std says" {
+    provide { os.Host } {
+        let dir = scratch("errors")
+        let file = paths.join(dir, "f")
+        files.write_text(file, "x")?
+        files.create_dir_all(paths.join(dir, "full/x"))?
+        assert says(try files.read(paths.join(dir, "no"))) == "No such file or directory (os error 2)"
+        assert says(try files.read(dir)) == "Is a directory (os error 21)"
+        assert says(try files.read_dir(file)) == "Not a directory (os error 20)"
+        assert says(try files.create_dir(file)) == "File exists (os error 17)"
+        assert says(try files.remove_dir(paths.join(dir, "full"))) == "${os.of(std.os.ENOTEMPTY)}" && os.of(std.os.ENOTEMPTY).says.starts_with("Directory not empty (os error ")
+        assert says(try files.create_dir_all(file)) == "File exists (os error 17)"
+        assert says(try files.create_dir_all(paths.join(file, "y"))) == "Not a directory (os error 20)"
+        assert says(try files.read("a\0b")) == "file name contained an unexpected NUL byte"
+        files.write(paths.join(dir, "bad"), [255])?
+        assert says(try files.read_to_string(paths.join(dir, "bad"))) == "stream did not contain valid UTF-8"
+        assert says(try files.copy(paths.join(dir, "full"), paths.join(dir, "z"))) == "the source path is neither a regular file nor a symlink to a regular file"
+        assert says(try files.remove_dir_all(paths.join(dir, "nope"))) == "No such file or directory (os error 2)"
+        assert (try files.read(paths.join(dir, "no"))) is .Err(e) && e.kind is .NotFound && e.code == .Some(2)
+        files.remove_dir_all(dir)?
+    }
+}
+
+test "a file's change time moves when its bytes are changed and its time put back" {
+    provide { os.Host } {
+        let dir = scratch("changed")
+        let at = paths.join(dir, "f")
+        let before = os.now_ns()
+        files.write_text(at, "one")?
+        let was = files.symlink_metadata(at)?
+        // this clock's, within the seconds the writing took
+        assert was.changed >= before - 2_000_000_000 && was.changed <= os.now_ns() + 2_000_000_000
+        assert was.changed >= was.modified - 1_000_000_000
+        os.sleep_ms(20)
+        files.write_text(at, "two")?
+        files.set_modified(at, was.modified)?
+        let now = files.symlink_metadata(at)?
+        assert now.modified == was.modified && now.len == was.len && now.ino == was.ino
+        assert now.changed > was.changed
+        // and it says the same twice, by its name and by an open file
+        let f = files.open(at)?
+        defer f.close()
+        assert f.metadata()?.changed == now.changed
+        files.remove_dir_all(dir)?
+    }
+}

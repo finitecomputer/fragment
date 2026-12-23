@@ -1,0 +1,25 @@
+namespace fragment.core.ratelimit
+
+/// Valid and invalid: `max` calls an hour go, the next is refused with
+/// the wait to the hour's end, and the next hour starts again.
+test "an hour takes its calls and no more" {
+    let h = Hourly.default()
+    let t = 7 * HOUR_MS + 1_000
+    for _ in 0..3 {
+        assert (try h.take(3, t)).is_ok()
+    }
+    assert base.refusal((try h.take(3, t + 5_000))) == Wait { ms: HOUR_MS - 6_000 } // the fourth waits for the hour's end
+    assert (try h.take(3, 8 * HOUR_MS)).is_ok() // a new hour, a new count
+}
+
+test "budgets" {
+    let r = provide { std.sys.Random.Live } { Rate.new(3, 5) }
+    for _ in 0..3 {
+        assert r.allow("a", 60_000)
+    }
+    assert !r.allow("a", 60_500) // a's budget is spent
+    assert r.allow("b", 61_000)
+    assert r.allow("c", 61_000)
+    assert !r.allow("d", 61_000) // the fragment's budget is spent
+    assert r.allow("a", 120_000) // a new minute
+}

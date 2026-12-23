@@ -1,0 +1,166 @@
+/// An account's backup key (FIN-622, Paul's word 12-11): twelve words a
+/// person saves when their account is made, the one way back in when
+/// their passkeys are lost. Their browser makes an Ed25519 key of the
+/// words (WebCrypto, door.js) on the door's own page; the door keeps the
+/// public key alone (`Backup`), so its state recovers no one, and the
+/// words never leave the browser.
+///
+/// - **The words:** 16 random bytes and the first 4 bits of their SHA-256,
+///   11 bits a word from BIP-39's English list (`WORDS`, the list as BIP-39
+///   publishes it: SHA-256 2f5eed53…dbda). Nothing else of BIP-39 is used.
+/// - **The key:** its Ed25519 seed is the SHA-256 of `SEED_DOMAIN` and the
+///   16 bytes. 128 random bits need no stretching, so guessing is no way
+///   in, and recovery needs no limit on tries.
+/// - **What it signs** (`message`): `fragment backup key v1`, the purpose
+///   (`Purpose`), and the SHA-256 of the ceremony's flow token, a line
+///   each. A flow is sealed by this door and answers once (passkeys.rs),
+///   so a signature answers one ceremony, for one purpose.
+///
+/// The key is the person's second signer for the release policy of the
+/// provable milestone (FIN-622); that signing, `fragment release policy
+/// v1`, is not built here.
+namespace fragment.identity_door.passkeys.backup
+
+/// BIP-39's English list: 2048 words, one a line.
+pub const WORDS: str = EMBED_BIP39_ENGLISH_TXT
+/// Words in a backup key.
+pub const WORD_COUNT: u64 = 12
+/// What the seed hashes before the words' bytes.
+pub const SEED_DOMAIN: [u8; 28] = b"fragment backup key v1 seed\n"
+/// The first line of everything a backup key signs.
+pub const SIGNED_DOMAIN: str = "fragment backup key v1"
+
+/// An account's backup key, as the door keeps it: its public key and when
+/// it was made. Nothing secret.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields: true)
+pub struct Backup {
+    /// The Ed25519 public key, 64 hex.
+    pub public_key: str,
+    pub made_at_s: i64,
+}
+
+/// Its public key's bytes, if it is one (a state file is checked by
+/// this as it loads).
+pub fn Backup.key(me: Backup) -> Option<[u8; 32]> {
+    public_key_of(me.public_key)
+}
+
+/// What a backup key's signature is for.
+@derive(Copy, Eq)
+pub enum Purpose {
+    /// A new account's key, kept with its first passkey.
+    Enroll,
+    /// A lost passkey's account, its passkeys replaced by a new one.
+    Recover,
+    /// New words for an account, approved by one of its passkeys.
+    Replace,
+}
+
+priv fn Purpose.word(me: Purpose) -> str {
+    match me {
+        .Enroll => "enroll",
+        .Recover => "recover",
+        .Replace => "replace",
+    }
+}
+
+/// What a backup key signs for `purpose` in the flow whose token is
+/// `flow`.
+pub fn message(purpose: Purpose, flow: str) -> str {
+    "$SIGNED_DOMAIN\n${purpose.word()}\n${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(flow)))}"
+}
+
+/// What a browser sends of a backup key: its signature of `message`, and,
+/// for a key the door is to keep, its public key (both hex).
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Offered {
+    @std.Json(default: true)
+    pub public_key: Option<str>,
+    pub signature: str,
+}
+
+/// 64 hex as a public key's 32 bytes.
+pub fn public_key_of(hex_key: str) -> Option<[u8; 32]> {
+    fragment.identity_door.hex_32(hex_key)
+}
+
+/// Whether `signature` (hex) is `public_key`'s of `message(purpose, flow)`.
+pub fn verify(public_key: [u8; 32], purpose: Purpose, flow: str, signature: str) -> bool {
+    let .Ok(sig) = (try std.enc.hex_decode_vec(signature)) else {
+        return false
+    }
+    std.crypto.ed25519_verify_bytes(public_key, std.bytes.of_str(message(purpose, flow)), sig) == std.crypto.SignatureCheck.Valid
+}
+
+priv fn list() -> Vec<str> {
+    std.text.lines(WORDS)
+}
+
+/// The words of 16 bytes: their 128 bits, then the checksum's 4, 11 bits
+/// a word.
+pub fn words_of(entropy: [u8; 16]) -> str {
+    let words = list()
+    let bytes = entropy.to_vec()
+    bytes.push(std.crypto.sha256(entropy)[0])
+    let out: Vec<str> = []
+    for w in 0..WORD_COUNT {
+        let index = 0u64
+        for i in w * 11..w * 11 + 11 {
+            index = (index << 1) | ((bytes[i / 8] >> (7 - i % 8).to_u8()) & 1).to_u64()
+        }
+        out.push(words[index].clone())
+    }
+    std.text.join(out, " ")
+}
+
+/// The 16 bytes twelve words stand for, if they are a backup key's: each
+/// word BIP-39's, their checksum right. Case and spaces aside.
+pub fn entropy_of(words: str) -> Option<[u8; 16]> {
+    let typed = base.words(words)
+    if typed.len() != WORD_COUNT {
+        return .None
+    }
+    let known = list()
+    // 132 bits: the bytes, then the checksum's four, at the top of the last
+    let bits = [0u8; 17]
+    for w in 0..WORD_COUNT {
+        let word = std.text.ascii_lower_str(typed[w])
+        let index = known.find_index({ l => l == word })?
+        for b in 0..11 {
+            let i = w * 11 + b
+            let bit = ((index >> (10 - b)) & 1).to_u8()
+            bits[i / 8] = bits[i / 8] | (bit << (7 - i % 8).to_u8())
+        }
+    }
+    let entropy = [0u8; 16]
+    for i in 0..16 { entropy[i] = bits[i] }
+    if std.crypto.sha256(entropy)[0] >> 4 != bits[16] >> 4 {
+        return .None
+    }
+    .Some(entropy)
+}
+
+/// A backup key whole: a browser's to have, and the tests'. The door keeps
+/// the public half alone.
+pub struct BackupKey { priv seed: [u8; 32] }
+
+/// The key twelve words stand for, if they are a backup key's.
+pub fn key_of(words: str) -> Option<BackupKey> {
+    let entropy = entropy_of(words)?
+    let seed = SEED_DOMAIN.to_vec()
+    seed.push_bytes(entropy)
+    .Some(BackupKey { seed: std.crypto.sha256(seed) })
+}
+
+/// A key's public half, as the door keeps it (64 hex).
+pub fn public_hex(key: BackupKey) -> str {
+    std.enc.hex_str(std.crypto.ed25519_public(key.seed))
+}
+
+/// `key`'s signature (hex) of `message(purpose, flow)`, as a browser makes
+/// it.
+pub fn sign(key: BackupKey, purpose: Purpose, flow: str) -> str {
+    std.enc.hex_str(std.crypto.ed25519_sign_bytes(key.seed, std.bytes.of_str(message(purpose, flow))))
+}

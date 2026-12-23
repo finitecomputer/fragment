@@ -1,0 +1,115 @@
+/// `fpac-format`: what the disk is in the store (docs/design.md, The
+/// objects). Every object is written once and never changed; its name says
+/// what it is and which life wrote it:
+///
+/// - `e<epoch>/s<seq>`: a **segment**, the extents one flush shipped.
+/// - `e<epoch>/m<n>-<page>`: a **map page**, where 4,096 extents live,
+///   written by that life's checkpoint `n`.
+/// - `e<epoch>/c<n>`: a **checkpoint**, that life's `n`th (from 1): the
+///   map's pages and the live segments, as of the chain's end it names.
+/// - `e<epoch>/p<n>`: a **pack**, the extents a boot read, in its order.
+///
+/// Integers are little-endian and fixed-width; every object starts with an
+/// eight-byte magic and a version, and ends its header with the SHA-256 of
+/// what came before. Every extent carries the first eight bytes of its own
+/// SHA-256 (`sum64`), checked after every read, from the store and from
+/// the cache alike. Decoding refuses anything past a limit, out of order or
+/// failing its checksum as a value; it never panics on input.
+namespace fpac_format
+
+pub fn sha256(b: [u8]) -> [u8; 32] {
+    std.crypto.sha256(b)
+}
+
+/// An extent's checksum: the first eight bytes of its SHA-256. Enough to
+/// catch a disk or a store that lies (2^-64), at 8 bytes a map entry.
+pub fn sum64(extent: [u8]) -> u64 {
+    assert extent.len() == fpac_format.limits.EXTENT_BYTES.to_u64() // an extent is whole
+    std.bytes.load_u64_le(sha256(extent), 0)
+}
+
+@derive(Eq)
+pub enum FormatError {
+    Short { what: str, need: u64, got: u64 },
+    /// A sealed piece that does not open: another key, another place,
+    /// or bytes changed since it was sealed.
+    Sealed,
+    Magic(str),
+    Version(str, u32),
+    Limit(str),
+    Order(str),
+    Sum(str),
+    Layout(str),
+}
+
+impl Show for FormatError {
+    fn show(e: FormatError, mut out: str) {
+        match e {
+            .Short { what, need, got } => out.push("$what: $got bytes, $need needed"),
+            .Sealed => out.push("a seal that does not open here"),
+            .Magic(what) => out.push("$what: not this kind of object"),
+            .Version(what, v) => out.push("$what: version $v"),
+            .Limit(what) => out.push("$what: past its limit"),
+            .Order(what) => out.push("$what: out of order or repeated"),
+            .Sum(what) => out.push("$what: its checksum does not match"),
+            .Layout(what) => out.push("$what: its layout is inconsistent"),
+        }
+    }
+}
+
+/// A segment's identity: the life that wrote it and its number in that
+/// life (from 1, without gaps).
+@derive(Copy, Eq, Ord, Hash)
+pub struct SegId {
+    pub epoch: u64,
+    pub seq: u64,
+}
+
+/// A link in the chain of segments: the one a segment follows, by its
+/// life, number and the SHA-256 of its whole object. A life's first
+/// segment follows the end of the checkpoint it opened from; a new disk's
+/// first follows `GENESIS`.
+@derive(Copy, Eq)
+pub struct Link {
+    pub epoch: u64,
+    pub seq: u64,
+    pub sum: [u8; 32],
+}
+
+pub const GENESIS: Link = Link { epoch: 0, seq: 0, sum: [0; 32] }
+
+pub fn segment_name(id: SegId) -> str {
+    assert id.epoch > 0 && id.seq > 0
+    "e${id.epoch}/s${id.seq}"
+}
+
+pub fn checkpoint_name(epoch: u64, seq: u64) -> str {
+    assert epoch > 0
+    "e$epoch/c$seq"
+}
+
+pub fn page_name(epoch: u64, seq: u64, page: u32) -> str {
+    assert epoch > 0 && page < fpac_format.limits.PAGES_MAX
+    "e$epoch/m$seq-$page"
+}
+
+pub fn pack_name(epoch: u64, seq: u64) -> str {
+    assert epoch > 0
+    "e$epoch/p$seq"
+}
+
+/// Where an extent's bytes live: a segment and the offset of its image in
+/// the segment's object, or nowhere (`len` 0: the extent reads as zeros,
+/// as after a discard).
+@derive(Copy, Eq)
+pub struct Loc {
+    pub seg: SegId,
+    pub offset: u32,
+    pub len: u32,
+    pub sum: u64,
+}
+
+pub fn Loc.is_zero(me: Loc) -> bool {
+    me.len == 0
+}
+

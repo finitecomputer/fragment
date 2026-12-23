@@ -1,0 +1,161 @@
+namespace fragment.bench_memory
+
+test "resume repairs truncated tail preserves drift and guards provenance" {
+    provide { os.Host } {
+        let dir = paths.join(os.temp_dir(), "memory-eval-resume-test-${os.pid()}")
+        let _ = try files.create_dir_all(dir)
+        let sidecar = paths.join(dir, "run.jsonl")
+
+        let header = fragment.bench_memory.report.StreamHeader {
+            kind: "header",
+            run_id: .Some("test-run-resume-1"),
+            seed_id: "seed-1",
+            world_hash: "wh-1",
+            cases_hash: "ch-1",
+            grader: fragment.bench_memory.report.GraderInfo {
+                mode: "deterministic+judge",
+                impl_fingerprint: .Some("grader-fp-v1"),
+                judge_url: .Some("http://judge-a/v1"),
+                judge_model: .Some("m1"),
+            },
+            order_seed: .Some(1337),
+            trials: 1,
+            selected_cases: ["ans-01", "ans-02"],
+        }
+        let row1 = dummy_rec("ans-01", 1, false)
+        // Write header + clean row1 + run-level DriftMarker + a tail truncated mid-multibyte UTF-8 char (0xE2 0x80)!
+        let bytes: Vec<u8> = std.bytes.of_str("${js.raw_of(header)}\n${js.raw_of(row1)}\n")
+        bytes.push_bytes(std.bytes.of_str("{\"kind\":\"drift\",\"world_drifted\":true}\n"))
+        bytes.push_bytes(std.bytes.of_str("{\"id\":\"ans-02\",\"answer\":\"trunc"))
+        bytes.push(0xE2)
+        bytes.push(0x80) // torn UTF-8 em-dash without trailing newline
+        files.write(sidecar, bytes)?
+
+        let sel: sorted.Set<str> = sorted.Set.of(["ans-01", "ans-02"])
+
+        // Changing judge_url, grader impl_fingerprint, order_seed, or selected_cases order must be refused!
+        let wrong_judge = header.clone()
+        wrong_judge.grader.judge_url = .Some("http://judge-b/v1")
+        assert (try load_and_repair_sidecar(sidecar, wrong_judge, sel, 1)).is_err()
+
+        let wrong_grader_impl = header.clone()
+        wrong_grader_impl.grader.impl_fingerprint = .Some("grader-fp-v2")
+        assert (try load_and_repair_sidecar(sidecar, wrong_grader_impl, sel, 1)).is_err() // grader-only impl_fingerprint change must invalidate resume sidecar
+
+        let missing_grader_impl = header.clone()
+        missing_grader_impl.grader.impl_fingerprint = .None
+        assert (try load_and_repair_sidecar(sidecar, missing_grader_impl, sel, 1)).is_err() // legacy sidecar without impl_fingerprint must not silently resume under fingerprinted grader
+
+        let wrong_order = header.clone()
+        wrong_order.order_seed = .Some(9999)
+        assert (try load_and_repair_sidecar(sidecar, wrong_order, sel, 1)).is_err()
+
+        let wrong_sel = header.clone()
+        wrong_sel.selected_cases = ["ans-02", "ans-01"]
+        assert (try load_and_repair_sidecar(sidecar, wrong_sel, sel, 1)).is_err()
+
+        // Matching header loads row1, preserves run-level drift marker, and repairs the torn UTF-8 tail!
+        let l1 = load_and_repair_sidecar(sidecar, header, sel, 1)?
+        assert l1.prior_by_key.keys().len() == 1
+        assert l1.prior_world_drifted // run-level drift marker must survive resume even when row1 was clean
+
+        // Append row2 and reload: BOTH row1 and row2 parse cleanly and drift stays true!
+        let row2 = dummy_rec("ans-02", 1, false)
+        append_jsonl(sidecar, row2)?
+        let l2 = load_and_repair_sidecar(sidecar, header, sel, 1)?
+        assert l2.prior_by_key.keys().len() == 2
+        assert l2.prior_world_drifted
+
+        // Retried timeout/infra_error row carrying world_drifted_at_turn and post_turn_pins must preserve BOTH!
+        let sidecar2 = paths.join(dir, "run_timeout_drift.jsonl")
+        let timeout_row = dummy_rec("ans-01", 1, true)
+        timeout_row.status = "timeout"
+        let _ = timeout_row.post_turn_pins.insert("ops-brain", "precommit-sha")
+        files.write_text(
+            sidecar2,
+            "${js.raw_of(header)}\n${js.raw_of(timeout_row)}\n",
+        )?
+        let tl = load_and_repair_sidecar(sidecar2, header, sel, 1)?
+        assert tl.prior_by_key.keys().len() == 0 // timeout row should be retried
+        assert tl.prior_world_drifted // drift from retried timeout row must be preserved
+        assert tl.replayed_pins.get("ops-brain") == .Some("precommit-sha") // authorized pins from non-terminal rows must survive sidecar reload
+
+        // Corrupt INTERIOR record must return an error and preserve the sidecar file untouched!
+        let sidecar3 = paths.join(dir, "run_interior_corrupt.jsonl")
+        let bad_content = "${js.raw_of(header)}\n{\"kind\":\"drift\",BROKEN}\n${js.raw_of(row1)}\n"
+        files.write_text(sidecar3, bad_content)?
+        assert (try load_and_repair_sidecar(sidecar3, header, sel, 1)).is_err()
+        assert files.read_to_string(sidecar3)? == bad_content
+
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+test "plan case order keeps read only first and preserves sequence order" {
+    provide { os.Host } {
+        let root = "${fragment.bench_memory.fixture.bench_dir()}/fixtures/kestrel-v3"
+        let f = fragment.bench_memory.fixture.load(root, 0, 42)?
+        let ordered = plan_case_order(f.cases.clone(), .Some(77))
+        let first_seq_idx = ordered.find_index({ c => c.sequence.is_some() }) ?? fail base.oops("no sequence")
+        assert ordered[..first_seq_idx].all({ c => c.sequence.is_none() }) // all read-only cases run before sequenced episodes
+        assert ordered[first_seq_idx..].all({ c => c.sequence.is_some() }) // sequenced episodes stay grouped after read-only block
+
+        // Every sequence's internal step order must remain identical to cases.jsonl even when shuffled.
+        let by_seq: sorted.Map<str, Vec<str>> = sorted.Map.new()
+        for c in ordered {
+            if c.sequence is .Some(s) {
+                by_seq.edit(s.clone(), [], { mut v => v.push(c.id.clone()) })
+            }
+        }
+        assert by_seq.get("ep-writeback-boise") == .Some(["v3-ep1-write", "v3-ep1-recall"])
+        assert by_seq.get("ep-routine-inventory") == .Some(["v3-ep2-silent1", "v3-ep2-breach", "v3-ep2-dedup"])
+        assert by_seq.get("ep-routine-digest") == .Some(["v3-ep3-feedback", "v3-ep3-fire"])
+        assert by_seq.get("ep-meta-refresh") == .Some(["v3-ep4-refresh", "v3-ep4-verify"])
+    }
+}
+
+test "retried case sees later mutations flags out of order resume" {
+    provide { os.Host } {
+        let root = "${fragment.bench_memory.fixture.bench_dir()}/fixtures/kestrel-v3"
+        let f = fragment.bench_memory.fixture.load(root, 0, 42)?
+        let selected: Vec<fragment.bench_memory.fixture.EvalCase> = f.cases.clone()
+        let write_idx = selected.find_index({ c => c.id == "v3-ep1-write" }) ?? fail base.oops("no case v3-ep1-write")
+        let arch_idx = selected.find_index({ c => c.id == "v3-arch-04" }) ?? fail base.oops("no case v3-arch-04")
+        let mutating: sorted.Set<Key> = sorted.Set.of([Key { id: "v3-ep1-write", trial: 1 }])
+        let dispatched: sorted.Set<Key> = sorted.Set.of([Key { id: "v3-ep1-write", trial: 1 }])
+        assert retried_case_sees_later_mutations(selected, mutating, dispatched, 1, arch_idx, true) // retrying earlier case after later mutation (even from a non-terminal row) must be flagged
+        assert retried_case_sees_later_mutations(selected, mutating, dispatched, 1, write_idx, true) // retrying a mutating case whose own prior attempt mutated remote state must be flagged
+        assert !retried_case_sees_later_mutations(selected, mutating, dispatched, 1, write_idx, false) // pending state-check resolution on frontier case with no later mutations must not be flagged
+    }
+}
+
+test "validate selected prerequisites rejects orphaned dependent step" {
+    provide { os.Host } {
+        let root = "${fragment.bench_memory.fixture.bench_dir()}/fixtures/kestrel-v3"
+        let f = fragment.bench_memory.fixture.load(root, 0, 42)?
+        let only_recall: sorted.Set<str> = sorted.Set.of(["v3-ep1-recall"])
+        assert (try validate_selected_prerequisites(f.cases, only_recall)).is_err()
+
+        let both: sorted.Set<str> = sorted.Set.of(["v3-ep1-write", "v3-ep1-recall"])
+        assert (try validate_selected_prerequisites(f.cases, both)).is_ok()
+
+        // v3-ep2-breach has depends_on_prev=false, so selecting breach+dedup without silent1 is valid!
+        let breach_dedup: sorted.Set<str> = sorted.Set.of(["v3-ep2-breach", "v3-ep2-dedup"])
+        assert (try validate_selected_prerequisites(f.cases, breach_dedup)).is_ok()
+    }
+}
+
+test "pins drifted excluding allowed catches unauthorized brain writes" {
+    let expected: sorted.Map<str, str> = sorted.Map.new()
+    let _ = expected.insert("ops-brain", "sha1")
+    let _ = expected.insert("sales-brain", "sha2")
+
+    let actual_ok = expected.clone()
+    let _ = actual_ok.insert("ops-brain", "sha1-new")
+    let allowed: sorted.Set<str> = sorted.Set.of(["ops-brain"])
+    assert !pins_drifted_excluding_allowed(expected, actual_ok, allowed)
+
+    let actual_bad = actual_ok.clone()
+    let _ = actual_bad.insert("sales-brain", "sha2-unauthorized")
+    assert pins_drifted_excluding_allowed(expected, actual_bad, allowed)
+}

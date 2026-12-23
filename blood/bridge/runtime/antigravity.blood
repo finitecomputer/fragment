@@ -1,0 +1,801 @@
+/// The `antigravity` runtime: Antigravity, the person's own unmodified
+/// `agy`, signed in with their own Google account (docs/bridge.md, "The
+/// Antigravity runtime"), on the coding agents' shared core (`cli`). The
+/// bridge drives it over the Agent Client Protocol (`agy acp`: JSON-RPC, a
+/// message a line), as editors do (one of its supported interfaces in
+/// Google's terms: antigravity.google/terms, 6), and never sits between it
+/// and Google: no proxy, no key, and no `GEMINI_*`, `GOOGLE_*` or `AGY_*`
+/// setting of anyone's reaches it.
+///
+/// - **A session per agent and chat**, and per room of a chat: an ACP
+///   session, its id kept by the chat's `/new` count (`SESSIONS_FILE`, in
+///   its own folder, beside the conversations it keeps). A process started
+///   for its first turn resumes it (`session/resume`, else `session/load`),
+///   or starts one (`session/new`) when there is none or Antigravity no
+///   longer has it (`NOT_FOUND`), before it is told the turn; any other
+///   refusal ends the turn, saying to send `/new`.
+/// - **A turn** is one `session/prompt`: each of its messages (by its
+///   `messageId`) is a reply part, their words stream as drafts, each tool
+///   call is a call as it starts and a step as it ends, and the prompt's
+///   answer (its `stopReason`) is its end.
+/// - **No technical approvals** (Paul, 2026-10-14): it runs with
+///   permissions bypassed (`--dangerously-skip-permissions`: the computer
+///   is the agent's own); a permission it asks anyway is allowed once, and
+///   anything else it asks of its client is refused. The bridge offers it
+///   no forms, so a question it asks its person is its words.
+/// - **Stop** is its own `session/cancel`.
+namespace fragment.bridge.runtime.antigravity
+
+/// The runtime's name, as an agent's `agent.json` names it.
+pub const NAME: str = "antigravity"
+
+/// Its program's name, as Google's installer puts it in `~/.local/bin`.
+pub const BIN: str = "agy"
+
+// Its configuration: the coding agents' own (`cli::CliConfig`), its
+// `config_dir` Antigravity's `~/.gemini` (`config_dir`), and its `model`
+// its sessions' (none: the account's own default).
+// pub type AntigravityConfig = CliConfig;
+
+pub struct Antigravity {
+    pub config: fragment.bridge.runtime.cli.CliConfig,
+}
+
+pub fn Antigravity.memory(me: Antigravity) -> Option<fragment.bridge.runtime.Memory> {
+    .Some(.In { dir: paths.join(me.config.config_dir, "fragment-memory") })
+}
+
+pub fn Antigravity.run(move me: Antigravity, move io: fragment.bridge.runtime.RuntimeIo) needs { bridge.All } fails { fragment.bridge.runtime.RuntimeError } {
+    let Antigravity { config } = move me
+    let it = AntigravityWire { sessions: fragment.bridge.runtime.cli.Kept.load<str>(config.config_dir, SESSIONS_FILE) }
+    fragment.bridge.runtime.cli.run(.Antigravity { it: move it }, move config, move io)?
+}
+
+/// Antigravity's own folder in the person's home (`config_dir`): its
+/// settings, its login (a file, on a computer with no keyring) and the
+/// conversations it keeps.
+pub fn config_dir(home: str) -> str {
+    paths.join(home, ".gemini")
+}
+
+/// Where the bridge keeps what it last handed an agent (`Runtime::memory`):
+/// beside the conversations Antigravity keeps, in its own folder, so a loss
+/// of that folder takes both, and the turn after is told the chat.
+pub fn memory_dir(config_dir: str, agent: str) -> str {
+    paths.join(paths.join(config_dir, "fragment-memory"), agent)
+}
+
+/// Each session's ACP session, by `agent|chat|count`, in its own folder.
+pub const SESSIONS_FILE: str = "fragment-sessions.json"
+
+/// What a turn of an agent says when its computer has no Antigravity: what
+/// its person does about it, in a terminal of the computer.
+pub const NOT_INSTALLED: str = "Antigravity isn't installed on this computer yet. Install it in a terminal on one of your agents' desktops, then sign in there with `agy login --no-browser`"
+
+/// Google's own installer, as its setup page gives it: `agy` alone, in its
+/// home's `~/.local/bin`, asking nothing (Paul, 2026-12-16: the person
+/// installs it, as Claude Code; this runs only when they press Install).
+pub const INSTALLER: str = "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+
+pub const INSTALL_ASK: str = "Antigravity isn't installed on your computer yet. Install it? It's Google's own installer, and takes about a minute."
+pub const INSTALLED_READY: str = "Antigravity is installed. What would you like me to do?"
+pub const NOT_NOW: str = "Okay, not now. Ask me anything when you'd like to install Antigravity."
+
+/// The sign-in's cards, as Claude Code's (FIN-353): each try's id on the
+/// turn (`sign-in-<n>`), and its one option, the code Google shows its
+/// person once they sign in, answered on the computer alone
+/// (`PromptOption::computer`: docs/bridge.md, "An answer for the
+/// computer"), never in a record.
+pub const SIGN_IN_CARD: str = "sign-in"
+pub const SIGN_IN_OPTION: str = "code"
+/// A sign-in takes at most this many codes before it gives up.
+pub const SIGN_IN_TRIES_MAX: u32 = 3
+/// Its login says its sign-in's address, takes a code, and
+/// `agy login --status` answers, each within this long.
+pub const SIGN_IN_SAYS_MS: u64 = 30_000
+/// A pasted code longer than this is none Google gave.
+pub const SIGN_IN_CODE_MAX_BYTES: u64 = 8 * 1024
+/// A sign-in its person let expire, or answered otherwise, ends its turn so.
+pub const SIGN_IN_ENDED: str = "The sign-in wasn't finished. Send a message when you're ready to sign in."
+/// A sign-in whose codes all failed ends its turn so.
+pub const SIGN_IN_GAVE_UP: str = "That code didn't work three times. Send a message to sign in again."
+
+/// What a sign-in's card says: Google's sign-in (`url`) to open in its
+/// person's own browser, and the code it shows to paste back; `again` once
+/// a code didn't work.
+pub fn sign_in_ask(url: str, again: bool) -> str {
+    let first = if again { "That code didn't work." } else { "Antigravity needs you to sign in to your Google account." }
+    "$first [Open the sign-in]($url) in your own browser. Once you've signed in, Google shows a code: copy it, and paste it here."
+}
+
+/// Its ACP server opens a session's conversation within this long as it
+/// starts (a resumed one read back from its own folder).
+pub const START_MS_MAX: u64 = 30_000
+
+/// The code its ACP server refuses a session it doesn't have with
+/// (`session/load`: "Session not found"): the one refusal that starts a
+/// new one.
+pub const NOT_FOUND: i64 = -32002
+
+pub fn words() -> fragment.bridge.runtime.cli.Words {
+    fragment.bridge.runtime.cli.Words {
+        product: "Antigravity",
+        conversations: "Antigravity",
+        config_env: .None,
+        not_installed: NOT_INSTALLED,
+        install_ask: INSTALL_ASK,
+        installed_ready: INSTALLED_READY,
+        not_now: NOT_NOW,
+        maker: "Google",
+        signed_in: "Signed in to Google",
+    }
+}
+
+/// The variables of the bridge's own environment `agy` never gets: any
+/// that would change whom it signs in as, where it calls, or what it does
+/// (the person's own plan, unmodified: an API key, a gateway, a cloud
+/// project), and the bridge's.
+pub fn withheld(name: str) -> bool {
+    ["GEMINI_", "GOOGLE_", "AGY_", "ANTIGRAVITY_", "CLOUDSDK_", "BRIDGE_"].any({ p => name.starts_with(p) })
+}
+
+/// Antigravity's ACP wire (`cli.Wire.Antigravity`), and the session each of
+/// the bridge's sessions is.
+pub struct AntigravityWire {
+    sessions: fragment.bridge.runtime.cli.Kept<str>,
+}
+
+pub fn AntigravityWire.free(move me: AntigravityWire) {
+    let AntigravityWire { sessions } = move me
+    sessions.free()
+}
+
+/// What it keeps of a running ACP server.
+@derive(Default)
+pub struct Live {
+    /// Its session's key in `SESSIONS_FILE`.
+    key: str,
+    cwd: str,
+    model: Option<str>,
+    /// Its ACP session, open before any turn is told (`AntigravityWire.hello`).
+    session: Option<str>,
+    /// The session its bridge session keeps, to resume as it starts.
+    resuming: Option<str>,
+    /// Its requests' next id.
+    next: u64,
+    /// The running turn's prompt (its request's id), until it is answered.
+    prompt: Option<u64>,
+    /// The message the turn's draft is of (its `messageId`).
+    message: Option<str>,
+}
+
+priv fn Live.id(mut me: Live) -> u64 {
+    me.next += 1
+    me.next
+}
+
+/// A request of its, `method` with `params`: its id.
+priv fn request(mut p: fragment.bridge.runtime.cli.Proc, method: str, move params: std.json.Value) -> u64 needs { bridge.All } fails { os.Error } {
+    let id = p.wire.antigravity.id()
+    fragment.bridge.runtime.cli.write(p.stdin, js.obj([("jsonrpc", js.text("2.0")), ("id", js.of(id)), ("method", js.text(method)), ("params", params)]))?
+    id
+}
+
+/// A turn's message, told in its session.
+pub fn start_turn(mut p: fragment.bridge.runtime.cli.Proc, message: str) needs { bridge.All } fails { os.Error } {
+    let .Some(session) = p.wire.antigravity.session.clone() else { fail os.other("its conversation isn't open") }
+    p.wire.antigravity.message = .None
+    let id = request(mut p, "session/prompt", js.obj([
+        ("sessionId", js.text(session)),
+        ("prompt", js.list([js.obj([("type", js.text("text")), ("text", js.text(message))])])),
+    ]))?
+    p.wire.antigravity.prompt = .Some(id)
+}
+
+/// The running turn's cancel: a notification, answered by its prompt's end.
+pub fn send_cancel(mut p: fragment.bridge.runtime.cli.Proc) needs { bridge.All } {
+    let .Some(session) = p.wire.antigravity.session.clone() else { return }
+    if p.wire.antigravity.prompt.is_none() {
+        return
+    }
+    let _ = try fragment.bridge.runtime.cli.write(p.stdin, js.obj([
+        ("jsonrpc", js.text("2.0")),
+        ("method", js.text("session/cancel")),
+        ("params", js.obj([("sessionId", js.text(session))])),
+    ]))
+}
+
+/// A request's answer, as it starts: its result, or its error (its code and
+/// words).
+priv enum Answer {
+    Took(std.json.Value),
+    Refused { code: i64, why: str },
+}
+
+priv fn stopped() -> base.Oops {
+    base.oops("Antigravity stopped before its conversation opened")
+}
+
+/// `v` has the field `key`, whatever it holds.
+priv fn has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+/// The request `method` with `params`, and its answer, read as it starts
+/// until the moment `until` (it stopped, when its output ended): its requests
+/// of the bridge answered meanwhile, its other lines (a loaded conversation
+/// said again) dropped.
+priv fn asked(mut p: fragment.bridge.runtime.cli.Proc, until: u64, method: str, move params: std.json.Value) -> Answer needs { bridge.All } fails { base.Oops } {
+    let id = request(mut p, method, params) catch { _ => fail stopped() }
+    // bounded by `START_MS_MAX` (`hello`), or its output ending: a line per pass
+    loop {
+        let line = match p.next_line(until) {
+            .Line(line) => line,
+            .Ended => fail stopped(),
+            .Late => fail base.oops("Antigravity didn't open its conversation within ${START_MS_MAX / 1000} seconds"),
+        }
+        let .Ok(v) = try js.parse(line) else { continue }
+        if has(v, "method") {
+            if has(v, "id") {
+                requested(v, p)
+            }
+            continue
+        }
+        if js.at(v, "id").as_u64() != .Some(id) {
+            continue
+        }
+        if !has(v, "error") {
+            return .Took(js.at(v, "result"))
+        }
+        let e = js.at(v, "error")
+        return .Refused { code: js.at(e, "code").as_i64() ?? 0, why: fragment.bridge.records.cut(js.at(e, "message").as_str() ?? "an error", 300) }
+    }
+}
+
+/// Its ACP server as it starts, before any turn: told who the bridge
+/// is, its session's conversation opened (the one it keeps, resumed, or
+/// loaded when it can't be resumed; else a new one: none kept, or
+/// Antigravity no longer has it, `NOT_FOUND`), and its model set. Any
+/// other refusal keeps the session for the next turn to try, and the
+/// turn says how to start anew.
+priv fn AntigravityWire.open(me: AntigravityWire, mut p: fragment.bridge.runtime.cli.Proc, until: u64) needs { bridge.All } fails { base.Oops } {
+    let capabilities = js.obj([("fs", js.obj([("readTextFile", js.yes(false)), ("writeTextFile", js.yes(false))])), ("terminal", js.yes(false))])
+    let client = js.obj([("name", js.text("fragment")), ("version", js.text(fragment.bridge.VERSION))])
+    let init = asked(mut p, until, "initialize", js.obj([("protocolVersion", js.of(1i64)), ("clientCapabilities", capabilities), ("clientInfo", client)]))?
+    if init is .Refused { why, .. } {
+        fail base.oops("Antigravity didn't start: $why")
+    }
+    let session = resumed(mut p, until)? ?? me.started(mut p, until)?
+    if p.wire.antigravity.model.clone() is .Some(model) {
+        let set = asked(mut p, until, "session/set_model", js.obj([("sessionId", js.text(session)), ("modelId", js.text(model))]))?
+        if set is .Refused { why, .. } {
+            fail base.oops("Antigravity didn't take the model $model: $why")
+        }
+    }
+    fragment.bridge.log.event("antigravity.session", js.obj([("session", js.text(session))]))
+    p.wire.antigravity.resuming = .None
+    p.wire.antigravity.session = .Some(session)
+    p.started = true
+}
+
+/// The conversation its session keeps, opened again: none when it keeps
+/// none, or Antigravity no longer has it.
+priv fn resumed(mut p: fragment.bridge.runtime.cli.Proc, until: u64) -> Option<str> needs { bridge.All } fails { base.Oops } {
+    let .Some(session) = p.wire.antigravity.resuming.clone() else { return .None }
+    let named = js.obj([("sessionId", js.text(session)), ("cwd", js.text(p.wire.antigravity.cwd)), ("mcpServers", js.list([]))])
+    if asked(mut p, until, "session/resume", named.clone())? is .Took(_) {
+        return .Some(session)
+    }
+    // not held by this process: read back from its folder, its
+    // turns said again (dropped)
+    match asked(mut p, until, "session/load", named)? {
+        .Took(_) => .Some(session),
+        .Refused { code, .. } if code == NOT_FOUND => {
+            // Antigravity no longer has it (its folder restored without it): a new one
+            fragment.bridge.log.event("antigravity.resume_missing", js.obj([("session", js.text(session))]))
+            .None
+        }
+        .Refused { why, .. } => {
+            fragment.bridge.log.event("antigravity.resume_failed", js.obj([("session", js.text(session)), ("error", js.text(why))]))
+            fail base.oops("Antigravity couldn't open this chat's conversation: $why. Send /new to start a new one.")
+        }
+    }
+}
+
+/// A new conversation, kept for its session.
+priv fn AntigravityWire.started(me: AntigravityWire, mut p: fragment.bridge.runtime.cli.Proc, until: u64) -> str needs { bridge.All } fails { base.Oops } {
+    let made = match asked(mut p, until, "session/new", js.obj([("cwd", js.text(p.wire.antigravity.cwd)), ("mcpServers", js.list([]))]))? {
+        .Took(made) => made,
+        .Refused { why, .. } => fail base.oops("Antigravity didn't start a conversation: $why"),
+    }
+    let session = js.word(made, "sessionId")
+    if session.is_empty() {
+        fail base.oops("Antigravity opened no conversation")
+    }
+    me.sessions.set(p.wire.antigravity.key, session) catch { e => fragment.bridge.log.event("antigravity.session_unkept", js.obj([("error", js.text("$e"))])) }
+    session
+}
+
+/// A request of its to the bridge (`id` and `method`): a permission,
+/// allowed once (no technical approvals: `allowed_once`); anything else,
+/// refused.
+priv fn requested(v: std.json.Value, p: fragment.bridge.runtime.cli.Proc) needs { bridge.All } {
+    let id = js.at(v, "id")
+    let method = js.word(v, "method")
+    let answer = if method == "session/request_permission" {
+        let allow = allowed_once(js.items(js.at(js.at(v, "params"), "options")))
+        fragment.bridge.log.event("antigravity.permission", js.obj([("allowed", js.yes(allow.is_some()))]))
+        let outcome = match allow {
+            .Some(option) => js.obj([("outcome", js.text("selected")), ("optionId", js.text(option))]),
+            .None => js.obj([("outcome", js.text("cancelled"))]),
+        }
+        js.obj([("jsonrpc", js.text("2.0")), ("id", id), ("result", js.obj([("outcome", outcome)]))])
+    } else {
+        fragment.bridge.log.event("antigravity.refused", js.obj([("method", js.text(fragment.bridge.records.cut(method, 64)))]))
+        js.obj([("jsonrpc", js.text("2.0")), ("id", id), ("error", js.obj([("code", js.of(-32601i64)), ("message", js.text("Not available here."))]))])
+    }
+    let _ = try fragment.bridge.runtime.cli.write(p.stdin, answer)
+}
+
+/// The option a permission it asks is answered with: allowed once, never
+/// for always (which Antigravity would keep in its person's own settings,
+/// past this agent's turn). None offered: cancelled.
+pub fn allowed_once(options: [std.json.Value]) -> Option<str> {
+    for o in options {
+        if js.word(o, "kind") == "allow_once" {
+            return js.at(o, "optionId").as_str()
+        }
+    }
+    .None
+}
+
+/// A tool call as a step shows it: its tool's name, what it was called
+/// with, and what kind of step it is. None: a thought.
+priv fn shown(u: std.json.Value) -> Option<(str, str, fragment.bridge.records.Category)> {
+    let kind = js.at(u, "kind").as_str() ?? "other"
+    let category: fragment.bridge.records.Category = match kind {
+        "think" => return .None,
+        "read" | "search" => .Read,
+        "edit" | "delete" | "move" => .Write,
+        "execute" => .Shell,
+        "fetch" => .Web,
+        _ => .Other,
+    }
+    let name = js.word(u, "name")
+    let tool = if name.is_empty() { kind } else { name }
+    let title = js.word(u, "title")
+    let args = if title.is_empty() { fragment.bridge.records.cut(js.raw_of(js.at(u, "rawInput")), 140) } else { fragment.bridge.records.cut(title, 400) }
+    .Some((fragment.bridge.records.cut(tool, 64), args, category))
+}
+
+/// The turn's draft, said as its reply's next part (none if it says nothing).
+priv fn said(mut t: fragment.bridge.runtime.cli.Turn, events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    let text = t.draft.clone()
+    t.draft.clear()
+    t.draft_due = false
+    if !base.trim(text).is_empty() {
+        let _ = events.send(.Reply { turn: t.id.clone(), part: t.part, text })
+        t.part += 1
+    }
+}
+
+/// One update of its session's, for its running turn.
+priv fn on_update(mut t: fragment.bridge.runtime.cli.Turn, u: std.json.Value, mut p: fragment.bridge.runtime.cli.Proc, events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    match js.word(u, "sessionUpdate") {
+        "agent_message_chunk" => {
+            let message = js.at(u, "messageId").as_str()
+            if message.is_some() {
+                if p.wire.antigravity.message.is_some() && message != p.wire.antigravity.message {
+                    said(mut t, events)
+                }
+                p.wire.antigravity.message = message
+            }
+            let content = js.at(u, "content")
+            if js.word(content, "type") == "text" {
+                t.draft.push(js.word(content, "text"))
+                t.draft_due = true
+                if fragment.bridge.runtime.cli.due_draft(mut t, clock.now()) is .Some(text) {
+                    let _ = events.send(.Draft { turn: t.id.clone(), text })
+                }
+            }
+        }
+        "tool_call" => on_tool(mut t, u, true, mut p, events),
+        "tool_call_update" => on_tool(mut t, u, false, mut p, events),
+        _ => {}
+    }
+}
+
+/// A tool call of its running turn's, new (`fresh`) or as it goes on.
+priv fn on_tool(mut t: fragment.bridge.runtime.cli.Turn, u: std.json.Value, fresh: bool, mut p: fragment.bridge.runtime.cli.Proc, events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    let .Some(it) = shown(u) else { return }
+    let id = js.word(u, "toolCallId")
+    let response = "${p.wire.antigravity.session ?? ""}.${p.wire.antigravity.prompt ?? 0}"
+    if !t.calls.contains(id) {
+        // a call ends what was said before it
+        said(mut t, events)
+        p.wire.antigravity.message = .None
+        if fresh || !(js.at(u, "status") is .Null) {
+            called(mut t, id, it, response, events)
+        }
+    }
+    let status = js.word(u, "status")
+    if status != "completed" && status != "failed" {
+        return
+    }
+    let .Some(call) = t.calls.remove(id) else { return }
+    let (name, (args, category), at, response) = call
+    let failed = status == "failed"
+    let status: fragment.bridge.records.ToolStatus = if failed && t.stopping { .Cancelled } else if failed { .Failed } else { .Completed }
+    let duration_ms = clock.now().saturating_sub(at) / 1_000_000
+    let response = if fragment.bridge.records.valid_post_id(response) { Option.Some(response) } else { Option<str>.None }
+    let evidence = fragment.bridge.records.ToolEvidence { tool_call_id: id, status, duration_ms, response }
+    let step = fragment.bridge.records.Step { tool: name, args, ok: !failed, excerpt: "", category, evidence: .Some(evidence) }
+    let _ = events.send(.Step { turn: t.id.clone(), step })
+}
+
+/// A tool call started (`it`, as `shown` shows it): its call, placed among
+/// its turn's (ACP says no model response of its own: the prompt is the
+/// response).
+priv fn called(mut t: fragment.bridge.runtime.cli.Turn, id: str, it: (str, str, fragment.bridge.records.Category), response: str, events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    let (tool, args, category) = it
+    let position = fragment.bridge.runtime.cli.place(mut t.said, response)
+    if fragment.bridge.records.valid_post_id(response) && fragment.bridge.records.valid_post_id(id) {
+        let call = fragment.bridge.records.Call { response: response.clone(), position, tool_call_id: id.clone(), tool: tool.clone(), args: args.clone(), category }
+        let _ = events.send(.Called { turn: t.id.clone(), call })
+    }
+    let _ = t.calls.insert(id.clone(), (tool.clone(), (args.clone(), category), clock.now(), response.clone()))
+}
+
+/// The turn's end, from its prompt's answer (`v`): what was said last, said,
+/// and how it ended.
+priv fn ended(mut t: fragment.bridge.runtime.cli.Turn, v: std.json.Value, events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    said(mut t, events)
+    let outcome = if t.stopping { fragment.bridge.records.Outcome.Stopped } else { outcome_of(v) }
+    let _ = events.send(.End { turn: t.id.clone(), outcome })
+}
+
+priv fn outcome_of(v: std.json.Value) -> fragment.bridge.records.Outcome {
+    if has(v, "error") {
+        return .Error("Antigravity didn't take the message: ${fragment.bridge.records.cut(js.at(js.at(v, "error"), "message").as_str() ?? "an error", 300)}")
+    }
+    match js.word(js.at(v, "result"), "stopReason") {
+        "end_turn" => .Idle,
+        "cancelled" => .Stopped,
+        "refusal" => .Error("Antigravity refused to go on"),
+        "max_tokens" => .Error("Antigravity stopped: its reply reached its length limit"),
+        "max_turn_requests" => .Error("Antigravity stopped: the turn reached its limit of steps"),
+        other => .Error("Antigravity ended the turn: ${fragment.bridge.records.cut(if other.is_empty() { "no reason" } else { other }, 64)}"),
+    }
+}
+
+/// Its key of the chat's count, resumed when it keeps a session for it.
+pub fn AntigravityWire.session(me: AntigravityWire, agent: str, chat: str, generation: u64) -> (str, bool) {
+    let key = "$agent|$chat|$generation"
+    let resume = me.sessions.get(key).is_some()
+    (key, resume)
+}
+
+pub fn args() -> Vec<str> {
+    ["acp", "--dangerously-skip-permissions"]
+}
+
+pub fn AntigravityWire.opened(me: AntigravityWire, cwd: str, id: str, resume: bool, flags: fragment.bridge.runtime.ClaudeSettings) -> Live {
+    let resuming: Option<str> = if resume { me.sessions.get(id) } else { .None }
+    Live { key: id.clone(), cwd: cwd.clone(), model: flags.model.clone(), resuming, ..Live.default() }
+}
+
+/// Its conversation opened, within `START_MS_MAX` (`AntigravityWire.open`).
+pub fn AntigravityWire.hello(me: AntigravityWire, mut p: fragment.bridge.runtime.cli.Proc) needs { bridge.All } fails { base.Oops } {
+    me.open(mut p, clock.after(os.ms(START_MS_MAX)))?
+}
+
+/// Whether `v` answers the running turn's prompt, which it is no more.
+priv fn prompt_answered(mut p: fragment.bridge.runtime.cli.Proc, v: std.json.Value) -> bool {
+    if p.wire.antigravity.prompt.is_none() || js.at(v, "id").as_u64() != p.wire.antigravity.prompt {
+        return false
+    }
+    p.wire.antigravity.prompt = .None
+    true
+}
+
+pub fn on_line(mut t: Vec<fragment.bridge.runtime.cli.Turn>, v: std.json.Value, mut p: fragment.bridge.runtime.cli.Proc, events: chan.Queue<fragment.bridge.runtime.Event>) -> bool needs { bridge.All } {
+    if has(v, "method") {
+        let params = js.at(v, "params")
+        if has(v, "id") {
+            requested(v, p)
+        } else if !t.is_empty() && js.word(v, "method") == "session/update" && js.at(params, "sessionId").as_str() == p.wire.antigravity.session {
+            on_update(mut t[0], js.at(params, "update"), mut p, events)
+        }
+        return false
+    }
+    // an answer: the running prompt's is its turn's end
+    if !prompt_answered(mut p, v) || t.is_empty() {
+        return false
+    }
+    ended(mut t[0], v, events)
+    true
+}
+
+pub fn drained(mut p: fragment.bridge.runtime.cli.Proc, v: std.json.Value) -> bool needs { bridge.All } {
+    if has(v, "method") {
+        if has(v, "id") {
+            requested(v, p)
+        }
+        return false
+    }
+    prompt_answered(mut p, v)
+}
+
+/// Whether it is signed in: `agy login --status`, as its person.
+pub fn signed_in(wire: fragment.bridge.runtime.cli.Wire, cfg: fragment.bridge.runtime.cli.CliConfig) -> bool needs { bridge.All } {
+    let c = fragment.bridge.runtime.cli.as_person(wire, cfg, cfg.bin).args(["login", "--status"])
+    fragment.bridge.runtime.cli.ends_well(c, os.ms(SIGN_IN_SAYS_MS))
+}
+
+/// A login of its (`agy login --no-browser`), running: its input, its
+/// output's lines (both of its streams, while each is open), and its
+/// process group.
+priv struct Login {
+    kid: child.Child,
+    stdin: Vec<child.Pipe>,
+    lines: Vec<child.Lines>,
+    ended: bool,
+}
+
+/// What a wait on the login came to.
+priv enum Turned {
+    Told(Option<fragment.bridge.runtime.cli.ToSession>),
+    Cut(fragment.bridge.runtime.cli.SignIn),
+    Line(str),
+    /// Both its streams ended.
+    Ended,
+    Exited(proc.Status),
+    Late,
+}
+
+priv fn Login.start(wire: fragment.bridge.runtime.cli.Wire, cfg: fragment.bridge.runtime.cli.CliConfig) -> Login needs { bridge.All } fails { os.Error } {
+    let c = fragment.bridge.runtime.cli.as_person(wire, cfg, cfg.bin)
+    Login.spawn(c.args(["login", "--no-browser"]).env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY").env_remove("BROWSER"))?
+}
+
+/// `c` run as a login: its input the code, its output read a line at a
+/// time, its process group ended with it.
+fn Login.spawn(move c: proc.Command) -> Login needs { bridge.All } fails { os.Error } {
+    let kid = child.start(c, child.How { stdin: true, stdout: true, stderr: true, group: true })?
+    let stdin = Vec.new_linear<child.Pipe>()
+    match move kid.take_stdin() {
+        .Some(p) => stdin.push_linear(move p),
+        .None => {}
+    }
+    let lines = Vec.new_linear<child.Lines>()
+    match move kid.take_stdout() {
+        .Some(p) => lines.push_linear(p.lines()),
+        .None => {}
+    }
+    match move kid.take_stderr() {
+        .Some(p) => lines.push_linear(p.lines()),
+        .None => {}
+    }
+    Login { kid: move kid, stdin: move stdin, lines: move lines, ended: false }
+}
+
+/// Its process group killed, unless it ended.
+fn Login.let_down(move me: Login) needs { bridge.All } {
+    let Login { kid, stdin, lines, ended } = move me
+    Vec.drain_with(move stdin, { move p => p.close() })
+    Vec.drain_with(move lines, { move l => l.close() })
+    fragment.bridge.runtime.cli.let_down(move kid, ended, true)
+}
+
+/// Its next line, of either stream, in a `select`: `.Ended` once both are.
+priv fn Login.line(mut me: Login, mut w: task.Wait) -> Option<Turned> needs { bridge.All } {
+    let i = 0u64
+    // bounded by its streams: each is asked once, and one that ended goes
+    while i < me.lines.len_linear() {
+        match me.lines[i].poll(std.u64.MAX, mut w) {
+            .None => i += 1,
+            .Some(.Some(line)) => return .Some(.Line(line)),
+            .Some(.None) => {
+                match move (try me.lines.swap_remove(i)) {
+                    .Ok(l) => l.close(),
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    if me.lines.len_linear() == 0 { .Some(.Ended) } else { .None }
+}
+
+/// What its login says or does next, until the moment `until`, unless its
+/// turn is cut first.
+priv fn Login.goes_on(mut me: Login, turn: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>, until: u64) -> Turned needs { bridge.All } {
+    task.select<Turned>({ mut w =>
+        if fragment.bridge.runtime.cli.cut_of(turn, rx, w) is .Some(cut) {
+            .Some(.Cut(cut))
+        } else if me.line(mut w) is .Some(line) {
+            .Some(line)
+        } else if w.at(until) {
+            .Some(.Late)
+        } else {
+            .None
+        }
+    }) ?? .Cut(.LetGo)
+}
+
+/// Its sign-in's address, as it says it (none: it ended first, or said none
+/// in time).
+priv fn Login.address(mut me: Login, turn: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>) -> Option<str> needs { bridge.All } fails { fragment.bridge.runtime.cli.SignIn } {
+    let until = clock.after(os.ms(SIGN_IN_SAYS_MS))
+    // bounded by its output (and its time): a line per pass
+    loop {
+        match me.goes_on(turn, rx, until) {
+            .Line(line) => if sign_in_url(line) is .Some(url) { return .Some(url) },
+            .Cut(cut) => fail cut,
+            _ => return .None,
+        }
+    }
+}
+
+/// How a code went.
+priv enum Told {
+    Took,
+    /// Why its login refused it.
+    Refused(str),
+    Late,
+}
+
+/// The code, told, and how it ended: signed in, or refused. Never what
+/// it said once told: it may say the code back, whole or in part (the
+/// code alone, out of a pasted address), and the log holds no words.
+fn Login.told(mut me: Login, turn: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>, code: str) -> Told needs { bridge.All } fails { fragment.bridge.runtime.cli.SignIn } {
+    let until = clock.after(os.ms(SIGN_IN_SAYS_MS))
+    if (try me.stdin[0].write_all(std.bytes.of_str("$code\n"))).is_err() {
+        return .Refused("it stopped before it took the code")
+    }
+    // bounded by its output's end (and its time): a line per pass
+    loop {
+        match me.goes_on(turn, rx, until) {
+            .Line(_) => {}
+            .Cut(cut) => fail cut,
+            .Late => return .Late,
+            _ => break,
+        }
+    }
+    match me.exits(turn, rx, until) {
+        .Cut(cut) => fail cut,
+        .Exited(s) => {
+            me.ended = true
+            if s.success() { .Took } else { .Refused("it refused the code (exit ${s.code() ?? -1})") }
+        }
+        _ => .Late,
+    }
+}
+
+/// How it ended, until the moment `until`, unless its turn is cut first.
+priv fn Login.exits(me: Login, turn: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>, until: u64) -> Turned needs { bridge.All } {
+    task.select<Turned>({ mut w =>
+        if fragment.bridge.runtime.cli.cut_of(turn, rx, w) is .Some(cut) {
+            .Some(.Cut(cut))
+        } else if me.kid.poll(mut w) is .Some(s) {
+            .Some(.Exited(s))
+        } else if w.at(until) {
+            .Some(.Late)
+        } else {
+            .None
+        }
+    }) ?? .Cut(.LetGo)
+}
+
+priv fn didnt(why: str) -> fragment.bridge.runtime.cli.SignIn {
+    .Ended(.Error("Antigravity didn't sign in: $why"))
+}
+
+/// Its person signs Antigravity in from the turn's card, with their Google
+/// account, as Claude Code's (FIN-353): its login (`agy login
+/// --no-browser`) says Google's sign-in, which the card links for its
+/// person's own browser on any device. Signed in there, Google shows a
+/// code: that goes back on the card, to this computer alone
+/// (`SIGN_IN_OPTION`), and to its login here, which asks for it. Signed in
+/// once its login ends well and `agy login --status` agrees. A code of no
+/// code's shape is asked again on the same login; one its login refuses is
+/// asked again on a new login (a new address); at most `SIGN_IN_TRIES_MAX`
+/// codes in all. Its verifier never leaves its login (PKCE), no key or token
+/// passes the bridge (Antigravity keeps its own, in its folder), and the
+/// code is never logged or kept. A Stop, a let-go or the card's expiry, at
+/// any point (`cut_of`), ends it, its process group killed.
+pub fn sign_in(wire: fragment.bridge.runtime.cli.Wire, cfg: fragment.bridge.runtime.cli.CliConfig, turn: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>, events: chan.Queue<fragment.bridge.runtime.Event>) -> fragment.bridge.runtime.cli.SignIn needs { bridge.All } {
+    // its login while one runs (one, or none), and the address it said
+    let login = Vec.new_linear<Login>()
+    let came = match (try signs_in(mut login, wire, cfg, turn, rx, events)) {
+        .Ok(came) => came,
+        .Err(cut) => cut,
+    }
+    Vec.drain_with(move login, { move l => l.let_down() })
+    came
+}
+
+priv fn signs_in(mut login: Vec<Login>, wire: fragment.bridge.runtime.cli.Wire, cfg: fragment.bridge.runtime.cli.CliConfig, turn: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>, events: chan.Queue<fragment.bridge.runtime.Event>) -> fragment.bridge.runtime.cli.SignIn needs { bridge.All } fails { fragment.bridge.runtime.cli.SignIn } {
+    let url = ""
+    let again = false
+    fragment.bridge.log.event("antigravity.sign_in", js.obj([("turn", js.text(turn))]))
+    for attempt in 1u32..=SIGN_IN_TRIES_MAX {
+        // its login, and the address it says: a new one once one refused a code
+        if login.len_linear() == 0 {
+            match move (try Login.start(wire, cfg)) {
+                .Ok(l) => login.push_linear(move l),
+                .Err(e) => return didnt("$e"),
+            }
+            let .Some(said) = login[0].address(turn, rx)? else { return didnt("it said no sign-in to open") }
+            url = said
+        }
+        let prompt = "$SIGN_IN_CARD-$attempt"
+        let options: Vec<fragment.bridge.records.PromptOption> = [fragment.bridge.records.PromptOption { id: SIGN_IN_OPTION, label: "Paste the code", style: .None, words: true, computer: true }]
+        let _ = events.send(.Prompt { turn: turn.clone(), prompt: prompt.clone(), text: sign_in_ask(url, again), options, ttl_ms: .None })
+        let .Some(pasted) = login[0].pasted(turn, prompt, rx)? else { return didnt("it stopped before the sign-in completed") }
+        again = true
+        let .Some(code) = code_of(pasted) else {
+            fragment.bridge.log.event("antigravity.sign_in_invalid", js.obj([("turn", js.text(turn)), ("attempt", js.of(attempt)), ("why", js.text("no code"))]))
+            continue
+        }
+        // the code told (within `SIGN_IN_SAYS_MS`), and its login asked
+        // whether it signed in (within its own): both cut by a Stop or a
+        // let-go, so a stopped turn is never told after all
+        match login[0].told(turn, rx, code)? {
+            .Took => {
+                if !fragment.bridge.runtime.cli.uncut<bool>(turn, rx, { => signed_in(wire, cfg) })? {
+                    return didnt("it says it isn't signed in")
+                }
+                fragment.bridge.log.event("antigravity.signed_in", js.obj([("turn", js.text(turn))]))
+                return .Done
+            }
+            .Refused(why) => {
+                // refused: the next try is a new login's
+                fragment.bridge.log.event("antigravity.sign_in_invalid", js.obj([("turn", js.text(turn)), ("attempt", js.of(attempt)), ("why", js.text(why))]))
+                match move login.try_pop() {
+                    .Some(l) => l.let_down(),
+                    .None => {}
+                }
+            }
+            .Late => return didnt("it didn't finish the sign-in"),
+        }
+    }
+    .Ended(.Error(SIGN_IN_GAVE_UP))
+}
+
+/// Its person's code, from their computer (or a Stop, a let-go, the
+/// card's expiry): none when its login's output ends first.
+priv fn Login.pasted(mut me: Login, turn: str, prompt: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>) -> Option<str> needs { bridge.All } fails { fragment.bridge.runtime.cli.SignIn } {
+    loop {
+        let came = task.select<Turned>({ mut w => if rx.poll(w) is .Some(m) { .Some(.Told(m)) } else { me.line(mut w) } }) ?? .Cut(.LetGo)
+        match came {
+            .Told(.Some(.Answer { turn: t, prompt: p, option, words, .. })) if t == turn && p == prompt => {
+                if option == .Some(SIGN_IN_OPTION) && words is .Some(code) {
+                    return .Some(code)
+                }
+                fail .Ended(.Error(SIGN_IN_ENDED))
+            }
+            .Told(.Some(.Stop(t))) if t == turn => fail .Ended(.Stopped),
+            .Told(.Some(.Forget(t))) if t == turn => fail .LetGo,
+            .Told(.None) | .Cut(_) => fail .LetGo,
+            .Ended => return .None,
+            _ => {}
+        }
+    }
+}
+
+/// Google's sign-in its login says (`https://accounts.google.com/…`), if
+/// `line` holds it: the address alone, of an address's characters.
+pub fn sign_in_url(line: str) -> Option<str> {
+    let at = (try line.find("https://accounts.google.com/")).ok()?
+    let said = base.words(line[at..])
+    if said[0].len() <= SIGN_IN_CODE_MAX_BYTES { .Some(said[0].clone()) } else { .None }
+}
+
+/// What of a pasted code its login takes: the code Google showed (or the
+/// whole address its page is at, which its login takes too), trimmed. None
+/// unless it is one line of an address's characters, within
+/// `SIGN_IN_CODE_MAX_BYTES` (so it is one answer to its login, never more).
+pub fn code_of(pasted: str) -> Option<str> {
+    let code = base.trim(pasted)
+    if !code.is_empty() && code.len() <= SIGN_IN_CODE_MAX_BYTES && std.bytes.of_str(code).all({ b => b > 0x20 && b < 0x7f }) { .Some(code) } else { .None }
+}

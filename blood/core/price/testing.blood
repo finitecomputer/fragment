@@ -1,0 +1,8 @@
+/// The price tests' shared helpers.
+namespace fragment.core.price.testing
+
+pub fn tokens(model: str, input: u64, cached_input: u64, cache_write: u64, output: u64) -> fragment.core.price.usage.Usage {
+    fragment.core.price.usage.Usage.Tokens { model: model.clone(), input, cached_input, cache_write, output }
+}
+
+pub const FLASH: str = "@cf/zai-org/glm-5.3-flash"

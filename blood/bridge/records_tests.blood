@@ -1,0 +1,570 @@
+namespace fragment.bridge.records
+
+/// Goal (valid, invalid): a message heard in a room reads its speaker,
+/// its room and the room's context strictly: names one line and cut,
+/// the context's newest lines, each cut; a `heard` or a `room` of
+/// another shape is absent (the message stays), as is a `context` with
+/// any line of another shape. Only a message has them.
+test "a message heard in a room reads strictly" {
+    let lines: Vec<std.json.Value> = [n for n in 0..25].map({ i => js.obj([("name", js.of("p$i")), ("text", js.of("line $i")), ("at", js.of(i))]) })
+    let body = js.obj([
+        ("text", js.text("is it green?")),
+        ("heard", js.obj([("via", js.text("slack")), ("from", js.text("U0456")), ("name", js.text("  Maple\nRose "))])),
+        ("room", js.obj([("id", js.text("C0123")), ("name", js.text("#deploys")), ("thread", js.text("1790000000.000100"))])),
+        ("context", js.of(lines)),
+    ])
+    let .Message(m) = said(body) else { fail base.oops("a message") }
+    assert m.heard == .Some(Heard { via: "slack", from: "U0456", name: "Maple Rose" })
+    assert heard(body).map({ move h => h.asker() }) == .Some("slack:U0456")
+    let room = base.must(m.room, "its room")
+    assert (room.id, room.name, room.context.len()) == ("C0123", "#deploys", fragment.bridge.limits.ROOM_CONTEXT_LINES_MAX)
+    assert room.context[0] == Line { name: "p5", text: "line 5" } // the newest, oldest first
+    let long = js.obj([
+        ("text", js.text("x")),
+        ("room", js.obj([("id", js.text("C0123")), ("name", js.of(std.text.repeat("n", 100)))])),
+        ("context", js.list([js.obj([("name", js.text("Sam")), ("text", js.of(std.text.repeat("y", 5000)))])])),
+    ])
+    let .Message(m) = said(long) else { fail base.oops("a message") }
+    let room = base.must(m.room, "its room")
+    assert std.text.char_count(room.name) == fragment.bridge.limits.ROOM_NAME_MAX_CHARS // a name cut
+    assert room.context[0].text.len() <= fragment.bridge.limits.ROOM_CONTEXT_LINE_MAX_BYTES // a line cut
+    for bad in [
+        js.obj([("via", js.text("Slack")), ("from", js.text("U0456")), ("name", js.text("Maple"))]),
+        js.obj([("via", js.text("slack")), ("from", js.text("U 0456")), ("name", js.text("Maple"))]),
+        js.obj([("via", js.text("slack")), ("from", js.text("")), ("name", js.text("Maple"))]),
+        js.obj([("via", js.text("slack")), ("from", js.text("U0456")), ("name", js.text(""))]),
+        js.obj([("via", js.text("slack")), ("from", js.text("U0456"))]),
+        js.text("U0456"),
+    ] {
+        let b = js.obj([("text", js.text("hi")), ("heard", js.of(bad))])
+        assert (said(b) is .Message(Message { heard: .None, .. })) // {b}
+    }
+    for bad in [js.obj([("id", js.text("C0123/x")), ("name", js.text("#d"))]), js.obj([("id", js.text("")), ("name", js.text("#d"))]), js.obj([("id", js.text("C0123"))]), js.obj([("id", js.of(std.text.repeat("a", 65))), ("name", js.text("#d"))]), js.text("C0123")] {
+        let b = js.obj([("text", js.text("hi")), ("room", js.of(bad))])
+        assert (said(b) is .Message(Message { room: .None, .. })) // {b}
+    }
+    let b = js.obj([
+        ("text", js.text("hi")),
+        ("room", js.obj([("id", js.text("C0123")), ("name", js.text("#d"))])),
+        ("context", js.list([js.obj([("name", js.text("Sam")), ("text", js.text("ok"))]), js.obj([("name", js.text("Sam"))])])),
+    ])
+    assert (said(b) is .Message(Message { room: .Some(Room { context, .. }), .. }) && context.is_empty()) // a context with a line of another shape: none
+    assert heard(js.obj([
+        ("kind", js.text("stop")),
+        ("heard", js.obj([("via", js.text("slack")), ("from", js.text("U0456")), ("name", js.text("Maple"))])),
+    ])) == .None // only a message is heard
+}
+
+/// Goal: a relayed record is a message, a Stop, a command or a card's
+/// answer that names a door (any door's id) and a person, nothing else;
+/// a message's body round-trips through `said` as a message to its
+/// agent; its id is the same for the same message.
+test "a relayed message reads strictly" {
+    let juniper = fragment.bridge.runtime.Agent { fragment: "juniper--k3x9", identity: "npub1juniper", name: "juniper", owner: "npub1paul", credentials: [], key: .None, runtime: .None, claude: std.Default.default() }
+    let body = relayed_message("hi from my phone", juniper, VIA_SIMPLEX, [])
+    assert body == js.obj([
+        ("text", js.text("hi from my phone")),
+        ("to", js.list([js.text("npub1juniper")])),
+        ("relayed", js.obj([("via", js.text("simplex")), ("for", js.text("npub1paul")), ("agent", js.text("juniper--k3x9"))])),
+    ])
+    assert relayed(body) == .Some(Relayed { for_: "npub1paul", via: VIA_SIMPLEX.clone(), agent: "juniper--k3x9" })
+    let telegram = body.clone()
+    let inner = js.at(telegram, "relayed"); js.put(mut inner, "via", js.text("telegram")); js.put(mut telegram, "relayed", inner)
+    assert relayed(telegram).map({ move r => r.via }) == .Some("telegram") // any door's id: a hosted connector's too
+    let .Message(m) = said(body) else { fail base.oops("a message") }
+    assert (m.text, m.to) == ("hi from my phone", ["npub1juniper"])
+    for bad in [
+        js.obj([
+            ("text", js.text("x")),
+            ("relayed", js.obj([("via", js.text("../simplex")), ("for", js.text("npub1paul")), ("agent", js.text("juniper--k3x9"))])),
+        ]),
+        js.obj([
+            ("text", js.text("x")),
+            ("relayed", js.obj([("via", js.text("SimpleX")), ("for", js.text("npub1paul")), ("agent", js.text("juniper--k3x9"))])),
+        ]),
+        js.obj([
+            ("text", js.text("x")),
+            ("relayed", js.obj([("via", js.text("a--b")), ("for", js.text("npub1paul")), ("agent", js.text("juniper--k3x9"))])),
+        ]),
+        js.obj([
+            ("text", js.text("x")),
+            ("relayed", js.obj([("via", js.text("")), ("for", js.text("npub1paul")), ("agent", js.text("juniper--k3x9"))])),
+        ]),
+        js.obj([
+            ("text", js.text("x")),
+            ("relayed", js.obj([("via", js.text("simplex")), ("for", js.text("paul")), ("agent", js.text("juniper--k3x9"))])),
+        ]),
+        js.obj([("text", js.text("x")), ("relayed", js.obj([("via", js.text("simplex")), ("for", js.text("npub1paul"))]))]),
+        js.obj([
+            ("text", js.text("x")),
+            ("relayed", js.obj([("via", js.text("simplex")), ("for", js.text("npub1paul")), ("agent", js.text("../x"))])),
+        ]),
+        js.obj([("text", js.text("x")), ("relayed", js.obj([("via", js.text("simplex"))]))]),
+        js.obj([("text", js.text("x")), ("relayed", js.text("simplex"))]),
+        js.obj([
+            ("kind", js.text("stop")),
+            ("turn", js.text("has space")),
+            ("relayed", js.obj([("via", js.text("telegram")), ("for", js.text("npub1paul")), ("agent", js.text("juniper--k3x9"))])),
+        ]),
+        js.obj([
+            ("kind", js.text("command")),
+            ("command", js.text("Usage")),
+            ("relayed", js.obj([("via", js.text("telegram")), ("for", js.text("npub1paul")), ("agent", js.text("juniper--k3x9"))])),
+        ]),
+        js.obj([
+            ("kind", js.text("prompt_response")),
+            ("prompt", js.text("p-1")),
+            ("relayed", js.obj([("via", js.text("telegram")), ("for", js.text("npub1paul")), ("agent", js.text("juniper--k3x9"))])),
+        ]),
+        js.obj([
+            ("kind", js.text("draft")),
+            ("text", js.text("x")),
+            ("relayed", js.obj([("via", js.text("telegram")), ("for", js.text("npub1paul")), ("agent", js.text("juniper--k3x9"))])),
+        ]),
+        js.obj([
+            ("kind", js.text("history")),
+            ("messages", js.list([])),
+            ("relayed", js.obj([("via", js.text("telegram")), ("for", js.text("npub1paul")), ("agent", js.text("juniper--k3x9"))])),
+        ]),
+        js.obj([
+            ("text", js.of(3i64)),
+            ("relayed", js.obj([("via", js.text("simplex")), ("for", js.text("npub1paul")), ("agent", js.text("juniper--k3x9"))])),
+        ]),
+        js.obj([("text", js.text("x"))]),
+        js.text("x"),
+    ] {
+        assert relayed(bad) == .None // {bad}
+    }
+    // its owner's other acts through the door, each of the shape `said`
+    // reads (FIN-1294): a Stop, a command, a card's answer
+    let door = js.obj([("via", js.text("telegram")), ("for", js.text("npub1paul")), ("agent", js.text("juniper--k3x9"))])
+    for act in [
+        js.obj([("kind", js.text("stop")), ("relayed", js.of(door))]),
+        js.obj([("kind", js.text("stop")), ("turn", js.text("t1")), ("relayed", js.of(door))]),
+        js.obj([
+            ("kind", js.text("command")),
+            ("command", js.text("usage")),
+            ("to", js.list([js.text("npub1juniper")])),
+            ("relayed", js.of(door)),
+        ]),
+        js.obj([
+            ("kind", js.text("command")),
+            ("command", js.text("model")),
+            ("args", js.text("opus")),
+            ("relayed", js.of(door)),
+        ]),
+        js.obj([
+            ("kind", js.text("prompt_response")),
+            ("prompt", js.text("p-1")),
+            ("option", js.text("once")),
+            ("agent", js.text("npub1juniper")),
+            ("turn", js.text("t1")),
+            ("relayed", js.of(door)),
+        ]),
+    ] {
+        assert relayed(act).map({ move r => r.via }) == .Some("telegram") // {act}
+        assert !(said(act) is .Other | .Message(_)) // {act}: read as the act it is
+    }
+    let voice = AttachmentRef { sha256: std.text.repeat("a", 64), size: 10, media_type: "audio/mp4", name: "voice.m4a" }
+    let with = relayed_message("", juniper, VIA_SIMPLEX, [voice.clone()])
+    assert relayed(with).is_some() // a voice message, its words none
+    let .Message(m) = said(with) else { fail base.oops("a message") }
+    assert m.attachments == [voice]
+    assert relayed_id("juniper--k3x9", "RlBFOStpcVFyc1VrNDJyZQ==") == relayed_id("juniper--k3x9", "RlBFOStpcVFyc1VrNDJyZQ==")
+    assert relayed_id("juniper--k3x9", "a") != relayed_id("maple--k3x9", "a") // each agent's own
+    assert relayed_id("juniper--k3x9", "a").len() == 35
+}
+
+test "messages read strictly" {
+    assert said(js.obj([("text", js.text("hi"))])) == Said.Message(Message { text: "hi", ..Message.default() })
+    assert said(js.obj([("kind", js.text("message")), ("text", js.text("hi"))])) == Said.Message(Message { text: "hi", ..Message.default() })
+    assert said(js.text("plain")) == Said.Message(Message { text: "plain", ..Message.default() })
+    let sha = std.text.repeat("a", 64)
+    let m = said(js.obj([
+        ("text", js.text("look")),
+        ("to", js.list([js.text("npub1aa")])),
+        ("attachments", js.list([js.obj([("sha256", js.of(sha)), ("size", js.of(3i64)), ("type", js.text("image/png")), ("name", js.text("a.png"))])])),
+    ]))
+    let .Message(m) = m else { fail base.oops("a message") }
+    assert m.to == ["npub1aa"]
+    assert m.attachments.len() == 1
+    // a reply names its turn and may hand off
+    let .Message(r) = said(js.obj([("text", js.text("ok")), ("turn", js.text("abc")), ("to", js.list([js.text("npub1b")])), ("hop", js.of(2i64))])) else { fail base.oops("panic") }
+    assert (r.turn, r.hop) == (.Some("abc"), 2)
+    // invalid shapes are never guessed at
+    for bad in [
+        js.of(12i64),
+        js.obj([("text", js.of(3i64))]),
+        js.obj([]),
+        js.obj([("text", js.text("x")), ("to", js.text("npub1a"))]),
+        js.obj([("text", js.text("x")), ("to", js.list([js.text("someone")]))]),
+        js.obj([
+            ("text", js.text("x")),
+            ("attachments", js.list([js.obj([("sha256", js.text("zz")), ("size", js.of(1i64)), ("type", js.text("a")), ("name", js.text("b"))])])),
+        ]),
+        js.obj([
+            ("text", js.text("x")),
+            ("attachments", js.list([js.obj([
+                ("sha256", js.of(std.text.repeat("A", 64))),
+                ("size", js.of(1i64)),
+                ("type", js.text("a")),
+                ("name", js.text("b")),
+            ])])),
+        ]),
+        js.obj([
+            ("text", js.text("x")),
+            ("attachments", js.list([js.obj([
+                ("sha256", js.of(std.text.repeat("a", 64))),
+                ("size", js.of(0i64)),
+                ("type", js.text("a")),
+                ("name", js.text("b")),
+            ])])),
+        ]),
+        js.obj([("text", js.text("x")), ("turn", js.text("has space"))]),
+        js.obj([("text", js.text("x")), ("hop", js.of(-1i64))]),
+        js.obj([("kind", js.text("draft")), ("text", js.text("x"))]),
+        js.obj([("kind", js.of(3i64))]),
+    ] {
+        assert said(bad) == Said.Other // {bad}
+    }
+}
+
+/// Goal: a command reads as the doc says, `{kind: "command", command,
+/// args?, to?}`, its args trimmed and cut as a message's text; a
+/// person's message may quote one (`reply_to`, a seq). Invalid shapes
+/// are never guessed at.
+test "commands and quotes read strictly" {
+    assert said(js.obj([("kind", js.text("command")), ("command", js.text("usage"))])) == Said.Command(CommandSaid { name: "usage", ..CommandSaid.default() })
+    assert said(js.obj([
+            ("kind", js.text("command")),
+            ("command", js.text("steer")),
+            ("args", js.text("  use blue \n")),
+            ("to", js.list([js.text("npub1a")])),
+        ])) == Said.Command(CommandSaid { name: "steer", args: "use blue", to: ["npub1a"] })
+    let long = said(js.obj([
+        ("kind", js.text("command")),
+        ("command", js.text("btw")),
+        ("args", js.of(std.text.repeat("a", fragment.bridge.limits.MESSAGE_TEXT_MAX_BYTES + 9))),
+    ]))
+    assert (long is .Command(c) && c.args.len() == fragment.bridge.limits.MESSAGE_TEXT_MAX_BYTES) // cut as a message's text is
+    for bad in [
+        js.obj([("kind", js.text("command"))]),
+        js.obj([("kind", js.text("command")), ("command", js.text(""))]),
+        js.obj([("kind", js.text("command")), ("command", js.text("/usage"))]),
+        js.obj([("kind", js.text("command")), ("command", js.text("Usage"))]),
+        js.obj([("kind", js.text("command")), ("command", js.of(std.text.repeat("a", 33)))]),
+        js.obj([("kind", js.text("command")), ("command", js.text("usage")), ("args", js.of(3i64))]),
+        js.obj([("kind", js.text("command")), ("command", js.text("usage")), ("to", js.list([js.text("someone")]))]),
+        js.obj([("kind", js.text("command")), ("command", js.of(7i64))]),
+    ] {
+        assert said(bad) == Said.Other // {bad}
+    }
+    let .Message(m) = said(js.obj([("text", js.text("that one")), ("reply_to", js.of(12i64))])) else { fail base.oops("a message") }
+    assert m.reply_to == .Some(12)
+    let .Message(m) = said(js.obj([("text", js.text("none")), ("reply_to", .Null)])) else { fail base.oops("a message") }
+    assert m.reply_to == .None
+    for bad in [js.obj([("text", js.text("x")), ("reply_to", js.of(0i64))]), js.obj([("text", js.text("x")), ("reply_to", js.of(-1i64))]), js.obj([("text", js.text("x")), ("reply_to", js.text("12"))]), js.obj([("text", js.text("x")), ("reply_to", std.json.Value.from_f64(1.5))])] {
+        assert said(bad) == Said.Other // {bad}
+    }
+    assert valid_command("reload-mcp") && valid_command("a_b9") && !valid_command("a b") && !valid_command("é")
+    let menu = [fragment.bridge.runtime.MenuItem { name: "steer", description: "Steer it", args: .Some("What to tell it"), how: fragment.bridge.runtime.How.Steer, refuse: [] }, fragment.bridge.runtime.MenuItem { name: "usage", description: "Usage", args: .None, how: fragment.bridge.runtime.How.Turn, refuse: [] }]
+    assert commands("npub1a", menu) == js.obj([
+            ("kind", js.text("commands")),
+            ("agent", js.text("npub1a")),
+            ("commands", js.list([js.obj([("name", js.text("steer")), ("description", js.text("Steer it")), ("args", js.text("What to tell it"))]), js.obj([("name", js.text("usage")), ("description", js.text("Usage"))])])),
+            ("relays", js.list([js.text("stop"), js.text("command"), js.text("prompt_response")])),
+        ])
+    assert valid_post_id(menu_id(std.text.repeat("0", 32)))
+}
+
+/// A body of `kind`, relayed.
+priv fn stamped(kind: str, stamp: std.json.Value) -> std.json.Value {
+    match kind {
+        "stop" => js.obj([("kind", js.text("stop")), ("relayed", stamp.clone())]),
+        "command" => js.obj([("kind", js.text("command")), ("command", js.text("usage")), ("relayed", stamp.clone())]),
+        "prompt_response" => js.obj([
+            ("kind", js.text("prompt_response")),
+            ("prompt", js.text("p1")),
+            ("option", js.text("once")),
+            ("relayed", stamp.clone()),
+        ]),
+        other => js.obj([("kind", js.of(other)), ("relayed", stamp.clone())]),
+    }
+}
+
+/// What a menu says its agent takes through a door besides words
+/// (`relays`) is what `relayed` reads as its owner's, no more and no
+/// less: a door goes by it (FIN-1294), so it never says what this
+/// bridge passes over.
+test "a menu says what a door may relay" {
+    let stamp = js.obj([("via", js.text("telegram")), ("for", js.text("npub1paul")), ("agent", js.text("juniper--k3x9"))])
+    for kind in RELAYS {
+        assert relayed(stamped(kind, stamp)).is_some() // {kind}: on the menu, so read as its owner's
+    }
+    for kind in ["history", "draft", "commands", "turn.prompt"] {
+        assert relayed(stamped(kind, stamp)).is_none() && !seq.has(RELAYS, kind) // {kind}
+    }
+    let menu = [fragment.bridge.runtime.MenuItem { name: "stop", description: "Stop", args: .None, how: fragment.bridge.runtime.How.Stop, refuse: [] }]
+    assert js.at(commands("npub1a", menu), "relays") == js.all(RELAYS)
+}
+
+test "stops and answers" {
+    assert said(js.obj([("kind", js.text("stop"))])) == Said.Stop { turn: .None }
+    assert said(js.obj([("kind", js.text("stop")), ("turn", js.text("t1"))])) == Said.Stop { turn: .Some("t1") }
+    assert said(js.obj([("kind", js.text("stop")), ("turn", js.of(1i64))])) == Said.Other
+    assert said(js.obj([("kind", js.text("prompt_response")), ("prompt", js.text("ab.12")), ("option", js.text("once"))])) == Said.PromptResponse { prompt: "ab.12", option: "once", text: .None, card: .None }
+    assert said(js.obj([
+            ("kind", js.text("prompt_response")),
+            ("prompt", js.text("ab.12")),
+            ("option", js.text("once")),
+            ("agent", js.text("npub1a")),
+            ("turn", js.text("t1")),
+        ])) == Said.PromptResponse { prompt: "ab.12", option: "once", text: .None, card: .Some(Card { agent: "npub1a", turn: "t1" }) } // the card it answers: its agent and turn
+    for half in [js.obj([("agent", js.text("npub1a"))]), js.obj([("turn", js.text("t1"))]), js.obj([("agent", js.text("paul")), ("turn", js.text("t1"))]), js.obj([("agent", js.text("npub1a")), ("turn", js.text("a b"))]), js.obj([("agent", js.of(7i64)), ("turn", js.text("t1"))])] {
+        let body = js.obj([("kind", js.text("prompt_response")), ("prompt", js.text("ab.12")), ("option", js.text("once"))])
+        for (k, v) in js.members(half) {
+            js.put(mut body, k, v.clone())
+        }
+        assert said(body) == Said.Other // a card named in part, or not as one, is no answer: {half}
+    }
+    // an option answered in words carries them, trimmed; blank words are none
+    assert said(js.obj([
+        ("kind", js.text("prompt_response")),
+        ("prompt", js.text("q.1")),
+        ("option", js.text("other")),
+        ("text", js.text(" purple \n")),
+    ])) == Said.PromptResponse { prompt: "q.1", option: "other", text: .Some("purple"), card: .None }
+    assert said(js.obj([
+        ("kind", js.text("prompt_response")),
+        ("prompt", js.text("q.1")),
+        ("option", js.text("other")),
+        ("text", js.text("  ")),
+    ])) == Said.PromptResponse { prompt: "q.1", option: "other", text: .None, card: .None }
+    let long = said(js.obj([
+        ("kind", js.text("prompt_response")),
+        ("prompt", js.text("q.1")),
+        ("option", js.text("other")),
+        ("text", js.of(std.text.repeat("a", fragment.bridge.limits.MESSAGE_TEXT_MAX_BYTES + 9))),
+    ]))
+    assert (long is .PromptResponse { text: .Some(t), .. } && t.len() == fragment.bridge.limits.MESSAGE_TEXT_MAX_BYTES) // cut as a message's text is
+    for bad in [js.obj([("kind", js.text("prompt_response")), ("prompt", js.text("ab"))]), js.obj([("kind", js.text("prompt_response")), ("prompt", js.text("a b")), ("option", js.text("x"))]), js.obj([("kind", js.text("prompt_response")), ("prompt", js.text("a")), ("option", js.text(""))]), js.obj([
+        ("kind", js.text("prompt_response")),
+        ("prompt", js.text("a")),
+        ("option", js.text("x")),
+        ("text", js.of(3i64)),
+    ])] {
+        assert said(bad) == Said.Other // {bad}
+    }
+}
+
+priv fn file(name: str) -> std.json.Value {
+    js.obj([
+        ("sha256", js.of(std.text.repeat("a", 64))),
+        ("size", js.of(3i64)),
+        ("type", js.text("text/plain")),
+        ("name", js.of(name)),
+    ])
+}
+
+test "tasks read" {
+    assert task(js.obj([("kind", js.text("routine")), ("text", js.text("water")), ("chat", js.text("c--k3x9"))])) == Task.Routine { text: "water", chat: "c--k3x9" }
+    assert task(js.obj([("kind", js.text("joined")), ("fragment", js.text("c--k3x9"))])) == Task.Joined { fragment: .Some("c--k3x9") }
+    let the_answer = js.obj([
+        ("kind", js.text("answer")),
+        ("chat", js.text("home--k3x9")),
+        ("text", js.text("t")),
+        ("by", js.text("npub1rowan")),
+        ("name", js.text("Rowan")),
+        ("hop", js.of(2i64)),
+    ])
+    assert task(the_answer) == Task.Answer { chat: "home--k3x9", text: "t", by: "npub1rowan", name: "Rowan", hop: 2, refused: false, files: [], asked: .None }
+    let refused = the_answer.clone()
+    js.put(mut refused, "refused", js.yes(true))
+    assert (task(refused) is .Answer { refused: true, .. })
+
+    // #721: the files the asked agent sent, blobs of the chat it was
+    // asked in; any one unread, or more than a message carries, and
+    // none are (the answer is kept: its question's only delivery)
+
+    let with = the_answer.clone()
+    js.put(mut with, "asked", js.obj([("fragment", js.text("talk--k3x9")), ("seq", js.of(4i64))]))
+    js.put(mut with, "files", js.list([js.of(file("drawing.txt"))]))
+    let read = AttachmentRef { sha256: std.text.repeat("a", 64), size: 3, media_type: "text/plain", name: "drawing.txt" }
+    assert (task(with) is .Answer { files, asked, .. } && files == [read.clone()] && asked == .Some("talk--k3x9")) // {:?}
+    let bad = with.clone()
+    js.put(mut bad, "files", js.list([js.of(file("drawing.txt")), js.obj([("sha256", js.text("zz")), ("size", js.of(1i64)), ("type", js.text("a")), ("name", js.text("b"))])]))
+    let many = with.clone()
+    js.put(mut many, "files", js.list(seq.range(0, fragment.bridge.limits.ATTACHMENTS_MAX + 1).map({ i => file("f$i") })))
+    let nowhere = with.clone()
+    js.put(mut nowhere, "asked", js.obj([("fragment", js.text("Not A Chat"))]))
+    let unasked = with.clone()
+    assert js.drop(mut unasked, "asked")
+    for (why, b) in [("an unread file", bad), ("past the bound", many), ("no chat to read them from", nowhere), ("no asked chat", unasked)] {
+        assert (task(b) is .Answer { files, .. } && files.is_empty()) // {why}: {:?}
+    }
+    // a name at its bound, written as the writer cuts one (51 emoji, 67
+    // CJK characters: a title of 120 characters is more), is read
+    for long in [std.text.repeat("🌱", 120), std.text.repeat("森", 120)] {
+        let written = answer("home--k3x9", "t", "npub1rowan", long, Cause { fragment: "talk--k3x9", channel: "chat", seq: 1 }, "t1", Outcome.Idle, 2, false)
+        assert (base.must(js.at(written, "name").as_str(), "it is there")).len() <= fragment.bridge.limits.ANSWER_NAME_MAX_BYTES
+        assert (task(written) is .Answer { .. }) // {long}
+    }
+    for (key, bad) in [("chat", js.text("Home Chat")), ("by", js.text("rowan")), ("by", .Null), ("name", js.text(" ")), ("name", js.of(std.text.repeat("a", 201))), ("hop", js.of(-1i64)), ("text", .Null), ("refused", js.text("yes"))] {
+        let broken = the_answer.clone()
+        js.put(mut broken, key, bad.clone())
+        assert task(broken) == Task.Other // {key}
+    }
+    assert task(js.obj([("kind", js.text("joined"))])) == Task.Joined { fragment: .None } // a join naming no fragment still lists them again
+    assert task(js.obj([("kind", js.text("joined")), ("fragment", js.text(""))])) == Task.Joined { fragment: .None }
+    assert task(js.obj([("kind", js.text("routine")), ("text", js.text("water"))])) == Task.Other
+    assert task(js.text("routine")) == Task.Other
+}
+
+/// Goal (an agent's home): a routine that names no chat is homeless,
+/// and named its home's chat it is a routine there; anything else is
+/// not homeless (a chat named, even empty; no text; another kind).
+test "a routine with no chat runs at home" {
+    for homeless_one in [js.obj([("kind", js.text("routine")), ("text", js.text("water"))]), js.obj([("kind", js.text("routine")), ("text", js.text("water")), ("chat", .Null)])] {
+        assert homeless(homeless_one) // {homeless_one}
+        assert task(homed(homeless_one, "juniper-simplex--w9x2")) == Task.Routine { text: "water", chat: "juniper-simplex--w9x2" }
+    }
+    for not in [
+        js.obj([("kind", js.text("routine")), ("text", js.text("water")), ("chat", js.text("c--k3x9"))]),
+        js.obj([("kind", js.text("routine")), ("text", js.text("water")), ("chat", js.text(""))]),
+        js.obj([("kind", js.text("routine"))]),
+        js.obj([("kind", js.text("routine")), ("text", js.of(3i64))]),
+        js.obj([("kind", js.text("joined")), ("text", js.text("water"))]),
+        js.text("routine"),
+    ] {
+        assert !homeless(not) // {not}
+    }
+}
+
+test "mentions are words after an at" {
+    assert mentions("@Juniper can you, @bob-2?") == ["juniper", "bob-2"]
+    assert mentions("mail me at a@b.com") == []
+    assert mentions("@ alone, @@x") == ["x"]
+    assert mentions("") == []
+    assert mentions("é@ana") == ["ana"] // a non-ASCII letter is no word character here
+}
+
+test "ids are stable and valid" {
+    let t = turn_id("juniper--k3x9", "talk--k3x9", "chat", 12)
+    assert t.len() == 24
+    assert t == turn_id("juniper--k3x9", "talk--k3x9", "chat", 12) // the same record, the same turn
+    assert t != turn_id("rowan--k3x9", "talk--k3x9", "chat", 12) // another agent, another turn
+    assert t != turn_id("juniper--k3x9", "talk--k3x9", "chat", 13)
+    for id in [work_id(t, "start"), work_id(t, "7"), work_id(t, "p:ab12cd.0011aabb"), work_id(t, "end"), reply_id(t, 1)] {
+        assert valid_post_id(id) // {id}
+    }
+    let (one, two) = (std.text.repeat("0", 32), std.text.repeat("1", 32))
+    assert said_turn_id("a", one, 1) != said_turn_id("a", one, 2)
+    assert said_turn_id("a", one, 1) != said_turn_id("a", two, 1) // a counter said again in another life is another turn
+    assert said_turn_id("a", one, 1) == said_turn_id("a", one, 1)
+    for bad in ["", "0", std.text.repeat("A", 32), std.text.repeat("g", 32), std.text.repeat("0", 33)] {
+        assert !valid_life(bad) // {bad}
+    }
+}
+
+test "bodies are the docs" {
+    let c = Cause { fragment: "talk--k3x9", channel: "chat", seq: 4 }
+    let life = "0123456789abcdef0123456789abcdef"
+    assert turn_start("t", "npub1p", false, "npub1a", c, life) == js.obj([
+        ("kind", js.text("turn.start")),
+        ("turn", js.text("t")),
+        ("asker", js.text("npub1p")),
+        ("agent", js.text("npub1a")),
+        ("cause", js.obj([("fragment", js.text("talk--k3x9")), ("channel", js.text("chat")), ("seq", js.of(4i64))])),
+        ("life", js.of(life)),
+    ])
+    assert js.at(turn_start("t", "npub1p", true, "npub1a", c, life), "code") == js.yes(true) // app code's words started it: said on its start
+    let s = Step { tool: "terminal", args: "ls", ok: true, excerpt: "", category: Category.Shell, evidence: .None }
+    assert turn_step("t", 1, s) == js.obj([
+        ("kind", js.text("turn.step")),
+        ("turn", js.text("t")),
+        ("step", js.of(1i64)),
+        ("tool", js.text("terminal")),
+        ("category", js.text("shell")),
+        ("args", js.text("ls")),
+        ("ok", js.yes(true)),
+        ("excerpt", js.text("")),
+    ]) // no words: they are a reply
+    assert reply("Let me look.", "t", [], 1, false) == js.obj([("text", js.text("Let me look.")), ("turn", js.text("t"))])
+    assert reply("Let me look.", "t", [], 1, true) == js.obj([("text", js.text("Let me look.")), ("turn", js.text("t")), ("interim", js.yes(true))])
+    assert reply("@rowan yours", "t", ["npub1r"], 2, true) == js.obj([
+        ("text", js.text("@rowan yours")),
+        ("turn", js.text("t")),
+        ("to", js.list([js.text("npub1r")])),
+        ("hop", js.of(2i64)),
+        ("interim", js.yes(true)),
+    ])
+    let long = std.text.repeat("w", fragment.bridge.limits.REPLY_TEXT_MAX_BYTES + 9)
+    assert js.at(reply(long, "t", [], 1, true), "text").as_str().map({ move x => x.len() }) == .Some(fragment.bridge.limits.REPLY_TEXT_MAX_BYTES) // a reply's own bound, never a step's 300
+    assert turn_asked("t", "npub1p") == js.obj([("kind", js.text("turn.asked")), ("turn", js.text("t")), ("asks", js.text("npub1p"))])
+    assert turn_notice("t", NoticeCategory.Memory, " Memory updated ") == js.obj([
+        ("kind", js.text("turn.notice")),
+        ("turn", js.text("t")),
+        ("category", js.text("memory")),
+        ("text", js.text("Memory updated")),
+    ])
+    assert js.at(turn_notice("t", NoticeCategory.Warning, std.text.repeat("x", 400)), "text").as_str().map({ move t => std.text.char_count(t) }) == .Some(fragment.bridge.limits.NOTICE_TEXT_MAX_CHARS)
+    assert seq.map([NoticeCategory.Info, NoticeCategory.Warning, NoticeCategory.Memory], { c => c.as_str() }) == ["info", "warning", "memory"]
+    let h = child_id("20261107_014500_ab12cd")
+    assert h.len() == 24 && std.bytes.of_str(h).all({ b => std.text.is_ascii_hexdigit(b) }) // {h}
+    let set = [
+        HelperSaid { parent: "t1", child: h.clone(), goal: " Find three\nvenues  near Lisbon ", since: 1_790_000_000_000 },
+        HelperSaid { parent: "t2", child: "c2", goal: std.text.repeat("g", 400), since: 1_790_000_000_001 },
+    ]
+    let body = turn_helpers(set, 1_790_000_900_000)
+    assert js.nth(js.at(body, "helpers"), 0) == js.obj([
+        ("child", js.of(h)),
+        ("parent", js.text("t1")),
+        ("goal", js.text("Find three venues near Lisbon")),
+        ("since", js.of(1_790_000_000_000i64)),
+    ]) // one line
+    assert js.at(js.nth(js.at(body, "helpers"), 1), "goal").as_str().map({ move g => std.text.char_count(g) }) == .Some(fragment.bridge.limits.CHILD_GOAL_MAX_CHARS)
+    assert (js.at(body, "kind").clone(), js.at(body, "until").clone()) == (js.text("turn.helpers"), js.of(1_790_000_900_000i64))
+    assert turn_helpers([], 5) == js.obj([("kind", js.text("turn.helpers")), ("helpers", js.list([])), ("until", js.of(5i64))]) // none working
+    // no reader from before helpers takes one for its turn's: it names no `turn`
+    assert body.get_view("turn").is_none()
+    let life = "0123456789abcdef0123456789abcdef"
+    assert valid_post_id(helpers_id(life, std.u64.MAX)) && helpers_id(life, 7) == "hs:$life:7"
+    // the bound's whole set fits a record, each goal at its worst
+    let worst: Vec<str> = [n for n in 0..fragment.bridge.limits.HELPERS_PER_CHAT_MAX].map({ i => "${base.fmt(i, "024")}" })
+    let goal = std.text.repeat("\u{1}", fragment.bridge.limits.CHILD_GOAL_MAX_CHARS)
+    let parent = std.text.repeat("t", 128)
+    let full: Vec<HelperSaid> = worst.map({ c => HelperSaid { parent: parent.clone(), child: c.clone(), goal: goal.clone(), since: std.u64.MAX } })
+    assert turn_helpers(full, std.u64.MAX).encode().len() < 64 * 1024
+    let every = [Category.Shell, Category.Web, Category.Read, Category.Write, Category.Browser, Category.Image, Category.Delegate, Category.Memory, Category.Other]
+    assert seq.map(every, { c => c.as_str() }) == ["shell", "web", "read", "write", "browser", "image", "delegate", "memory", "other"] // docs/chat-records.md's nine
+    assert turn_end("t", Outcome.Error(std.text.repeat("x", 400))).get_view("error").and_then({ move v => v.as_str() }).map({ move e => std.text.char_count(e) }) == .Some(fragment.bridge.limits.ERROR_MAX_CHARS)
+    assert turn_prompt_closed("t", "p", Closed.Answered, .Some(("once", "npub1p", .None))) == js.obj([
+        ("kind", js.text("turn.prompt.closed")),
+        ("turn", js.text("t")),
+        ("prompt", js.text("p")),
+        ("outcome", js.text("answered")),
+        ("option", js.text("once")),
+        ("by", js.text("npub1p")),
+    ])
+    assert js.at(turn_prompt_closed("t", "p", Closed.Answered, .Some(("other", "npub1p", .Some("purple")))), "text") == js.of("purple")
+    let other = PromptOption { id: "other", label: "Other", style: .None, words: true, computer: false }
+    let once = PromptOption { id: "once", label: "Allow once", style: .None, words: false, computer: false }
+    assert js.at(turn_prompt("t", "p", "Which?", [once, other], "npub1p", 9), "options") == js.list([js.obj([("id", js.text("once")), ("label", js.text("Allow once"))]), js.obj([("id", js.text("other")), ("label", js.text("Other")), ("words", js.yes(true))])])
+    assert js.at(turn_prompt_closed("t", "p", Closed.Expired, .None), "outcome") == js.of("expired")
+    assert reply("hi", "t", [], 0, false) == js.obj([("text", js.text("hi")), ("turn", js.text("t"))])
+    assert reply("hi @b", "t", ["npub1b"], 1, false) == js.obj([("text", js.text("hi @b")), ("turn", js.text("t")), ("to", js.list([js.text("npub1b")])), ("hop", js.of(1i64))])
+}
+
+test "an answer names its option" {
+    provide { std.test.TrapChild } {
+        std.test.expect_trap({ => let _ = turn_prompt_closed("t", "p", Closed.Answered, .None) })
+    }
+}
+
+test "cuts" {
+    assert cut("abcdefg", 6) == "abcde…"
+    assert cut_bytes("abc", 10) == "abc"
+    let long = std.text.repeat("é", 100)
+    let c = cut_bytes(long, 21)
+    assert c.len() <= 21 && c.ends_with("…") // {c}
+}

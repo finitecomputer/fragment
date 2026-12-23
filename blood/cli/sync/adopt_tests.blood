@@ -1,0 +1,42 @@
+namespace fragment.cli.sync.adopt
+
+test "bootstrap same size different content pushes" {
+    provide { fcli.Host } {
+        // stateless bootstrap used to treat equal SIZE as same FILE — a
+        // same-size different-content file silently never pushed (found
+        // live). Content must decide.
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.txt", b"aaaa".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("bootstrap-diff")
+            files.write(paths.join(dir, "a.txt"), b"bbbb")?
+            let report = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Push))?
+            assert report.pushed == ["a.txt"] // equal size, different content must push
+            assert mock.file_at("t--k3x9", "main", "a.txt") == .Some(b"bbbb".to_vec())
+            assert fragment.cli.sync.journal.load_state(dir, "t--k3x9")?.files.contains(fragment.cli.sync.tests.rp("a.txt"))
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+test "bootstrap identical content adopts without commit" {
+    provide { fcli.Host } {
+        // the flip side: byte-identical files adopt into the journal with
+        // no commit and no re-fetch on the next pass
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.txt", b"same".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("bootstrap-same")
+            files.write(paths.join(dir, "a.txt"), b"same")?
+            let report = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Push))?
+            assert report.pushed.is_empty() // identical content is not a push
+            assert mock.commit_pack_count() == 0 // no commit-packs sent — the seed commit is server-side
+            let r2 = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert r2.pushed.is_empty() && r2.pulled.is_empty() // adopted file stays quiet
+            let st = fragment.cli.sync.journal.load_state(dir, "t--k3x9")?
+            assert st.repo == .Some("t--k3x9") // journal binds to the repo identity
+            assert st.host == .Some(mock.url.clone()) // journal binds to the host identity
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}

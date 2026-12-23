@@ -1,0 +1,173 @@
+namespace fragment.bridge.load
+
+priv const S: u64 = fragment.bridge.limits.LOAD_SLICE_MS
+
+/// Goal: a slice at either floor is over it, and one just under both
+/// is not. Invalid: a counter that went back is no work, and a slice
+/// of no time is read as a millisecond.
+test "a slice is over either floor" {
+    let zero = (0u64, 0u64)
+    assert over(zero, (fragment.bridge.limits.LOAD_CPU_FLOOR_PERMILLE * S, 0), S) // the CPU's floor
+    assert over(zero, (0, fragment.bridge.limits.LOAD_NET_FLOOR_BYTES_PER_S * S / 1000), S) // the network's floor
+    assert !over(zero, (fragment.bridge.limits.LOAD_CPU_FLOOR_PERMILLE * S - 1, fragment.bridge.limits.LOAD_NET_FLOOR_BYTES_PER_S * S / 1000 - 1), S) // just under both
+    assert !over((5, 5), (4, 4), S) // went back
+    assert !over(zero, (1, 1), 0) // no time
+}
+
+/// A scratch directory of the test's own, made empty.
+priv fn scratch(name: str) -> str needs { bridge.All } {
+    let dir = paths.join(os.temp_dir(), "bridge-load-$name-${os.pid()}")
+    let _ = (try files.remove_dir_all(dir))
+    base.sure((try files.create_dir_all(dir)), "it is there")
+    dir
+}
+
+/// Goal (Codex on FIN-1176's bridge PR): an edge looks at the marker
+/// before its counters, so a save that ends as they are read (its
+/// marker removed then) was marked there; at the next edge it is not.
+/// Invalid: no counters, no edge.
+test "an edge looks at the marker first" {
+    provide { bridge.Host } {
+        let dir = scratch("edge")
+        let marker = paths.join(dir, "saving")
+        files.write_text(marker, "60000\n")?
+        let ending = edge(marker, { =>
+            base.sure((try files.remove_file(marker)), "it is there")
+            .Some((1, 2))
+        })
+        assert (ending is .Some(e) && e.marked && e.counters == (1, 2)) // marked as its counters were read
+        assert (edge(marker, { => .Some((3, 4)) }) is .Some(e) && !e.marked) // gone at the next
+        assert edge(marker, { => .None }).is_none() // no counters
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// The watch's first read, then its first slice's end: the guest held as it
+/// was read, and a save's first gigabyte sent.
+priv fn held_as_read(reads: std.sync.Atomic<u64>, held: chan.Watch<bool>) -> Option<(u64, u64)> {
+    let n = reads.fetch_add(1, .SeqCst)
+    if n == 1 {
+        let _ = held.set(true)
+    }
+    .Some((0, n * 1_000_000_000))
+}
+
+/// What the watch gives, into the test's inbox.
+priv fn given(tx: chan.Queue<fragment.bridge.engine.Input>, it: fragment.bridge.engine.Input) -> bool needs { bridge.All } {
+    tx.send(it.clone())
+}
+
+/// What the next slice says of the computer.
+priv fn said(rx: chan.Queue<fragment.bridge.engine.Input>) -> Option<bool> needs { bridge.All } {
+    match rx.recv() {
+        .Some(.Slice { over, .. }) => over,
+        _ => base.broken("a slice"),
+    }
+}
+
+/// Goal (Codex's second look at FIN-1176's bridge PR): an edge looks at
+/// the hold after its counters, so a save's first work, its guest held
+/// as they were read, says nothing: the guest is held before a save's
+/// first work (`answer_holds` says so before it answers the hold).
+test "a hold is looked at after the counters" {
+    provide { bridge.Host } {
+        let dir = scratch("held-after")
+        let tx = chan.Queue.new<fragment.bridge.engine.Input>(4)
+        let held = chan.Watch.new(false)
+        let stop = chan.Watch.new(false)
+        let reads = std.sync.Atomic.new(0u64)
+        let saving = paths.join(dir, "saving")
+        scope {
+            let watches = fork { watch({ it => given(tx, it) }, os.ms(50), held, saving, { => held_as_read(reads, held) }, stop) }
+            assert said(tx) == .None
+            let _ = stop.set(true)
+            std.tasks.Task.join_ok(move watches)
+        }
+        tx.free()
+        held.free()
+        stop.free()
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// A watch whose slices end as the test asks.
+priv struct Paced { turns: chan.Queue<()>, slices: chan.Queue<fragment.bridge.engine.Input> }
+
+/// The next slice, read now: what it says.
+priv fn Paced.next(me: Paced) -> Option<bool> needs { bridge.All } {
+    let _ = me.turns.send(())
+    said(me.slices)
+}
+
+/// A busy computer: a core's CPU time for a slice more at each read.
+priv fn busy(reads: std.sync.Atomic<u64>) -> Option<(u64, u64)> {
+    .Some((reads.fetch_add(1, .SeqCst) * S * 1000, 0))
+}
+
+/// Goal (Codex on #1349, FIN-1134): a save's own work says nothing of
+/// the computer's. Valid: a busy computer, a core's CPU time at each
+/// read, gives slices over the floor. Invalid: a slice the platform's
+/// hold began in, stood through or ended in says nothing, however busy;
+/// nor one its save's marker stood at either end of (its `/data/work`
+/// copied with the hold let go), nor the one it was removed in. A marker
+/// never removed says nothing past its end (FIN-1176).
+///
+/// (A slice ends here as the test asks for it, `Paced`: Blood's clock does
+/// not pause.)
+///
+/// The slices are the watch's own, on a paused clock that moves only
+/// while every task waits: so the next slice is read after each step
+/// here, and none is queued before it. On a running clock a busy runner
+/// let slices read before a step queue behind it, and a CI run asserted
+/// "marked" of a slice read before its marker was written.
+test "a slice under a save is no work" {
+    provide { bridge.Host } {
+        let dir = scratch("slices")
+        let marker = paths.join(dir, "saving")
+        let paced = Paced { turns: chan.Queue.new<()>(16), slices: chan.Queue.new<fragment.bridge.engine.Input>(16) }
+        let held = chan.Watch.new(false)
+        // A slice's `ms` is real time, not the paused clock's: over the
+        // floor unless twenty slices of it pass between two reads
+        let reads = std.sync.Atomic.new(0u64)
+        scope {
+            let watches = fork { watch_by({ => paced.turns.recv().is_some() }, { it => given(paced.slices, it) }, held, marker, { => busy(reads) }) }
+            assert paced.next() == .Some(true) // a busy computer is over the floor
+            let _ = held.set(true)
+            assert paced.next() == .None // held at its end, it says nothing
+            assert paced.next() == .None // nor under the hold
+            let _ = held.set(false)
+            assert paced.next() == .None // nor in the slice the hold ended in
+            assert paced.next() == .Some(true) // and after it, work again
+            // the hold let go, its marker standing while its work is copied
+            base.sure((try files.write_text(marker, "60000\n")), "it is there")
+            assert paced.next() == .None // marked at its end, it says nothing
+            assert paced.next() == .None // still marked
+            base.sure((try files.remove_file(marker)), "it is there")
+            assert paced.next() == .None // nor the one it was removed in
+            assert paced.next() == .Some(true) // work again after it
+            // a marker its platform never removed: its lifetime passed, as one
+            // written that long ago (its mtime), it says nothing past its end
+            base.sure((try files.write_text(marker, "60000\n")), "it is there")
+            assert paced.next() == .None // marked
+            base.sure((try files.set_times(marker, os.now_ns() - base.sure((try ints.i64(os.ms(60_001))), "ns fit"))), "it is there")
+            assert paced.next() == .None // nor the one its end passed in
+            assert paced.next() == .Some(true) // work again past its end
+            assert files.exists(marker) // with no removal
+            paced.turns.close()
+            std.tasks.Task.join_ok(move watches)
+        }
+        let Paced { turns, slices } = move paced
+        turns.free()
+        slices.free()
+        held.free()
+        files.remove_dir_all(dir)?
+    }
+}
+
+test "counters parse" {
+    assert cgroup_cpu("usage_usec 631383441\nuser_usec 517364789\n") == .Some(631_383_441)
+    assert cgroup_cpu("user_usec 1\n") == .None
+    let dev = "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo:  820992   13530    0    0    0     0          0         0   820992   13530    0    0    0     0       0          0\n  eth0: 7254812  120885    0    0    0     0          0         0  5787279   81328    0    0    0     0       0          0\n"
+    assert net_bytes(dev) == .Some(7_254_812 + 5_787_279) // loopback left out
+    assert net_bytes("a\nb\n eth0: 1 2\n") == .None // a line short of its fields
+}

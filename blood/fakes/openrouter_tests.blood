@@ -1,0 +1,55 @@
+namespace fragment.fakes.openrouter
+
+priv fn location(r: fragment.fakes.http.Response) -> std.url.Url {
+    let to = base.must(seq.find(r.headers, { h => h.0 == "location" }), "a location").1
+    base.sure(try base.url(to), "a url")
+}
+
+priv fn exchange(mut s: State, code: str, verifier: str) -> fragment.fakes.http.Response needs { task.All } {
+    answer(mut s, req("POST", "/api/v1/auth/keys", [], js.obj([("code", js.text(code)), ("code_verifier", js.text(verifier)), ("code_challenge_method", js.text("S256"))]), .None))
+}
+
+priv fn req(method: str, path: str, query: [(str, str)], move body: std.json.Value, auth: Option<str>) -> fragment.fakes.http.Request {
+    let target = "http://f.test$path"
+    let asked = forms.new()
+    for pair in query { asked = asked.pair(pair.0, pair.1) }
+    let target = asked.onto(base.sure(try base.url(target), "a target"))
+    let headers: Vec<(str, str)> = match auth { .Some(a) => [("authorization", a.clone())], .None => [] }
+    let body = if body.is_null() { "" } else { body.encode() }
+    fragment.fakes.http.Request.new(method, target["http://f.test".len()..].clone(), headers, std.bytes.of_str(body))
+}
+
+/// Valid: an authorization sends the browser back with a code and its
+/// state; the code and its verifier make a key, once; the key is taken.
+/// Invalid: another verifier, a code spent, no key, a declined person.
+test "a code and its verifier make a key once" {
+    provide { task.Host } {
+        let s = State {}
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        let q: Vec<(str, str)> = [("callback_url", "http://127.0.0.1:9/api/connections/openrouter/callback"), ("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"), ("code_challenge_method", "S256"), ("state", "st")]
+        let r = answer(mut s, req("GET", "/auth", q, std.json.Value.Null, .None))
+        let back = location(r)
+        let pairs = forms.of_url(back)
+        assert (r.status, back.path, base.must(seq.find(pairs, { p => p.0 == "state" }), "a state").1) == (302u16, "/api/connections/openrouter/callback", "st")
+        let code = base.must(seq.find(pairs, { p => p.0 == "code" }), "a code").1
+        let wrong = exchange(mut s, code, "another-verifier-another-verifier-another-v")
+        assert wrong.status == 403 // another verifier: and the code is spent
+        let r = answer(mut s, req("GET", "/auth", q, std.json.Value.Null, .None))
+        let code = base.must(seq.find(forms.of_url(location(r)), { p => p.0 == "code" }), "a code").1
+        let made = exchange(mut s, code, verifier)
+        let key = base.must(js.at(js.parse_bytes(made.body)?, "key").as_str(), "a key")
+        assert made.status == 200 && key.starts_with("sk-or-v1-")
+        assert exchange(mut s, code, verifier).status == 403 // a code is exchanged once
+        assert answer(mut s, req("GET", "/api/v1/key", [], std.json.Value.Null, .Some("Bearer $key"))).status == 200
+        assert answer(mut s, req("GET", "/api/v1/key", [], std.json.Value.Null, .Some("Bearer fck_openrouter_00"))).status == 401 // a placeholder is no key
+        let said = answer(mut s, req("POST", "/api/v1/chat/completions", [], js.obj([
+            ("model", js.text("z-ai/glm-5.3")),
+            ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hi"))])])),
+        ]), .Some("Bearer $key")))
+        assert std.text.from_utf8_lossy(said.body).contains("openrouter: hi")
+        assert s.calls.len() == 3
+        s.decline = true
+        let r = answer(mut s, req("GET", "/auth", q, std.json.Value.Null, .None))
+        assert !location(r).href().contains("code=") // declined: no code
+    }
+}

@@ -1,0 +1,23 @@
+/// The `fragment` command (`cli/`): what people and agents type. What each
+/// command takes and says for `--help` is in `commands/`, read by a small
+/// `clap` of our own (`clap/`); what the CLI takes from the machine is
+/// `needs { fcli.All }` (`here.blood`, `machine.blood`).
+Package {
+    name: "fragment.cli",
+    entry: "fragment.cli.main",
+    deps: [
+        Dep { name: "fragment.base", source: .Path { path: "../base" } },
+        Dep { name: "fragment.os", source: .Path { path: "../os" }, allow_ffi: true },
+        Dep { name: "fragment.native", source: .Path { path: "../native" }, allow_ffi: true },
+        Dep { name: "fragment.sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true },
+        Dep { name: "fragment.crypto", source: .Path { path: "../crypto" } },
+        Dep { name: "fragment.formats", source: .Path { path: "../formats" } },
+        Dep { name: "fragment.proto", source: .Path { path: "../proto" } },
+        Dep { name: "fragment.core", source: .Path { path: "../core" }, allow_ffi: true },
+        Dep { name: "fragment.nip98", source: .Path { path: "../nip98" } },
+        Dep { name: "fragment.templates", source: .Path { path: "../templates" }, allow_ffi: true },
+        Dep { name: "fragment.templates_embed", source: .Path { path: "../templates_embed" } },
+    ],
+    test_deps: [Dep { name: "fragment.fakes", source: .Path { path: "../fakes" }, allow_ffi: true }],
+    ffi: Ffi { symbols: ["cli_*"], macos: Link { c_sources: ["c/machine.c"] }, linux: Link { c_sources: ["c/machine.c"] } },
+}

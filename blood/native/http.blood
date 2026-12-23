@@ -1,0 +1,243 @@
+/// HTTP/1.1, both sides, over `net`: what hyper, hyper-util's client and
+/// reqwest are here. A connection is a thread, so a body is read and
+/// written by plain calls, whole or a piece at a time, and every read has a
+/// limit and an end.
+namespace http
+
+/// `HeaderMap`: names in lower case, in the order they came or were given.
+@derive(Eq)
+pub struct Headers {
+    pub all: Vec<(str, str)>,
+}
+
+pub fn headers() -> Headers {
+    Headers { all: [] }
+}
+
+/// `get(name)`: the first of that name, whatever its case.
+pub fn Headers.get(h: Headers, name: str) -> Option<str> {
+    for (n, v) in h.all {
+        if n.eq_ignore_ascii_case(name) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// `get_all(name)`.
+pub fn Headers.all_of(h: Headers, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for (n, v) in h.all {
+        if n.eq_ignore_ascii_case(name) {
+            found.push(v.clone())
+        }
+    }
+    found
+}
+
+/// `contains_key(name)`.
+pub fn Headers.has(h: Headers, name: str) -> bool {
+    h.get(name).is_some()
+}
+
+/// `append(name, value)`: one more of that name.
+pub fn Headers.add(mut h: Headers, name: str, value: str) {
+    h.all.push((std.text.ascii_lower_str(name), value.clone()))
+}
+
+/// `insert(name, value)`: the only one of that name, in its first one's
+/// place.
+pub fn Headers.set(mut h: Headers, name: str, value: str) {
+    let placed = false
+    let all: Vec<(str, str)> = []
+    for (n, v) in h.all {
+        if !n.eq_ignore_ascii_case(name) {
+            all.push((n.clone(), v.clone()))
+        } else if !placed {
+            placed = true
+            all.push((n.clone(), value.clone()))
+        }
+    }
+    h.all = all
+    if !placed {
+        h.add(name, value)
+    }
+}
+
+/// `remove(name)`. The last name takes the place of the one gone, as in a
+/// `HeaderMap`: what is sent on keeps that order.
+pub fn Headers.remove(mut h: Headers, name: str) {
+    if !h.has(name) {
+        return
+    }
+    let last = ""
+    for i in 0..h.all.len() {
+        let first = true
+        for j in 0..i {
+            first = first && h.all[j].0 != h.all[i].0
+        }
+        if first {
+            last = h.all[i].0.clone()
+        }
+    }
+    let moved = seq.keep(h.all, { e => e.0 == last })
+    let all: Vec<(str, str)> = []
+    for (n, v) in h.all {
+        if n.eq_ignore_ascii_case(name) {
+            for e in moved {
+                all.push((e.0.clone(), e.1.clone()))
+            }
+            moved = []
+        } else if n != last {
+            all.push((n.clone(), v.clone()))
+        }
+    }
+    h.all = if last.eq_ignore_ascii_case(name) { seq.keep(all, { e => e.0 != last }) } else { all }
+}
+
+/// Whether one of `name`'s comma-separated words is `word`
+/// (`connection: keep-alive, Upgrade`).
+pub fn Headers.says(h: Headers, name: str, word: str) -> bool {
+    for v in h.all_of(name) {
+        for part in v.split(",") {
+            if part.trim().eq_ignore_ascii_case(word) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Why a request or an answer did not make it.
+@derive(Copy, Eq, Show)
+pub enum Why {
+    /// No connection: refused, unreachable, a name with no address.
+    Connect,
+    /// Past its limit.
+    Timeout,
+    /// This task was cancelled.
+    Cancelled,
+    /// The peer ended it before it was whole.
+    Closed,
+    /// What came is not HTTP, or what was asked cannot be.
+    Malformed,
+    /// More than the caller takes.
+    TooLarge,
+    /// One too many, or one it does not follow.
+    Redirect,
+    /// The peer's certificate, or its TLS.
+    Tls,
+    /// Anything else the socket said.
+    Io,
+}
+
+@derive(Eq)
+pub struct Error {
+    pub why: Why,
+    pub says: str,
+    /// `source()`, in words; often nothing.
+    pub cause: str,
+}
+
+impl Show for Error {
+    fn show(e: Error, mut out: str) {
+        out.push(e.says)
+    }
+}
+
+pub fn error(why: Why, says: str) -> Error {
+    Error { why, says: says.clone(), cause: "" }
+}
+
+/// `e` in hyper's words for a body that broke off or cannot be read.
+fn of_body(e: Error) -> Error {
+    if e.why is .Closed || e.why is .Malformed || e.why is .Io {
+        Error { why: e.why, says: "error reading a body from connection", cause: e.says.clone() }
+    } else {
+        e.clone()
+    }
+}
+
+/// `e.is_timeout()`.
+pub fn Error.is_timeout(e: Error) -> bool {
+    e.why is .Timeout
+}
+
+/// `e.is_connect()`: nothing was sent.
+pub fn Error.is_connect(e: Error) -> bool {
+    e.why is .Connect || e.cause.starts_with("client error (Connect)")
+}
+
+/// A socket's error, as this one.
+pub fn of(e: os.Error) -> Error {
+    if net.is_cancelled(e) {
+        error(.Cancelled, e.says)
+    } else if e.kind is .TimedOut {
+        error(.Timeout, "operation timed out")
+    } else if e.kind is .UnexpectedEof || e.kind is .ConnectionReset || e.kind is .BrokenPipe {
+        error(.Closed, e.says)
+    } else {
+        error(.Io, e.says)
+    }
+}
+
+/// A status' reason, as hyper writes it.
+pub fn reason(status: u16) -> str {
+    match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        203 => "Non Authoritative Information",
+        204 => "No Content",
+        205 => "Reset Content",
+        206 => "Partial Content",
+        300 => "Multiple Choices",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        418 => "I'm a teapot",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Entity",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        507 => "Insufficient Storage",
+        508 => "Loop Detected",
+        511 => "Network Authentication Required",
+        _ => "<none>",
+    }
+}

@@ -1,0 +1,280 @@
+/// The Docker tests (`docker_tests` says what they are): SimpleX on the image.
+namespace fragment.bridge.tests.docker
+
+/// `c`'s SimpleX link, as the page of `session` (its link ticket's nonce)
+/// sees it, once `done` holds.
+fn simplex_until(c: Container, session: str, ms: u64, what: str, done: (std.json.Value) -> bool) -> std.json.Value needs { bridge.All } {
+    let t = clock.now()
+    // bounded by `ms`
+    loop {
+        let (code, v) = screen_call(c, "GET", "/simplex/state?agent=juniper--k3x9&s=$session", .None)
+        if code == 200 && done(v) {
+            return v
+        }
+        holds(c, clock.now() - t < os.ms(ms), "$what: not within $ms ms; last $code ${std.json.encode(v)}")
+        let _ = task.sleep(os.ms(250))
+    }
+}
+
+/// How many SimpleX cores run in `c`.
+fn simplex_cores(c: Container) -> u64 needs { bridge.All } {
+    seq.keep(c.exec_out(["sh", "-c", "for p in /proc/[0-9]*/comm; do cat $$p 2>/dev/null; done"]).lines(), { l => base.trimmed(l) == "simplex-chat" }).len()
+}
+
+/// Whether the person's app says the agent's name is `name` now.
+priv fn renamed_to(e: std.json.Value, name: str) -> bool {
+    fragment.bridge.tests.support.simplex.tag(e) == "contactUpdated" && js.word(js.at(js.at(e, "toContact"), "profile"), "displayName") == name
+}
+
+/// Whether the agent answered `words`, among the texts the person got.
+priv fn answered_on(got: [str], words: str) -> bool {
+    got.any({ t => t.starts_with("scripted:") && t.contains(words) })
+}
+
+/// The attachment of a reply in `chat` whose name ends with `file`.
+priv fn attached(w: fragment.bridge.tests.support.fake.World, chat: str, file: str) -> Option<std.json.Value> {
+    seq.flat_map(w.bodies(chat, "chat", "reply"), { r => js.items(js.at(r, "attachments")) }).find({ a => js.word(a, "name").ends_with(file) })
+}
+
+/// `cmd` run in `c` as the agents' own user.
+priv fn as_agent(c: Container, cmd: str) -> (i32, str) needs { bridge.All } {
+    c.exec_code(["/command/s6-setuidgid", "hermes", "bash", "-lc", cmd.clone()])
+}
+
+/// The records of `chat` that came from SimpleX.
+priv fn relayed_in(w: fragment.bridge.tests.support.fake.World, chat: str) -> u64 {
+    seq.keep(w.records(chat, "chat"), { r => js.word(js.at(js.at(r, "body"), "relayed"), "via") == "simplex" }).len()
+}
+
+/// Whether the bridge told the agent its link was resynced.
+priv fn resynced(c: Container) -> bool needs { bridge.All } {
+    read_lines(c.logs()).any({ e => js.word(e, "event") == "simplex.told" && js.word(e, "agent") == "juniper--k3x9" && js.word(e, "notice") == "Resynced" })
+}
+
+/// Goal (SimpleX, decision 32, Paul's "work well across restarts and
+/// updates"; a chat of its own since 2026-10-26): our Hermes image, always
+/// on, links its agent to a person's SimpleX app from its screen port, by
+/// its name as its title says it now (renamed before the link, and again
+/// after it: the person's app follows), and makes its SimpleX chat for its
+/// owner; the person's message lands there,
+/// a turn of Hermes' asked as its owner, its session told the chat is their
+/// phone, answered on SimpleX; words typed in that chat on the web, and a
+/// routine with no chat while their home is that chat, are answered on
+/// SimpleX too (one with nothing to tell, its `[SILENT]`, sends nothing),
+/// and a reply in the agent's own chat is not; a voice note is
+/// transcribed through the route and answered; a hold stops the core before
+/// the image answers it and its copies name none of the core's databases;
+/// a restart keeps the link; and a wake from a save older than the life
+/// before it (a crash) heals the link with the forced sync, without an announcement,
+/// and both ways work. Method: a lab (a local SMP and XFTP server, and the
+/// person's simplex-chat) on a Docker network the image joins; the fake API
+/// and the scripted model as every case here.
+@tag("docker")
+test "simplex on the hermes image" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let lab = fragment.bridge.tests.support.simplex.Lab.up_with("hermes", true)
+            let person = lab.start("person", false)
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let own = fake.chat_named("juniper-chat--h6j7", ["juniper"])
+            fake.with({ mut w =>
+                js.put(mut w.computer, "alwaysOn", js.yes(true))
+                js.put(mut w.computer, "generation", js.of(1i64))
+            })
+            let network = "${lab.prefix}-net"
+            let smp = lab.server.clone()
+            let xftp = base.must(lab.xftp.clone(), "a lab with files")
+            let c = Container.run_with(Runtime.Docker, hermes_tag(), fake.addr.port(), model.addr.port(), [("BRIDGE_SIMPLEX_SMP", smp.clone()), ("BRIDGE_SIMPLEX_XFTP", xftp.clone())], ["--network", network.clone()])
+            fake.until(180_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+            // its bridge's reads say the image does SimpleX (so its owner's Settings offer it)
+            assert fake.seen().simplex_said >= 1 // the bridge's read of its computer says SimpleX
+            let _ = simplex_until(c, "", 60_000, "its SimpleX, off", { v => js.word(v, "phase") == "off" })
+            assert simplex_cores(c) == 0 // nothing linked, no core
+            assert fake.seen().made.is_empty() // nothing linked, no SimpleX chat
+
+            // linked from its screen port, as its owner's pane does: by the ticket
+            // their Settings were given (none, no link: Hermes' tools reach this
+            // port, and hold none)
+            let (code, _) = screen_call(c, "POST", "/simplex/link?agent=juniper--k3x9", .None)
+            assert code == 403 // no ticket, no link
+            // renamed while its bridge runs, before it is linked (Paul's, 2026-10-26:
+            // his app showed the name it had when its bridge started)
+            renamed(fake, "juniper--k3x9", "Basil")
+            let ticket = fake.ticket("juniper", "link")
+            let session = base.must(js.at(ticket, "nonce").as_str(), "a nonce")
+            let (code, _) = screen_call(c, "POST", "/simplex/link?agent=juniper--k3x9", .Some(ticket))
+            assert code == 200 // its owner's ticket links it
+            let v = simplex_until(c, session, 60_000, "an invitation", { v => js.word(v, "phase") == "inviting" })
+            let hidden = simplex_until(c, "", 1_000, "another page's view", { v => js.word(v, "phase") == "inviting" })
+            assert js.pointer(hidden, "/link").is_none() && js.at(hidden, "hidden") == js.yes(true) // the invitation is the page's that asked alone: {hidden}
+            let _ = person.cmd("/connect ${base.must(js.at(v, "link").as_str(), "its link")}")
+            let _ = simplex_until(c, "", 90_000, "linked", { v => js.word(v, "phase") == "linked" })
+            assert fake.seen().doors.contains("juniper--k3x9") // its door's key registered with the ticket
+            let met = person.wait(os.secs(60), { e => fragment.bridge.tests.support.simplex.tag(e) == "contactConnected" })
+            let contact = js.at(met, "contact")
+            let at_person = base.must(js.at(contact, "contactId").as_i64(), "the agent, at the person's")
+            // its name in the person's app: its title now, as it connected or just after
+            if js.word(js.at(contact, "profile"), "displayName") != "Basil" {
+                let _ = person.wait(os.secs(30), { e => renamed_to(e, "Basil") })
+            }
+            let _ = fragment.bridge.tests.support.simplex.received(mut person, os.secs(30), { got => got.any({ t => t.contains("Hi, it's Basil. You're linked") }) })
+            // renamed while linked: its profile follows, within its read (10 s)
+            let t0 = clock.now()
+            renamed(fake, "juniper--k3x9", "Waffle. Bot")
+            let _ = person.wait(os.secs(30), { e => renamed_to(e, "Waffle Bot") })
+            os.warn("simplex: a rename in the person's app ${(clock.now() - t0) / os.ms(1)} ms after it")
+            // its SimpleX chat, made for its owner as it is linked
+            fake.until(30_000, "its SimpleX chat made", { w => w.made.len() == 1 })
+            let chat = fake.seen().made[0]
+            assert chat.starts_with("juniper-simplex--") && fake.seen().fragments.at(chat).title == "SimpleX" // {chat}
+
+            // a message: in its SimpleX chat, Hermes' turn as its owner, answered on SimpleX
+            let t0 = clock.now()
+            let _ = fragment.bridge.tests.support.simplex.say(mut person, at_person, "hello from SimpleX")
+            let got = fragment.bridge.tests.support.simplex.received(mut person, os.secs(180), { got => answered_on(got, "hello from SimpleX") })
+            os.warn("simplex: a message to Hermes' reply on SimpleX: ${(clock.now() - t0) / os.ms(1)} ms (${base.quoted_all(got)})")
+            assert relayed_in(fake.seen(), chat) > 0 // its message in its SimpleX chat
+            let first_call = base.must(seq.first(calls_of(model, "juniper--k3x9", "[paul] hello from SimpleX")), "the model was asked as juniper, the message its owner's ([paul])")
+            let asked = std.json.encode(js.at(first_call.body, "messages"))
+            for said in [fragment.bridge.runtime.relay.wire.SIMPLEX_TOPIC, "never install, run or set up SimpleX", "Your owner's home is your chat juniper-chat"] {
+                assert asked.contains(said) // its session says the chat is its owner's phone, its prompt never to set SimpleX up and where home is: {said}
+            }
+            // words typed in its SimpleX chat on the web: answered on the phone too
+            let _ = fake.say(chat, "npub1paul", js.obj([("text", js.text("typed on the web"))]))
+            let _ = fragment.bridge.tests.support.simplex.received(mut person, os.secs(180), { got => answered_on(got, "typed on the web") })
+            // its home that chat (agent.json, as Settings writes it): a routine with no chat answered on the phone, the agent told so
+            fake.with({ mut w => let _ = w.put_file("juniper--k3x9", "agent.json", std.slice.to_vec(std.bytes.of_str(r#"{"tier":"cheap","home":"simplex"}"#))) })
+            let t0 = clock.now()
+            // (its prompt rewritten from agent.json within its 10 s read, then a fire)
+            let _ = task.sleep(os.secs(12))
+            fake.with({ mut w => let _ = w.append("juniper--k3x9", "tasks", "npub1juniper", js.obj([("kind", js.text("routine")), ("text", js.text("remind me to water the basil"))])) })
+            let _ = fragment.bridge.tests.support.simplex.received(mut person, os.secs(180), { got => answered_on(got, "remind me to water the basil") })
+            os.warn("simplex: a routine at home to its answer on SimpleX: ${(clock.now() - t0) / os.ms(1)} ms")
+            let newest = base.must(seq.last(seq.keep(model.calls(), { m => m.agent == .Some("juniper--k3x9") })), "juniper's newest call")
+            assert std.json.encode(js.at(newest.body, "messages")).contains("Your owner's home is their SimpleX, your chat juniper-simplex") // its prompt says its owner's home is their SimpleX
+            // a routine at home with nothing to tell, its answer `[SILENT]`: nothing
+            // in its SimpleX chat, so nothing on the phone (below, with what it heard)
+            let fired = fake.with({ mut w => w.append("juniper--k3x9", "tasks", "npub1juniper", js.obj([
+                ("kind", js.text("routine")),
+                ("text", js.text("check the basil; if it is fine, end this turn with exactly [SILENT]")),
+            ]))
+            })
+            let quiet = fragment.bridge.records.turn_id("juniper--k3x9", "juniper--k3x9", "tasks", base.must(js.at(fired, "seq").as_u64(), "its seq"))
+            fake.until(180_000, "the silent routine's end", { w => ended_turn(w, chat, quiet) })
+            assert reply_of(fake.seen(), chat, quiet).is_none() // the silent routine says nothing in its SimpleX chat
+            // words typed in its own chat: answered there alone
+            let _ = fake.say(own, "npub1paul", js.obj([("text", js.text("typed in its own chat"))]))
+            fake.until(180_000, "its own chat's reply", { w => w.bodies(own, "chat", "reply").any({ b => js.word(b, "text").contains("typed in its own chat") }) })
+            let _ = task.sleep(os.secs(3))
+            person.drain(os.ms(500))
+            let heard = fragment.bridge.tests.support.simplex.received(mut person, os.secs(1), { _ => true })
+            assert !heard.any({ t => t.contains("typed in its own chat") }) // a reply in its own chat stays there: {heard:?}
+            assert !heard.any({ t => t.contains("silence marker") || t.contains("SILENT") || t.contains("check the basil") }) // nor did the silent routine send the phone anything: {heard:?}
+            // the agent's own user finds no SimpleX core to run, and reads none of
+            // the bridge's SimpleX state (its keys, its door's key, its databases)
+            let (code, said) = as_agent(c, "command -v simplex-chat")
+            assert code != 0 // simplex-chat is on no PATH of the agent's: {said}
+            let (code, said) = as_agent(c, "/opt/fragment/bin/simplex-chat --version")
+            assert code != 0 // nor runs as the agent: {said}
+            for path in ["/data/simplex", "/data/simplex/juniper--k3x9/door.key", "/data/simplex/juniper--k3x9/sx_chat.db"] {
+                let (code, said) = as_agent(c, "ls $path || cat $path")
+                assert code != 0 && said.contains("Permission denied") // {path} is the bridge's alone: {said}
+            }
+            assert simplex_cores(c) >= 1 // while the bridge's own core runs
+
+            // a voice note: transcribed through the route, its words the turn's, answered there
+            let words = "please water the basil"
+            let memo = paths.join(paths.join(lab.db_dir("person"), "files"), "memo.wav")
+            base.sure((try files.write(memo, fragment.bridge.tests.support.model.memo(words))), "it is there")
+            let body = js.list([js.obj([
+                ("filePath", js.text("/data/files/memo.wav")),
+                ("msgContent", js.obj([("type", js.text("voice")), ("text", js.text("")), ("duration", js.of(3i64))])),
+            ])])
+            let sent = person.cmd("/_send @$at_person json ${std.json.encode(body)}")
+            assert fragment.bridge.tests.support.simplex.tag(sent) == "newChatItems"
+            let t0 = clock.now()
+            let _ = fragment.bridge.tests.support.simplex.received(mut person, os.secs(180), { got => answered_on(got, words) })
+            os.warn("simplex: a voice note to its answer on SimpleX: ${(clock.now() - t0) / os.ms(1)} ms")
+            assert model.calls().any({ m => m.path.ends_with("/audio/transcriptions") }) // transcribed through the route
+
+            // a reply's files, which Hermes attaches (MEDIA:): an MP3 a real encoder
+            // made, in the person's app as a voice message of its length, and a PNG
+            // as an image, each the chat's own attachment, whole
+            let its = paths.join(lab.db_dir("person"), "files")
+            for (asked, kind, file) in [
+                ("send: ffmpeg -loglevel error -f lavfi -i sine=frequency=440:duration=2 -ac 1 -y /tmp/hello.mp3 && echo made=/tmp/hello.mp3", "voice", "hello.mp3"),
+                ("send: echo iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg== | base64 -d > /tmp/dot.png && echo made=/tmp/dot.png", "image", "dot.png"),
+            ] {
+                let t0 = clock.now()
+                let _ = fragment.bridge.tests.support.simplex.say(mut person, at_person, asked)
+                let (content, got) = fragment.bridge.tests.support.simplex.received_file(mut person, its, kind, os.secs(180))
+                os.warn("simplex: $file as ${std.json.encode(content)} in the person's app ${(clock.now() - t0) / os.ms(1)} ms after it was asked")
+                let a = base.must(attached(fake.seen(), chat, file), "$file is the chat's reply's attachment")
+                assert js.word(a, "sha256") == fragment.bridge.tests.support.simplex.sha256_of(got) // {file}, whole
+                if kind == "voice" {
+                    assert js.at(content, "duration").as_i64() == .Some(2) // its length, as the encoder made it: {content}
+                }
+            }
+            fragment.bridge.tests.support.waits(os.secs(60), os.ms(250), { => base.trimmed(c.exec_out(["sh", "-c", "ls -A /data/simplex/juniper--k3x9/out"])).is_empty() }, { => "their copies let go once uploaded" })
+
+            // the hold: the core stopped before the image answers, none of its databases copied
+            let left_out = holding(c)
+            assert simplex_cores(c) == 0 // no core under the hold
+            assert !left_out.any({ l => l.contains("simplex") }) // its copies name none of the core's databases: {left_out:?}
+            let dir = fresh_dir("simplex-hermes")
+            let save = paths.join(dir, "save.tar")
+            let _ = save_data(c, left_out, save)
+            unhold(c)
+            let _ = simplex_until(c, "", 30_000, "its core again", { v => js.at(v, "running") == js.yes(true) })
+
+            // after the save: an exchange the save does not hold
+            let _ = fragment.bridge.tests.support.simplex.say(mut person, at_person, "said after the save")
+            let _ = fragment.bridge.tests.support.simplex.received(mut person, os.secs(180), { got => got.any({ t => t.contains("said after the save") }) })
+
+            // a restart, its disk kept: linked still, and answering
+            c.restart()
+            let _ = simplex_until(c, "", 180_000, "linked and running after a restart", { v => js.word(v, "phase") == "linked" && js.at(v, "running") == js.yes(true) })
+            let _ = fragment.bridge.tests.support.simplex.say(mut person, at_person, "after the restart")
+            let _ = fragment.bridge.tests.support.simplex.received(mut person, os.secs(180), { got => got.any({ t => t.contains("after the restart") }) })
+
+            // a crash: the next start wakes from the save before the exchange
+            let (took, _) = c.sigterm()
+            os.warn("simplex: stopped (${took / os.ms(1)} ms)")
+            c.drop()
+            fake.until(30_000, "its sockets closed", { w => w.follows() == 0 })
+            fake.with({ mut w =>
+                js.put(mut w.computer, "generation", js.of(3i64))
+                js.put(mut w.computer, "restored", js.obj([("generation", js.of(3i64)), ("rollback", js.yes(true)), ("from", js.text("backup")), ("at", js.of(1i64))]))
+            })
+            let c = Container.run_with(Runtime.Docker, hermes_tag(), fake.addr.port(), model.addr.port(), [("BRIDGE_SIMPLEX_SMP", smp), ("BRIDGE_SIMPLEX_XFTP", xftp), ("RESTORE_PENDING", "1")], ["--network", network.clone()])
+            c.restore(save)
+            let (code, said) = c.exec_code(["/usr/local/bin/computer-check"])
+            assert code == 0 // the save checks: {said}
+            let t0 = clock.now()
+            assert c.exec(["touch", "/run/computer/restored"])
+            fragment.bridge.tests.support.simplex.recovered(mut person, at_person, os.secs(240), { => resynced(c) })
+            os.warn("simplex: woken from an older save, both ends synchronized ${(clock.now() - t0) / os.ms(1)} ms after the gate")
+            let _ = fragment.bridge.tests.support.simplex.say(mut person, at_person, "after the rollback")
+            let replies = fragment.bridge.tests.support.simplex.received(mut person, os.secs(180), { got => answered_on(got, "after the rollback") })
+            assert replies.len() == 1 // only the requested reply, with no restart announcement: {replies:?}
+            os.warn("simplex: ${relayed_in(fake.seen(), chat)} relayed records on its SimpleX chat")
+            assert fake.seen().made == [chat.clone()] // its SimpleX chat found again after the restarts, never made twice
+            c.drop()
+            person.free()
+            lab.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}

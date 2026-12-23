@@ -1,0 +1,245 @@
+/// The pass's invariant as a matrix: a pass changes only what its scan accounted for.
+namespace fragment.cli.sync.tests.matrix
+
+// ---- the pass's invariant, as a matrix (`pass_over`) ----
+
+/// What the folder holds at `a.md` when the pass runs, beside `b.md`
+/// (synced, untouched).
+@derive(Copy, Eq, Show)
+priv enum Here {
+    Same,
+    Edited,
+    /// nothing is there
+    Deleted,
+    /// synced, then `.gitignore`d, its bytes as synced
+    Ignored,
+    /// synced, then `.gitignore`d and edited
+    IgnoredEdited,
+    /// the folder's own file, never synced (main had none)
+    New,
+    NewIgnored,
+    /// a folder with no journal holds its own `a.md`
+    Own,
+    OwnIgnored,
+}
+
+/// What main holds at `a.md` when the pass runs, against what the
+/// folder last synced (a folder with no journal: the seed).
+@derive(Copy, Eq, Show)
+priv enum There {
+    Same,
+    Edited,
+    Deleted,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Who {
+    Viewer,
+    Editor,
+    /// synced as a viewer, made an editor before the pass
+    Promoted,
+}
+
+/// One case's fragment and folder, and every (path, bytes) main has
+/// ever held: the bytes git keeps.
+priv struct World {
+    priv name: str,
+    priv dir: str,
+    priv held: Set<(str, Vec<u8>)>,
+}
+
+priv fn World.on_main(me: World, mock: fragment.fakes.codestorage.CodeStorage) -> sorted.Map<str, Vec<u8>> {
+    sorted.Map.of(seq.filter_map(mock.paths(me.name, "main"), { p => match mock.file_at(me.name, "main", p) {
+        .Some(bytes) => .Some((p.clone(), bytes)),
+        .None => .None,
+    } }))
+}
+
+priv fn World.note_main(mut me: World, mock: fragment.fakes.codestorage.CodeStorage) {
+    let main = me.on_main(mock)
+    for (path, bytes) in main.entries_view() {
+        let _ = me.held.insert((path.clone(), bytes.clone()))
+    }
+}
+
+priv fn World.commit(mut me: World, mock: fragment.fakes.codestorage.CodeStorage, move bytes: Option<Vec<u8>>) needs { fcli.All } {
+    let _ = mock.external_commit(me.name, "main", [("a.md", bytes)], "theirs")
+    me.note_main(mock)
+}
+
+/// Every regular file in the folder but sync's and git's own.
+priv fn World.folder(me: World) -> sorted.Map<str, Vec<u8>> needs { fcli.All } {
+    let out: Vec<(str, Vec<u8>)> = []
+    walk(me.dir, me.dir, mut out)
+    sorted.Map.of(out)
+}
+
+/// One pass, checked against the invariant: bytes git never held
+/// stay where they were; main loses a path only where the folder
+/// had nothing; what is outside sync is never sent; a pass that
+/// only reads sends nothing. `None`: a viewer's push, refused with
+/// nothing moved.
+priv fn World.pass(mut me: World, mock: fragment.fakes.codestorage.CodeStorage, mode: fragment.cli.sync.Mode, ignored: bool, case: str) -> Option<fragment.cli.sync.report.Report> needs { fcli.All } {
+    me.note_main(mock)
+    let (folder, main) = (me.folder(), me.on_main(mock))
+    let packs = mock.requests(me.name, "POST commit-pack")
+    let o = fragment.cli.sync.SyncOptions { prune: true, ..fragment.cli.sync.tests.opts(mode) }
+    let got = try fragment.cli.sync.pass.sync_once(fragment.cli.sync.tests.client_for(mock), me.name, me.dir, o)
+    let (folder_after, main_after) = (me.folder(), me.on_main(mock))
+    let sent = mock.requests(me.name, "POST commit-pack") - packs
+    let report = match move got {
+        .Ok(report) => report,
+        .Err(.Cs(.Host(e))) if e.code == fragment.cli.api.Code.Forbidden && mode == fragment.cli.sync.Mode.Push => {
+            assert folder == folder_after && main == main_after && sent == 0 // {case}: a refused push moves nothing
+            return .None
+        }
+        .Err(e) => base.broken("$case: $e"),
+    }
+    me.note_main(mock)
+    for (path, bytes) in folder.entries_view() {
+        if !me.held.contains((path.clone(), bytes.clone())) {
+            assert folder_after.get(path) == .Some(bytes.clone()) // {case}: {path}'s bytes, in no commit, are kept: {report:?}
+        }
+    }
+    for path in main.keys() {
+        if !main_after.contains(path) {
+            assert !folder.contains(path) // {case}: main lost {path}, which the folder still had: {report:?}
+        }
+    }
+    if ignored && folder.get("a.md") is .Some(mine) && mine.len() >= 4 && mine[..4] == b"mine" {
+        assert main_after.get("a.md") != .Some(mine.clone()) // {case}: an ignored file was sent: {report:?}
+    }
+    if report.read_only {
+        assert sent == 0 // {case}: a pass that only reads sends nothing
+    }
+    .Some(report)
+}
+
+priv fn walk(root: str, at: str, mut out: Vec<(str, Vec<u8>)>) needs { fcli.All } {
+    for e in base.sure(try files.read_dir(at), "it is there") {
+        let rel = fragment.cli.sync.scan.relative(root, e.path)
+        if rel == ".fragment" || rel == ".git" {
+            continue
+        }
+        if e.kind is .Dir {
+            walk(root, e.path, mut out)
+        } else if e.kind is .File {
+            out.push((rel, base.sure(try files.read(e.path), "it is there")))
+        }
+    }
+}
+
+/// Goal: one invariant holds for every pass, whoever runs it, in any
+/// mode, whatever the folder and main did to a file: a pass changes
+/// only what its scan accounted for. Bytes that are in no commit stay
+/// in the folder; main loses a path only where the folder has nothing
+/// at all; a file outside sync (here `.gitignore`d) is never sent, its
+/// journal row is dropped and the pass names it once; a pass that only
+/// reads sends nothing; and a writer's own bytes reach main. Method:
+/// each (folder, main, role, mode) from a synced folder (or one with
+/// no journal), then main changes the file again, then two more
+/// passes, the last of which moves nothing. Replay and restart: each
+/// pass is a fresh `sync_once`, which reads the journal again.
+test "every pass changes only what its scan accounted for" {
+    provide { fcli.Host } {
+        let heres = [Here.Same, Here.Edited, Here.Deleted, Here.Ignored, Here.IgnoredEdited, Here.New, Here.NewIgnored, Here.Own, Here.OwnIgnored]
+        let cases: Vec<(u64, Here, There, Who, fragment.cli.sync.Mode)> = []
+        for here in heres {
+            for there in [There.Same, There.Edited, There.Deleted] {
+                for who in [Who.Viewer, Who.Editor, Who.Promoted] {
+                    for mode in [fragment.cli.sync.Mode.Mirror, fragment.cli.sync.Mode.Pull, fragment.cli.sync.Mode.Push] {
+                        let fresh = (here is .New | .NewIgnored)
+                        let own = (here is .Own | .OwnIgnored)
+                        if !(fresh && there == There.Deleted) && !(own && who == Who.Promoted) {
+                            cases.push((cases.len(), here, there, who, mode))
+                        }
+                    }
+                }
+            }
+        }
+        assert cases.len() == 207
+        // each case its own fragment and folder, eight at a time
+        fragment.cli.mockcs.with({ mock =>
+            all_cases(mock, cases)
+        })
+    }
+}
+
+priv fn ignores(dir: str) needs { fcli.All } {
+    base.sure(try files.write_text(paths.join(dir, ".gitignore"), "nothing.md\na.md\n"), "it is there")
+}
+
+/// Each case with a fragment and a folder of its own, eight at a time.
+priv fn all_cases(mock: fragment.fakes.codestorage.CodeStorage, cases: [(u64, Here, There, Who, fragment.cli.sync.Mode)]) needs { fcli.All } {
+    let ran = fragment.cli.sync.at_once.at_once(cases, 8, { one => ends(one_case(mock, one)) })
+    assert ran.len() == cases.len() && ran.all({ r => r is .Some(.Ok(_)) })
+}
+
+priv fn ends(_: ()) -> Result<(), str> {
+    .Ok(())
+}
+
+/// One case of the matrix above.
+priv fn one_case(mock: fragment.fakes.codestorage.CodeStorage, one: (u64, Here, There, Who, fragment.cli.sync.Mode)) needs { fcli.All } {
+    let (i, here, there, who, mode) = one
+    let case = "$here/$there/$who/${mode.word()}"
+    let name = "m$i--k3x9"
+    let fresh = (here is .New | .NewIgnored)
+    let seed: Vec<(str, Vec<u8>)> = if fresh { [("b.md", b"b".to_vec())] } else { [("a.md", b"v1".to_vec()), ("b.md", b"b".to_vec())] }
+    mock.seed_repo(name, seed)
+    mock.view_only(name, who != Who.Editor)
+    let dir = fragment.cli.sync.tests.git_folder("matrix-$i", "nothing.md")
+    let w = World { name, dir: dir.clone(), held: Set.new() }
+    w.note_main(mock)
+    if !(here is .Own | .OwnIgnored) {
+        let _ = base.sure((try fragment.cli.sync.pass.sync_once(fragment.cli.sync.tests.client_for(mock), w.name, dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))), "it is there")
+    }
+    match here {
+        .Same => {}
+        .Edited => base.sure(try files.write_text(paths.join(dir, "a.md"), "mine: edited"), "it is there"),
+        .Deleted => base.sure(try files.remove_file(paths.join(dir, "a.md")), "it is there"),
+        .Ignored => ignores(dir),
+        .IgnoredEdited | .NewIgnored | .OwnIgnored => {
+            ignores(dir)
+            base.sure(try files.write_text(paths.join(dir, "a.md"), "mine: ignored"), "it is there")
+        }
+        .New | .Own => base.sure(try files.write_text(paths.join(dir, "a.md"), "mine: own"), "it is there"),
+    }
+    match there {
+        .Same => {}
+        .Edited => w.commit(mock, .Some(b"v2".to_vec())),
+        .Deleted => w.commit(mock, .None),
+    }
+    if who == Who.Promoted {
+        mock.view_only(w.name, false)
+    }
+    let ignored = (here is .Ignored | .IgnoredEdited | .NewIgnored | .OwnIgnored)
+    let first = w.pass(mock, mode, ignored, case) ?? {
+        assert who == Who.Viewer && mode == fragment.cli.sync.Mode.Push // {case}: only a viewer's push is refused
+        let _ = try files.remove_dir_all(dir)
+        return
+    }
+    // a file synced, then put outside sync: named once, and the same
+    // bytes on both sides are no conflict
+    let left = (here is .Ignored | .IgnoredEdited)
+    assert first.outside_sync == (if left { ["a.md"] } else { [] }) // {case}: {first:?}
+    if here == Here.Ignored && there == There.Same {
+        assert first.conflicts.is_empty() && first.exit_code() == 0 && w.on_main(mock).get("a.md") == .Some(b"v1".to_vec()) // {case}: {first:?}
+    }
+    w.commit(mock, .Some(b"v3".to_vec()))
+    let second = base.must(w.pass(mock, mode, ignored, case), "a pass")
+    let third = base.must(w.pass(mock, mode, ignored, case), "a pass")
+    assert second.outside_sync.is_empty() && third.outside_sync.is_empty() // {case}: named once: {second:?} {third:?}
+    let (folder, main) = (w.folder(), w.on_main(mock))
+    let last = base.must(w.pass(mock, mode, ignored, case), "a pass")
+    let still = last.pushed.is_empty() && last.pulled.is_empty() && last.deleted_remote.is_empty() && last.deleted_local.is_empty()
+    assert still && w.folder() == folder && w.on_main(mock) == main // {case}: the passes settle: {last:?}
+    // a writer's own bytes reach main (a conflict keeps them, theirs
+    // beside, and the next pass sends them)
+    let writes = who != Who.Viewer && mode != fragment.cli.sync.Mode.Pull
+    if writes && (here is .Edited | .New | .Own) {
+        let mine = if here == Here.Edited { "mine: edited" } else { "mine: own" }
+        assert w.held.contains(("a.md", std.bytes.of_str(mine))) // {case}: an editor's bytes are sent
+    }
+    let _ = try files.remove_dir_all(dir)
+}

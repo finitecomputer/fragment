@@ -1,0 +1,87 @@
+namespace fragment.cli.auth
+
+// This machine's nostr key and its NIP-98 HTTP auth: crates/nip98 signs
+// (the same code the cell verifies with), crates/core names keys as npubs.
+
+pub struct Identity {
+    priv keys: fragment.nip98.Keys,
+}
+
+pub fn Identity.generate() -> Identity needs { fcli.All } {
+    Identity { keys: base.sure((try fragment.nip98.Keys.generate()), "no randomness") }
+}
+
+/// The key the config holds (`secret_key`: 64 hex), or `None` when it
+/// is not a secp256k1 secret.
+pub fn Identity.from_secret_hex(secret_hex: str) -> Option<Identity> {
+    if secret_hex.len() != 64 {
+        return .None
+    }
+    fragment.nip98.Keys.from_secret_hex(secret_hex).map({ move keys => Identity { keys } })
+}
+
+/// The secret as the config stores it (64 lowercase hex). BIP-340
+/// keeps the secret whose public point has an even y, so this may be
+/// the negation of the hex it was loaded from: the same key.
+pub fn Identity.secret_hex(me: Identity) -> str {
+    me.keys.secret_hex()
+}
+
+pub fn Identity.pubkey_hex(me: Identity) -> str {
+    me.keys.pubkey_hex()
+}
+
+pub fn Identity.npub(me: Identity) -> str {
+    fragment.core.npub.encode(me.keys.pubkey_hex())
+}
+
+/// The Authorization header value for a NIP-98 request, signed now.
+pub fn Identity.nip98_header(me: Identity, method: str, url: str, body: [u8]) -> str needs { fcli.All } {
+    me.keys.header(method, url, body, fcli.now_s())
+}
+
+/// A key proof (crates/nip98 `verify_proof`): this key agrees to join
+/// whoever signs `method url` with the key `signer_hex`.
+pub fn Identity.proof(me: Identity, method: str, url: str, signer_hex: str) -> str needs { fcli.All } {
+    me.keys.proof(method, url, signer_hex, fcli.now_s())
+}
+
+/// An identity from a fixed secret (tests).
+pub fn fixed(n: u8) -> Identity {
+    base.must(Identity.from_secret_hex(std.enc.hex_str([n; 32])), "a valid secret")
+}
+
+/// Whom a member command names (docs/cloudflare-v1.md, decision 48).
+@derive(Eq)
+pub enum Member {
+    /// Anything shaped like an email, lower case: the person who signs in
+    /// as it (or, to `members add`, an invite waiting on it).
+    Email(str),
+    /// An npub or a 64-hex key, as its npub: the identity, or the one
+    /// holding the key.
+    Npub(str),
+}
+
+impl Show for Member {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Email(e) => out.push(e),
+            .Npub(n) => out.push(n),
+        }
+    }
+}
+
+/// An email, or an npub or a 64-hex key, checked and made canonical.
+pub fn member_of(input: str) -> Member fails { fcli.Error } {
+    let s = base.trim(input)
+    if s.contains("@") {
+        let email = std.text.ascii_lower_str(s)
+        if !fragment.core.mail.valid_address(email) {
+            fail fcli.oops("'$s' is not an email")
+        }
+        return Member.Email(email)
+    }
+    let hex = (fragment.core.npub.parse(s) ?? fail fcli.oops("'$s' is not an email, an npub, or a 64-hex key"))
+    Member.Npub(fragment.core.npub.encode(hex))
+}
+

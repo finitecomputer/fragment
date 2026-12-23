@@ -1,0 +1,273 @@
+/// The command line, read as `clap` 4.6 reads it: what a command takes is
+/// said in values (`command`, `flag`, `value`, `word`), and `parse` answers
+/// what a person gave, or the very words clap would print. Blood has no
+/// derive for it, so the CLI's commands are such values
+/// (`cli/commands/*.blood`), and this is as much of clap as they use:
+/// subcommands, flags, options with one value (or an optional one),
+/// positionals, `requires`, `conflicts_with`, `required_unless_present`,
+/// defaults, possible values, a delimiter and global arguments.
+///
+/// Its texts are compared byte for byte with the Rust's
+/// (`clap/*_tests.blood`, `clap/vectors`).
+namespace clap
+
+/// How an argument's value is read (`value_parser`).
+pub enum Kind {
+    Text,
+    /// A `PathBuf`: text that is not empty.
+    Path,
+    U32,
+    U64,
+    Usize,
+    I64,
+    F64,
+    /// `value_parser = ["a", "b"]`.
+    OneOf(Vec<str>),
+    /// A function of the CLI's own, by name (`Reads`).
+    Own(str),
+}
+
+/// The CLI's own readers of values (a `fn` as `value_parser`).
+pub service Reads {
+    /// What the reader called `name` says of a value it refuses.
+    fn refusal(name: str, value: str) -> Option<str> from {}
+}
+
+/// What a use of it does (`ArgAction`).
+@derive(Copy, Eq)
+pub enum Action { Set, Append, SetTrue, Help, Version }
+
+pub struct Arg {
+    /// The field it fills.
+    pub id: str,
+    /// `--long`; a positional has none.
+    pub long: Option<str>,
+    pub short: Option<str>,
+    /// An alias nobody is shown.
+    pub alias: Option<str>,
+    /// The values' names in the usage.
+    pub names: Vec<str>,
+    pub help: str,
+    pub long_help: Option<str>,
+    pub action: Action,
+    pub kind: Kind,
+    /// How many values one use takes: the fewest, and the most.
+    pub fewest: u64,
+    pub most: u64,
+    pub required: bool,
+    pub global: bool,
+    /// A parent's global one.
+    pub lent: bool,
+    pub default: Option<str>,
+    /// The value of a use that gives none (`default_missing_value`).
+    pub missing: Option<str>,
+    pub delimiter: bool,
+    pub conflicts: Vec<str>,
+    pub demands: Vec<str>,
+    /// `required_unless_present_any`.
+    pub unless: Vec<str>,
+    /// Its place among its command's options (`display_order`).
+    pub order: u64,
+    /// A positional's place, from 1; 0 for an option.
+    pub index: u64,
+}
+
+pub const MANY: u64 = 1 << 62
+
+fn arg(id: str, help: str) -> Arg {
+    Arg {
+        id: id.clone(), long: .None, short: .None, alias: .None, names: [], help: help.clone(), long_help: .None,
+        action: .Set, kind: .Text, fewest: 1, most: 1, required: false, global: false, lent: false, default: .None, missing: .None,
+        delimiter: false, conflicts: [], demands: [], unless: [], order: 0, index: 0,
+    }
+}
+
+/// `--long`: there or not.
+pub fn flag(long: str, help: str) -> Arg {
+    let a = arg(long.replace("-", "_"), help)
+    a.long = .Some(long.clone())
+    a.action = .SetTrue
+    a.fewest = 0
+    a.most = 0
+    move a
+}
+
+/// `--long <NAME>`.
+pub fn value(long: str, name: str, help: str) -> Arg {
+    let a = arg(long.replace("-", "_"), help)
+    a.long = .Some(long.clone())
+    a.names = [name.clone()]
+    move a
+}
+
+/// A positional that must be there.
+pub fn word(id: str, help: str) -> Arg {
+    let a = arg(id, help)
+    a.names = [std.text.upper(id)]
+    a.required = true
+    a.index = 1
+    move a
+}
+
+/// A positional that may be there.
+pub fn maybe_word(id: str, help: str) -> Arg {
+    let a = word(id, help)
+    a.required = false
+    move a
+}
+
+/// Every word from here on, none among them.
+pub fn words(id: str, help: str) -> Arg {
+    let a = maybe_word(id, help)
+    a.action = .Append
+    a.most = MANY
+    move a
+}
+
+/// The field it fills, where that is not its flag's name.
+pub fn Arg.fills(move a: Arg, id: str) -> Arg { a.id = id.clone(); move a }
+pub fn Arg.shown_as(move a: Arg, names: [str]) -> Arg { a.names = names.to_vec(); move a }
+pub fn Arg.letter(move a: Arg, short: str) -> Arg { a.short = .Some(short.clone()); move a }
+pub fn Arg.also(move a: Arg, alias: str) -> Arg { a.alias = .Some(alias.clone()); move a }
+pub fn Arg.more(move a: Arg, long_help: str) -> Arg { a.long_help = .Some(long_help.clone()); move a }
+pub fn Arg.read_as(move a: Arg, move kind: Kind) -> Arg { a.kind = move kind; move a }
+pub fn Arg.path(move a: Arg) -> Arg { a.kind = .Path; move a }
+pub fn Arg.one_of(move a: Arg, of: [str]) -> Arg { a.kind = .OneOf(of.to_vec()); move a }
+/// Given as often as one likes, a value each time.
+pub fn Arg.repeats(move a: Arg) -> Arg { a.action = .Append; move a }
+pub fn Arg.takes(move a: Arg, fewest: u64, most: u64) -> Arg { a.fewest = fewest; a.most = most; move a }
+pub fn Arg.needed(move a: Arg) -> Arg { a.required = true; move a }
+pub fn Arg.everywhere(move a: Arg) -> Arg { a.global = true; move a }
+pub fn Arg.or(move a: Arg, default: str) -> Arg { a.default = .Some(default.clone()); move a }
+pub fn Arg.bare(move a: Arg, missing: str) -> Arg { a.missing = .Some(missing.clone()); a.fewest = 0; move a }
+pub fn Arg.by_comma(move a: Arg) -> Arg { a.delimiter = true; move a }
+pub fn Arg.not_with(move a: Arg, ids: [str]) -> Arg { a.conflicts = ids.to_vec(); move a }
+pub fn Arg.with(move a: Arg, ids: [str]) -> Arg { a.demands = ids.to_vec(); move a }
+pub fn Arg.needed_without(move a: Arg, ids: [str]) -> Arg { a.unless = ids.to_vec(); move a }
+
+pub fn Arg.positional(a: Arg) -> bool {
+    a.long.is_none() && a.short.is_none()
+}
+
+/// `is_takes_value_set`.
+pub fn Arg.takes_value(a: Arg) -> bool {
+    a.action is .Set || a.action is .Append
+}
+
+/// Either several values or several uses.
+fn Arg.is_multiple(a: Arg) -> bool {
+    a.many_values() || a.action is .Append
+}
+
+fn Arg.many_values(a: Arg) -> bool {
+    a.fewest != a.most || a.fewest > 1
+}
+
+pub struct Command {
+    pub name: str,
+    pub about: str,
+    pub long_about: Option<str>,
+    pub version: Option<str>,
+    pub args: Vec<Arg>,
+    pub subs: Vec<Command>,
+    /// One of `subs` must be named; with nothing given at all, its help is
+    /// shown instead.
+    pub sub_required: bool,
+    /// How its usage and its errors name it: its parents' names too.
+    pub called: str,
+    /// clap's own `help` command.
+    pub helps: bool,
+}
+
+pub fn command(name: str, about: str) -> Command {
+    Command { name: name.clone(), about: about.clone(), long_about: .None, version: .None, args: [], subs: [], sub_required: false, called: name.clone(), helps: false }
+}
+
+pub fn Command.more(move c: Command, long_about: str) -> Command { c.long_about = .Some(long_about.clone()); move c }
+pub fn Command.versioned(move c: Command, version: str) -> Command { c.version = .Some(version.clone()); move c }
+
+/// Its next argument: options and positionals are each counted apart.
+pub fn Command.arg(move c: Command, move a: Arg) -> Command {
+    if a.positional() {
+        a.index = c.args.count({ x => x.positional() }) + 1
+    } else {
+        a.order = c.args.count({ x => !x.positional() })
+    }
+    c.args.push(move a)
+    move c
+}
+
+/// Its next subcommand, one of which must be named.
+pub fn Command.sub(move c: Command, move s: Command) -> Command {
+    c.subs.push(move s)
+    c.sub_required = true
+    move c
+}
+
+/// None of its subcommands need be named.
+pub fn Command.alone_too(move c: Command) -> Command { c.sub_required = false; move c }
+
+pub fn Command.find(c: Command, id: str) -> Option<Arg> {
+    c.args.find({ a => a.id == id })
+}
+
+pub fn Command.sub_named(c: Command, name: str) -> Option<Command> {
+    c.subs.find({ s => s.name == name })
+}
+
+fn Command.has_positionals(c: Command) -> bool {
+    c.args.any({ a => a.positional() })
+}
+
+/// What clap adds to a command before it reads anything: `help` among its
+/// subcommands, and `--help` and `--version` among its arguments.
+pub fn Command.built(move c: Command) -> Command {
+    if !c.helps {
+        let about = if c.has_long_help() { "Print help (see more with '--help')" } else { "Print help" }
+        let help = clap_own("help", "h", about, .Help)
+        if c.has_long_help() {
+            help.long_help = .Some("Print help (see a summary with '-h')")
+        }
+        c.args.push(move help)
+    }
+    if c.version.is_some() {
+        c.args.push(clap_own("version", "V", "Print version", .Version))
+    }
+    if !c.subs.is_empty() {
+        let help = command("help", "Print this message or the help of the given subcommand(s)")
+            .arg(words("subcommand", "Print help for the subcommand(s)").shown_as(["COMMAND"]).takes(0, MANY))
+        help.helps = true
+        c.subs.push(move help)
+    }
+    move c
+}
+
+/// `--help` or `--version`, last among the options.
+fn clap_own(long: str, short: str, help: str, action: Action) -> Arg {
+    let a = flag(long, help).letter(short)
+    a.action = action
+    a.order = 999
+    move a
+}
+
+/// A subcommand of a built command, built too: with the global arguments,
+/// and named after its parents.
+fn Command.child(c: Command, name: str) -> Option<Command> {
+    let sub = c.sub_named(name) ?? return .None
+    if !sub.helps {
+        for a in c.args {
+            if a.global {
+                let lent = a.clone()
+                lent.lent = true
+                sub.args.push(move lent)
+            }
+        }
+    }
+    sub.called = "${c.called} ${sub.name}"
+    .Some((move sub).built())
+}
+
+/// Whether `--help` says more than `-h`.
+fn Command.has_long_help(c: Command) -> bool {
+    c.long_about.is_some() || c.args.any({ a => a.long_help.is_some() })
+}

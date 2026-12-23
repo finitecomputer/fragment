@@ -1,0 +1,12 @@
+/// What of a list's row is reckoned without its runtime: `blood test cell -k "listed:"`.
+namespace fragment.cell.listed
+
+test "listed: a waiting send is read back as it was stored" {
+    for role in [fragment.proto.Role.Public, fragment.proto.Role.Viewer, fragment.proto.Role.Editor, fragment.proto.Role.Owner] {
+        assert due_read(due(1_700_000_000_123, role)) == .Some((1_700_000_000_123, role))
+    }
+    assert due(5, fragment.proto.Role.Viewer) == "5 viewer"
+    for bad in ["", "5", "x viewer", "5 wat", "5  viewer"] {
+        assert due_read(bad).is_none()
+    }
+}

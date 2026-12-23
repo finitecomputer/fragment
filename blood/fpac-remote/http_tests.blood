@@ -1,0 +1,194 @@
+namespace fpac_remote.http
+
+/// A stream that answers with fixed bytes and keeps what was written.
+priv struct Canned {
+    priv answer: Vec<u8>,
+    priv at: u64,
+    priv sent: Vec<u8>,
+}
+
+impl Stream for Canned {
+    fn connect(mut me: Canned, _host: str, _port: u16) fails { IoError } {}
+    fn close(mut me: Canned) {}
+    fn read(mut me: Canned, mut b: [u8]) -> u64 fails { IoError } {
+        // a few bytes at a time, so every boundary is crossed
+        let n = std.num.min(std.num.min(b.len(), 7), me.answer.len() - me.at)
+        std.slice.copy_bytes(mut b[..n], me.answer[me.at..me.at + n])
+        me.at += n
+        n
+    }
+    fn write_all(mut me: Canned, b: [u8]) fails { IoError } {
+        me.sent.push_bytes(b)
+    }
+    fn flush(mut me: Canned) fails { IoError } {}
+    fn now(mut me: Canned) -> u64 { 0 }
+}
+
+priv fn run(answer: [u8], body_max: u64) -> (Head, Vec<u8>) fails { HttpError } {
+    let c = Conn.new(Canned { answer: std.slice.to_vec(answer), at: 0, sent: [] })
+    let got: Vec<u8> = []
+    let req = Request { method: "GET", path: "/o/e1/x", host: "h", headers: [("range", "bytes=0-9")], body: [] }
+    let (h, _) = c.exchange(req, body_max, { _, b =>
+        got.push_bytes(b)
+        .Ok(())
+    })?
+    assert std.text.from_utf8_lossy(c.stream.sent).starts_with("GET /o/e1/x HTTP/1.1\r\nhost: h\r\ncontent-length: 0\r\nrange: bytes=0-9\r\n\r\n")
+    (h, got)
+}
+
+// Goal: a body by length and a chunked one both arrive whole.
+// Method: one of each, read seven bytes at a time.
+test "length and chunked" {
+    let (h, b) = run(b"HTTP/1.1 206 Partial\r\nContent-Length: 5\r\nX-A: b\r\n\r\nhello", 100)?
+    assert h.status == 206 && b == b"hello" && h.header("x-a") == .Some("b")
+    let (h, b) = run(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nhel\r\n2;x=y\r\nlo\r\n0\r\n\r\n", 100)?
+    assert h.status == 200 && b == b"hello" && h.close
+}
+
+/// A server's side of one connection: each request written releases
+/// the next answer, which is then read in pieces of random sizes (1 to
+/// `max` bytes, from a seeded generator), as TCP may deliver them.
+priv struct Jagged {
+    /// The answers, and how many were released.
+    priv answers: Vec<Vec<u8>>,
+    priv gone: u64,
+    priv ready: Vec<u8>,
+    priv at: u64,
+    priv x: u64,
+    priv max: u64,
+}
+
+priv fn stirred(x: u64) -> u64 {
+    let x = x
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    x
+}
+
+impl Stream for Jagged {
+    fn connect(mut me: Jagged, _host: str, _port: u16) fails { IoError } {}
+    fn close(mut me: Jagged) {}
+    fn read(mut me: Jagged, mut b: [u8]) -> u64 fails { IoError } {
+        me.x = stirred(me.x)
+        let n = std.num.min(std.num.min(1 + me.x % me.max, b.len()), me.ready.len() - me.at)
+        std.slice.copy_bytes(mut b[..n], me.ready[me.at..me.at + n])
+        me.at += n
+        n
+    }
+    fn write_all(mut me: Jagged, b: [u8]) fails { IoError } {
+        if b.len() >= 4 && b[b.len() - 4..] == b"\r\n\r\n" {
+            assert me.gone < me.answers.len() // an answer per request
+            // what was read is let go of, so a connection keeps one answer
+            me.ready = std.slice.to_vec(me.ready[me.at..])
+            me.at = 0
+            me.ready.push_bytes(me.answers[me.gone])
+            me.gone += 1
+        }
+    }
+    fn flush(mut me: Jagged) fails { IoError } {}
+    fn now(mut me: Jagged) -> u64 { 0 }
+}
+
+/// The test's generator: the next number under `m`.
+priv fn rnd(mut x: u64, m: u64) -> u64 {
+    x = stirred(x)
+    x % m
+}
+
+/// The bytes of one answer's body.
+priv fn body_of(len: u64, conn_no: u64) -> Vec<u8> {
+    let body: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        body.push((i.wrapping_mul(2_654_435_761).wrapping_add(conn_no) & 255).to_u8() ^ ((i >> 13) & 255).to_u8())
+    }
+    body
+}
+
+// Goal: whatever sizes the reads come in, every body arrives exactly,
+// answer after answer on one kept-alive connection (the wrong reads
+// seen on Cloudflare were right for 8 KiB, then shifted: a reader's
+// partial-read bug would look so). Method: 300 connections, each 20
+// answers of random lengths up to 1.5 MiB (past the reader's 256 KiB
+// buffer), by length or chunked in random chunk sizes, read in random
+// pieces of up to 1 byte, 7 bytes, 8 KiB, or 300 KiB; every body
+// compared with what was sent.
+@timeout(ms: 120000)
+test "bodies survive any read sizes" {
+    let x = 0x1234_5678_9abc_def1u64
+    // a quicker sweep, as the Rust's debug build (30; its release's is 300)
+    let conns = 30u64
+    for conn_no in 0..conns {
+        let answers: Vec<Vec<u8>> = []
+        let bodies: Vec<Vec<u8>> = []
+        let longest = body_of(1_500_000, conn_no) // each body is a start of it
+        for _ in 0..20 {
+            let wire: Vec<u8> = []
+            let len = rnd(mut x, 1_500_000)
+            let body = std.slice.to_vec(longest[..len])
+            if rnd(mut x, 2) == 0 {
+                wire.push_bytes(std.bytes.of_str("HTTP/1.1 206 P\r\nContent-Length: $len\r\n\r\n"))
+                wire.push_bytes(body)
+            } else {
+                wire.push_bytes(b"HTTP/1.1 206 P\r\nTransfer-Encoding: chunked\r\n\r\n")
+                let at = 0
+                while at < len {
+                    let n = std.num.min(1 + rnd(mut x, 70_000), len - at)
+                    wire.push_bytes(std.bytes.of_str("${base.fmt(n, "x")}\r\n"))
+                    wire.push_bytes(body[at..at + n])
+                    wire.push_bytes(b"\r\n")
+                    at += n
+                }
+                wire.push_bytes(b"0\r\n\r\n")
+            }
+            answers.push(wire)
+            bodies.push(body)
+        }
+        let max = [1u64, 7, 8192, 300 << 10][rnd(mut x, 4)]
+        let c = Conn.new(Jagged { answers, gone: 0, ready: [], at: 0, x: conn_no * 31 + 7, max })
+        for want in bodies {
+            let got: Vec<u8> = []
+            let req = Request { method: "GET", path: "/o/e1/x", host: "h", headers: [], body: [] }
+            let (h, _) = c.exchange(req, 2 << 20, { _, b =>
+                got.push_bytes(b)
+                .Ok(())
+            })?
+            assert h.status == 206
+            assert got == want // connection {conn_no}, answer {i}: {} bytes, wanted {} (reads of up to {max})
+        }
+    }
+}
+
+// Goal: an answer that carries more bytes than it said never passes
+// as the next answer. Method: a 5-byte body followed by 3 stray bytes,
+// then a second request on the same connection.
+test "stray bytes fail the next call" {
+    let answers: Vec<Vec<u8>> = []
+    answers.push(std.slice.to_vec(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloXYZ"))
+    answers.push(std.slice.to_vec(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+    let c = Conn.new(Jagged { answers, gone: 0, ready: [], at: 0, x: 3, max: 64 })
+    let req = Request { method: "GET", path: "/o/e1/x", host: "h", headers: [], body: [] }
+    let got: Vec<u8> = []
+    c.exchange(req, 100, { _, b =>
+        got.push_bytes(b)
+        .Ok(())
+    })?
+    assert got == b"hello"
+    assert ((try c.exchange(req, 100, { _, _ => .Ok(()) })) is .Err(.Malformed(_)))
+}
+
+// Goal: an answer past a limit, cut short, or malformed is refused.
+// Method: one of each.
+test "refusals" {
+    assert ((try run(b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n", 100)) is .Err(.TooBig(_)))
+    assert ((try run(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel", 100)) is .Err(.Closed))
+    assert ((try run(b"HTTP/1.1 200 OK\r\n\r\nhello", 100)) is .Err(.Malformed(_)))
+    assert ((try run(b"SPDY 200 OK\r\n\r\n", 100)) is .Err(.Malformed(_)))
+    assert ((try run(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", 100)) is .Err(.Malformed(_)))
+    let many = std.slice.to_vec(b"HTTP/1.1 200 OK\r\n")
+    for i in 0..100 {
+        many.push_bytes(std.bytes.of_str("x-$i: y\r\n"))
+    }
+    many.push_bytes(b"\r\n")
+    assert ((try run(many, 100)) is .Err(.TooBig(_)))
+}

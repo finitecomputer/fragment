@@ -1,0 +1,90 @@
+/// Against Rust's own answers, printed by std::path (1.9x) on these paths.
+namespace paths_tests
+
+priv fn or_none(move p: Option<str>) -> str {
+    p ?? "~"
+}
+
+test "a path's parts are Rust's" {
+    let rows: Vec<str> = [
+        "|~|~|~|~|n||",
+        "/|~|~|~|~|/n|/|/",
+        "//|~|~|~|~|//n|//|/",
+        "a||a|~|a|n|a.e|a",
+        "a/||a|~|a|n|a.e|a",
+        "a//b|a|b|~|b|a/n|a//b.e|a,b",
+        "/a|/|a|~|a|/n|/a.e|/,a",
+        "/a/|/|a|~|a|/n|/a.e|/,a",
+        "/a/b/../c|/a/b/..|c|~|c|/a/b/../n|/a/b/../c.e|/,a,b,..,c",
+        "a/.||a|~|a|n|a.e|a",
+        "./a|.|a|~|a|./n|./a.e|.,a",
+        ".||~|~|~|./n|.|.",
+        "..||~|~|~|../n|..|..",
+        "a/..|a|~|~|~|a/../n|a/..|a,..",
+        "a/./b|a|b|~|b|a/n|a/./b.e|a,b",
+        "/a//./b//|/a|b|~|b|/a/n|/a//./b.e|/,a,b",
+        ".x||.x|~|.x|n|.x.e|.x",
+        "a.b.c||a.b.c|c|a.b|n|a.b.e|a.b.c",
+        "/d/.x.y|/d|.x.y|y|.x|/d/n|/d/.x.e|/,d,.x.y",
+        "a.||a.||a|n|a.e|a.",
+        "x/..|x|~|~|~|x/../n|x/..|x,..",
+    ]
+    for row in rows {
+        let p = row.split("|")[0]
+        let got = "$p|${or_none(paths.parent(p))}|${or_none(paths.file_name(p))}|${or_none(paths.extension(p))}|${or_none(paths.file_stem(p))}|${paths.with_file_name(p, "n")}|${paths.with_extension(p, "e")}|${std.text.join(paths.components(p), ",")}"
+        assert got == row
+    }
+}
+
+test "joining is Rust's" {
+    let rows: Vec<str> = [
+        "a|b|a/b",
+        "a/|b|a/b",
+        "a|/b|/b",
+        "|b|b",
+        "a||a/",
+        "/|b|/b",
+        "a|./b|a/./b",
+    ]
+    for row in rows {
+        let cells = row.split("|")
+        assert "${cells[0]}|${cells[1]}|${paths.join(cells[0], cells[1])}" == row
+    }
+}
+
+test "one path under, after and the same as another is Rust's" {
+    let rows: Vec<str> = [
+        "/a/b|/a|b|false|false",
+        "/a/b/|/a/|b|false|false",
+        "/ab|/a|~|false|false",
+        "a/b|a/b||true|true",
+        "/a//b|/a/b||true|true",
+        "/a/b||/a/b|true|false",
+        "a/b/c|b|~|false|false",
+        "/a/./b/c|/a/b|c|false|false",
+    ]
+    for row in rows {
+        let cells = row.split("|")
+        let a = cells[0]
+        let b = cells[1]
+        assert "$a|$b|${or_none(paths.strip_prefix(a, b))}|${paths.ends_with(a, b)}|${paths.same(a, b)}" == row
+    }
+}
+
+/// Every pair of these, as `Path::cmp` of Rust 1.100.0 answers it (printed by
+/// a small Rust program).
+test "paths are ordered as Rust orders them" {
+    let ps: Vec<str> = ["a", "a/b", "a-b", "/a", "/", "", "a/./b", "./a", "a//b", "a/b/", "b", "../a", "a/../b"]
+    let rows: Vec<str> = ["=<<>>><><<<><", ">=<>>>=>==<>>", ">>=>>>>>>><>>", "<<<=>><<<<<<<", "<<<<=><<<<<<<", "<<<<<=<<<<<<<", ">=<>>>=>==<>>", "<<<>>><=<<<<<", ">=<>>>=>==<>>", ">=<>>>=>==<>>", ">>>>>>>>>>=>>", "<<<>>><><<<=<", "><<>>><><<<>="]
+    for i in 0..ps.len() {
+        let row = ""
+        for j in 0..ps.len() {
+            row.push(match paths.order(ps[i], ps[j]) {
+                .Less => "<",
+                .Equal => "=",
+                .Greater => ">",
+            })
+        }
+        assert row == rows[i]
+    }
+}

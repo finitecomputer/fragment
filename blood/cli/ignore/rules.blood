@@ -1,0 +1,268 @@
+/// What the ignore files say of a walk's paths (`ignore::dir`): those of the
+/// folders the walk is in, of the folders over its root, and the person's
+/// own (`core.excludesFile`).
+namespace fragment.cli.ignore.rules
+
+/// The folders the walk is in, and those over its root.
+pub struct Rules {
+    /// From `/` down.
+    priv levels: Vec<Level>,
+    /// How many of them are over the walk's root, by their whole paths.
+    priv above: u64,
+    /// The walk's root as it resolves, when any are.
+    priv base: str,
+    /// How many of them are repositories.
+    priv repos: u64,
+    /// The person's own patterns.
+    priv global: Option<fragment.formats.gitignore.Gitignore>,
+}
+
+/// One folder's files. `None` where one is missing or says nothing.
+priv struct Level {
+    /// As the walk names it.
+    dir: str,
+    repo: bool,
+    /// `.ignore`, `.gitignore`, and the repository's `info/exclude`.
+    own: Option<fragment.formats.gitignore.Gitignore>,
+    git: Option<fragment.formats.gitignore.Gitignore>,
+    exclude: Option<fragment.formats.gitignore.Gitignore>,
+}
+
+/// A walk's that reads no ignore files.
+pub fn Rules.none() -> Rules {
+    Rules { levels: [], above: 0, base: "", repos: 0, global: .None }
+}
+
+/// Before any folder: the person's own patterns alone, which match from the
+/// folder this program is in.
+pub fn Rules.new() -> Rules needs { fcli.All } {
+    let global: Option<fragment.formats.gitignore.Gitignore> = if (try fcli.current_dir()) is .Ok(cwd) && fragment.cli.ignore.global.path() is .Some(path) && files.is_file(path) {
+        patterns(cwd, std.bytes.of_str(path)).0
+    } else {
+        .None
+    }
+    Rules { global, ..Rules.none() }
+}
+
+/// `Ignore::add_parents`: the folders over `root`. Gives what is wrong in
+/// their files, none of it when `root` cannot be resolved.
+pub fn Rules.over(mut me: Rules, root: str) -> Option<str> needs { fcli.All } {
+    let base = files.canonicalize(root) catch { _ => return .None }
+    let all: Vec<str> = []
+    let at = base.clone()
+    while paths.parent(at) is .Some(up) {
+        all.push(up.clone())
+        at = up
+    }
+    let bad: Vec<str> = []
+    for dir in seq.reversed(all) {
+        bad.append_cloned(me.level(dir, std.bytes.of_str(dir)))
+    }
+    me.above = me.levels.len()
+    me.base = base
+    if bad.is_empty() { .None } else { .Some(std.text.join(bad, "\n")) }
+}
+
+/// The walk goes into a folder: `dir` as the patterns see it, `raw` as the
+/// disk does. What is wrong in its files is nobody's to hear; the rest of
+/// them counts.
+pub fn Rules.enter(mut me: Rules, dir: str, raw: [u8]) needs { fcli.All } {
+    let _ = me.level(dir, raw)
+}
+
+/// The walk leaves the folder it is in.
+pub fn Rules.leave(mut me: Rules) {
+    if (try me.levels.pop()) is .Ok(gone) && gone.repo {
+        me.repos -= 1
+    }
+}
+
+/// `Ignore::add_child_path`. Gives what is wrong in the folder's files.
+priv fn Rules.level(mut me: Rules, dir: str, raw: [u8]) -> Vec<str> needs { fcli.All } {
+    let git = (try std.os.stat_bytes(within(raw, ".git"))).ok()
+    let repo = git.is_some() || (try std.os.stat_bytes(within(raw, ".jj"))).is_ok()
+    let (own, bad) = patterns(dir, within(raw, ".ignore"))
+    let (ours, more) = patterns(dir, within(raw, ".gitignore"))
+    bad.append_cloned(more)
+    // of a worktree's `.git`, which is a file, the repository it is of
+    let shape = git.map({ move st => std.sys.stat_mode(st).to_u32() & 0xf000 })
+    let common: Option<Vec<u8>> = if shape == .Some(0x8000) { common_dir(within(raw, ".git"), mut bad) } else { .Some(within(raw, ".git")) }
+    let exclude: Option<fragment.formats.gitignore.Gitignore> = match common {
+        .Some(common) => {
+            let (exclude, more) = patterns(dir, within(common, "info/exclude"))
+            bad.append_cloned(more)
+            exclude
+        }
+        .None => .None,
+    }
+    if repo {
+        me.repos += 1
+    }
+    me.levels.push(Level { dir: dir.clone(), repo, own, git: ours, exclude })
+    bad
+}
+
+/// `Ignore::matched`: whether the entry `path` of the walk, a folder when
+/// `dir`, is left out. The nearest folder's word goes first, and `.ignore`
+/// before the others, which count only in a repository and no further up
+/// than it.
+pub fn Rules.ignores(me: Rules, path: str, dir: bool) -> bool {
+    let path = (try path.strip_prefix("./")).ok() ?? path.clone()
+    let whole = if me.above > 0 { me.absolute(path) } else { "" }
+    let heard = Heard { git: .None, exclude: .None, left: me.repos == 0 }
+    for i in seq.reversed(seq.range(0, me.levels.len())) {
+        let own = if i < me.above { me.levels[i].hear(whole, dir, mut heard) } else { me.levels[i].hear(path, dir, mut heard) }
+        if own is .Some(out) {
+            return out
+        }
+    }
+    if heard.git is .Some(out) {
+        return out
+    }
+    if heard.exclude is .Some(out) {
+        return out
+    }
+    me.repos > 0 && (says(me.global, path, dir) ?? false)
+}
+
+/// What was said of a path so far, from its own folder up.
+priv struct Heard {
+    git: Option<bool>,
+    exclude: Option<bool>,
+    /// Whether the repository the path is in is behind, or there is none.
+    left: bool,
+}
+
+/// What this folder's `.ignore` says; what the others do goes into `heard`.
+priv fn Level.hear(l: Level, path: str, dir: bool, mut heard: Heard) -> Option<bool> {
+    if says(l.own, path, dir) is .Some(out) {
+        return .Some(out)
+    }
+    if !heard.left {
+        if heard.git.is_none() {
+            heard.git = says(l.git, path, dir)
+        }
+        if heard.exclude.is_none() {
+            heard.exclude = says(l.exclude, path, dir)
+        }
+        heard.left = l.repo
+    }
+    .None
+}
+
+/// Whether the patterns leave `path` out or keep it, when they say.
+priv fn says(patterns: Option<fragment.formats.gitignore.Gitignore>, path: str, dir: bool) -> Option<bool> {
+    match patterns {
+        .None => .None,
+        .Some(patterns) => match patterns.matched(path, dir) {
+            .None => .None,
+            .Ignore(_) => .Some(true),
+            .Whitelist(_) => .Some(false),
+        },
+    }
+}
+
+/// `path` from `/`, as the folders over the root know it: what of the root
+/// it repeats is taken off by its letters.
+priv fn Rules.absolute(me: Rules, path: str) -> str {
+    let root = me.levels[me.above].dir
+    if paths.same(root, ".") {
+        return paths.join(me.base, path)
+    }
+    let root = (try root.strip_prefix("./")).ok() ?? root.clone()
+    let rest = (try path.strip_prefix(root)).ok() ?? path.clone()
+    paths.join(me.base, (try rest.strip_prefix("/")).ok() ?? rest.clone())
+}
+
+/// `path` with `name` under it, in bytes.
+priv fn within(path: [u8], name: str) -> Vec<u8> {
+    let out = path.to_vec()
+    if out.is_empty() || out[out.len() - 1] != '/' {
+        out.push('/')
+    }
+    out.append_cloned(std.bytes.of_str(name))
+    out
+}
+
+/// A file's bytes.
+priv fn whole(path: [u8]) -> Vec<u8> needs { fcli.All } fails { os.Error } {
+    let f = files.File.from_fd(std.os.open_bytes(path, std.os.O_RDONLY, 0) catch { std.os.Errno { code } => fail os.of(code) })
+    defer f.close()
+    f.read_all()?
+}
+
+/// `create_gitignore`: the patterns in the file at `path`, of the paths
+/// under `dir`, and what is wrong in it. A file that cannot be read is no
+/// file, and one is read up to the first line that is not UTF-8.
+priv fn patterns(dir: str, path: [u8]) -> (Option<fragment.formats.gitignore.Gitignore>, Vec<str>) needs { fcli.All } {
+    // the crate asks first whether there is one: a file nobody may read and
+    // no file are the same to it
+    let bytes = whole(path) catch { _ => return (.None, []) }
+    let bare = (try dir.strip_prefix("./")).ok() ?? dir.clone()
+    let made = fragment.formats.gitignore.GitignoreBuilder.new(if paths.same(bare, ".") { "." } else { dir.clone() })
+    let bad: Vec<str> = []
+    let shown = std.text.from_utf8_lossy(path)
+    let (n, at) = (0u64, 0u64)
+    while at < bytes.len() {
+        n += 1
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        let to = if end < bytes.len() && end > at && bytes[end - 1] == '\r' { end - 1 } else { end }
+        let line = match (try std.text.from_utf8_slice(bytes[at..to])) {
+            .Ok(line) => line,
+            .Err(_) => {
+                // alone, it is an error of the disk's, which is no error
+                if !bad.is_empty() {
+                    bad.push("$shown: line $n: stream did not contain valid UTF-8")
+                }
+                break
+            }
+        }
+        if n == 1 {
+            while line.starts_with("\u{feff}") {
+                line = (try line.strip_prefix("\u{feff}")).ok() ?? line
+            }
+        }
+        made.add_line(line) catch { e => bad.push("$shown: line $n: $e") }
+        at = end + 1
+    }
+    let made = made.build()
+    (if made.is_empty() { .None } else { .Some(made) }, bad)
+}
+
+/// `resolve_git_commondir`: the folder that holds `info/exclude` for a
+/// worktree, whose `.git` (at `path`) is a file that names it.
+priv fn common_dir(path: [u8], mut bad: Vec<str>) -> Option<Vec<u8>> needs { fcli.All } {
+    let said = match (try first_line(path)) {
+        .Ok(said) => said,
+        .Err(e) => {
+            bad.push("${std.text.from_utf8_lossy(path)}: $e")
+            return .None
+        }
+    }
+    let dir = (try (said ?? return .None).strip_prefix("gitdir: ")).ok() ?? return .None
+    let named = paths.join(dir, "commondir")
+    let said = match (try first_line(std.bytes.of_str(named))) {
+        .Ok(said) => said,
+        .Err(e) => {
+            // one that does not open is none
+            if (try files.open(named)) is .Ok(f) {
+                f.close()
+                bad.push("$named: $e")
+            }
+            return .None
+        }
+    }
+    let common = said ?? return .None
+    .Some(std.bytes.of_str(if common.starts_with(".") { paths.join(dir, common) } else { common }))
+}
+
+/// `reader.lines().next()`.
+priv fn first_line(path: [u8]) -> Option<str> needs { fcli.All } fails { os.Error } {
+    let bytes = whole(path)?
+    if bytes.is_empty() {
+        return .None
+    }
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+    let to = if end < bytes.len() && end > 0 && bytes[end - 1] == '\r' { end - 1 } else { end }
+    .Some(files.text(bytes[0..to])?)
+}

@@ -1,0 +1,222 @@
+/// What a person's ledger tells them (FIN-458), in words: their standing
+/// short of `Ok` for want of credit, as Settings said it, with Buy credit
+/// where they may (`Ledger::said`). A seat canceled is the seat's to tell
+/// (its holder's registry), and a guest has no agents to stop: neither is
+/// told here.
+namespace fragment.core.ledger.said
+
+/// Fraction of a seat's monthly included credit at or below which a quiet
+/// low-credit notice fires (20%: $20 on the $100 always-on seat, $10 on $50).
+pub const LOW_CREDIT_DIVISOR: i64 = 5
+
+/// The threshold at or below which a seated person is warned they are running
+/// low on credit; `None` for plans without monthly included credit.
+pub fn low_credit_threshold(plan: fragment.proto.ledger.Plan) -> Option<(i64, i64)> {
+    let included = match plan {
+        .Seat => fragment.core.ledger.SEAT_INCLUDED,
+        .SeatAlwaysOn => fragment.core.ledger.SEAT_ALWAYS_ON_INCLUDED,
+        .Guest => return .None,
+    }
+    .Some((included / LOW_CREDIT_DIVISOR, included))
+}
+
+/// Quiet, dismissible low-credit warning when a seated person's balance is
+/// positive but at or below 20% of their seat's included monthly credit.
+/// Words depend only on the threshold (not the exact cent) so `told_key`
+/// notifies open shells once when crossing below it and once when topped up.
+/// `purchased_micros` advances on credit pack purchases / grants so a person
+/// who dismisses the alert, tops up, and later runs low again in the same
+/// month receives a fresh warning.
+pub fn low_credit(plan: fragment.proto.ledger.Plan, active_seat: bool, balance_micros: i64, month: str, purchased_micros: i64, may_buy: bool) -> Option<fragment.proto.notice.Notice> {
+    if !active_seat || balance_micros <= 0 {
+        return .None
+    }
+    let (threshold, _) = low_credit_threshold(plan)?
+    if balance_micros > threshold {
+        return .None
+    }
+    let actions: Vec<fragment.proto.notice.NoticeAction> = []
+    if may_buy {
+        actions.push(fragment.proto.notice.NoticeAction.post("Buy ${fragment.core.notice.usd(fragment.core.stripe.PACK_MICROS)} of credit", "/api/billing/packs", js.obj([])))
+    }
+    actions.push(fragment.proto.notice.NoticeAction.open("Billing", "/settings#settings-billing"))
+    let id = if purchased_micros > 0 {
+        "credit_low:$month:$purchased_micros"
+    } else {
+        "credit_low:$month"
+    }
+    .Some(fragment.proto.notice.Notice {
+        id,
+        kind: "credit_low",
+        level: fragment.proto.notice.NoticeLevel.Warn,
+        title: "Running low on credit",
+        text: .Some("You have ${100 / LOW_CREDIT_DIVISOR}% or less of your monthly credit left."),
+        detail: .None,
+        until: .None,
+        actions,
+        must_answer: false,
+        image: .None,
+        field: .None,
+        agent: .None,
+        quiet: true,
+        read: false,
+        dismissible: true,
+        at: .None,
+    })
+}
+
+/// What its agents' calls on shared keys cost an hour, past which their
+/// person is told (FIN-616; 2026-11-20: the hourly key pause's $5, a notice
+/// now instead of a pause), and again at each doubling.
+pub const SPENDING_MICROS: i64 = 5 * fragment.core.price.limits.USD
+
+/// The step an hour's spend of `micros` has passed: `SPENDING_MICROS`,
+/// then each doubling of it; none below it.
+pub fn spending_step(micros: i64) -> Option<i64> {
+    if micros < SPENDING_MICROS {
+        return .None
+    }
+    let at = SPENDING_MICROS
+    // bounded: `at` doubles each pass and stays at most `micros`, an i64
+    while at <= micros / 2 {
+        at *= 2
+    }
+    .Some(at)
+}
+
+/// The notice for an hour's spend of `micros` on shared keys, at its step
+/// (`spending_step`): the same words until it passes the next, so its
+/// person is told once a step, and gone at `until_ms`, when the hour's
+/// spend falls below the first step (`uses::spent_until`), so a page open
+/// that long drops it with no read.
+pub fn spending(micros: i64, until_ms: Option<i64>) -> Option<fragment.proto.notice.Notice> {
+    let over = spending_step(micros)?
+    .Some(fragment.proto.notice.Notice {
+        id: SPENDING_ID.clone(),
+        kind: "spending",
+        level: fragment.proto.notice.NoticeLevel.Info,
+        title: spending_title(over),
+        text: .Some("Their calls on shared keys are charged to you."),
+        detail: .None,
+        until: until_ms.map({ move at => fragment.proto.notice.Until { at, said: "It clears" } }),
+        actions: [],
+        must_answer: false,
+        image: .None,
+        field: .None,
+        agent: .None,
+        quiet: false,
+        read: false,
+        // only news, so its person may put it away until it is news again
+        // (FIN-1245; `notice::finalize` with `spending_at`)
+        dismissible: true,
+        at: .None,
+    })
+}
+
+/// The notice for `standing`, if it is one of credit, with a pack to buy
+/// (`/api/billing/packs`, whose answer opens its Checkout) when `may_buy`.
+pub fn standing(standing: fragment.proto.ledger.Standing, may_buy: bool) -> Option<fragment.proto.notice.Notice> {
+    let (title, text) = match standing {
+        .AgentsStopped { why: .NoCredit } => ("Your agents are stopped", "The credit is used up; adding credit starts them again."),
+        .ReadOnly { why: .Overdrawn } => ("Your fragments are read-only, and your agents are stopped", "The balance reached the overdraft; credit that brings it above zero ends it."),
+        _ => return .None,
+    }
+    let buy: Vec<fragment.proto.notice.NoticeAction> = []
+    if may_buy {
+        buy.push(fragment.proto.notice.NoticeAction.post("Buy ${fragment.core.notice.usd(fragment.core.stripe.PACK_MICROS)} of credit", "/api/billing/packs", js.obj([])))
+    }
+    .Some(fragment.proto.notice.Notice {
+        id: "credit",
+        kind: "credit",
+        level: fragment.proto.notice.NoticeLevel.Warn,
+        title: title.clone(),
+        text: .Some(text.clone()),
+        detail: .None,
+        until: .None,
+        actions: buy,
+        must_answer: false,
+        image: .None,
+        field: .None,
+        agent: .None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: .None,
+    })
+}
+
+/// Whether what a ledger says now (`Ledger::told_key`) is news to its
+/// person's pages: anything but what was last told them (`kept`), none
+/// told yet too (a ledger from before these notices, whose page may show
+/// one already).
+pub fn news(kept: Option<str>, now: str) -> bool {
+    match kept {
+        .Some(told) => told != now,
+        .None => true,
+    }
+}
+
+/// The hour's spending notice's id: one, whatever its step, so a person's
+/// read of it holds through a step down (`ledger_fresh_notices` says when it
+/// is news again).
+pub const SPENDING_ID: str = "spending"
+
+/// What the hour's spending notice says at its step `over`: its title, which
+/// names the step (`told_step`).
+priv fn spending_title(over: i64) -> str {
+    "Your agents spent over ${fragment.core.notice.usd(over)} on tools in the last hour"
+}
+
+/// The step a told spending notice names, from its title: each step is
+/// `SPENDING_MICROS` doubled, so it is found within 63 doublings, or is none
+/// (words another release wrote).
+priv fn told_step(n: fragment.proto.notice.Notice) -> Option<i64> {
+    let at = SPENDING_MICROS
+    loop {
+        if spending_title(at) == n.title {
+            return .Some(at)
+        }
+        at = at.checked_mul(2) catch { std.Overflow { .. } => return .None }
+    }
+}
+
+/// The notices `told_key` wrote; none from words no release writes.
+priv fn told_notices(s: str) -> Vec<fragment.proto.notice.Notice> {
+    match (try shape.decode<fragment.proto.notice.NoticeList>(s)) {
+        .Ok(l) => l.notices,
+        .Err(_) => [],
+    }
+}
+
+/// Reports which recurring ledger notice kinds (`credit`, `spending`) became
+/// materially new between `kept` and `now` (both serialized `NoticeList`s from
+/// `Ledger::told_key`):
+/// - `credit_fresh`: `"credit"` appeared or changed `(level, title, text)` (e.g.
+///   `AgentsStopped` → `ReadOnly`).
+/// - `spending_fresh`: the hour's spending notice (`SPENDING_ID`) appeared,
+///   passed a higher step, or came back after its prior `until.at <= now_ms`
+///   expiry without an observed gap; a step down is no news.
+pub fn ledger_fresh_notices(kept: Option<str>, now: str, now_ms: i64) -> (bool, bool) {
+    let prev = match kept {
+        .Some(s) => told_notices(s),
+        .None => [],
+    }
+    let cur = told_notices(now)
+    let cur_credit = cur.find({ n => n.id == "credit" })
+    let prev_credit = prev.find({ n => n.id == "credit" })
+    let credit_fresh = match (cur_credit, prev_credit) {
+        (.None, _) => false,
+        (.Some(_), .None) => true,
+        (.Some(new), .Some(old)) => new.level != old.level || new.title != old.title || new.text != old.text,
+    }
+
+    let cur_spend = cur.find({ n => n.id == SPENDING_ID })
+    let prev_spend = prev.find({ n => n.id == SPENDING_ID })
+    let spending_fresh = match (prev_spend, cur_spend) {
+        (_, .None) => false,
+        (.None, .Some(_)) => true,
+        (.Some(old), .Some(new)) => told_step(new) > told_step(old) || (old.until is .Some(u) && u.at <= now_ms),
+    }
+    (credit_fresh, spending_fresh)
+}
+

@@ -1,0 +1,396 @@
+/// What a person is told by the platform (`GET /api/notices`, FIN-458):
+/// one shape for every kind, its words the server's. Each owner works out
+/// its own when asked (the computer's in `fragment_core::computer::said`),
+/// the router joins them, and a client draws each the same way: it never
+/// reads `kind` to decide what to draw, so a new kind is the server's alone.
+namespace fragment.proto.notice
+
+/// `GET /api/notices`: the signer's notices, the most pressing first.
+@derive(Eq, std.Json, shape.Serde)
+pub struct NoticeList {
+    pub notices: Vec<Notice>,
+    /// The deployment's changelog fragment URL, when configured (`changelog_fragment`).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub changelog: Option<str>,
+}
+
+/// One thing a person is told, in the server's words, with what they may do
+/// about it.
+@derive(Eq, shape.Serde)
+pub struct Notice {
+    /// Unique among the person's notices, and the same across reads while it
+    /// tells the same thing: what a client keys its row by.
+    pub id: str,
+    /// What it is about (`spending`), for tests and logs. No client reads
+    /// it to decide what to draw.
+    pub kind: str,
+    pub level: NoticeLevel,
+    /// One short line.
+    pub title: str,
+    /// A sentence or two under it.
+    @shape.Serde(default: true, omit_empty: true)
+    pub text: Option<str>,
+    /// The platform's own words, small, for whoever helps (why a start
+    /// failed, as it said it).
+    @shape.Serde(default: true, omit_empty: true)
+    pub detail: Option<str>,
+    /// When what it tells ends by the clock alone (a paused key resumes).
+    @shape.Serde(default: true, omit_empty: true)
+    pub until: Option<Until>,
+    /// What the person may do about it; the first is the main one.
+    @shape.Serde(default: true)
+    pub actions: Vec<NoticeAction>,
+    /// It must be answered (FIN-458): a client shows it alone, over
+    /// everything, until one of its actions goes through, and the read
+    /// after no longer has it. The first such in the list first: its
+    /// owner lists its own oldest first. A client from before it shows it
+    /// as any other.
+    @shape.Serde(rename: "mustAnswer", default: true, omit_empty: true)
+    pub must_answer: bool,
+    /// A picture beside its words (an agent's): a platform path, read with
+    /// the person's own credential. A client from before it shows none.
+    @shape.Serde(default: true, omit_empty: true)
+    pub image: Option<str>,
+    /// A field the person pastes a secret into (a Vault ask's, FIN-466):
+    /// masked, never shown again, kept nowhere but the page's own input;
+    /// an action that takes it (`NoticeAction::field`) sends what it holds.
+    /// A client from before it shows none, so such an action is refused.
+    @shape.Serde(default: true, omit_empty: true)
+    pub field: Option<NoticeField>,
+    /// The agent it is about, by its fragment's name (a Vault ask's: the
+    /// agent asking, FIN-1056): a client may show it in that agent's open
+    /// chat, above where the person types to it, rather than in its list.
+    /// A client from before it shows it in its list.
+    @shape.Serde(default: true, omit_empty: true)
+    pub agent: Option<str>,
+    /// Shown in a notifications inbox alone, never in a banner: a client
+    /// with no inbox shows it nowhere. Every client is sent it.
+    @shape.Serde(default: true, omit_empty: true)
+    pub quiet: bool,
+    /// Whether the person has already read this notice in the inbox.
+    @shape.Serde(default: true, omit_empty: true)
+    pub read: bool,
+    /// Whether the person may dismiss this notice (`POST /api/notices/dismiss`).
+    @shape.Serde(default: true, omit_empty: true)
+    pub dismissible: bool,
+    /// When the notice was created (ms since the epoch), for relative time in the inbox.
+    @shape.Serde(default: true, omit_empty: true)
+    pub at: Option<i64>,
+}
+
+impl std.Json for Notice {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field("kind", x.kind)
+        o.field("level", x.level)
+        o.field("title", x.title)
+        o.field_if(x.text.is_some(), "text", x.text)
+        o.field_if(x.detail.is_some(), "detail", x.detail)
+        o.field_if(x.until.is_some(), "until", x.until)
+        o.field("actions", x.actions)
+        o.field_if(x.must_answer != std.Default.default(), "mustAnswer", x.must_answer)
+        o.field_if(x.image.is_some(), "image", x.image)
+        o.field_if(x.field.is_some(), "field", x.field)
+        o.field_if(x.agent.is_some(), "agent", x.agent)
+        o.field_if(x.quiet != std.Default.default(), "quiet", x.quiet)
+        o.field_if(x.read != std.Default.default(), "read", x.read)
+        o.field_if(x.dismissible != std.Default.default(), "dismissible", x.dismissible)
+        o.field_if(x.at.is_some(), "at", x.at)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Notice.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Notice {
+            id: f.need("id")?,
+            kind: f.need("kind")?,
+            level: f.need("level")?,
+            title: f.need("title")?,
+            text: f.or("text", std.Default.default())?,
+            detail: f.or("detail", std.Default.default())?,
+            until: f.or("until", std.Default.default())?,
+            actions: f.or("actions", std.Default.default())?,
+            must_answer: f.or("mustAnswer", std.Default.default())?,
+            image: f.or("image", std.Default.default())?,
+            field: f.or("field", std.Default.default())?,
+            agent: f.or("agent", std.Default.default())?,
+            quiet: f.or("quiet", std.Default.default())?,
+            read: f.or("read", std.Default.default())?,
+            dismissible: f.or("dismissible", std.Default.default())?,
+            at: f.or("at", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Notice")
+    }
+}
+
+/// Who receives a broadcast announcement.
+@derive(Copy, Default, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum AnnouncementAudience {
+    @std.Default(default)
+    All,
+    Seats,
+    Guests,
+}
+
+pub fn AnnouncementAudience.as_str(move me: AnnouncementAudience) -> str {
+    match me {
+        .All => "all",
+        .Seats => "seats",
+        .Guests => "guests",
+    }
+}
+
+pub fn AnnouncementAudience.parse(s: str) -> Option<AnnouncementAudience> {
+    match s {
+        "all" => .Some(AnnouncementAudience.All),
+        "seats" => .Some(AnnouncementAudience.Seats),
+        "guests" => .Some(AnnouncementAudience.Guests),
+        _ => .None,
+    }
+}
+
+/// `POST /api/admin/notifications`: an operator creates a broadcast announcement.
+@derive(Eq, shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct AnnouncementCreate {
+    pub title: str,
+    @shape.Serde(default: true, omit_empty: true)
+    pub text: Option<str>,
+    @shape.Serde(default: true)
+    pub audience: AnnouncementAudience,
+    @shape.Serde(default: true)
+    pub level: NoticeLevel,
+    @shape.Serde(yes: true)
+    pub quiet: bool,
+    @shape.Serde(rename: "actionLabel", default: true, omit_empty: true)
+    pub action_label: Option<str>,
+    @shape.Serde(rename: "actionOpen", default: true, omit_empty: true)
+    pub action_open: Option<str>,
+    @shape.Serde(rename: "expiresAt", default: true, omit_empty: true)
+    pub expires_at: Option<i64>,
+}
+
+impl std.Json for AnnouncementCreate {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("title", x.title)
+        o.field_if(x.text.is_some(), "text", x.text)
+        o.field("audience", x.audience)
+        o.field("level", x.level)
+        o.field("quiet", x.quiet)
+        o.field_if(x.action_label.is_some(), "actionLabel", x.action_label)
+        o.field_if(x.action_open.is_some(), "actionOpen", x.action_open)
+        o.field_if(x.expires_at.is_some(), "expiresAt", x.expires_at)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AnnouncementCreate.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = AnnouncementCreate {
+            title: f.need("title")?,
+            text: f.or("text", std.Default.default())?,
+            audience: f.or("audience", std.Default.default())?,
+            level: f.or("level", std.Default.default())?,
+            quiet: f.or("quiet", fragment.proto.default_true())?,
+            action_label: f.or("actionLabel", std.Default.default())?,
+            action_open: f.or("actionOpen", std.Default.default())?,
+            expires_at: f.or("expiresAt", std.Default.default())?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("AnnouncementCreate")
+    }
+}
+
+/// One broadcast announcement stored in the Registry (`/api/admin/notifications`).
+@derive(Eq, std.Json, shape.Serde)
+pub struct Announcement {
+    pub id: str,
+    pub kind: str,
+    pub audience: AnnouncementAudience,
+    pub level: NoticeLevel,
+    pub quiet: bool,
+    pub title: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub text: Option<str>,
+    @std.Json(rename: "actionLabel", omit_empty: true)
+    @shape.Serde(rename: "actionLabel", default: true, omit_empty: true)
+    pub action_label: Option<str>,
+    @std.Json(rename: "actionOpen", omit_empty: true)
+    @shape.Serde(rename: "actionOpen", default: true, omit_empty: true)
+    pub action_open: Option<str>,
+    @std.Json(rename: "createdAt")
+    @shape.Serde(rename: "createdAt")
+    pub created_at: i64,
+    @std.Json(rename: "createdBy")
+    @shape.Serde(rename: "createdBy")
+    pub created_by: str,
+    @std.Json(rename: "expiresAt", omit_empty: true)
+    @shape.Serde(rename: "expiresAt", default: true, omit_empty: true)
+    pub expires_at: Option<i64>,
+    @std.Json(rename: "retractedAt", omit_empty: true)
+    @shape.Serde(rename: "retractedAt", default: true, omit_empty: true)
+    pub retracted_at: Option<i64>,
+}
+
+/// `GET /api/admin/notifications`.
+@derive(Eq, std.Json, shape.Serde)
+pub struct AnnouncementList {
+    pub announcements: Vec<Announcement>,
+}
+
+/// `POST /api/notices/read`: mark these notice IDs as read in the inbox.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct MarkNoticesRead {
+    pub ids: Vec<str>,
+}
+
+/// `POST /api/notices/dismiss`: dismiss a dismissible notice.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct DismissNotice {
+    pub id: str,
+}
+
+/// A notice's secret field: what it says while empty.
+@derive(Eq, std.Json, shape.Serde)
+pub struct NoticeField {
+    pub placeholder: str,
+}
+
+/// How a notice is shown.
+///
+/// Open (`x-fragment-open`, docs/wire): a level a reader does not know is
+/// shown as `info`.
+@derive(Copy, Default, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum NoticeLevel {
+    /// Something to know.
+    @std.Default(default)
+    Info,
+    /// Something wrong, or about to be.
+    Warn,
+}
+
+/// A time a notice counts down to: a client shows `said`, then how long
+/// until `at` (" in 23 min"), live, and drops the notice once it passes.
+@derive(Eq, std.Json, shape.Serde)
+pub struct Until {
+    /// ms since the epoch.
+    pub at: i64,
+    /// The words before the countdown ("Calls resume").
+    pub said: str,
+}
+
+/// What a person may do about a notice: `post` its `body` to a platform
+/// route with their own credential, then read their notices again; or
+/// `open` a page. One of the two. A post's answer may name a page to open
+/// (`open`, as `InviteAccepted` does), opened once that read has it; a
+/// post refused shows the server's own words for it (`ErrorBody.message`).
+@derive(Eq, shape.Serde)
+pub struct NoticeAction {
+    pub label: str,
+    /// A platform path (`/api/computers/{id}/restart`).
+    @shape.Serde(default: true, omit_empty: true)
+    pub post: Option<str>,
+    /// The JSON `post` sends (none: `{}`).
+    @shape.Serde(default: true, omit_empty: true)
+    pub body: Option<std.json.Value>,
+    /// An `https:` page or a `mailto:` address.
+    @shape.Serde(default: true, omit_empty: true)
+    pub open: Option<str>,
+    /// A post that sends its notice's field (`Notice::field`): what the
+    /// person typed, as `value` beside `body`'s own fields. Empty, the
+    /// client posts nothing and says so.
+    @shape.Serde(default: true, omit_empty: true)
+    pub field: bool,
+    /// What a client may say a moment once the post is taken ("github
+    /// saved to your Vault"), in the server's words. None: it says nothing
+    /// of its own, or a word of its own ("Done").
+    @shape.Serde(default: true, omit_empty: true)
+    pub done: Option<str>,
+    /// It grants access: a post that shares something or lets a secret go
+    /// to an agent, or the page where that is pressed. A client in another
+    /// site's page, which could lay controls of its own over it and steer
+    /// the press (the platform embedded: docs/api.md, "Embedded"), takes
+    /// it only in the platform's own tab.
+    @shape.Serde(default: true, omit_empty: true)
+    pub grants: bool,
+}
+
+impl std.Json for NoticeAction {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("label", x.label)
+        o.field_if(x.post.is_some(), "post", x.post)
+        o.field_if(x.body.is_some(), "body", x.body)
+        o.field_if(x.open.is_some(), "open", x.open)
+        o.field_if(x.field != std.Default.default(), "field", x.field)
+        o.field_if(x.done.is_some(), "done", x.done)
+        o.field_if(x.grants != std.Default.default(), "grants", x.grants)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        NoticeAction.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = NoticeAction {
+            label: f.need("label")?,
+            post: f.or("post", std.Default.default())?,
+            body: f.maybe_value("body")?,
+            open: f.or("open", std.Default.default())?,
+            field: f.or("field", std.Default.default())?,
+            done: f.or("done", std.Default.default())?,
+            grants: f.or("grants", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("NoticeAction")
+    }
+}
+
+/// An action that posts `body` to `route`.
+pub fn NoticeAction.post(label: str, route: str, move body: std.json.Value) -> NoticeAction {
+    NoticeAction { label: label.clone(), post: .Some(route.clone()), body: .Some(body), open: .None, field: false, done: .None, grants: false }
+}
+
+/// An action that posts `body` with the notice's field as `value`.
+pub fn NoticeAction.post_field(label: str, route: str, move body: std.json.Value) -> NoticeAction {
+    NoticeAction { field: true, ..NoticeAction.post(label, route, body) }
+}
+
+/// An action that opens `url`.
+pub fn NoticeAction.open(label: str, url: str) -> NoticeAction {
+    NoticeAction { label: label.clone(), post: .None, body: .None, open: .Some(url.clone()), field: false, done: .None, grants: false }
+}
+
+/// The same action, with what a client says once it is taken.
+pub fn NoticeAction.done(move me: NoticeAction, said: str) -> NoticeAction {
+    NoticeAction { done: .Some(said.clone()), ..me }
+}
+
+/// The same action, marked as one that grants access (`grants`).
+pub fn NoticeAction.grants(move me: NoticeAction) -> NoticeAction {
+    NoticeAction { grants: true, ..me }
+}
+

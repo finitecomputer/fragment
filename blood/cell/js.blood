@@ -1,0 +1,775 @@
+/// The JavaScript surfaces workers-rs 0.8.5 does not wrap (the Worker
+/// Loader, Durable Object facets, the Workflows binding, the AI binding's
+/// options and multipart input, the Images binding, R2's read of a `Range` header as it came, and synchronous
+/// storage transactions), and the blob store's calls, on workers-rs's R2.
+/// Every `Reflect` call in the cell lives here, behind typed functions.
+namespace fragment.cell.js
+
+priv fn js_message(e: worker.JsValue) -> str needs { worker.Host } {
+    e.message()
+}
+
+priv fn get(obj: worker.JsValue, key: str) -> worker.JsValue needs { worker.Host } fails { fragment.cell.error.CellError } {
+    obj.get(key) catch { e => fail fragment.cell.error.CellError.host("$key: ${js_message(e)}") }
+}
+
+priv fn set(obj: worker.JsValue, key: str, value: worker.JsValue) needs { worker.Host } {
+    base.sure((try obj.set(key, value)), "Reflect.set on a plain object")
+}
+
+/// `set`, of a text.
+priv fn set_text(obj: worker.JsValue, key: str, value: str) needs { worker.Host } {
+    set(obj, key, worker.JsValue.from_str(value))
+}
+
+/// A text as JavaScript's.
+priv fn text(s: str) -> worker.JsValue needs { worker.Host } {
+    worker.JsValue.from_str(s)
+}
+
+priv fn call(obj: worker.JsValue, method: str, args: [worker.JsValue]) -> worker.JsValue needs { worker.Host } fails { worker.JsValue } {
+    if !obj.get(method)?.is_function() {
+        fail text("$method is not a function")
+    }
+    obj.call(method, args)?
+}
+
+/// Awaits a promise or an RPC thenable (neither is `instanceof Promise`).
+priv fn settle(v: worker.JsValue) -> worker.JsValue needs { worker.Host } fails { worker.JsValue } {
+    v.settled()?
+}
+
+pub fn to_js<T: shape.Serde>(v: T) -> worker.JsValue needs { worker.Host } {
+    base.sure((try worker.JsValue.parse(shape.text(v))), "serde_json output is valid JSON")
+}
+
+pub fn from_js(v: worker.JsValue) -> std.json.Value needs { worker.Host } fails { base.Oops } {
+    if v.is_undefined() {
+        return .Null
+    }
+    let text = v.stringify() catch { e => fail base.oops("not JSON: ${js_message(e)}") }
+    js.parse(text) catch { e => fail base.oops("not JSON: ${js.says(e)}") }
+}
+
+/// `obj.method(...args)`, settled (a value, a promise, or an RPC
+/// thenable): for the objects entry.mjs hands the cell (a computer's
+/// `ContainerHost`). A throw or a rejection is the host's failure, its
+/// message kept.
+pub fn invoke(obj: worker.JsValue, method: str, args: [worker.JsValue]) -> worker.JsValue needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let out = call(obj, method, args) catch { e => fail fragment.cell.error.CellError.host("$method: ${js_message(e)}") }
+    settle(out) catch { e => fail fragment.cell.error.CellError.host("$method: ${js_message(e)}") }
+}
+
+/// `obj.method(...args)` for a method that answers at once (no promise),
+/// its answer as it is: a computer's `ContainerHost`'s `clock`.
+pub fn invoke_now(obj: worker.JsValue, method: str, args: [worker.JsValue]) -> worker.JsValue needs { worker.Host } fails { fragment.cell.error.CellError } {
+    call(obj, method, args) catch { e => fail fragment.cell.error.CellError.host("$method: ${js_message(e)}") }
+}
+
+/// `obj[key]`.
+pub fn property(obj: worker.JsValue, key: str) -> worker.JsValue needs { worker.Host } fails { fragment.cell.error.CellError } {
+    get(obj, key)?
+}
+
+/// `obj[key]` as text: a row's text column.
+pub fn text_property(obj: worker.JsValue, key: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (get(obj, key)?.as_string() ?? fail fragment.cell.error.CellError.host("$key is not text"))
+}
+
+/// `obj[key] = value`, on an object the cell reads and passes on (a row
+/// the storage answered).
+pub fn set_property(obj: worker.JsValue, key: str, value: worker.JsValue) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    obj.set(key, value) catch { e => fail fragment.cell.error.CellError.host("$key: ${js_message(e)}") }
+}
+
+/// `JSON.stringify(v)`: what the storage answered, written as JSON as it is.
+pub fn json_of(v: worker.JsValue) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    v.stringify() catch { e => fail fragment.cell.error.CellError.host("not JSON: ${js_message(e)}") }
+}
+
+/// What the Worker Loader compiles for an app: the platform wrapper, the
+/// limits it checks (`limits.js`, generated: `fragment_core::facet`), the
+/// author's `app.mjs` (as `app.js`), and their `applib/` modules, with no
+/// ambient network and bounded CPU. Read from the code row only when the
+/// loader asks for it (`AppLoader`).
+pub struct AppCode {
+    /// The fragment its `FILES` and `SEARCH` capabilities are bound to.
+    pub fragment: str,
+    pub platform: str,
+    pub limits: str,
+    pub source: str,
+    /// `applib/…` path → source.
+    pub modules: sorted.Map<str, str>,
+    pub cpu_ms: u32,
+}
+
+/// The `app` facet of a Durable Object: author code in its own SQLite.
+pub struct Facet {
+    priv stub: worker.JsValue,
+    /// The facet table and this facet's name: a call that meets one of
+    /// the runtime's limits on the facet stops it (`Facet::failed`).
+    priv facets: worker.JsValue,
+    priv name: str,
+}
+
+/// The app facet's name, before its life's `@<incarnation>`: each life of
+/// a fragment's name has its own (`Fragment::app_facet`).
+pub const APP_FACET: str = "app"
+
+/// The capabilities an app's env holds: `FILES` and `SEARCH`, each bound
+/// to `fragment` (`ctx.exports.Files({ props })`, the classes in entry.mjs).
+priv fn app_env(ctx: worker.JsValue, frag: str) -> worker.JsValue needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let props = worker.JsValue.object()
+    set_text(props, "fragment", frag)
+    let options = worker.JsValue.object()
+    set(options, "props", props)
+    let exports = get(ctx, "exports")?
+    let env = worker.JsValue.object()
+    for (name, class) in [("FILES", "Files"), ("SEARCH", "Search")] {
+        let cap = call(exports, class, [options]) catch { e => fail fragment.cell.error.CellError.host("ctx.exports.$class: ${js_message(e)}") }
+        set(env, name, cap)
+    }
+    env
+}
+
+/// The worker code object `LOADER.get` asks its callback for.
+priv fn worker_code(ctx: worker.JsValue, code: AppCode) -> worker.JsValue needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let modules = worker.JsValue.object()
+    set_text(modules, "platform.js", code.platform)
+    set_text(modules, fragment.core.facet.LIMITS_MODULE, code.limits)
+    set_text(modules, "app.js", code.source)
+    for (path, source) in code.modules.pairs() {
+        // typed: the Loader infers a module's type only from `.js` and `.py`
+        let module = worker.JsValue.object()
+        set_text(module, "js", source)
+        set(modules, path, module)
+    }
+    // CPU is each call's (the runaway guard); subrequests are left the
+    // account's: Cloudflare counts a facet's across its calls for its life
+    // (docs/technical-debt-ledger.md), and a facet without network makes
+    // none but its capability calls
+    let limits = worker.JsValue.object()
+    set(limits, "cpuMs", worker.JsValue.from_f64(code.cpu_ms.to_f64()))
+    let worker_code = worker.JsValue.object()
+    set_text(worker_code, "compatibilityDate", "2026-01-01")
+    set_text(worker_code, "mainModule", "platform.js")
+    set(worker_code, "modules", modules)
+    set(worker_code, "env", app_env(ctx, code.fragment)?)
+    set(worker_code, "globalOutbound", worker.JsValue.NULL)
+    set(worker_code, "limits", limits)
+    worker_code
+}
+
+/// How this fragment's app facet starts, made once per activation. Each
+/// call only asks the facet table for the running facet (`facet`); the two
+/// callbacks run when there is none. `start` names the worker the installed
+/// code needs by its loader id and asks the loader for it; the loader runs
+/// `get_code` only when it holds no worker by that id (the runtime keeps
+/// `LOADER.get` workers by id and skips the callback on a hit), and
+/// only then are the app's modules read and copied for it.
+///
+/// Rust gave the runtime two closures. Here a callback is an event of the
+/// object that made it (`worker.JsValue.callback`): the runtime calls `start`
+/// and the object hears `.Call { name: AppLoader.START, args }`, which it
+/// answers with `started`; so `AppLoader.CODE` with `coded` (ops.blood,
+/// `FragmentCell.called`). Both answer a promise, which both callers take.
+pub struct AppLoader {
+    priv start: worker.JsValue,
+    priv get_code: worker.JsValue,
+    /// How many times this activation built worker code for the loader (a
+    /// test hook reads it: `/test/fragment code-builds`).
+    priv builds: worker.RefCell<u32>,
+    /// How many times this activation started the facet (a test lever
+    /// counts its capability calls by start: `facet-calls`).
+    priv starts: worker.RefCell<u32>,
+}
+
+/// The names its two callbacks come back under (`worker.Event.Call`).
+pub const AppLoader.START: str = "app.start"
+pub const AppLoader.CODE: str = "app.code"
+
+/// Made with its object, before `serve`, so all it holds lives as long.
+pub fn AppLoader.new() -> AppLoader needs { worker.Host } {
+    AppLoader {
+        start: worker.JsValue.callback(AppLoader.START),
+        get_code: worker.JsValue.callback(AppLoader.CODE),
+        builds: worker.RefCell.new<u32>(0),
+        starts: worker.RefCell.new<u32>(0),
+    }
+}
+
+/// `start`'s answer, the facet's class: `id` is the loader id of the code
+/// installed now, or why there is none. What fails is thrown to the runtime.
+pub fn AppLoader.started(me: AppLoader, env: worker.JsValue, move id: Result<str, base.Oops>) -> worker.JsValue needs { worker.Host } fails { base.Oops } {
+    me.starts.set(me.starts.get() + 1)
+    let id = id?
+    // the loader calls its callback with no arguments: bound, it
+    // is told which id it builds (a fresh bound function a call,
+    // collected with it; the callback itself lives here)
+    let bound = call(me.get_code, "bind", [worker.JsValue.NULL, text(id)]) catch { e => fail e.oops() }
+    let loader = env.get("LOADER") catch { e => fail e.oops() }
+    let loaded = call(loader, "get", [text(id), bound]) catch { e => fail e.oops() }
+    let class = call(loaded, "getDurableObjectClass", [text("App")]) catch { e => fail e.oops() }
+    let options = worker.JsValue.object()
+    set(options, "class", class)
+    options
+}
+
+/// `get_code`'s answer, the worker code the loader asked for: `app` is the
+/// code of the loader id it named, or why it cannot be had (that id is not
+/// installed any more).
+pub fn AppLoader.coded(me: AppLoader, ctx: worker.JsValue, move app: Result<AppCode, base.Oops>) -> worker.JsValue needs { worker.Host } fails { base.Oops } {
+    let app = app?
+    me.builds.set(me.builds.get() + 1)
+    worker_code(ctx, app) catch { e => fail base.oops(e.message()) }
+}
+
+pub fn AppLoader.builds(me: AppLoader) -> u32 needs { worker.Host } {
+    me.builds.get()
+}
+
+pub fn AppLoader.starts(me: AppLoader) -> u32 needs { worker.Host } {
+    me.starts.get()
+}
+
+/// The running app facet `name`, or a new one started from the
+/// installed code (the caller has checked there is some).
+pub fn AppLoader.facet(me: AppLoader, ctx: worker.JsValue, name: str) -> Facet needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let facets = get(ctx, "facets")?
+    let stub = call(facets, "get", [text(name), me.start]) catch { e => fail fragment.cell.error.CellError.host("facets.get: ${js_message(e)}") }
+    Facet { stub, facets, name: name.clone() }
+}
+
+/// Stops the running app facet `name` (its database stays), so the next
+/// call starts the newly installed class.
+pub fn abort_app_facet(ctx: worker.JsValue, name: str, reason: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let facets = get(ctx, "facets")?
+    let _ = call(facets, "abort", [text(name), worker.JsValue.error(reason)]) catch { e => fail fragment.cell.error.CellError.host("facets.abort: ${js_message(e)}") }
+
+}
+
+/// A failure calling into the app facet: the author's (a throw, or
+/// `Worker exceeded CPU time limit.`), unless the runtime refused the call
+/// for now: each request may have at most 10 dynamic worker invocations in
+/// flight (spike S1), so that one is the platform's, and says so. Both
+/// carry `overloaded: true`; nothing retries on it.
+priv fn facet_error(move message: str) -> fragment.cell.error.CellError {
+    if message.contains("Dynamic worker concurrency limit exceeded") {
+        fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NodeFull, "this fragment's app is answering as many calls at once as it may; try again shortly")
+    } else {
+        fragment.cell.error.CellError.new(fragment.proto.ErrorCode.AppFailed, message)
+    }
+}
+
+/// Stops the facet when `message` is a runtime limit on it (its
+/// subrequests, which last its life, or a call's CPU), so the next call
+/// starts it fresh, its whole budget again: a call's failure thrown
+/// (`failed`), or one the platform code caught and answered (a job's).
+pub fn Facet.stop_at_limit(me: Facet, message: str) needs { worker.Host } {
+    if fragment.core.facet.at_limit(message) {
+        // the runtime's words, never (FIN-1108)
+        if (try call(me.facets, "abort", [text(me.name), worker.JsValue.error(message)])).is_err() {
+            worker.console_error("${shape.text(js.obj([("event", js.text("app.facet-unstopped"))]))}")
+        }
+    }
+}
+
+/// A call's failure, its facet stopped at a runtime limit.
+priv fn Facet.failed(me: Facet, move message: str) -> fragment.cell.error.CellError needs { worker.Host } {
+    me.stop_at_limit(message)
+    facet_error(message)
+}
+
+/// Forwards a request to the facet's `fetch` (the author's custom routes).
+pub fn Facet.fetch(me: Facet, req: worker.Request) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let pending = call(me.stub, "fetch", [req.raw()]) catch { e => fail me.failed(js_message(e)) }
+    let out = settle(pending) catch { e => fail me.failed(js_message(e)) }
+    if !out.is_a("Response") {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.AppFailed, "the app's fetch did not return a Response")
+    }
+    let resp = worker.Response.at(out)
+    // The app's response has immutable headers; the platform adds its
+    // own (cookies), so it answers a copy around the same body.
+    let copy = worker.Response.from_body(worker.ResponseBody.Empty) catch { e => fail e.cell() }
+    let copy = copy.with_status(resp.status_code()).with_headers(resp.headers().copied()).with_body(resp.into_body())
+    // the app's answer is never the platform's refusal, whatever it sent
+    fragment.cell.error.foreign(copy) catch { e => fail e.cell() }
+}
+
+/// Calls a platform method on the facet (a job's `__job`). An
+/// exception from author code comes back as `AppFailed`.
+pub fn Facet.call(me: Facet, method: str, args: [std.json.Value]) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let args = seq.map(args, { v => to_js(v) })
+    let out = me.invoke(method, args)?
+    from_js(out) catch { e => fail fragment.cell.error.CellError.host("$e") }
+}
+
+priv fn Facet.invoke(me: Facet, method: str, args: [worker.JsValue]) -> worker.JsValue needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let pending = call(me.stub, method, args) catch { e => fail me.failed(js_message(e)) }
+    settle(pending) catch { e => fail me.failed(js_message(e)) }
+}
+
+/// A platform method's answer, the JSON text it made (platform.mjs):
+/// one copy across, nothing stringified or parsed on the way. An answer
+/// that is not text is the app's failure: author code shares the
+/// platform code's realm and can break it.
+priv fn Facet.answer_text(me: Facet, method: str, args: [worker.JsValue]) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let out = me.invoke(method, args)?
+    (out.as_string() ?? fail app_answer(method, "not JSON text"))
+}
+
+/// Runs a query: `__query(op, input, meta)`, the input as its canonical JSON text.
+pub fn Facet.query(me: Facet, op: str, input: str, meta: std.json.Value) -> fragment.core.facet.Answer<fragment.core.facet.Queried> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let said = me.answer_text("__query", [text(op), text(input), to_js(meta)])?
+    fragment.core.facet.decode<fragment.core.facet.Queried>(said) catch { why => fail app_answer("__query", "$why") }
+}
+
+/// Runs a mutation: `__mutate(ledger id, op, input sha, input, meta)`.
+pub fn Facet.mutate(me: Facet, m: Mutation) -> fragment.core.facet.Answer<fragment.core.facet.Mutated> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let args = [text(m.ledger_id), text(m.op), text(m.input_sha), text(m.input), to_js(m.meta)]
+    let said = me.answer_text("__mutate", args)?
+    fragment.core.facet.decode<fragment.core.facet.Mutated>(said) catch { why => fail app_answer("__mutate", "$why") }
+}
+
+/// The facet's ledger row for a ledger id: `__ledger(id)`.
+pub fn Facet.ledger(me: Facet, ledger_id: str) -> Option<fragment.core.facet.LedgerRow> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let said = me.answer_text("__ledger", [text(ledger_id)])?
+    fragment.core.facet.decode_ledger(said) catch { why => fail app_answer("__ledger", "$why") }
+}
+
+/// One mutation's call into the facet.
+pub struct Mutation {
+    pub ledger_id: str,
+    pub op: str,
+    pub input_sha: str,
+    /// The input's canonical JSON text, as it was hashed.
+    pub input: str,
+    pub meta: std.json.Value,
+}
+
+/// An answer the platform code never gives: the app's realm broke it.
+priv fn app_answer(method: str, move why: str) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.AppFailed, "the app facet's $method answered what its platform code never does: $why")
+}
+
+/// Stops the app facet `name` and deletes its database (a deleted
+/// fragment), waiting until the runtime has.
+pub fn delete_app_facet(ctx: worker.JsValue, name: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let facets = get(ctx, "facets")?
+    let done = call(facets, "delete", [text(name)]) catch { e => fail fragment.cell.error.CellError.host("facets.delete: ${js_message(e)}") }
+    let _ = settle(done) catch { e => fail fragment.cell.error.CellError.host("facets.delete: ${js_message(e)}") }
+}
+
+/// A binding of the node's; `section` is where wrangler.jsonc declares it.
+priv fn binding(env: worker.JsValue, name: str, section: str) -> worker.JsValue needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let binding = get(env, name)?
+    if binding.is_undefined() {
+        fail fragment.cell.error.CellError.host("this node has no $name binding (wrangler.jsonc `$section`)")
+    }
+    binding
+}
+
+/// The Workflows binding that runs jobs (`JOBS`, class `Job` in entry.mjs).
+priv fn jobs(env: worker.JsValue) -> worker.JsValue needs { worker.Host } fails { fragment.cell.error.CellError } {
+    binding(env, "JOBS", "workflows")?
+}
+
+/// Starts jobs' Workflow instances, `(id, params)` each, in one
+/// `createBatch` (at most 100); an instance that already exists is left
+/// as it is, so starting twice is harmless.
+pub fn jobs_create_batch(env: worker.JsValue, items: [(str, std.json.Value)]) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let batch = worker.JsValue.array([])
+    for (id, params) in items {
+        let item = worker.JsValue.object()
+        set_text(item, "id", id)
+        set(item, "params", to_js(params))
+        batch.push(item)
+    }
+    let binding = jobs(env)?
+    let _ = await_js((try call(binding, "createBatch", [batch])), "createBatch")?
+}
+
+/// A Workflow instance's `status()`: `{status, error?, output?}`, or
+/// `None` when the binding has no such instance.
+pub fn jobs_status(env: worker.JsValue, id: str) -> Option<std.json.Value> needs { worker.Host } fails { base.Oops } {
+    let binding = jobs(env) catch { e => fail base.oops(e.message()) }
+    let asked = call(binding, "get", [text(id)]) catch { e => fail e.oops() }
+    let instance = match (try settle(asked)) {
+        .Ok(instance) => instance,
+        .Err(e) => {
+            let said = js_message(e)
+            if fragment.core.steps.no_such_instance(said) { return .None }
+            fail base.oops(said)
+        }
+    }
+    let asked = call(instance, "status", []) catch { e => fail e.oops() }
+    let status = settle(asked) catch { e => fail e.oops() }
+    .Some(from_js(status)?)
+}
+
+priv fn await_js(move v: Result<worker.JsValue, worker.JsValue>, what: str) -> worker.JsValue needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let pending = v? catch { e => fail fragment.cell.error.CellError.host("$what: ${js_message(e)}") }
+    settle(pending) catch { e => fail fragment.cell.error.CellError.host("$what: ${js_message(e)}") }
+}
+
+/// Sends messages to a queue binding (`sendBatch`, at most 100 a call),
+/// through the binding itself: its bodies are JSON values already.
+pub fn queue_send(env: worker.JsValue, binding: str, bodies: [std.json.Value]) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let queue = fragment.cell.js.binding(env, binding, "queues")?
+    for chunk in seq.chunks(bodies, 100) {
+        let list = worker.JsValue.array([])
+        for b in chunk {
+            let m = worker.JsValue.object()
+            set(m, "body", to_js(b))
+            list.push(m)
+        }
+        let _ = await_js((try call(queue, "sendBatch", [list])), "sendBatch")?
+    }
+}
+
+/// A queue message's body, the JSON value a cell sent (`queue_send`), as
+/// its JSON text: for serde_json to read as the routes read theirs, so its
+/// types have that one decoder in the Wasm and not a second,
+/// serde_wasm_bindgen one (`worker::Message::try_from`): the meter queue's
+/// `MeterRow` alone was a 44 KB visitor.
+pub fn queue_text(raw: worker.RawMessage) -> str needs { worker.Host } fails { base.Oops } {
+    raw.body().stringify() catch { e => fail base.oops("not JSON: ${js_message(e)}") }
+}
+
+/// A request to the Browser Rendering binding (`BROWSER`, wrangler.jsonc
+/// `browser`), through its `fetch`: the routes `@cloudflare/puppeteer`
+/// speaks to it, a WebSocket upgrade among them (card.rs).
+pub fn browser_fetch(env: worker.JsValue, req: worker.Request) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let browser = binding(env, "BROWSER", "browser")?
+    let out = await_js((try call(browser, "fetch", [req.raw()])), "BROWSER")?
+    response_of(out, "BROWSER")?
+}
+
+/// `out` as the `Response` it must be; `what` answered it.
+priv fn response_of(out: worker.JsValue, what: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !out.is_a("Response") {
+        fail fragment.cell.error.CellError.host("$what answered no Response")
+    }
+    worker.Response.at(out)
+}
+
+/// Sets the Durable Object's alarm at `at_ms`, not waiting for it: its
+/// storage's writes are ordered and its output gate holds the answer until
+/// they are durable.
+pub fn set_alarm(state: worker.JsValue, at_ms: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let storage = get(state, "storage")?
+    let _ = call(storage, "setAlarm", [worker.JsValue.from_f64(at_ms.to_f64())]) catch { e => fail fragment.cell.error.CellError.host("setAlarm: ${js_message(e)}") }
+}
+
+/// `storage.put(key, value, { allowUnconfirmed: true })`: a write the
+/// output gate does not hold the answer for, Cloudflare's own option for a
+/// write the answer need not wait on (a crash can lose it); celld honors it
+/// the same way. Settles once the write is in the object's storage.
+pub fn storage_put_unconfirmed(state: worker.JsValue, key: str, value: worker.JsValue) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let storage = get(state, "storage")?
+    let options = worker.JsValue.object()
+    set(options, "allowUnconfirmed", worker.JsValue.TRUE)
+    let put = call(storage, "put", [text(key), value, options]) catch { e => fail fragment.cell.error.CellError.host("put: ${js_message(e)}") }
+    let _ = settle(put) catch { e => fail fragment.cell.error.CellError.host("put: ${js_message(e)}") }
+}
+
+/// The synchronous key-value storage of the Durable Object whose state is
+/// `state` (`storage.kv`, a SQLite-backed object's): one transaction with
+/// its SQL, nothing awaited, so a read, a check and a write stay one turn.
+/// workers-rs 0.8.5 binds no `kv`, so it is called by name, as
+/// `transaction_sync` calls `transactionSync`. Its keys sit outside the
+/// object's tables and its schema's steps: a release that never wrote one
+/// never reads one, so what is kept here needs no step a rollback would
+/// refuse (the Vault's asks, docs/secrets.md "An agent asks").
+priv fn kv(state: worker.JsValue) -> worker.JsValue needs { worker.Host } fails { fragment.cell.error.CellError } {
+    get(get(state, "storage")?, "kv")?
+}
+
+/// `storage.kv.get(key)`: the string kept under `key`, or none.
+pub fn kv_get(state: worker.JsValue, key: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let store = kv(state)?
+    let v = call(store, "get", [text(key)]) catch { e => fail fragment.cell.error.CellError.host("kv.get: ${js_message(e)}") }
+    if v.is_undefined() || v.is_null() {
+        return .None
+    }
+    .Some(v.as_string() ?? fail fragment.cell.error.CellError.host("kv.get $key: not a string"))
+}
+
+/// `storage.kv.put(key, value)`.
+pub fn kv_put(state: worker.JsValue, key: str, value: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let store = kv(state)?
+    let _ = call(store, "put", [text(key), text(value)]) catch { e => fail fragment.cell.error.CellError.host("kv.put: ${js_message(e)}") }
+}
+
+/// `storage.kv.delete(key)`.
+pub fn kv_delete(state: worker.JsValue, key: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let store = kv(state)?
+    let _ = call(store, "delete", [text(key)]) catch { e => fail fragment.cell.error.CellError.host("kv.delete: ${js_message(e)}") }
+}
+
+/// `storage.kv.list({ prefix })`: each key under `prefix` and its string,
+/// in key order.
+pub fn kv_list(state: worker.JsValue, prefix: str) -> Vec<(str, str)> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let options = worker.JsValue.object()
+    set_text(options, "prefix", prefix)
+    let store = kv(state)?
+    let listed = call(store, "list", [options]) catch { e => fail fragment.cell.error.CellError.host("kv.list: ${js_message(e)}") }
+    let each = listed.items() catch { e => fail fragment.cell.error.CellError.host("kv.list: ${js_message(e)}") }
+    let out: Vec<(str, str)> = []
+    for pair in each {
+        let key = pair.at(0) catch { e => fail fragment.cell.error.CellError.host("kv.list: ${js_message(e)}") }
+        let value = pair.at(1) catch { e => fail fragment.cell.error.CellError.host("kv.list: ${js_message(e)}") }
+        let (.Some(key), .Some(value)) = (key.as_string(), value.as_string()) else {
+            fail fragment.cell.error.CellError.host("kv.list $prefix: an entry not of strings")
+        }
+        out.push((key, value))
+    }
+    out
+}
+
+/// Runs `f` as one `storage.transactionSync` of the Durable Object whose
+/// state is `state` (workers-rs 0.8.5 has no synchronous transaction): it
+/// commits when `f` answers `Ok`, and rolls back when `f` answers `Err`,
+/// which is thrown into the runtime so that it rolls back, then answered
+/// here as it was. `f` is synchronous, as SQL in a Durable Object is: no
+/// other event runs inside it.
+pub fn transaction_sync<T>(state: worker.JsValue, f: () -> Result<T, fragment.cell.error.CellError> from {}) -> T needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // f's own refusal: the runtime rolled back, and it is answered here as
+    // it was; f answered, and the commit failed: the runtime's words
+    let answered = worker.State.at(state).storage().transaction_sync<T, fragment.cell.error.CellError>({ => f() }) catch { e => fail fragment.cell.error.CellError.host("transactionSync: $e") }
+    answered?
+}
+
+/// A platform agent's request through the cell's egress, on `route`
+/// (`api` or `model`): its runtime object's `ctx.platform.egress`
+/// (entry.mjs's `FiniteAgent`), which hands it to the cell's module
+/// (finite_agent.rs `PlatformEgress`) in this isolate.
+pub fn platform_egress(state: worker.JsValue, request: worker.Request, route: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let platform = get(state, "platform")?
+    // the same request, handed on (not a copy of its body)
+    let out = await_js((try call(platform, "egress", [request.raw(), text(route)])), "platform.egress")?
+    response_of(out, "platform.egress")?
+}
+
+/// `env.AI.run(model, input, {gateway, returnRawResponse: true})`: the
+/// model's answer as the vendor sent it, through the named AI Gateway
+/// (spike S4: the binding is pre-authenticated, so the Worker holds no
+/// token). `options` is `{gateway: {id, metadata, collectLog}, extraHeaders}`.
+pub fn ai_run(env: worker.JsValue, model: str, input: std.json.Value, options: std.json.Value) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let ai = binding(env, "AI", "ai")?
+    let opts = to_js(options)
+    set(opts, "returnRawResponse", worker.JsValue.TRUE)
+    let out = await_js((try call(ai, "run", [text(model), to_js(input), opts])), "AI.run")?
+    response_of(out, "AI.run")?
+}
+
+/// `env.AI.run(model, {multipart: {body, contentType}}, {returnRawResponse:
+/// true})`: a model whose input is a multipart form (FLUX.2's), its fields
+/// `fields`'s, each sent as text. Not through the AI Gateway: the binding
+/// refuses a gateway for a form's streamed body ("AI Gateway does not
+/// support ReadableStreams yet", 2026-10-24), and as bytes the gateway
+/// answers 400 (docs/technical-debt-ledger.md).
+pub fn ai_run_form(env: worker.JsValue, model: str, fields: sorted.Map<str, std.json.Value>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let ai = binding(env, "AI", "ai")?
+    let form = worker.FormData.new()
+    // bounded: the fields a model's input names
+    for (name, value) in fields.pairs() {
+        let said = value.as_str() ?? "${shape.text(value)}"
+        form.append(name, said) catch { e => fail fragment.cell.error.CellError.host("FormData.append: $e") }
+    }
+    // a Response frames the form, and says its boundary
+    let framed = worker.JsValue.construct("Response", [form.raw()]) catch { e => fail fragment.cell.error.CellError.host("new Response(form): ${js_message(e)}") }
+    let framed = worker.Response.at(framed)
+    let content_type = base.flat((try framed.headers().get("content-type")).ok()) ?? fail fragment.cell.error.CellError.host("a framed form has its content-type")
+    let .Stream(framed_body) = framed.body() else { fail fragment.cell.error.CellError.host("a framed form has its body") }
+    let multipart = worker.JsValue.object()
+    set(multipart, "body", framed_body.raw())
+    set_text(multipart, "contentType", content_type)
+    let input = worker.JsValue.object()
+    set(input, "multipart", multipart)
+    let opts = worker.JsValue.object()
+    set(opts, "returnRawResponse", worker.JsValue.TRUE)
+    let out = await_js((try call(ai, "run", [text(model), input, opts])), "AI.run")?
+    response_of(out, "AI.run")?
+}
+
+/// The Images binding (`IMAGES`): `bytes` through each of `steps` in
+/// order (`input(…).transform(step)…`), then out as `format`
+/// (`image/png`, `image/jpeg`), its bytes. Under `wrangler dev` the
+/// binding is a local one that ignores `segment` and `trim`.
+pub fn images(env: worker.JsValue, bytes: [u8], steps: [std.json.Value], format: str) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let images = binding(env, "IMAGES", "images")?
+    let source = worker.JsValue.construct("Response", [worker.JsValue.from_bytes(bytes)]) catch { e => fail fragment.cell.error.CellError.host("IMAGES source: ${js_message(e)}") }
+    let framed = get(source, "body")?
+    if framed.is_nothing() {
+        fail fragment.cell.error.CellError.host("a framed image has its body")
+    }
+    let image = call(images, "input", [framed]) catch { e => fail fragment.cell.error.CellError.host("IMAGES input: ${js_message(e)}") }
+    // bounded: an icon's few steps
+    for step in steps {
+        image = call(image, "transform", [to_js(step)]) catch { e => fail fragment.cell.error.CellError.host("IMAGES transform: ${js_message(e)}") }
+    }
+    let options = worker.JsValue.object()
+    set_text(options, "format", format)
+    let result = await_js((try call(image, "output", [options])), "IMAGES output")?
+    let answered = call(result, "response", []) catch { e => fail fragment.cell.error.CellError.host("IMAGES response: ${js_message(e)}") }
+    if !answered.is_a("Response") {
+        fail fragment.cell.error.CellError.host("IMAGES answered no Response")
+    }
+    let buffer = await_js((try call(answered, "arrayBuffer", [])), "IMAGES bytes")?
+    buffer.as_bytes() ?? fail fragment.cell.error.CellError.host("IMAGES bytes: not bytes")
+}
+
+/// Sends one message through Cloudflare Email Sending (`EMAIL`, the
+/// `send_email` binding; its input is `fragment_core::mail::message`):
+/// its message id, or the service's error code (`E_…`) and message.
+pub fn email_send(env: worker.JsValue, message: std.json.Value) -> str needs { worker.Host } fails { fragment.cell.error.Said } {
+    let email = binding(env, "EMAIL", "send_email") catch { e => fail fragment.cell.error.Said { code: "", words: e.message() } }
+    let sent: Result<worker.JsValue, worker.JsValue> = match (try call(email, "send", [to_js(message)])) {
+        .Ok(pending) => try settle(pending),
+        .Err(e) => .Err(e),
+    }
+    match sent {
+        .Ok(answer) => {
+            let id = get(answer, "messageId") catch { _ => worker.JsValue.UNDEFINED }
+            id.as_string() ?? fail fragment.cell.error.Said { code: "", words: "EMAIL.send answered no messageId" }
+        }
+        .Err(e) => {
+            let code = get(e, "code") catch { _ => worker.JsValue.UNDEFINED }
+            fail fragment.cell.error.Said { code: code.as_string() ?? "", words: js_message(e) }
+        }
+    }
+}
+
+pub fn now_ms() -> i64 needs { worker.Host } {
+    worker.now_ms()
+}
+
+/// Where one piece of work waited, step by step, for its log line. The
+/// Workers clock moves only across I/O, so a step that waited on nothing
+/// reads 0: a line shows the work's waits, not its computing.
+pub struct Laps {
+    priv start: i64,
+    priv last: i64,
+    priv waits: sorted.Map<str, std.json.Value>,
+}
+
+pub fn Laps.start() -> Laps needs { worker.Host } {
+    let now = now_ms()
+    Laps { start: now, last: now, waits: sorted.Map.new<str, std.json.Value>() }
+}
+
+/// The wait since the last lap (or the start), added to `step`'s.
+pub fn Laps.lap(mut me: Laps, step: str) needs { worker.Host } {
+    let now = now_ms()
+    me.took(step, now - me.last)
+    me.last = now
+}
+
+/// A wait measured apart (steps that ran side by side), added to
+/// `step`'s. A clock set back reads as no wait.
+pub fn Laps.took(mut me: Laps, step: str, ms: i64) {
+    let before = me.waits.get(step) ?? std.json.Value.Null
+    let waited = std.num.max(ms, 0) + (before.as_i64() ?? 0)
+    let _ = me.waits.insert(step.clone(), shape.of(waited))
+}
+
+/// Its steps' waits as a `Server-Timing` value, `step;dur=<ms>` each:
+/// names and durations only. None for no steps.
+pub fn Laps.server_timing(me: Laps) -> Option<str> {
+    let steps: Vec<str> = []
+    for (step, ms) in me.waits.pairs() {
+        steps.push("$step;dur=${shape.text(ms)}")
+    }
+    if steps.is_empty() { .None } else { .Some(std.text.join(steps, ", ")) }
+}
+
+/// `resp` with these waits' `Server-Timing` first, before any it holds
+/// already (a forwarded object's own), so one answer carries both.
+pub fn Laps.stamp(me: Laps, move resp: worker.Response) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let .Some(mine) = me.server_timing() else { return resp }
+    let h = resp.headers().copied()
+    let value = match h.get("server-timing")? {
+        .Some(theirs) if !theirs.is_empty() => "$mine, $theirs",
+        _ => mine,
+    }
+    h.set("server-timing", value)?
+    resp.with_headers(h)
+}
+
+/// One line (lesson 14): `fields`, then `event`, `at` (when the work
+/// began, ms), its steps' `waits`, and `ms`, its whole.
+pub fn Laps.log(move me: Laps, event: str, move fields: std.json.Value) needs { worker.Host } {
+    assert js.object(fields).is_some() // a line's fields are an object
+    js.put(mut fields, "event", js.text(event))
+    js.put(mut fields, "at", shape.of(me.start))
+    js.put(mut fields, "ms", shape.of(now_ms() - me.start))
+    js.put(mut fields, "waits", shape.of(me.waits))
+    worker.console_log("${shape.text(fields)}")
+}
+
+/// Cryptographically random bytes (the runtime's `crypto.getRandomValues`).
+pub fn random_bytes(n: u64) -> Vec<u8> needs { worker.Host } {
+    worker.random_bytes(n)
+}
+
+/// 3 of them: Rust's `random_bytes::<3>()` (a length is not a type's here).
+pub fn random_3() -> [u8; 3] needs { worker.Host } {
+    let drawn = worker.random_bytes(3)
+    let out: [u8; 3] = [0; 3]
+    for i in 0..3 { out[i] = drawn[i] }
+    out
+}
+
+/// 4 of them: Rust's `random_bytes::<4>()` (a length is not a type's here).
+pub fn random_4() -> [u8; 4] needs { worker.Host } {
+    let drawn = worker.random_bytes(4)
+    let out: [u8; 4] = [0; 4]
+    for i in 0..4 { out[i] = drawn[i] }
+    out
+}
+
+/// 8 of them: Rust's `random_bytes::<8>()` (a length is not a type's here).
+pub fn random_8() -> [u8; 8] needs { worker.Host } {
+    let drawn = worker.random_bytes(8)
+    let out: [u8; 8] = [0; 8]
+    for i in 0..8 { out[i] = drawn[i] }
+    out
+}
+
+/// 10 of them: Rust's `random_bytes::<10>()` (a length is not a type's here).
+pub fn random_10() -> [u8; 10] needs { worker.Host } {
+    let drawn = worker.random_bytes(10)
+    let out: [u8; 10] = [0; 10]
+    for i in 0..10 { out[i] = drawn[i] }
+    out
+}
+
+/// 12 of them: Rust's `random_bytes::<12>()` (a length is not a type's here).
+pub fn random_12() -> [u8; 12] needs { worker.Host } {
+    let drawn = worker.random_bytes(12)
+    let out: [u8; 12] = [0; 12]
+    for i in 0..12 { out[i] = drawn[i] }
+    out
+}
+
+/// 16 of them: Rust's `random_bytes::<16>()` (a length is not a type's here).
+pub fn random_16() -> [u8; 16] needs { worker.Host } {
+    let drawn = worker.random_bytes(16)
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 { out[i] = drawn[i] }
+    out
+}
+
+/// 32 of them: Rust's `random_bytes::<32>()` (a length is not a type's here).
+pub fn random_32() -> [u8; 32] needs { worker.Host } {
+    let drawn = worker.random_bytes(32)
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = drawn[i] }
+    out
+}
+
+/// `n` of them, as `2 * n` hex digits.
+pub fn random_hex(n: u64) -> str needs { worker.Host } {
+    std.enc.hex_str(random_bytes(n))
+}

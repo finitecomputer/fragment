@@ -1,0 +1,111 @@
+/// A channel subscription's rules (cell/src/subscriptions.rs): whether a
+/// record goes to its subscriber, and what the delivery queue's consumer
+/// does with one it holds.
+///
+/// A subscription is made by a member who may read its channel, but
+/// access narrows after that: a member is lowered, an agent beside its
+/// person is held below it, a deploy raises the channel's read role or
+/// drops the channel. So each delivery asks again, of the subscriber's
+/// standing and the channel's read role as they are when it is sent, and
+/// a record goes only to someone who may read it now. The subscriber is
+/// judged as itself, by `permit::decide`, as a signed request of its own
+/// would be: its membership, capped by its hold where one applies (an
+/// agent beside its person, rule 4). The subscription is kept: should the
+/// access come back, it delivers again.
+///
+/// The hold is the registry's to say, and asking it lets other requests
+/// run in the fragment meanwhile. So a check (`may_read`) asks it first,
+/// then reads the subscriber and its channel, and decides on that read
+/// alone: nothing read before the ask decides.
+///
+/// A record delivery waits on the queue after the fragment's outbox
+/// queued it, and is retried from there. So the consumer asks the
+/// fragment again before each send (`at_send`): the queue holds the URL
+/// and the record, and only the fragment knows whether its subscriber
+/// still reads them.
+namespace fragment.core.subscription
+
+/// Whether a record goes to a subscriber with `standing` (as itself) in a
+/// fragment of `visibility`, on a channel whose read role is now `read`
+/// (`None`: no longer declared, so read by no one). Only a member is
+/// delivered to: a subscription ends with its membership, and what
+/// anyone may read of a public fragment is not a reason to keep sending.
+pub fn delivers(visibility: fragment.proto.Visibility, standing: fragment.core.permit.Standing, read: Option<fragment.proto.Role>) -> bool {
+    let .Some(read) = read else { return false }
+    standing.member.is_some() && (fragment.core.permit.decide(fragment.core.permit.Facts { visibility, standing, action: fragment.core.permit.Action.Read(read) }) is .Allow(_))
+}
+
+/// What a fragment holds of a subscriber and its channel, read in one turn
+/// (no await between): its standing as itself, but its hold, and the
+/// channel's read role (`None`: no longer declared).
+@derive(Copy, Eq)
+pub struct Read {
+    pub visibility: fragment.proto.Visibility,
+    pub standing: fragment.core.permit.Standing,
+    pub channel: Option<fragment.proto.Role>,
+}
+
+/// Whether a subscriber may read its channel now (`delivers`), from what
+/// `read` answers (`None`: no member, or, of a delivery, its subscription
+/// gone). Its hold applies only to an agent beside its person (permit rule
+/// 4), so it is asked (`ask`: the registry, or its signed request) only of
+/// one; asking lets other requests run, so `read` is asked again after,
+/// and that read alone decides (FIN-656). A member lowered or gone, a
+/// channel raised or dropped, or a subscription ended while the registry
+/// answered is sent nothing. One beside its person read again is asked of
+/// once at most: its hold, asked already, is the registry's, not the
+/// fragment's. A hold is viewer or editor (permit rule 4), so where the
+/// answer is the same held at viewer as unheld, no hold changes it, and
+/// none is asked (an agent beside its person on a viewers' channel). An
+/// ask that fails is the check's failure.
+pub fn may_read<E>(read: () -> Result<Option<Read>, E>, ask: () -> Result<Option<fragment.proto.Role>, E>) -> Result<bool, E> {
+    let asked = false
+    let held: Option<fragment.proto.Role> = .None
+    // at most twice: once asked, the next read decides
+    loop {
+        let .Some(r) = read()? else { return .Ok(false) }
+        let matters = delivers_held(r, .Some(fragment.proto.Role.Viewer)) != delivers_held(r, .None)
+        if !r.standing.beside_person || !matters || asked {
+            return .Ok(delivers_held(r, held))
+        }
+        asked = true
+        held = ask()?
+    }
+}
+
+/// `delivers` of a subscriber as read, held at `held`.
+priv fn delivers_held(r: Read, held: Option<fragment.proto.Role>) -> bool {
+    delivers(r.visibility, fragment.core.permit.Standing { held, ..r.standing }, r.channel)
+}
+
+/// What the fragment answered when the consumer asked whether a queued
+/// record may still go (`delivers`, asked by the fragment).
+@derive(Copy, Eq)
+pub enum Asked {
+    Yes,
+    No,
+    /// No answer came (unreachable, another release, an error).
+    Unanswered,
+}
+
+/// What the consumer does with one queued record delivery.
+@derive(Copy, Eq)
+pub enum AtSend {
+    Send,
+    /// Acked unsent: its subscriber may not read it now.
+    Withhold,
+    /// Tried again later: whether it may go is not known.
+    Retry,
+}
+
+/// The consumer's step for a queued record, from what its fragment said:
+/// `None` when it could not be asked (a delivery that names no
+/// subscription), which never sends.
+pub fn at_send(asked: Option<Asked>) -> AtSend {
+    match asked {
+        .Some(.Yes) => AtSend.Send,
+        .Some(.No) | .None => AtSend.Withhold,
+        .Some(.Unanswered) => AtSend.Retry,
+    }
+}
+

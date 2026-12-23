@@ -1,0 +1,71 @@
+namespace fragment.e2e
+
+/// The classes of a run given `only`, `except` and a shard.
+priv fn classes(only: Option<Vec<str>>, except: [str], shard: Option<u32>) -> (bool, bool) needs { e2e.All } {
+    fragment.e2e.node_classes(fragment.e2e.hosted.plan_local(only, except.to_vec(), shard, fragment.e2e.needs.Rung.Local))
+}
+
+/// Goal: a local run's node runs the container classes its sections
+/// use, and no other, so its boot builds no image a run never uses.
+/// Valid: the whole run and CI's first three shards run computers and
+/// no door, its last two (lanes/mod.rs SHARDS) neither; a run naming the door's
+/// lane runs doors; a section that only uses computers where the run
+/// has them (admin's pin) runs them too; sections that make none run
+/// neither (no container, no image). Method: the lanes' own plan.
+test "a local node runs only the containers its sections use" {
+    provide { e2e.Host } {
+    assert classes(.None, [], .None) == (true, false) // the whole run
+    for k in 1..=fragment.e2e.lanes.shards().len().to_u32() {
+        assert classes(.None, [], .Some(k)) == (k <= 3, false) // shard {k}: only the first three make computers
+    }
+    assert classes(.Some(["simplex-door"]), [], .None) == (false, true)
+    assert classes(.Some(["computers", "simplex-door"]), [], .None) == (true, true)
+    assert classes(.Some(["admin"]), [], .None) == (true, false) // admin uses computers where the run makes them
+    for (section, uses) in [("migrations", "its people's computer's schema"), ("restart", "an own key's computer")] {
+        assert classes(.Some([section.clone()]), [], .None) == (true, false) // {section} uses computers: {uses}
+    }
+    assert classes(.Some(["auth", "create", "keys"]), [], .None) == (false, false)
+    // a wipe finishes on a node with no computers' class (FIN-661)
+    assert classes(.Some(["billing", "governance", "move"]), [], .None) == (false, false) // their wipes need no computer
+    assert classes(.Some(["chat"]), [], .None) == (true, false) // this machine's Docker
+    }
+}
+
+/// Goal: each node's models are a deployment's, as the cell reads them,
+/// the plain node's listing three routes and its third on its own name.
+/// Method: the cell's own parse of each, the fake on a loopback port.
+test "the nodes models are a deployments" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let plain = fragment.core.models.Models.parse(.Some("${std.json.encode(fragment.e2e.plain_models())}"), book, false)?
+    assert plain.ids_by_name().choices.map({ c => c.name.clone() }) == ["cheap", "medium", fragment.e2e.THIRD_ROUTE]
+    assert plain.route_named(fragment.e2e.THIRD_ROUTE).is_some()
+    fragment.core.models.Models.parse(.Some("${std.json.encode(fragment.e2e.repinned_models())}"), book, false)?
+    for models in [fragment.e2e.private_tier_models("http://127.0.0.1:1"), fragment.e2e.private_tier_open_ears_models("http://127.0.0.1:1")] {
+        fragment.core.models.Models.parse(.Some("${std.json.encode(models)}"), book, true)?
+    }
+}
+
+/// Goal: a Worker's JSON line is read from a node's log whether the
+/// node runs one Worker (the line alone) or several (`[<worker>] `
+/// before it, as wrangler writes it), and nothing else is read as one.
+/// Method: a log of each kind of line, as written 2026-11-20.
+test "a workers json lines are read past its name" {
+    provide { e2e.Host } {
+        let log = "[fragment] {\"egress\":\"swap\",\"status\":200}\n{\"egress\":\"api\"}\n[fragment--admin] {\"n\":1}\n[wrangler:info] Ready on http://127.0.0.1:1\n[1,2] not a line of ours\n[Bad Name] {\"n\":2}\n  [fragment] {\"n\":3}  \n"
+        let read = fragment.e2e.logged_json(log)
+        assert read == [js.obj([("egress", js.text("swap")), ("status", js.of(200i64))]), js.obj([("egress", js.text("api"))]), js.obj([("n", js.of(1i64))]), js.obj([("n", js.of(3i64))])]
+    }
+}
+
+/// Goal: on celld (`FRAGMENT_E2E_RUNTIME=celld`) a Worker's JSON line
+/// is read past celld's own log line, whichever console call wrote it,
+/// and celld's other lines are not read as one.
+/// Method: lines as `celld dev` wrote them on 2026-11-24 (its
+/// `console.error` and `console.warn` with their level before the line).
+test "a workers json lines are read past celld s log line" {
+    provide { e2e.Host } {
+        let log = "2026-11-24T21:41:57.320083Z  INFO cell_console: {\"egress\":\"swap\",\"grantsMs\":1,\"ownMs\":62}\n2026-11-24T21:41:57.4Z  INFO cell_console: ERROR {\"n\":1}\n2026-11-24T21:41:57.5Z  INFO cell_console: WARN {\"n\":2}\n2026-11-24T21:41:57.6Z  INFO celld::container_krun: {\"event\":\"bridge.boot\"} event=\"container_output\"\n2026-11-24T21:41:57.7Z  INFO cell_console: not json\n"
+        let read = fragment.e2e.logged_json(log)
+        assert read == [js.obj([("egress", js.text("swap")), ("grantsMs", js.of(1i64)), ("ownMs", js.of(62i64))]), js.obj([("n", js.of(1i64))]), js.obj([("n", js.of(2i64))])]
+    }
+}

@@ -1,0 +1,100 @@
+/// What the Rust's own simulator (fpac 61c454c, crates/store/tests/sim.rs,
+/// a release build) ends each of these runs with. RUN: the seed, sealed,
+/// stormy; the crashes, the wrong answers served, the reads, the reads
+/// that failed; and the SHA-256 of every object's name and bytes, the head
+/// and the count of gets. STEP: the step crashed at; the steps; the same
+/// SHA-256. Equal here means the same objects, byte for byte, and the same
+/// calls to the remote.
+namespace fpac_store.sim
+
+/// Every object's name and bytes, the head and the count of gets.
+pub fn digest_of(w: World) -> str {
+    let h = std.crypto.Sha256.new()
+    for (n, b) in w.remote.objects.entries_view() {
+        let line: Vec<u8> = []
+        line.push_bytes(std.bytes.of_str(n))
+        line.push(0)
+        line.push_u64_le(b.len())
+        h.update(line)
+        h.update(b)
+    }
+    if w.platform.head is .Some(head) {
+        h.update(std.bytes.of_str(head.encode()))
+    }
+    let gets: Vec<u8> = []
+    gets.push_u64_le(w.remote.gets)
+    h.update(gets)
+    fpac_remote.hex(h.finish())
+}
+
+/// Stops the test unless the run `run` ended as the Rust's did. Answers
+/// whether the table has it.
+pub fn as_the_rust(run: str, got: str) -> bool {
+    for row in rust_rows() {
+        if row.starts_with("$run ") {
+            assert row == "$run $got"
+            return true
+        }
+    }
+    false
+}
+
+priv fn rust_rows() -> Vec<str> {
+    [
+        "RUN 1 0 0 9 0 208 0 2faedecc6fbadc783b6d6b5ccb517071d058b0ea3b6b5152c5eef0ae8644ff6e",
+        "RUN 1 0 1 9 218 208 0 b0df3648af482dc3f96979352708e270244213ccd8d3d56fbd0515455fb86785",
+        "RUN 1 1 0 9 0 208 0 2b4ae98cd57cb79e68e8c6e3d1e1a207c7ac9a510a745c2b56c9d14fb5f98786",
+        "RUN 1 1 1 9 192 208 0 a05d80aeff4a51967f8bf10ced5373795dc17bdd139ab9dc9a6c6438766a2be6",
+        "RUN 2 0 0 11 0 158 0 c9dcac09bf101b2ef01112c694103808ecfba1271ecf659e340e5ce76f314ff3",
+        "RUN 2 0 1 11 239 158 0 44fe05954ee393326a1d1b6e840c12daea2d3fe942d3983446c8d58ccccd2b14",
+        "RUN 2 1 0 11 0 158 0 c5bdc9270479b838e92321a65d34dee7ecd697dab1e396920b2c2504d09d8ff4",
+        "RUN 2 1 1 11 248 158 0 faba88eb69efc9f51ee5bedf6a8c8587f7d2342a9f06e877ec05ed82b6844c6d",
+        "RUN 3 0 0 9 0 210 0 82a5084adcd36462d55d582e6410a54a768656fd95d3bccec8c2dc7d8227fa0b",
+        "RUN 3 0 1 9 253 210 0 dfc82e9e6d0589d64127f1b7a7acb9921f03d56325bc032058cd2ce6ff36fdd0",
+        "RUN 3 1 0 9 0 210 0 7be5b239d22dc04c96d7444f2313dcb0b3cb38741e15054ef2464caa2140a461",
+        "RUN 3 1 1 9 300 210 0 6ec1b91fad4d1684bd4c67637bfae04c258f5e58f64c867af532934535c9a979",
+        "RUN 4 0 0 8 0 245 0 898157f10592c404e2ea6ee5d51dac59c57330355b088af82363d073c68a5075",
+        "RUN 4 0 1 8 275 245 0 d6f42f2f5674525fd0c7fbec7126d4c7d125a60ff903b3dc88fe4de8f747eea0",
+        "RUN 4 1 0 8 0 245 0 ad2995ca5b61fa8994b96fd90e8f97c2d848074ed066ceb0b0f11ad8fde695ba",
+        "RUN 4 1 1 8 307 245 0 3a33359dd313207d6d7f9f8f0ec2d6619e1c962c2142ae97ecfff01be212ff03",
+        "RUN 5 0 0 8 0 328 0 a5aa2d4ff27562974146db2e73bd39cc0d1a019581388a22ab8dbf0be51429d5",
+        "RUN 5 0 1 8 357 328 0 f8ee4191a8730bb3e5b2f9e9633d77478afd8e8521888297b82932d0ddbb5e6d",
+        "RUN 5 1 0 8 0 328 0 588131cbc84b6f1e6cd3ff5c42da38b862110cd3b977007c747ea847e2e9c4ee",
+        "RUN 5 1 1 8 401 328 0 ce89c87af05a2867907ce8b9577cd73dc710c468392e19a8373345f551da91ef",
+        "RUN 6 0 0 5 0 358 0 925b35a3b093d8e113236784f09932ddefda2d8a4e1a80e4de4bfe2e043205dc",
+        "RUN 6 0 1 5 275 358 0 0622b11c879ddc39b6550380e6dffe0fac493b7c1793d07bee58091f434f6371",
+        "RUN 6 1 0 5 0 358 0 de891d5afb4cccda99d49a9c51c5bc2d4d8ebd164af709e796740597a8dd93e6",
+        "RUN 6 1 1 5 294 358 0 d1f100fe4ec5a8135c282dc2037de1081f41eab03f8dd9a56e73a392953dec52",
+        "STEP 18446744073709551615 2848 82577e8d30ef25ac796a0199b45549f1b1b7750cf8317ebd0aebaa55ba9f41d8",
+        "STEP 1 0 5df2f7d7e392ce653b158104f7f37c36479fbbf31ccd351b165e8346eb337f34",
+        "STEP 98 0 b4b9f2eaaae27851d10e14cfc2f03e837ee6982c63ea2474c3e7d7bdd8ffcac3",
+        "STEP 195 0 b4b9f2eaaae27851d10e14cfc2f03e837ee6982c63ea2474c3e7d7bdd8ffcac3",
+        "STEP 292 0 8fba002019963a59e007ebca6a8ca51e13eb387cc9b46fbac5c279408ff491c2",
+        "STEP 389 0 8fba002019963a59e007ebca6a8ca51e13eb387cc9b46fbac5c279408ff491c2",
+        "STEP 486 0 8fba002019963a59e007ebca6a8ca51e13eb387cc9b46fbac5c279408ff491c2",
+        "STEP 583 0 8fba002019963a59e007ebca6a8ca51e13eb387cc9b46fbac5c279408ff491c2",
+        "STEP 680 0 8fba002019963a59e007ebca6a8ca51e13eb387cc9b46fbac5c279408ff491c2",
+        "STEP 777 0 80ba1999f62601ff9b12f0e3dfc04bc71db9ca20ee71e55da0075f5802910944",
+        "STEP 874 0 80ba1999f62601ff9b12f0e3dfc04bc71db9ca20ee71e55da0075f5802910944",
+        "STEP 971 0 7aac0b901f7aad07916d1168b661495f549f2745be97b6b16ea688ee4a38d9aa",
+        "STEP 1068 0 7aac0b901f7aad07916d1168b661495f549f2745be97b6b16ea688ee4a38d9aa",
+        "STEP 1165 0 7aac0b901f7aad07916d1168b661495f549f2745be97b6b16ea688ee4a38d9aa",
+        "STEP 1262 0 140cd3da6bd6747e7f000af077e87d95b37db51532a326589835cbd12f0dce78",
+        "STEP 1359 0 140cd3da6bd6747e7f000af077e87d95b37db51532a326589835cbd12f0dce78",
+        "STEP 1456 0 140cd3da6bd6747e7f000af077e87d95b37db51532a326589835cbd12f0dce78",
+        "STEP 1553 0 140cd3da6bd6747e7f000af077e87d95b37db51532a326589835cbd12f0dce78",
+        "STEP 1650 0 140cd3da6bd6747e7f000af077e87d95b37db51532a326589835cbd12f0dce78",
+        "STEP 1747 0 140cd3da6bd6747e7f000af077e87d95b37db51532a326589835cbd12f0dce78",
+        "STEP 1844 0 140cd3da6bd6747e7f000af077e87d95b37db51532a326589835cbd12f0dce78",
+        "STEP 1941 0 edfcc91d6108e41ff948ff5cf9a8181eb09b31313954b7437a494adc68acb248",
+        "STEP 2038 0 edfcc91d6108e41ff948ff5cf9a8181eb09b31313954b7437a494adc68acb248",
+        "STEP 2135 0 dae0cd55c79fa12ba46382e14753d0e05183c196143d5bdbd012551ac2d73f1a",
+        "STEP 2232 0 dae0cd55c79fa12ba46382e14753d0e05183c196143d5bdbd012551ac2d73f1a",
+        "STEP 2329 0 dae0cd55c79fa12ba46382e14753d0e05183c196143d5bdbd012551ac2d73f1a",
+        "STEP 2426 0 4a444ebd6dcc8249609abf24ac06724cfb71351db1820ac130b9976c28150d4e",
+        "STEP 2523 0 4a444ebd6dcc8249609abf24ac06724cfb71351db1820ac130b9976c28150d4e",
+        "STEP 2620 0 d4594f120d79953cbb76b960d0b2593f38e798dd5fac993eaf16857f4a61d4c9",
+        "STEP 2717 0 77fbbc772dee804753714ef63d07b0f57769ab99e059128d74cc17b6c976fe08",
+        "STEP 2814 0 18ac7eb587b7b55a7b6a4c0d26d09ca129619fade8ad0c5918f343eb13f739f5",
+    ]
+}

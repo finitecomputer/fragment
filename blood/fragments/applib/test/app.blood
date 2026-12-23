@@ -1,0 +1,66 @@
+namespace applib_test
+
+@export("app")
+pub fn main() needs { app.Host } {
+    app.serve({ mut ops =>
+        ops.query("parts", { it, _ => try in_parts(it) })
+        ops.query("prose", { it, _ => try prose(it) })
+        ops.query("asked", { it, _ => try asked(it) })
+        ops.query("buttoned", { it, _ => try buttoned(it) })
+        ops.query("ended", { it, _ => try ended(it) })
+        ops.query("waiting", { it, _ => try waiting(it) })
+        ops.query("onWork", { it, _ => try on_work(it) })
+        ops.query("turnOf", { it, _ => try turn_of(it) })
+        ops.query("continuations", { it, _ => try continuations(it) })
+        ops.query("menuOf", { it, _ => try menu_of(it) })
+        ops.query("typed", { it, _ => try typed(it) })
+        ops.query("relaysOf", { it, _ => try relays_of(it) })
+        ops.query("edited", { it, _ => try edited(it) })
+    })
+}
+
+@derive(app.Shape) struct Long { text: str, max: Option<f64> }
+@derive(app.Shape) struct Body { body: Option<std.json.Value>, name: Option<str>, poster: Option<str> }
+@derive(app.Shape) struct Record { record: std.json.Value, door: app.Door, me: Option<str>, name: Option<str> }
+@derive(app.Shape) struct Turn { agent: str, fragment: str, seq: i64 }
+@derive(app.Shape) struct Text { text: str, door: Option<str> }
+@derive(app.Shape) struct Line { text: str, menu: Vec<applib.Command>, bot: Option<str> }
+
+fn body(it: Body) -> std.json.Value { it.body.clone() ?? std.json.Value.Null }
+
+/// `max` as JavaScript has it: `NaN` and what is not there come as nothing.
+fn in_parts(it: Long) -> Vec<str> fails { base.Oops } { applib.parts(it.text, (it.max ?? 0.0).to_u64())? }
+
+/// Each line of prose marked, for a caller whose function is JavaScript's.
+fn prose(it: Text) -> str fails { base.Oops } { applib.prose(it.text, { l => "\u{1}$l" }) }
+
+fn asked(it: Body) -> Option<str> fails { base.Oops } { applib.asked(body(it)) }
+fn buttoned(it: Body) -> Option<applib.Buttoned> fails { base.Oops } { applib.buttoned(body(it)) }
+fn ended(it: Body) -> Option<str> fails { base.Oops } { applib.ended(body(it), it.name ?? "Your agent") }
+fn waiting(it: Body) -> str fails { base.Oops } { applib.waiting(body(it)) }
+fn turn_of(it: Turn) -> str fails { base.Oops } { applib.turn_of(it.agent, it.fragment, it.seq) }
+fn continuations(it: Text) -> Vec<str> fails { base.Oops } { applib.continuations(it.text) }
+fn menu_of(it: Body) -> Option<Vec<applib.Command>> fails { base.Oops } { applib.menu_of(body(it), it.poster ?? "") }
+fn relays_of(it: Body) -> Vec<str> fails { base.Oops } { applib.relays_of(body(it)) }
+fn edited(it: Text) -> str fails { base.Oops } { applib.edited(it.door ?? "", it.text) }
+
+@derive(app.Shape) struct Command { command: str, args: str }
+
+fn typed(it: Line) -> Option<Command> fails { base.Oops } {
+    let t = applib.typed(it.text, it.menu, it.bot.clone()) ?? return .None
+    .Some(Command { command: t.command, args: t.args })
+}
+
+fn on_work(it: Record) -> std.json.Value fails { base.Oops } {
+    match applib.on_work(it.record, it.door, it.me ?? "", it.name ?? "Your agent") {
+        .Not(why) => js.obj([("why", js.text(why))]),
+        .Ask(text) => js.obj([said("ask"), ("text", js.text(text))]),
+        .Menu => js.obj([said("menu")]),
+        .Question { turn, text } => js.obj([said("question"), ("turn", js.text(turn)), ("text", js.text(text))]),
+        .Start(turn) => js.obj([said("start"), ("turn", js.text(turn))]),
+        .End { turn, text } => js.obj([said("end"), ("turn", js.text(turn)), ("text", match text { .Some(t) => js.text(t), .None => std.json.Value.Null })]),
+        .Closed(turn) => js.obj([said("closed"), ("turn", js.text(turn))]),
+    }
+}
+
+fn said(kind: str) -> (str, std.json.Value) { ("kind", js.text(kind)) }

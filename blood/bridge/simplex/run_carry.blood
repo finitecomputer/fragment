@@ -1,0 +1,359 @@
+/// The files under way: each send's and receive's place, until it ends or is
+/// given up on.
+namespace fragment.bridge.simplex.run
+
+/// A reply's file, to its owner's app: asked of the core while its link
+/// is bound and in step, its core up, and fewer than `SENDING_MAX` are
+/// under way; else its copy let go and its note sent in its place (held
+/// with the replies while the ratchet synchronizes, as text is).
+fn Manager.send_file(mut me: Manager, f: str, o: Outgoing) needs { bridge.All } {
+    let i = match me.slot(f) {
+        .Some(i) => i,
+        .None => return let_go(o.path),
+    }
+    let asked = seq.keep(me.slots[i].pending.values(), { c => c is .SendFile { .. } }).len()
+    let sending = me.slots[i].saved.sending.len() + asked
+    let ready = me.slots[i].up && me.slots[i].core.is_some() && !me.slots[i].saved.link.syncing && o.path.starts_with("/") && sending < SENDING_MAX
+    let to: Option<i64> = if ready { me.slots[i].saved.link.contact() } else { .None }
+    let contact = match to {
+        .Some(c) => c,
+        .None => {
+            fragment.bridge.log.event("simplex.file_kept", js.obj([
+                ("agent", js.text(f)),
+                ("why", js.text("its link cannot send it now")),
+                ("sending", js.of(sending)),
+            ]))
+            return me.kept(f, o.path, o.kind)
+        }
+    }
+    me.act(f, fragment.bridge.simplex.link.Action.Ask(fragment.bridge.simplex.wire.Cmd.SendFile { contact, path: o.path.clone(), kind: o.kind }))
+    if !me.slots[i].pending.values().any({ c => c is .SendFile { path, .. } && path == o.path }) {
+        me.kept(f, o.path, o.kind)
+    }
+}
+
+/// A file of a reply's that does not go: its copy let go, its note sent.
+fn Manager.kept(mut me: Manager, f: str, path: str, kind: fragment.bridge.simplex.wire.Kind) needs { bridge.All } {
+    let_go(path)
+    me.apply(f, fragment.bridge.simplex.link.Input.Reply(kept_note(kind.words())))
+}
+
+/// The core's answer to a file's send: the file it made of it, kept
+/// (`Saved::sending`) until its upload ends; or, none (refused), its
+/// copy let go and its note sent.
+fn Manager.sent(mut me: Manager, f: str, path: str, kind: fragment.bridge.simplex.wire.Kind, resp: fragment.bridge.simplex.wire.Resp) needs { bridge.All } {
+    let folder = paths.file_name(paths.parent(path) ?? "")
+    let file: Option<i64> = match resp {
+        .Items(items) => match seq.find(items, { x => !x.received }) {
+            .Some(x) => match x.file {
+                .Some(r) => .Some(r.id),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+    let i = match me.slot(f) {
+        .Some(i) => i,
+        .None => return let_go(path),
+    }
+    if file is .Some(id) && folder is .Some(folder) {
+        let _ = me.slots[i].saved.sending.insert(id, Sending { folder: folder.clone(), kind })
+        let _ = me.slots[i].sends.insert(id, clock.now())
+        assert me.slots[i].saved.sending.len() <= SENDING_MAX // the sends under way are bounded
+        me.stored(i)
+        fragment.bridge.log.event("simplex.file_sending", js.obj([("agent", js.text(f)), ("file", js.of(id)), ("kind", js.text(kind.words()))]))
+    } else {
+        fragment.bridge.log.event("simplex.file_unsendable", js.obj([("agent", js.text(f))]))
+        me.kept(f, path, kind)
+    }
+}
+
+/// A send under way, ended: sent (`ok`), failed, or given up on. Its
+/// copy let go and it is forgotten; one that did not arrive is said so.
+/// One it does not name (ended already, or another life's it let go)
+/// is nothing.
+fn Manager.send_ended(mut me: Manager, f: str, id: i64, ok: bool) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    let _ = me.slots[i].sends.remove(id)
+    let sending = me.slots[i].saved.sending.remove(id) ?? return
+    remove_copy(me.slots[i].dir, sending.folder)
+    me.stored(i)
+    fragment.bridge.log.event("simplex.file_sent", js.obj([("agent", js.text(f)), ("file", js.of(id)), ("ok", js.yes(ok))]))
+    if !ok {
+        me.apply(f, fragment.bridge.simplex.link.Input.Reply(unsent_note(sending.kind.words())))
+    }
+}
+
+/// Each send under way past `SEND_WAIT_MS`: cancelled at the core
+/// (asked once: its answer settles nothing), its copy let go, its note
+/// sent. One the core sends anyway arrives after its note.
+fn Manager.sends_overdue(mut me: Manager, now: u64) needs { bridge.All } {
+    let wait = os.ms(SEND_WAIT_MS)
+    let overdue: Vec<(str, i64)> = []
+    for i in 0..me.slots.len() {
+        for (id, since) in me.slots[i].sends.pairs() {
+            if now.saturating_sub(since) >= wait {
+                overdue.push((me.slots[i].agent.fragment.clone(), id))
+            }
+        }
+    }
+    for (f, id) in overdue {
+        fragment.bridge.log.event("simplex.send_overdue", js.obj([("agent", js.text(f)), ("file", js.of(id)), ("waitMs", js.of(SEND_WAIT_MS))]))
+        me.act(f, fragment.bridge.simplex.link.Action.Ask(fragment.bridge.simplex.wire.Cmd.CancelSend { file: id }))
+        me.send_ended(f, id, false)
+    }
+}
+
+/// A sync still waiting reads the core's state every `RESYNC_MS` while
+/// its core is up. Never re-force an accepted negotiation: that replaces
+/// private keys for public keys already queued at the peer's SMP server.
+fn Manager.resync(mut me: Manager) needs { bridge.All } {
+    let now = clock.now()
+    let due: Vec<str> = []
+    for i in 0..me.slots.len() {
+        if !(me.slots[i].up && me.slots[i].saved.link.syncing) {
+            me.slots[i].resync_at = .None
+            continue
+        }
+        let at = me.slots[i].resync_at ?? now + os.ms(RESYNC_MS)
+        me.slots[i].resync_at = .Some(at)
+        if now >= at {
+            me.slots[i].resync_at = .Some(now + os.ms(RESYNC_MS))
+            due.push(me.slots[i].agent.fragment.clone())
+        }
+    }
+    for f in due {
+        fragment.bridge.log.event("simplex.resync", js.obj([("agent", js.text(f))]))
+        me.apply(f, fragment.bridge.simplex.link.Input.Resync)
+    }
+}
+
+/// Each invitation whose scan stalled, looked at again once its
+/// `RECHECK_MS` passed, while its core is up.
+fn Manager.recheck(mut me: Manager, now: u64) needs { bridge.All } {
+    let due: Vec<str> = []
+    for i in 0..me.slots.len() {
+        if me.slots[i].up && me.slots[i].recheck_at is .Some(t) && now >= t {
+            me.slots[i].recheck_at = .None
+            due.push(me.slots[i].agent.fragment.clone())
+        }
+    }
+    for f in due {
+        me.apply(f, fragment.bridge.simplex.link.Input.Recheck)
+    }
+}
+
+/// Each file waited for past `FILE_WAIT_MS`: its receiving cancelled at
+/// the core (`/fcancel`, so it stops trying), and its message posted
+/// with a note that it did not arrive. One that completes anyway is
+/// removed as it does (`file_event`).
+fn Manager.files_overdue(mut me: Manager, now: u64) needs { bridge.All } {
+    let wait = os.ms(FILE_WAIT_MS)
+    let overdue: Vec<(str, i64)> = []
+    for i in 0..me.slots.len() {
+        for (id, waited) in me.slots[i].files.pairs() {
+            if now.saturating_sub(waited.1) >= wait {
+                overdue.push((me.slots[i].agent.fragment.clone(), id))
+            }
+        }
+    }
+    for (f, id) in overdue {
+        let i = me.slot(f) ?? continue
+        let (inbound, _) = me.slots[i].files.remove(id) ?? continue
+        fragment.bridge.log.event("simplex.file_overdue", js.obj([("agent", js.text(f)), ("item", js.of(inbound.item)), ("waitMs", js.of(FILE_WAIT_MS))]))
+        me.abandon(f, id, Abandoned.Cancelling)
+        me.post(f, inbound, .None, .Some(file_note(inbound.kind, "did not arrive")))
+    }
+    me.cancels(now)
+}
+
+/// `id`'s receive asked of its core (`on`), or ended, in its link's file:
+/// whether its file holds it. A reservation that could not be written is
+/// undone, so asking again writes it, and no receive goes without one; a
+/// release stays done, and the link's next write (its delivered mark's,
+/// or any other) carries it, so no stale reservation outlives its
+/// transfer (Alex's reviews).
+fn Manager.reserve(mut me: Manager, f: str, id: i64, on: bool) -> bool needs { bridge.All } {
+    let i = me.slot(f) ?? return false
+    let changed = if on { me.slots[i].saved.receiving.insert(id) } else { me.slots[i].saved.receiving.remove(id) }
+    if !changed {
+        return true
+    }
+    if (try store(me.slots[i].dir, me.slots[i].saved)) is .Err(e) {
+        fragment.bridge.log.event("simplex.store_failed", js.obj([("agent", js.text(f)), ("error", js.text("$e"))]))
+        if on {
+            let _ = me.slots[i].saved.receiving.remove(id)
+        }
+        return false
+    }
+    true
+}
+
+/// `id` given up on (or its cancel settled), in its link's file: at most
+/// `ABANDONED_MAX`, the oldest settled let go first (then the oldest).
+fn Manager.abandon(mut me: Manager, f: str, id: i64, state: Abandoned) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    if me.slots[i].saved.abandoned.get(id) == .Some(state) {
+        return
+    }
+    if state == Abandoned.Cancelling {
+        me.slots[i].cancel_at = .None
+    }
+    // from receiving to given up on in one write (Alex's review)
+    let _ = me.slots[i].saved.receiving.remove(id)
+    let _ = me.slots[i].saved.abandoned.insert(id, state)
+    // bounded: a settled one goes for each past `ABANDONED_MAX`, never a
+    // cancel still to be taken (`forward` keeps those within it)
+    while me.slots[i].saved.abandoned.len() > ABANDONED_MAX {
+        let (oldest, _) = seq.find(me.slots[i].saved.abandoned.pairs(), { a => a.1 == Abandoned.Settled }) ?? break
+        let _ = me.slots[i].saved.abandoned.remove(oldest)
+    }
+    me.stored(i)
+}
+
+/// Each cancel still to be taken, asked of its core while it runs, every
+/// `CANCEL_RETRY_MS` until its answer settles it (`cancel_settled`):
+/// through holds (its core stopped), a writer full or gone (not sent),
+/// and restarts (its link's file keeps them). One already asked and not
+/// yet answered is not asked twice. It posts nothing.
+fn Manager.cancels(mut me: Manager, now: u64) needs { bridge.All } {
+    let due: Vec<(str, i64)> = []
+    for i in 0..me.slots.len() {
+        if !me.slots[i].up || me.slots[i].core.is_none() || !passed(me.slots[i].cancel_at, now) {
+            continue
+        }
+        let asked: Vec<i64> = seq.filter_map(me.slots[i].pending.values(), { c => if c is .CancelFile { file } { .Some(file) } else { .None } })
+        let any = false
+        for (id, a) in me.slots[i].saved.abandoned.pairs() {
+            if a == Abandoned.Cancelling && !seq.has(asked, id) {
+                any = true
+                due.push((me.slots[i].agent.fragment.clone(), id))
+            }
+        }
+        if any {
+            me.slots[i].cancel_at = .Some(now + os.ms(CANCEL_RETRY_MS))
+        }
+    }
+    for (f, id) in due {
+        me.act(f, fragment.bridge.simplex.link.Action.Ask(fragment.bridge.simplex.wire.Cmd.CancelFile { file: id }))
+    }
+}
+
+/// A file a forwarded message waits on: received once its description
+/// is ready, posted with its message once whole, or the message posted
+/// with a note once it will not arrive.
+fn Manager.file_event(mut me: Manager, f: str, resp: fragment.bridge.simplex.wire.Resp) needs { bridge.All } {
+    match resp {
+        // a file the link sent: its upload's end
+        .FileSent { file } => return me.send_ended(f, file, true),
+        .FileUnsent { file } => return me.send_ended(f, file, false),
+        .FileDone { file, .. } | .FileFailed { file } => {
+            let _ = me.reserve(f, file, false)
+        }
+        _ => {}
+    }
+    let i = me.slot(f) ?? return
+    match resp {
+        .FileReady { file } => {
+            if me.slots[i].files.contains(file) {
+                me.act(f, fragment.bridge.simplex.link.Action.Ask(fragment.bridge.simplex.wire.Cmd.Receive { file }))
+            }
+        }
+        .FileDone { file, path } => match me.slots[i].files.remove(file) {
+            .Some((inbound, _)) => {
+                let size = match inbound.file {
+                    .Some(r) => r.size,
+                    .None => 0,
+                }
+                let local = me.slots[i].received(inbound.kind, path, size)
+                me.post(f, inbound, .Some(local), .None)
+            }
+            // one given up on (`files_overdue`) that came anyway, its
+            // message posted with a note: nothing carries it, so it goes
+            .None if me.slots[i].saved.abandoned.contains(file) => {
+                let late = paths.join(paths.join(me.slots[i].dir, "files"), path)
+                let removed = (try files.remove_file(late)).is_ok()
+                fragment.bridge.log.event("simplex.file_late", js.obj([("agent", js.text(f)), ("file", js.of(file)), ("removed", js.yes(removed))]))
+                me.abandon(f, file, Abandoned.Settled)
+            }
+            // any other (one a restart resumed before its message's
+            // catch-up, or a completion said again) is left as it is:
+            // its message carries it
+            .None => fragment.bridge.log.event("simplex.file_unclaimed", js.obj([("agent", js.text(f)), ("file", js.of(file))])),
+        },
+        .FileFailed { file } => match me.slots[i].files.remove(file) {
+            .Some((inbound, _)) => me.post(f, inbound, .None, .Some(file_note(inbound.kind, "did not arrive"))),
+            .None => {
+                if me.slots[i].saved.abandoned.contains(file) {
+                    me.abandon(f, file, Abandoned.Settled)
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+/// The file a message of `kind` carried, as its core's files folder has it.
+fn Slot.received(me: Slot, kind: str, path: str, size: u64) -> fragment.bridge.runtime.LocalFile {
+    let name = fragment.bridge.simplex.wire.cut(base.last_part(path, "/"), 200).clone()
+    fragment.bridge.runtime.LocalFile { path: paths.join(paths.join(me.dir, "files"), path), media_type: media_type(kind, path).clone(), name, size, pin: fragment.bridge.runtime.Kept { v0: .None } }
+}
+
+/// An owner's message the link forwards: posted now, or once the file
+/// it carries is received.
+fn Manager.forward(mut me: Manager, f: str, inbound: fragment.bridge.simplex.link.Inbound) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    let file = match inbound.file {
+        .Some(x) => x.clone(),
+        .None => return me.post(f, inbound, .None, .None),
+    }
+    if file.size > FILE_BYTES_MAX {
+        return me.post(f, inbound, .None, .Some(file_note(inbound.kind, "was too large to carry here (${file.size / 1_000_000} MB)")))
+    }
+    let missed = file_note(inbound.kind, "did not arrive")
+    if me.slots[i].saved.abandoned.contains(file.id) {
+        // given up on before (a catch-up's forward again): its note
+        // again, by the same id, never a second wait
+        return me.post(f, inbound, .None, .Some(missed))
+    }
+    if file.path is .Some(path) {
+        // received already (a catch-up of one received before)
+        let local = me.slots[i].received(inbound.kind, path, file.size)
+        let _ = me.reserve(f, file.id, false)
+        return me.post(f, inbound, .Some(local), .None)
+    }
+    if me.slots[i].files.len() >= FILES_MAX && !me.slots[i].files.contains(file.id) {
+        fragment.bridge.log.event("simplex.files_bounded", js.obj([("agent", js.text(f)), ("max", js.of(FILES_MAX))]))
+        return me.dropped(f, inbound.item)
+    }
+    // no new file while the cancels still to be taken and the files
+    // waiting (each a cancel to come) would pass what the link keeps
+    // (Alex's review): nothing is asked of the core, and its message is
+    // posted with its note now, so no unsettled cancel is ever let go
+    // (the receives asked count, kept across restarts: one the core
+    // resumed holds its place, and is waited for again, never refused)
+    let unsettled = seq.keep(me.slots[i].saved.abandoned.values(), { a => a == Abandoned.Cancelling }).len()
+    let receiving = me.slots[i].saved.receiving.len()
+    let reserved = me.slots[i].saved.receiving.contains(file.id) || me.slots[i].files.contains(file.id)
+    if !reserved && unsettled + receiving >= ABANDONED_MAX {
+        fragment.bridge.log.event("simplex.files_held_back", js.obj([("agent", js.text(f)), ("unsettled", js.of(unsettled)), ("receiving", js.of(receiving))]))
+        return me.post(f, inbound, .None, .Some(missed))
+    }
+    // a catch-up's forward of one already waiting keeps its first time
+    let id = file.id
+    let waiting = me.slots[i].files.contains(id)
+    if !waiting {
+        let _ = me.slots[i].files.insert(id, (inbound.clone(), clock.now()))
+    }
+    // only a reservation its file holds is received: one not written is
+    // held back (its note now), never asked of the core
+    if !me.reserve(f, id, true) {
+        if !waiting && me.slots[i].files.remove(id) is .Some((held, _)) {
+            me.post(f, held, .None, .Some(missed))
+        }
+        return
+    }
+    // its description may not be ready yet: then FileReady asks again
+    me.act(f, fragment.bridge.simplex.link.Action.Ask(fragment.bridge.simplex.wire.Cmd.Receive { file: id }))
+}

@@ -1,0 +1,242 @@
+/// The source reader (source.blood), on types written for it: what it
+/// refuses, and what a change it reads does to the lock. The Rust's guard
+/// reads crates/proto with `syn` and refuses forms of Rust; each of its
+/// tests that is of Rust alone is named at the end of this file.
+namespace fragment.xtask.wire.source
+
+/// proto as one file of these items, after its pinned functions.
+priv fn proto(items: str) -> Source {
+    base.sure(try read([("lib.blood", "$HEAD$items")]), "a source")
+}
+
+priv const HEAD: str = "namespace fragment.proto\n\nfn default_true() -> bool {\n    true\n}\n\nfn is_true(b: bool) -> bool {\n    b\n}\n\n"
+
+/// A type's codec by hand, of these lines of `to_json` and `from_json_at`.
+priv fn codec(name: str, writes: str, reads: str) -> str {
+    "impl std.Json for $name {\n    fn to_json(x: Self, mut out: [u8], mut at: u64) {\n        $writes\n    }\n    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {\n        $name.from_json_at(bytes, mut at, 0)?\n    }\n    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {\n        $reads\n    }\n    fn absent() -> Self fails { std.json.Bad } {\n        fail js.missing(\"$name\")\n    }\n}\n"
+}
+
+/// A `Row` of one field and its codec, of these lines.
+priv fn row(field: str, write: str, read: str) -> str {
+    "@derive(Eq)\npub struct Row {\n    pub $field,\n}\n\n${codec("Row", "let o = js.Out.new()\n        $write\n        o.put(mut out, mut at)", "let f = js.fields(bytes, mut at, depth)?\n        Row { $read }")}"
+}
+
+/// Why a type of these is refused, as a route's answer or as what it takes.
+priv fn refused(src: Source, root: str) -> str {
+    let made = Schemas.new(true)
+    base.refusal(try made.of(src, "fragment.proto", root)).says
+}
+
+/// The lock of a type of these, with the facts its source says.
+priv fn lock_of(items: str, root: str, answers: bool) -> fragment.xtask.wire.lock.Facts {
+    let made = Schemas.new(answers)
+    let schema = base.sure(try made.of(proto(items), "fragment.proto", root), "a schema")
+    let none = js.obj([])
+    let defs = made.take()
+    let schemas = base.sure(if answers { try fragment.xtask.wire.openapi.components(defs, none) } else { try fragment.xtask.wire.openapi.components(none, defs) }, "the components")
+    let content = js.obj([("content", js.obj([("application/json", js.obj([("schema", schema)]))]))])
+    let doc = fragment.xtask.wire.shapes.doc_with([if answers { ("responses", js.obj([("200", content)])) } else { ("requestBody", content) }], schemas)
+    fragment.xtask.wire.lock.read(base.sure(try fragment.xtask.wire.lock.project_with(doc, made.facts.list()), "a lock"))
+}
+
+priv fn broken(was: str, now: str, root: str, answers: bool) -> Vec<str> {
+    fragment.xtask.wire.shapes.broken(lock_of(was, root, answers), lock_of(now, root, answers))
+}
+
+/// The review's five false passes at `8672f486`: each refused, or, where
+/// Blood's schema says what the Rust's hides, a break of the lock.
+test "the reviews false passes are refused" {
+    // 1. a default stated once beside nested branches: the checker refuses
+    // the one it cannot hold; and a schema made from the codec states each
+    // branch's own, so the change is a break
+    let all = fragment.xtask.wire.defaults.Controls.all()
+    for (shape, on, off) in [("fixture_nested_old", ["a", "b", "c"], [""]), ("fixture_nested_new", ["a", "b", ""], ["c"])] {
+        let says = fragment.xtask.wire.fixtures.kinded(shape, all, on, off).refused
+        assert says.contains("Nested.dock: a default its object states once, beside a condition branch with branches of its own") // {refused}
+    }
+    let kept = tagged("o.field_if(!is_true(dock), \"dock\", dock)", "f.or(\"dock\", default_true())?")
+    let changed = tagged("o.field_if(dock != std.Default.default(), \"dock\", dock)", "f.or(\"dock\", std.Default.default())?")
+    assert broken(kept, changed, "Kinds", true) == ["bound Kinds.b.dock default true"]
+    // 2. a forbidding of a field `b` reads as an enum of names
+    let says = fragment.xtask.wire.fixtures.moded("fixture_mode_new", all, fragment.xtask.wire.fixtures.ModeAs.Text, "Blue").refused
+    assert says.contains("Tagged.b.mode") && says.contains("FORBIDDINGS") // {refused}
+    let listed: fragment.xtask.wire.defaults.Controls = .{ forbiddings: ["Tagged.b.mode"], ..all.clone() }
+    assert fragment.xtask.wire.fixtures.moded("fixture_mode_new", listed, fragment.xtask.wire.fixtures.ModeAs.Text, "Blue").refused.contains("not any JSON")
+    // 3. a dotted wire name: the reader, the projection and the parser each refuse it
+    let dotted = row("mode: bool", "o.field(\"settings.mode\", x.mode)", "mode: f.need(\"settings.mode\")?")
+    assert refused(proto(dotted), "Row").contains("its codec's `o.field(\"settings.mode\", x.mode)` is a line this reader does not know")
+    let says = fragment.xtask.wire.shapes.refused(fragment.xtask.wire.shapes.routed("fixture_dotted_new", false))
+    assert says.contains("\"settings.mode\"") // {refused}
+    let (was, now) = ("type Row in object\nfield Row.id required string\n", "type Row in object\nfield Row.id required string\nfield Row.settings.mode required boolean\n")
+    assert fragment.xtask.wire.shapes.broken(base.sure(try fragment.xtask.wire.lock.facts(was), "facts"), base.sure(try fragment.xtask.wire.lock.facts(now), "facts")).is_empty() // read without its owners declared, it passes
+    let says = base.refusal(try fragment.xtask.wire.lock.parse(now)).says
+    assert says.contains("`Row.settings`, which no `type` line declares") // {refused}
+    // 4. an untagged enum told apart by constants its reader does not read:
+    // the reader refuses it; without it, both versions hold and nothing breaks
+    let written = fragment.xtask.wire.fixtures.write_shadow(.{ b: true, kind: "b", dock: false, n: .Some(300) }, false)
+    let read = base.sure(try fragment.xtask.wire.fixtures.read_shadow(written, true), "read")
+    assert read.b && read.dock
+    assert refused(proto("@derive(Eq, std.Json)\npub enum Shadow {\n    A { kind: str, dock: bool },\n    B { kind: str, n: u16 },\n}\n"), "Shadow").contains("its variants hold values, and nothing tells them apart (`tag`)")
+    assert fragment.xtask.wire.fixtures.shadow("fixture_shadow_old", true).refused == "" && fragment.xtask.wire.fixtures.shadow("fixture_shadow_new", false).refused == ""
+    assert fragment.xtask.wire.shapes.broken_by("fixture_shadow_old", "fixture_shadow_new", true).is_empty()
+    // 5. an alias dropped: the reader refuses it; without it, nothing breaks
+    let alias = row("flag: bool", "o.field(\"flag\", x.flag)", "flag: f.given(\"flag\")? ?? f.need(\"legacy\")?")
+    assert refused(proto(alias), "Row").contains("is a line this reader does not know") || refused(proto(alias), "Row").contains("its codec's `flag: f.given(")
+    assert fragment.xtask.wire.shapes.broken_by("fixture_alias_old", "fixture_alias_new", false).is_empty()
+}
+
+/// An enum tagged by `type`: `A {dock}`, true left out, and `B {dock}`,
+/// written and read as these say.
+priv fn tagged(write: str, read: str) -> str {
+    let writes = "let o = js.Out.new()\n        match x {\n            .A { dock } => {\n                o.field(\"type\", \"a\")\n                o.field_if(!is_true(dock), \"dock\", dock)\n            }\n            .B { dock } => {\n                o.field(\"type\", \"b\")\n                $write\n            }\n        }\n        o.put(mut out, mut at)"
+    let reads = "let start = at\n        let f = js.fields(bytes, mut at, depth)?\n        let kind: str = f.need(\"type\")?\n        match kind {\n            \"a\" => Kinds.A { dock: f.or(\"dock\", default_true())? },\n            \"b\" => Kinds.B { dock: $read },\n            _ => fail unknown_kind(start, kind),\n        }"
+    "@derive(Eq)\npub enum Kinds {\n    A { dock: bool },\n    B { dock: bool },\n}\n\n${codec("Kinds", writes, reads)}"
+}
+
+/// Each of the reader's refusals, on its fixture; where the rest of the
+/// check would pass the change it hides, that too.
+test "each source rule refuses its fixture" {
+    let unknown = "is a line this reader does not know"
+    let plain = "flag: f.need(\"flag\")?"
+    let flag = "o.field(\"flag\", x.flag)"
+    let rows: [(str, str, str); 21] = [
+        // told apart by nothing, or by a tag of another form
+        ("@derive(Eq, std.Json)\npub enum Row {\n    Docked { dock: bool },\n    Other(Row),\n}\n", "Row", "its variants hold values, and nothing tells them apart (`tag`)"),
+        ("@derive(Eq, std.Json)\n@std.Json(untagged: true)\npub enum Row {\n    A,\n}\n", "Row", "`@std.Json(untagged: true)`, which the wire does not support"),
+        ("@derive(Eq, std.Json)\n@std.Json(tag: \"type\")\npub enum Row {\n    @std.Json(rename: \"a.b\")\n    A { n: u16 },\n}\n", "Row", "`@std.Json(rename: \"a.b\")`, which the wire does not support"),
+        // an alias, a skip, or a rename of another form
+        ("@derive(Eq, std.Json)\npub struct Row {\n    @std.Json(alias: \"legacy\")\n    pub flag: bool,\n}\n", "Row", "`@std.Json(alias: \"legacy\")`, which the wire does not support"),
+        ("@derive(Eq, std.Json)\npub struct Row {\n    @std.Json(skip: true)\n    pub flag: bool,\n}\n", "Row", "`@std.Json(skip: true)`, which the wire does not support"),
+        ("@derive(Eq, std.Json)\n@std.Json(rename_all: \"SHOUTING\")\npub struct Row {\n    pub flag: bool,\n}\n", "Row", "a `rename_all` this reader does not know"),
+        // a reader of its own
+        (row("flag: bool", flag, "flag: lenient(f.need(\"flag\")?)"), "Row", "its codec names `lenient`, which is none of proto's functions"),
+        ("fn lenient(b: bool) -> bool {\n    b\n}\n\n${row("flag: bool", flag, "flag: lenient(f.need(\"flag\")?)")}", "Row", "its codec names fragment.proto.lenient, which is not pinned"),
+        // written and not read, read by another name, or another field's
+        (row("flag: bool", flag, ""), "Row", "its codec writes 1 and reads 0 of its 1 fields"),
+        (row("flag: bool", flag, "flag: f.need(\"legacy\")?"), "Row", "flag is written as flag and read as legacy"),
+        (row("flag: bool", "o.flat(x.flag)", plain), "Row", "its codec writes 0 and reads 1 of its 1 fields"),
+        // left out as one value, and read back as another
+        (row("flag: bool", "o.field_if(!skip(x.flag), \"flag\", x.flag)", plain), "Row", unknown),
+        (row("flag: bool", "o.field_if(!is_true(x.flag), \"flag\", x.flag)", "flag: f.or(\"flag\", std.Default.default())?"), "Row", "flag is left out as true, and its reader fills in false"),
+        (row("flag: bool", "o.field_if(!is_true(x.flag), \"flag\", x.flag)", plain), "Row", "flag is left out and must be there"),
+        // types it does not know
+        ("@derive(Eq, std.Json)\npub struct Row {\n    pub after: std.time.Duration,\n}\n", "Row", "`std.time.Duration`, named in fragment.proto, is no type of the wire's"),
+        ("@derive(Eq, std.Json)\npub struct Row {\n    pub m: sorted.Map<u16, u16>,\n}\n", "Row", "`sorted.Map<u16, u16>`, named in fragment.proto, is no type of the wire's"),
+        ("@derive(Eq, std.Json)\npub struct Row {\n    pub a: Option<Option<u16>>,\n}\n", "Row", "an `Option` of an `Option`"),
+        ("@derive(Eq, std.Json)\npub struct Row<T> {\n    pub t: T,\n}\n", "Row", "`T`, named in fragment.proto, is no type of the wire's"),
+        // no codec, two, or a field of no known form
+        ("@derive(Eq)\npub struct Row {\n    pub flag: bool,\n}\n", "Row", "its codec is a derive's or one by hand, one of them"),
+        ("@derive(Eq, std.Json)\npub struct Row {\n    pub flag: bool,\n}\n\n${codec("Row", "", "")}", "Row", "its codec is a derive's or one by hand, one of them"),
+        ("@derive(Eq, std.Json)\npub struct Row {\n    pub flag: bool = true,\n}\n", "Row", "`flag: bool = true`, which the wire does not support"),
+    ]
+    for (text, root, says) in rows {
+        let found = refused(proto(text), root)
+        assert found.contains(says) // {text}: {found}
+    }
+    // a type marked open that OPEN does not list, and an `Eq` of its own
+    let open = Schemas.new(true)
+    let src = proto("/// A row.\n///\n/// Open (`x-fragment-open`, docs/wire): read past.\n@derive(std.Json)\npub struct Row {\n    pub flag: bool,\n}\n\nimpl Eq for Row {\n    fn eq(me: Row, other: Row) -> bool {\n        true\n    }\n}\n")
+    let _ = base.sure(try open.of(src, "fragment.proto", "Row"), "a schema")
+    let says = base.refusal(try guard(open, Schemas.new(false), sorted.Set.new())).says
+    assert says.contains("Row: marked open, and not listed in OPEN") && says.contains("Row: compared by hand: a codec of the wire's that says more than a field at a time") // {refused}
+    // what the rest of the check would pass: a reader hook a schema does not see
+    assert fragment.xtask.wire.shapes.broken_by("fixture_hooked_old", "fixture_hooked_new", false).is_empty()
+    // and one the Rust's schema by hand hides, which Blood's, made from the
+    // codec, shows
+    assert fragment.xtask.wire.shapes.broken_by("fixture_lying_old", "fixture_lying_new", false).is_empty()
+    let (was, now) = (row("b: u16", "o.field(\"b\", x.b)", "b: f.need(\"b\")?"), row("c: u16", "o.field(\"c\", x.c)", "c: f.need(\"c\")?"))
+    assert broken(was, now, "Row", false) == ["field Row.b required integer", "field Row.c required integer"]
+    // what passes: the wire's forms, the pinned functions among them
+    let held = row("flag: bool", "o.field_if(!is_true(x.flag), \"flag\", x.flag)", "flag: f.or(\"flag\", default_true())?")
+    assert broken(held, held, "Row", true).is_empty()
+}
+
+/// The review's five false passes at `375914c1`, and the second review's:
+/// each is refused, or, the fallback an unknown name reads as, a lock fact
+/// that breaches; and without the rule each would pass.
+test "the round nine false passes are refused" {
+    // 1. an input fallback: a fact now, so dropping it breaches, and adding it does not
+    assert broken(kinds(true), kinds(false), "Kind", false) == ["other Kind other"]
+    assert broken(kinds(false), kinds(true), "Kind", false).is_empty() // adding it is no break
+    assert fragment.xtask.wire.shapes.broken_by("fixture_other_old", "fixture_other_new", false).is_empty() // the schema alone does not hold it
+    let says = base.refusal(try fragment.xtask.wire.lock.parse("type R in union(kind)\nvalue R A\nother R B\n")).says
+    assert says.contains("`other R B`, of a value `R` does not have") // {refused}
+    // 2. a condition that omits a value not the default: refused; without the
+    // rule both versions hold and nothing breaks, though `true` is lost
+    let written = fragment.xtask.wire.fixtures.write_flag(.{ on: true }, "flag", .Some(true))
+    assert written == js.obj([])
+    assert !base.sure(try fragment.xtask.wire.fixtures.read_flag(written, "flag", false), "read").on // true written, false read
+    let skipped = row("flag: bool", "o.field_if(!is_true(x.flag), \"flag\", x.flag)", "flag: f.or(\"flag\", std.Default.default())?")
+    assert refused(proto(skipped), "Row").contains("flag is left out as true, and its reader fills in false")
+    assert fragment.xtask.wire.fixtures.flag("fixture_skipped_old", "flag", false, .None).refused == ""
+    assert fragment.xtask.wire.fixtures.flag("fixture_skipped_new", "flag", false, .Some(true)).refused == ""
+    assert fragment.xtask.wire.shapes.broken_by("fixture_skipped_old", "fixture_skipped_new", true).is_empty()
+    // 3. two definitions of one type, or two codecs of it
+    let once = "@derive(Eq, std.Json)\npub struct Row {\n    pub flag: bool,\n}\n"
+    assert unread("namespace fragment.proto\n\n$once\n$once").contains("fragment.proto.Row is two types")
+    let by_hand = codec("Row", "", "")
+    assert unread("namespace fragment.proto\n\n$by_hand\n$by_hand").contains("fragment.proto.Row has two codecs")
+    // 4. an `Eq` by hand that says any two are the same: listed or refused
+    // (above); without the rule both versions hold, though `{}` reads false
+    // before and true after
+    assert !base.sure(try fragment.xtask.wire.fixtures.read_alike(js.obj([]), false), "read").on
+    assert base.sure(try fragment.xtask.wire.fixtures.read_alike(js.obj([]), true), "read").on
+    assert fragment.xtask.wire.fixtures.alike("fixture_debugged_old", false).refused == "" && fragment.xtask.wire.fixtures.alike("fixture_debugged_new", true).refused == ""
+    assert fragment.xtask.wire.shapes.broken_by("fixture_debugged_old", "fixture_debugged_new", true).is_empty()
+    // the second review: a reader that takes another name too
+    let legacy = row("flag: bool", "o.field(\"flag\", x.flag)", "flag: f.given(\"flag\")? ?? f.need(\"legacy\")?")
+    assert refused(proto(legacy), "Row").contains("is a line this reader does not know")
+    assert fragment.xtask.wire.shapes.broken_by("fixture_renamed_old", "fixture_renamed_new", false).is_empty()
+}
+
+/// An enum of names with a codec by hand, whose reader takes a name it does
+/// not know as `other`, or refuses it.
+priv fn kinds(open: bool) -> str {
+    let names = "@derive(Copy, Eq${if open { "" } else { ", std.Json" }})\n${if open { "" } else { "@std.Json(rename_all: \"snake_case\")\n" }}pub enum Kind {\n    A,\n    Other,\n}\n"
+    if !open { return names }
+    let said = "\nfn Kind.as_str(move me: Kind) -> str {\n    match me {\n        .A => \"a\",\n        .Other => \"other\",\n    }\n}\n\nfn Kind.parse(s: str) -> Option<Kind> {\n    match s {\n        \"a\" => .Some(Kind.A),\n        _ => .None,\n    }\n}\n\n"
+    "$names$said${codec("Kind", "js.write(std.json.encode(x.as_str()), mut out, mut at)", "let name: str = std.json.get_str(bytes, mut at)?\n        Kind.parse(name) ?? Kind.Other")}"
+}
+
+/// Why a file is refused as it is read.
+priv fn unread(text: str) -> str {
+    base.refusal(try read([("lib.blood", text.clone())])).says
+}
+
+/// What hid a rule from the Rust's guard and has a like in Blood (rounds ten
+/// and eleven): a pinned name that means another function where the codec
+/// stands, a pinned function edited, a type named as one of the language's,
+/// and a codec's lines outside those it reads.
+test "a name means what it does where the codec stands" {
+    let held = "o.field_if(!is_true(x.flag), \"flag\", x.flag)"
+    let reads = "flag: f.or(\"flag\", default_true())?"
+    // the nearest `is_true`, a namespace's own
+    let nested = "namespace fragment.proto.nested\n\nfn is_true(b: bool) -> bool {\n    true\n}\n\n${row("flag: bool", held, reads)}"
+    let src = base.sure(try read([("lib.blood", HEAD.clone()), ("nested.blood", nested)]), "a source")
+    let found = refused(src, "fragment.proto.nested.Row")
+    assert found.contains("its codec names fragment.proto.nested.is_true, which is not pinned") // {found}
+    // the pinned one, edited
+    let edited = HEAD.replace("    b\n", "    b || true\n")
+    let src = base.sure(try read([("lib.blood", "$edited${row("flag: bool", held, reads)}")]), "a source")
+    assert refused(src, "Row").contains("fragment.proto.is_true is not what PINNED says it is")
+    // a primitive's name, which a field's `u32` would name
+    assert unread("namespace fragment.proto\n\npub struct u32 {\n    pub n: u16,\n}\n").contains("is named as a type of the language's")
+    // a line that is none of the codec's own: beside the match, in its last
+    // arm, or in the functions every codec has alike
+    let src = tagged("o.field(\"dock\", dock)", "f.need(\"dock\")?")
+    for (was, now, says) in [
+        ("        o.put(mut out, mut at)", "        o.field(\"more\", 1)\n        o.put(mut out, mut at)", "`o.field(\"more\", 1)`"),
+        ("_ => fail unknown_kind(start, kind)", "_ => Kinds.A { dock: true }", "`_`"),
+        ("Kinds.from_json_at(bytes, mut at, 0)?", "Kinds.A { dock: true }", "`Kinds.A { dock: true }`"),
+        ("fail js.missing(\"Kinds\")", "Kinds.A { dock: true }", "`Kinds.A { dock: true }`"),
+    ] {
+        assert src.contains(was)
+        let found = refused(proto(src.replace(was, now)), "Kinds")
+        assert found.contains("its codec's $says is a line this reader does not know") // {found}
+    }
+    assert broken(src, src, "Kinds", true).is_empty()
+}
+
+// NOT PORTED: the_round_ten_false_passes_are_refused: of Rust's own forms: names through `use` and `pub use`, `cfg`, `cfg_attr`, `#[path]`, items inside a constant's block. Blood has none of them; what has a like there is "a name means what it does where the codec stands".
+// NOT PORTED: only_plain_forms_are_read: each row is a form of Rust (`mod`, `use`, globs, `extern crate`, macros, attributes, trait impls for aliases) or of its manifest. Blood's proto has no macro, import, alias or attribute the reader passes over: a line it does not know refuses the type ("each source rule refuses its fixture").
+// NOT PORTED: the_round_eleven_false_passes_are_refused: a shadowed trait, attribute macros, a `ty` of another module, impls inside a macro's tokens, `rustc`'s lint and proto's Cargo.toml. The first has its like in "a name means what it does where the codec stands"; a route's type is a name the reader looks up itself, so no `ty` stands between.

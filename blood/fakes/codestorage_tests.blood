@@ -1,0 +1,201 @@
+namespace fragment.fakes.codestorage
+
+priv fn get(url: str, token: str) -> (u16, std.json.Value) needs { task.All } {
+    curl(["-s", "-w", "\n%{http_code}", "-H", "authorization: Bearer $token", url.clone()])
+}
+
+/// curl's answer: its status (0 where none came) and its JSON (null where
+/// it is none).
+priv fn curl(args: [str]) -> (u16, std.json.Value) needs { task.All } {
+    let out = base.sure((try proc.Command.new("curl").args(args).output()), "curl runs")
+    let text = std.text.from_utf8_lossy(out.stdout)
+    let (body, code) = base.must(base.rsplit_once(text, "\n"), "curl writes the status last")
+    (base.must(nums.read_u16(code), "a status"), js.parse(body) ?? std.json.Value.Null)
+}
+
+/// A fake's options with an org key of its own, so its tokens are signed.
+priv fn signed() -> Options fails { fragment.crypto.BadKey } {
+    Options { org_key_pem: .Some(fragment.crypto.SigningKey.from_slice([5u8; 32])?.to_pkcs8_pem()) }
+}
+
+test "jwt scopes and repo claims" {
+    provide { task.Host } {
+        let cs = CodeStorage.start(signed()?)?
+        scope {
+            let served = fork { cs.serves() }
+            cs.seed_repo("r", [("a", std.bytes.of_str("1"))])
+            cs.seed_repo("s", [])
+            let good = cs.token("r", ["git:read"])
+            let (status, body) = get("${cs.url}/api/repos/r/branch?name=main", good)
+            assert status == 200 // $body
+            let (status, _) = get("${cs.url}/api/repos/s/branch?name=main", good)
+            assert status == 403 // another repo's token
+            let (status, _) = get("${cs.url}/api/repos/r/branch?name=main", "garbage")
+            assert status == 401
+            let write_only = cs.token("r", ["git:write"])
+            let (status, _) = get("${cs.url}/api/repos/r/files/metadata?ref=main", write_only)
+            assert status == 403 // missing git:read
+            cs.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        cs.free()
+    }
+}
+
+priv fn counts(of: [(str, u32)]) -> sorted.Map<str, u32> {
+    let m: sorted.Map<str, u32> = sorted.Map.new()
+    for one in of { let _ = m.insert(one.0.clone(), one.1) }
+    m
+}
+
+/// Goal: the counters a CLI test pins its requests with count what was
+/// asked, by route and by caller. Method: two callers (the org key signs
+/// both, as the subjects `fake` and another) ask known routes.
+test "requests are counted by route and subject" {
+    provide { task.Host } {
+        let cs = CodeStorage.start(signed()?)?
+        scope {
+            let served = fork { cs.serves() }
+            cs.seed_repo("r", [("a", std.bytes.of_str("1"))])
+            let token = cs.token("r", ["git:read"])
+            for _ in 0..2 {
+                assert get("${cs.url}/api/repos/r/branch?name=main", token).0 == 200
+            }
+            assert get("${cs.url}/api/repos/r/files/metadata?ref=main", token).0 == 200
+            assert get("${cs.url}/api/repos/r/branch?name=nope", "").0 == 401
+            let mine = cs.take_requests("fake")
+            assert mine == counts([("GET branch", 2), ("GET files/metadata", 1)])
+            assert cs.take_requests("").is_empty() // taking resets every count
+            assert get("${cs.url}/api/repos/r/branch?name=main", token).0 == 200
+            assert cs.take_requests("") == counts([("GET branch", 1)])
+            cs.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        cs.free()
+    }
+}
+
+/// Goal: a revoked token is refused and a later one is not, as a
+/// client that mints again after a refusal needs. Method: unsigned
+/// tokens before and after the lever.
+test "revoked tokens are refused and new ones pass" {
+    provide { task.Host } {
+        let cs = CodeStorage.start(Options {})?
+        scope {
+            let served = fork { cs.serves() }
+            cs.seed_repo("r", [("a", std.bytes.of_str("1"))])
+            let old = cs.token("r", ["git:read"])
+            assert get("${cs.url}/api/repos/r/branch?name=main", old).0 == 200
+            cs.revoke_tokens()
+            assert get("${cs.url}/api/repos/r/branch?name=main", old).0 == 401
+            let later = cs.token("r", ["git:read"])
+            assert later != old
+            assert get("${cs.url}/api/repos/r/branch?name=main", later).0 == 200
+            cs.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        cs.free()
+    }
+}
+
+priv fn send(method: str, url: str, token: str, body: Option<str>) -> (u16, std.json.Value) needs { task.All } {
+    let args: Vec<str> = ["-s", "-w", "\n%{http_code}", "-X", method.clone(), "-H"]
+    args.push("authorization: Bearer $token")
+    if body is .Some(b) {
+        for more in ["-H", "content-type: application/json", "--data", b.clone()] { args.push(more.clone()) }
+    }
+    args.push(url.clone())
+    curl(args)
+}
+
+/// Goal: a repo is deleted as the service deletes one: its calls are
+/// 404 from then, a delete again is 409 `repository_deleted` (a wipe run
+/// again reads it as done), it leaves the org's list, its name is never
+/// made again, and only `repo:write` on it deletes it. Method: a repo
+/// made through the API, deleted with the wrong token, then the right
+/// one, twice, then made again.
+test "a deleted repo is gone and its name never made again" {
+    provide { task.Host } {
+        let cs = CodeStorage.start(signed()?)?
+        scope {
+            let served = fork { cs.serves() }
+            let made = send("POST", "${cs.url}/api/repos", cs.token("todo--paul--abc", ["repo:write"]), .Some("{\"repo_name\":\"todo--paul--abc\"}"))
+            assert made.0 == 201 // its answer
+            let url = base.must(cs.repo_url("todo--paul--abc"), "made")
+            cs.seed_filler(1)
+            assert send("DELETE", "${cs.url}/api/repos/$url", cs.token(url, ["git:write"]), .None).0 == 403 // git:write deletes no repo
+            assert !cs.repo_deleted(url)
+            let gone = send("DELETE", "${cs.url}/api/repos/$url", cs.token(url, ["repo:write"]), .None)
+            assert gone.0 == 200 // its answer
+            assert js.at(gone.1, "repo_name") == js.of("todo--paul--abc")
+            assert cs.repo_deleted(url)
+            assert cs.repo_name(url) == .Some("todo--paul--abc") // a deleted repo's name is known
+            let again = send("DELETE", "${cs.url}/api/repos/$url", cs.token(url, ["repo:write"]), .None)
+            assert again.0 == 409 && js.at(again.1, "code") == js.text("repository_deleted") // a delete again
+            assert get("${cs.url}/api/repos/$url/branch?name=main", cs.token(url, ["git:read"])).0 == 404 // its calls are 404
+            let listed = get("${cs.url}/api/repos?limit=100", cs.token("fragment-dev", ["org:read"])).1
+            assert js.items(js.at(listed, "repos")).all({ r => js.at(r, "repo_name") != js.of("todo--paul--abc") }) // {listed}
+            let remade = send("POST", "${cs.url}/api/repos", cs.token("todo--paul--abc", ["repo:write"]), .Some("{\"repo_name\":\"todo--paul--abc\"}"))
+            assert remade.0 == 409 && js.at(remade.1, "code") == js.text("repository_deleted") // its name is never made again
+            cs.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        cs.free()
+    }
+}
+
+priv fn make(cs: CodeStorage, name: str) -> (u16, std.json.Value) needs { task.All } {
+    send("POST", "${cs.url}/api/repos", cs.token(name, ["repo:write"]), .Some("{\"repo_name\":\"$name\"}"))
+}
+
+/// Goal: a repo create whose answer is lost (`lose_repo_create_answer`)
+/// made the repo all the same, behind the repos made after it, so its
+/// maker's try again is a 409 and its lookup by name must page; the
+/// create after it is answered as ever. Method: the lever, a create,
+/// the org's first page, the same create again, and another.
+test "a lost repo create answer made the repo" {
+    provide { task.Host } {
+        let cs = CodeStorage.start(Options {})?
+        scope {
+            let served = fork { cs.serves() }
+            cs.lose_repo_create_answer(150)
+            assert make(cs, "chat--lost--abc").0 == 0 // no answer
+            assert cs.repo_url("chat--lost--abc").is_some() // made all the same
+            let first = get("${cs.url}/api/repos?limit=100", cs.token("fragment-dev", ["org:read"])).1
+            assert js.items(js.at(first, "repos")).all({ r => js.at(r, "repo_name") != js.of("chat--lost--abc") }) && js.at(first, "has_more") == js.yes(true) // behind a full page of newer ones: {first}
+            assert make(cs, "chat--lost--abc").0 == 409 // made again: it exists
+            assert make(cs, "chat--next--abc").0 == 201 // the next create is answered
+            cs.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        cs.free()
+    }
+}
+
+priv fn post(cs: CodeStorage, head: str, changes: [fragment.core.codestorage.FileChange]) -> u16 needs { task.All } {
+    let pack = fragment.core.codestorage.commit_pack("main", .Some(head.clone()), "m", ("t", "t@e2e.test"), changes)
+    base.sure((try fragment.fakes.http.post("${cs.url}/api/repos/r/commit-pack", [("content-type", "application/x-ndjson")], std.bytes.of_str(pack))), "the fake answers")
+}
+
+/// Goal: a commit pack that changes nothing is refused as the real
+/// service refuses it (412, "no changes to commit"), never an empty
+/// commit. Method: packs on a seeded repo that write the bytes already
+/// there, delete what is absent, and then change a file.
+test "a pack that changes nothing is refused" {
+    provide { task.Host } {
+        let cs = CodeStorage.start(Options {})?
+        scope {
+            let served = fork { cs.serves() }
+            cs.seed_repo("r", [("a", std.bytes.of_str("1"))])
+            let head = base.must(cs.branch("r", "main"), "seeded")
+            assert post(cs, head, [.Upsert { path: "a", bytes: std.bytes.of_str("1") }]) == 412 // the same bytes
+            assert post(cs, head, [.Delete { path: "nope" }]) == 412 // a file that is not there
+            assert cs.branch("r", "main") == .Some(head.clone()) // no commit was made
+            assert post(cs, head, [.Upsert { path: "a", bytes: std.bytes.of_str("1") }, .Upsert { path: "b", bytes: std.bytes.of_str("2") }]) == 201 // one file changed
+            assert cs.branch("r", "main") != .Some(head)
+            cs.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        cs.free()
+    }
+}

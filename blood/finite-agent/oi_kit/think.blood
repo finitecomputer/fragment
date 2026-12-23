@@ -1,0 +1,201 @@
+/// Text a model streams with its thoughts between `<think>` tags, parted
+/// into the two.
+namespace oi_kit
+
+pub const GEMINI_THOUGHT_SIGNATURE_KEY: str = "thoughtSignature"
+priv const MAX_BUFFERED_THINK_TAG_BYTES: u64 = 8 * 1024
+
+@derive(Eq, Show)
+pub struct FilterOut {
+    pub content: str,
+    pub thinking: str,
+}
+
+pub struct ThinkFilter {
+    buffer: str,
+    inside_think: bool,
+    think_depth: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ThinkTag {
+    Open,
+    Close,
+    SelfClosing,
+}
+
+@derive(Copy, Eq, Show)
+priv enum BufferEvent {
+    Tag { pos: u64, end: u64, kind: ThinkTag },
+    OversizedTag { end: u64 },
+    Partial(u64),
+}
+
+pub fn ThinkFilter.new() -> ThinkFilter {
+    ThinkFilter { buffer: "", inside_think: false, think_depth: 0 }
+}
+
+pub fn ThinkFilter.push(mut f: ThinkFilter, chunk: str) -> FilterOut {
+    f.buffer.push(chunk)
+    process_buffer(mut f)
+}
+
+pub fn ThinkFilter.finish(mut f: ThinkFilter) -> FilterOut {
+    let out = process_buffer(mut f)
+    let left = f.buffer.len()
+    give(mut f, mut out, left)
+    out
+}
+
+/// The buffer's first `end` bytes go out as what they are: a thought's or
+/// the answer's.
+priv fn give(mut f: ThinkFilter, mut out: FilterOut, end: u64) {
+    let text = f.buffer[..end].clone()
+    if f.inside_think { out.thinking.push(text) } else { out.content.push(text) }
+    f.buffer = f.buffer[end..].clone()
+}
+
+priv fn process_buffer(mut f: ThinkFilter) -> FilterOut {
+    let out = FilterOut { content: "", thinking: "" }
+
+    loop {
+        match next_buffer_event(f.buffer, f.inside_think) {
+            .Some(.Tag { pos, end, kind }) => {
+                give(mut f, mut out, pos)
+                f.buffer = f.buffer[end - pos..].clone()
+                match kind {
+                    .Open => {
+                        f.think_depth += 1
+                        f.inside_think = true
+                    }
+                    .Close => {
+                        if f.think_depth > 0 { f.think_depth -= 1 }
+                        f.inside_think = f.think_depth > 0
+                    }
+                    .SelfClosing => {}
+                }
+            }
+            .Some(.OversizedTag { end }) => give(mut f, mut out, end),
+            .Some(.Partial(pos)) => {
+                give(mut f, mut out, pos)
+                let left = f.buffer.len()
+                if left > MAX_BUFFERED_THINK_TAG_BYTES { give(mut f, mut out, left) }
+                break
+            }
+            .None => {
+                let left = f.buffer.len()
+                give(mut f, mut out, left)
+                break
+            }
+        }
+    }
+
+    out
+}
+
+priv fn next_buffer_event(buffer: str, inside_think: bool) -> Option<BufferEvent> {
+    let search_from = 0u64
+
+    while (try buffer.find_from("<", search_from)).ok() is .Some(pos) {
+        match parse_think_tag(buffer, pos) {
+            .Some((kind, end)) => {
+                if end - pos > MAX_BUFFERED_THINK_TAG_BYTES { return .Some(.OversizedTag { end }) }
+                if inside_think || kind != .Close { return .Some(.Tag { pos, end, kind }) }
+            }
+            .None => if is_possible_partial_think_tag(buffer[pos..]) { return .Some(.Partial(pos)) },
+        }
+        search_from = pos + 1
+    }
+
+    .None
+}
+
+/// `u8::is_ascii_whitespace`: no vertical tab.
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == 0x0C || b == '\r'
+}
+
+priv fn parse_think_tag(buffer: str, start: u64) -> Option<(ThinkTag, u64)> {
+    let bytes = std.bytes.of_str(buffer)
+    let n = bytes.len()
+
+    let idx = start + 1
+    let is_close = idx < n && bytes[idx] == '/'
+    if is_close { idx += 1 }
+
+    let name_start = idx
+    while idx < n && std.text.is_ascii_alpha(bytes[idx]) { idx += 1 }
+
+    let name = buffer[name_start..idx].clone()
+    if !name.eq_ignore_ascii_case("think") && !name.eq_ignore_ascii_case("thinking") { return .None }
+
+    if is_close {
+        while idx < n && is_ws(bytes[idx]) { idx += 1 }
+        return if idx < n && bytes[idx] == '>' { .Some((.Close, idx + 1)) } else { .None }
+    }
+
+    // Require a real tag boundary immediately after the name (>, /, or whitespace).
+    // Without this, `<thinking-mode>` or `<thinking123>` would be classified as a
+    // think tag and stripped from normal content.
+    if idx >= n || !(bytes[idx] == '>' || bytes[idx] == '/' || is_ws(bytes[idx])) { return .None }
+
+    let quote: Option<u8> = .None
+    let last_non_ws = 0u8
+    while idx < n {
+        let byte = bytes[idx]
+        match quote {
+            .Some(quote_byte) => if byte == quote_byte { quote = .None },
+            .None => {
+                if byte == '>' {
+                    let kind: ThinkTag = if last_non_ws == '/' { .SelfClosing } else { .Open }
+                    return .Some((kind, idx + 1))
+                }
+                if byte == '"' || byte == '\'' { quote = .Some(byte) }
+                if !is_ws(byte) { last_non_ws = byte }
+            }
+        }
+        idx += 1
+    }
+
+    .None
+}
+
+/// Whether `suffix`, which starts with `<`, may be the start of a tag whose
+/// end has not come: `<` or `</`, one letter or more of `thinking`, then
+/// nothing or whitespace (and, opening, anything after it).
+///
+/// Allow a trailing `/` so a chunk boundary that lands between `<think` and
+/// `>` in a self-closing `<think/>` (or `<thinking/>`) is still recognised
+/// as a partial tag and buffered until the `>` arrives in the next chunk.
+priv fn is_possible_partial_think_tag(suffix: str) -> bool {
+    if contains_unquoted_gt(suffix) { return false }
+    let is_close = suffix.starts_with("</")
+    let rest = seq.chars(if is_close { suffix[2..].clone() } else { suffix[1..].clone() })
+    let word = seq.chars("thinking")
+    let idx = 0u64
+    while idx < rest.len() && idx < word.len() && same_letter(rest[idx], word[idx]) { idx += 1 }
+    if idx == 0 { return false }
+    if idx == rest.len() { return true }
+    if is_close { return seq.after(rest, idx).all({ c => std.text.is_whitespace(c) }) }
+    std.text.is_whitespace(rest[idx]) || (rest[idx] == '/' && idx + 1 == rest.len())
+}
+
+/// `c` is `letter`, a lower-case one, in any case: to a regex's `(?i)` the
+/// Kelvin sign is a `k` too.
+priv fn same_letter(c: std.text.Char, letter: std.text.Char) -> bool {
+    c == letter || c.to_u64() + 32 == letter.to_u64() || (letter == 'k' && c == 0x212A)
+}
+
+priv fn contains_unquoted_gt(text: str) -> bool {
+    let quote: Option<u8> = .None
+    for byte in std.bytes.of_str(text) {
+        match quote {
+            .Some(quote_byte) => if byte == quote_byte { quote = .None },
+            .None => {
+                if byte == '>' { return true }
+                if byte == '"' || byte == '\'' { quote = .Some(byte) }
+            }
+        }
+    }
+    false
+}

@@ -1,0 +1,33 @@
+namespace fragment.core.body
+
+/// A declared length over the limit is refused before any chunk; at
+/// the limit it is read.
+test "a declared length over the limit is refused unread" {
+    assert base.refusal((try LimitedBody.new(10, .Some(11)))) == TooLarge { bytes: 11, max: 10 }
+    let body = LimitedBody.new(10, .Some(10))?
+    body.push(b"0123456789")?
+    assert body.finish() == b"0123456789"
+}
+
+/// Without a declared length (or with one that lied low), chunks are
+/// kept up to the limit and the chunk that crosses it is refused,
+/// counted with what came before.
+test "the chunk that crosses the limit is refused" {
+    let lengths: Vec<Option<u64>> = [.None, .Some(4)]
+    for declared in lengths {
+        let body = LimitedBody.new(10, declared)?
+        body.push(b"0123")?
+        body.push(b"456789")?
+        assert base.refusal((try body.push(b"x"))) == TooLarge { bytes: 11, max: 10 }
+        assert body.finish() == b"0123456789" // the refused chunk was not kept
+    }
+    let body = LimitedBody.new(10, .None)?
+    assert base.refusal((try body.push(seq.repeat(0u8, 64)))) == TooLarge { bytes: 64, max: 10 }
+}
+
+test "an empty body is empty" {
+    assert LimitedBody.new(0, .None)?.finish().is_empty()
+    let body = LimitedBody.new(0, .Some(0))?
+    body.push(b"")?
+    assert base.refusal((try body.push(b"x"))) == TooLarge { bytes: 1, max: 0 }
+}

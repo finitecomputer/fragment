@@ -1,0 +1,935 @@
+/// `cargo xtask deploy --config <file> [--branch <name>] [--pinned-only]`
+/// and `cargo xtask teardown --config <file> --branch <name>`
+/// (docs/cloudflare-v1.md, decisions 4 and 20).
+///
+/// A deployment's configuration is a file outside the repo (JSONC, keys as
+/// in `Deployment`), so anyone deploys their own without a fork. Its
+/// secrets live in the account's Cloudflare Secrets Store (docs/secrets.md;
+/// `cargo xtask secret` sets them), and the config names each by its store
+/// name: the deploy reads no secret's value. It first lists the store
+/// (read-only) and refuses, before anything is built or made, when a
+/// secret the config names is not there; then it waits for every image
+/// the config pins to be ready on Cloudflare's network (prepare.rs), and
+/// refuses, having changed nothing, when one is not. From the config and the
+/// checked-in config (`cell/wrangler.jsonc`) it renders the Worker's own
+/// wrangler config under `target/deploy/<name>/`, the store secrets bound
+/// by name (`secrets_store_secrets`), makes the bucket and queues it
+/// names, and runs `wrangler deploy` (up to three times, again only when it
+/// fails in a way it is safe to answer by running it again: `retryable`).
+/// Only a branch's
+/// test secret is still a Worker secret, uploaded from a file of mode 600
+/// that is removed after.
+///
+/// A branch deployment (`--branch b`) is a complete copy beside the others
+/// in one account and zone: its Worker, Durable Objects, Workflow, queues
+/// and bucket are named for it, its platform is `b.<zone>`, and its
+/// fragments are `<name>--b.<zone>` (one wildcard DNS record
+/// and certificate cover them all). Its repos are named `b--…` in the
+/// code.storage org, so it never touches another deployment's.
+///
+/// A deployment of its own names its hosts instead of a zone: the
+/// platform's (`platform_host`) and the fragments' suffix
+/// (`fragment_suffix`), each a zone's own name, so its routes are in two
+/// zones (or one, named twice), each in its host's.
+namespace fragment.xtask.deploy
+
+/// A deployment's settings (its config file). Unknown keys are refused, so
+/// a misspelt one never silently does nothing.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Deployment {
+    /// The Cloudflare account it deploys to.
+    pub account_id: str,
+    /// A branch deployment's zone, which its routes are on: its platform is
+    /// `<branch>.<zone>`. A deployment of its own names none (refused).
+    pub zone: Option<str>,
+    /// Opt in per registered connection. No own-key, login or production redirects.
+    @std.Json(default: true)
+    pub preview_oauth: Vec<str>,
+    /// The platform's host and the fragments' suffix, for a deployment of
+    /// its own (production: `fragment.club`, `fragment.boats`): each a
+    /// zone's own name on the account (the same one, for one zone for
+    /// both), and each route is in its host's zone.
+    pub platform_host: Option<str>,
+    pub fragment_suffix: Option<str>,
+    /// A Cloudflare API token with DNS Edit on the zones, by path: with it,
+    /// a deploy makes the proxied record its routes need when it is
+    /// missing (xtask/src/dns.rs). Without it, they are made by hand. The
+    /// deploying machine's own credential, which xtask itself uses: no
+    /// Worker holds it, so it is no store secret.
+    pub dns_token_file: Option<str>,
+    /// The host secret's name in the account's Secrets Store: 32 random
+    /// bytes or more (`cargo xtask secret gen`), which seal every value at
+    /// rest. Rotated by name, never in place (docs/secrets.md).
+    pub host_secret: str,
+    /// The host secret before a rotation, by name: bound while values it
+    /// sealed are resealed under `host_secret`.
+    pub host_secret_previous: Option<str>,
+    pub codestorage: CodeStorage,
+    pub workos: WorkOs,
+    /// Seats sold through Stripe (docs/billing.md). Without it, seats are
+    /// comped by operators only.
+    pub stripe: Option<StripeDeploy>,
+    /// The name in the account's Secrets Store of a read-only key to its
+    /// Workers Observability (Workers Logs), which the operators' glance
+    /// reads (`GET /api/admin/glance`; docs/secrets.md). Without it, the
+    /// glance shows the registry's numbers and says the logs' are not
+    /// configured.
+    pub observability_read: Option<str>,
+    /// Its people's private homes (docs/api.md, "A private agent";
+    /// FIN-622): whose home is where, and the key its operators' admin asks
+    /// their doors with. Without it, no one has one.
+    pub private_homes: Option<PrivateHomes>,
+    /// Whether the Workers keep Cloudflare's own record of each request
+    /// (its invocation log: the URL, the headers, a container's id) beside
+    /// our own lines. Off unless asked: a preview asks, to debug its hosted
+    /// runs; production keeps no record of what each person did.
+    @std.Json(default: true)
+    pub request_logs: bool,
+    /// Who may grant credit, set plans, and wipe a
+    /// person (npubs, or identities). The hosted e2e's `wipe` signs with an
+    /// operator key among them, its file named on its command line
+    /// (`--operator-key-file`), never here: the key is the runner's.
+    @std.Json(default: true)
+    pub operators: Vec<str>,
+    /// Optional sign-in email allowlist (`FRAGMENT_ALLOWED_EMAILS`): when
+    /// empty/absent (production), anyone with a verified email may sign in.
+    /// When non-empty (e.g. team-only branch previews), only verified emails
+    /// in this list — plus any guest emails an operator adds live in `/admin`
+    /// — may sign in.
+    @std.Json(default: true)
+    pub allowed_emails: Vec<str>,
+    /// The finite.computer move (docs/migrations.md; `FRAGMENT_MIGRATIONS_MOVER`, `FRAGMENT_MIGRATIONS_CUTOFF_MS`).
+    /// Without it, none of its routes answer.
+    pub migrations: Option<Migrations>,
+    /// The AI Gateway the model route calls through (its id, named: never
+    /// `default`, which makes one that logs). Without it, models are off.
+    pub ai_gateway: Option<str>,
+    /// Where the model route's names run (`FRAGMENT_MODELS`, less the keys;
+    /// docs/computers.md, Models; decision 61): an object of the slots it
+    /// names (`cheap`, `medium`, `fallback`: a tier's call is made on it
+    /// once more when its own fails before answering, `vision`: a runtime's
+    /// calls about an image), each `{"provider": "workers_ai", "model":
+    /// <catalog id>}` or `{"provider": "openai", "base_url", "key": <its
+    /// secret's name in the store>, "model", "body"?: <the API's own fields
+    /// every call carries>}`. Each slot unnamed is on Workers AI as before
+    /// (`fragment_core::models::Models::defaults`). A slot, provider, URL,
+    /// model or body the cell would refuse is refused before a deploy, as
+    /// is an OpenAI-compatible API without a key, and slots past a Workers
+    /// variable's 5 KB.
+    pub models: Option<std.json.Value>,
+    /// A new person's plan: `guest` (the default), `seat`, or `seat_always_on`.
+    pub default_plan: Option<str>,
+    /// Where a person whose computer will not start gets help
+    /// (`FRAGMENT_SUPPORT_URL`): an `https:` page or a `mailto:` address
+    /// (`fragment_core::computer::support_url_ok`), linked from the shell.
+    pub support_url: Option<str>,
+    /// The deployment's public changelog fragment (`FRAGMENT_CHANGELOG_FRAGMENT`):
+    /// either a fragment name on this deployment (`changelog--xxxx`) or an
+    /// external `https://` URL (`fragment_core::notice::changelog_target_ok`).
+    pub changelog_fragment: Option<str>,
+    /// Whether its operators may run an agent on the platform
+    /// (`FRAGMENT_PLATFORM_AGENTS=on`; cell/src/finite_agent.rs): its own
+    /// runtime, which needs no computer. Off unless asked: the class and
+    /// its module ship in every release, dark until a deployment turns it on.
+    @std.Json(default: true)
+    pub platform_agents: bool,
+    /// One file a person may send, at most (`FRAGMENT_UPLOAD_MAX_BYTES`;
+    /// default `fragment_proto::limits::UPLOAD_MAX_BYTES_DEFAULT`): the
+    /// zone's request body limit on its Cloudflare plan, at most
+    /// `BLOB_MAX_BYTES`. Clients read it from the platform.
+    pub upload_max_bytes: Option<u64>,
+    /// The local hosts an operator opens to jobs, push endpoints and
+    /// subscriptions beside the public internet (`FRAGMENT_EGRESS_ALLOW`;
+    /// `fragment_core::egress::Allow`): host names, one-level `*.` globs,
+    /// IP addresses and networks, at most `egress::ALLOW_MAX`. An entry
+    /// naming loopback, link-local, localhost or the platform's own hosts
+    /// is refused before a deploy. Empty, the default: public only.
+    @std.Json(default: true)
+    pub egress_allow: Vec<str>,
+    /// The address the platform's mail comes from (`FRAGMENT_MAIL_FROM`;
+    /// cell/src/mail.rs), on a domain onboarded to Cloudflare Email
+    /// Sending (`wrangler email sending enable <domain>`). Without it, the
+    /// deployment sends no mail.
+    pub mail_from: Option<str>,
+    /// Computers (docs/computers.md): the images they run, and the one a
+    /// new computer is pinned to. Without it, the deployment makes none.
+    pub computers: Option<Computers>,
+    /// SimpleX doors (cell/door.mjs, docs/computers.md "F"): the door's
+    /// image. Without it, no door's container is deployed, and a door's
+    /// object says this deployment runs none.
+    @std.Json(default: true)
+    pub doors: Option<Doors>,
+    /// The connectors its people may link, and the exact endpoints a
+    /// computer's relay carries for them (`FRAGMENT_CONNECTORS`;
+    /// docs/computers.md, "Connector policy"). Without it, the cell's
+    /// default (SimpleX and Telegram); `[]` turns every connector off.
+    pub connectors: Option<Vec<fragment.core.connectors.Connector>>,
+    /// The provider catalog a computer's swap offers (decisions 22 and 37;
+    /// `fragment_core::catalog`): each row a connection, an operator key or
+    /// an own key, with its hosts, placements, environment variables and
+    /// (an operator key's) price, and an operator key's `key`: its name in
+    /// the store.
+    @std.Json(default: true)
+    pub providers: Vec<std.json.Value>,
+    /// The price book's version, informational (a ledger's status shows
+    /// it): a ledger takes a key's price added or changed at its next call,
+    /// whatever the version (#451).
+    pub price_book_version: Option<u32>,
+    /// A branch deployment's test levers (`FRAGMENT_TEST_SECRET`, docs/secrets.md):
+    /// the file of a secret of 32 bytes or more, with which the hosted e2e
+    /// signs its people in and pulls its levers there. Only a `--branch`
+    /// deploy takes it: a deployment of its own (production) is refused.
+    /// A file, not a store secret: the hosted e2e runner sends its value,
+    /// and a store gives no value back.
+    pub test_secret_file: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Computers {
+    /// The image a new computer is pinned to (one of `images`).
+    pub default_image: str,
+    /// By name: each image built at every deploy (its Dockerfile and build
+    /// context, relative to the repo: `images/hermes/Dockerfile`, `.`, as the
+    /// Hermes image carries the CLI and builds from the repo root; and its
+    /// build variables), or kept at a digest the account's registry holds
+    /// (`{"image": …@sha256:…}`), as every image a CI deploy runs is
+    /// (docs/computers.md, "Preview and production").
+    pub images: sorted.Map<str, Image>,
+    /// How long a computer whose sleep's save keeps failing stays awake
+    /// before it sleeps unsaved (`FRAGMENT_COMPUTER_UNSAVED_MAX_MS`; thirty
+    /// minutes when unset: docs/computers.md).
+    @std.Json(default: true)
+    pub unsaved_max_ms: Option<u64>,
+    /// The images whose new computers go on a disk (docs/computers.md, "A
+    /// disk"; `FRAGMENT_COMPUTER_DISKS`): each one of `images`, its image
+    /// one that mounts `/data` from FPAC. None: no disks, as production's.
+    @std.Json(default: true)
+    pub disks: Vec<str>,
+    /// What the disks' cleaner does (docs/computers.md, "A disk";
+    /// `FRAGMENT_DISK_CLEANER`): `delete` deletes what its plan names;
+    /// `plan`, or unset, plans alone and says what it would delete (Paul,
+    /// 2026-12-01: plan-only until he flips it).
+    @std.Json(default: true)
+    pub disk_cleaner: Option<DiskCleaner>,
+    // No size here: a Durable Object's container is sized as it starts, at
+    // the instance its awake time is priced at (fragment_core::price
+    // `instance_size`; decision 13's 2 vCPU and 6 GiB), and wrangler
+    // refuses `instance_type` for one.
+}
+
+/// What the disks' cleaner does (`Computers::disk_cleaner`).
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "lowercase")
+pub enum DiskCleaner {
+    Plan,
+    Delete,
+}
+
+@derive(Eq)
+pub enum Image {
+    Built(Built),
+    Pinned(Pinned),
+}
+
+/// serde's `untagged`: a build first, else a pin.
+impl std.Json for Image {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Built(b) => Built.to_json(b, mut out, mut at),
+            .Pinned(p) => Pinned.to_json(p, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Image.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        if (try Built.from_json_at(bytes, mut at, depth)) is .Ok(b) { return Image.Built(b.clone()) }
+        at = start
+        if (try Pinned.from_json_at(bytes, mut at, depth)) is .Ok(p) { return Image.Pinned(p.clone()) }
+        fail js.refused(start, "data did not match any variant of untagged enum Image")
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an image")
+    }
+}
+
+/// A deployment's SimpleX doors: their image, built from the tree at every
+/// deploy (`images/simplex-door/Dockerfile`, `.`) or kept at a digest.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Doors {
+    pub image: Image,
+}
+
+/// The SimpleX door's container class in cell/wrangler.jsonc.
+pub const DOOR_CLASS: str = "SimplexDoor"
+/// The address Cloudflare's container network answers every intercepted
+/// name with (measured on preview, 2026-12-04: `11.9.0.1`; AAAA
+/// `fd00::119:1`), where its intercepts take a request by its Host or TLS
+/// server name, at that address or any other: a computer's guest pins the
+/// platform's names to it (`FRAGMENT_COMPUTER_PIN`; docs/computers.md,
+/// "The platform's names"), so none of their lookups asks public DNS,
+/// which that network asks first (FIN-1065). Each guest checks it against
+/// the network's own answer, and pins that one instead if it differs.
+pub const CLOUDFLARE_PIN: str = "11.9.0.1"
+
+@derive(Eq)
+pub struct Built {
+    pub dockerfile: str,
+    pub build_context: str,
+    pub build_vars: sorted.Map<str, str>,
+}
+
+impl std.Json for Built {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("dockerfile", x.dockerfile)
+        o.field("build_context", x.build_context)
+        o.field_if(!x.build_vars.is_empty(), "build_vars", x.build_vars)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Built.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Built {
+            dockerfile: f.need("dockerfile")?,
+            build_context: f.need("build_context")?,
+            build_vars: f.or("build_vars", std.Default.default())?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Built")
+    }
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields: true)
+pub struct Pinned {
+    /// `registry.cloudflare.com/<account>/<repository>@sha256:<64 hex>`: a
+    /// reference a deploy printed, or a computer's (docs/computers.md).
+    pub image: str,
+}
+
+/// The images the config keeps at a digest (`Image::Pinned`), by name:
+/// each one a deploy waits for on Cloudflare's network before it changes
+/// anything (prepare.rs). One built from the tree wrangler pushes and
+/// prepares itself, before it uploads the Worker.
+pub fn pinned_images(d: Deployment) -> Vec<str> {
+    let pinned: Vec<str> = []
+    if d.computers is .Some(c) {
+        for (_, image) in c.images.entries_view() {
+            if image is .Pinned(p) { pinned.push(p.image.clone()) }
+        }
+    }
+    if d.doors is .Some(doors) && doors.image is .Pinned(p) { pinned.push(p.image.clone()) }
+    pinned
+}
+
+/// The registry wrangler pushes a deployment's images to.
+pub const REGISTRY: str = "registry.cloudflare.com"
+
+/// Whether `reference` is an image pinned by digest in `account`'s
+/// registry: `registry.cloudflare.com/<account>/<repository>@sha256:` and 64
+/// lowercase hex digits, its repository `repository_ok`. Another
+/// account's image (a preview's, at a production deploy) is refused here:
+/// the account deployed to could not run it.
+pub fn pinned_ok(reference: str, account: str) -> bool {
+    let .Ok(rest) = (try reference.strip_prefix("$REGISTRY/$account/")) else { return false }
+    let .Some((repository, hex)) = base.split_once(rest, "@sha256:") else { return false }
+    !account.is_empty() && repository_ok(repository) && hex.len() == 64 && std.bytes.of_str(hex).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// Whether `repository` is one in a registry's account: components of
+/// lowercase letters and digits joined by `.`, `_` or `-`, separated by
+/// `/` (what wrangler takes).
+pub fn repository_ok(repository: str) -> bool {
+    repository.split("/").all({ c => component_ok(c) })
+}
+
+priv fn component_ok(c: str) -> bool {
+    let bytes = std.bytes.of_str(c)
+    !bytes.is_empty() && bytes.all({ b => alnum(b) || seq.has(b"._-", b) }) && alnum(bytes[0]) && alnum(bytes[bytes.len() - 1])
+}
+
+priv fn alnum(b: u8) -> bool {
+    std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b)
+}
+pub fn catalog_of(d: Deployment) -> (fragment.core.catalog.Catalog, Vec<(str, str)>) fails { base.Oops } {
+    let rows: Vec<fragment.core.catalog.Provider> = []
+    let keys: Vec<(str, str)> = []
+    for given in d.providers {
+        let row = given.clone()
+        let name = js.at(row, "name").as_str() ?? "?"
+        let keyed = row.get_view("key").is_some()
+        let key = js.at(row, "key").as_str()
+        let _ = js.drop(mut row, "key")
+        let kind = js.at(row, "kind").as_str() ?? ""
+        let oauth = !js.at(row, "connection_oauth").is_null()
+        if kind == "operator" {
+            keys.push((name.clone(), key ?? fail base.oops("providers: the operator key $name names its key (its secret's name in the store)")))
+        } else if kind == "connection" && oauth && key is .Some(k) {
+            keys.push((name.clone(), k.clone()))
+        } else if kind == "connection" && oauth && !keyed {
+            fail base.oops("providers: connection $name names its OAuth client secret in key (its store name)")
+        } else if keyed {
+            fail base.oops("providers: $name is no operator key, so it names no key")
+        }
+        rows.push(js.read<fragment.core.catalog.Provider>(row) catch { e => fail base.oops("providers: $name: ${js.says(e)}") })
+    }
+    let catalog = fragment.core.catalog.Catalog.of(move rows) catch { e => fail base.oops("providers: $e") }
+    // every computer registers each host it catches: one past the egress's
+    // room fails every start (fragment_core::computer::egress)
+    fragment.core.computer.egress.catalog_fits(catalog.intercepts().len()) catch { e => fail base.oops("providers: $e") }
+    (catalog, keys)
+}
+
+// a deployment's `models` as the cell reads them: devstack's (models.rs),
+// which a self-hosted box (crates/box) renders the same way
+
+/// The deployment's models (`models`, `models_cell`): a config naming
+/// none is read as `{}` (the cell's defaults: no transcription).
+pub fn models_of(d: Deployment) -> (Option<std.json.Value>, Vec<(str, str)>) fails { base.Oops } {
+    let (cell, keys) = fragment.devstack.models.cell(d.models ?? js.obj([]), false)?
+    (.Some(cell), keys)
+}
+
+/// Fields a hard cut took out of the config, and what replaced each: a
+/// config naming one is refused, saying so.
+pub const FIELDS_GONE: [(str, str); 2] = [
+    ("vision_model", "models.vision: {\"provider\": \"workers_ai\", \"model\": <its id>} (2026-10-14, decision 61)"),
+    ("fallback_model", "models.fallback: {\"provider\": \"workers_ai\", \"model\": <its id>} (2026-10-14, decision 61)"),
+]
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct CodeStorage {
+    pub org: str,
+    /// The org's signing key (PKCS#8 P-256, in PEM): its name in the store.
+    pub private_key: str,
+    /// The API base (default `https://api.<org>.code.storage`).
+    pub api: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct StripeDeploy {
+    /// The account's restricted key and this deployment's webhook signing
+    /// secret: their names in the store.
+    pub key: str,
+    pub webhook_secret: str,
+    /// The deployment's own portal configuration (`bpc_…`), never the
+    /// account's default: finite-mono's is.
+    pub portal: Option<str>,
+    /// Stripe's automatic tax on a Checkout (decision 54; default true): off
+    /// for an account with no tax settings, as a sandbox may be.
+    pub tax: Option<bool>,
+    /// The account's restricted key's file, for xtask's own calls (`stripe
+    /// check|setup`, a branch's webhook endpoint): the deploying machine's,
+    /// as the DNS token is. A branch deployment with it gets an endpoint of
+    /// its own at each deploy, its secret a Worker secret (decision 58).
+    pub key_file: Option<str>,
+    /// The API's base (default https://api.stripe.com; tests: the fake).
+    pub api: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct WorkOs {
+    /// The environment's client id and API key: their names in the store.
+    pub client_id: str,
+    pub api_key: str,
+}
+
+/// Whether a deploy makes the deployment's webhook endpoint itself: a
+/// branch's, when the config names the key xtask calls Stripe with
+/// (decision 58). Its secret is then a Worker secret, not the store's.
+pub fn makes_endpoint(d: Deployment, branch: Option<str>) -> bool {
+    branch.is_some() && d.stripe is .Some(s) && s.key_file.is_some()
+}
+
+/// The store secrets the deployment's Workers are bound to, by name.
+pub fn bound(d: Deployment) -> fragment.devstack.store.Bound fails { base.Oops } {
+    bound_for(d, .None)?
+}
+
+/// `bound`, for a deploy of `branch` (one that makes its endpoint binds no
+/// store secret for it).
+pub fn bound_for(d: Deployment, branch: Option<str>) -> fragment.devstack.store.Bound fails { base.Oops } {
+    let (catalog, provider_keys) = catalog_of(d)?
+    let (operator_keys, connection_secrets) = seq.parted(provider_keys, { pair => catalog.get(pair.0) is .Some(p) && p.kind is .Operator })
+    let (_, model_keys) = models_of(d)?
+    let own = makes_endpoint(d, branch)
+    fragment.devstack.store.Bound {
+        host_secret: d.host_secret.clone(),
+        host_secret_previous: d.host_secret_previous.clone(),
+        codestorage_key: d.codestorage.private_key.clone(),
+        workos: .Some((d.workos.client_id.clone(), d.workos.api_key.clone())),
+        stripe: match d.stripe {
+            .Some(s) => .Some((s.key.clone(), if own { Option<str>.None } else { .Some(s.webhook_secret.clone()) })),
+            .None => .None,
+        },
+        operator_keys,
+        connection_secrets,
+        model_keys,
+        observability_read: d.observability_read.clone(),
+        private_home_key: match d.private_homes { .Some(h) => .Some(h.key.clone()), .None => .None },
+    }
+}
+
+/// Each store secret the config names, with the field that names it.
+pub fn named_secrets(b: fragment.devstack.store.Bound) -> Vec<(str, str)> {
+    let named: Vec<(str, str)> = [("host_secret", b.host_secret.clone())]
+    if b.host_secret_previous is .Some(previous) {
+        named.push(("host_secret_previous", previous.clone()))
+    }
+    named.push(("codestorage.private_key", b.codestorage_key.clone()))
+    if b.workos is .Some((client, key)) {
+        named.push(("workos.client_id", client.clone()))
+        named.push(("workos.api_key", key.clone()))
+    }
+    if b.stripe is .Some((key, webhook)) {
+        named.push(("stripe.key", key.clone()))
+        if webhook is .Some(w) {
+            named.push(("stripe.webhook_secret", w.clone()))
+        }
+    }
+    if b.observability_read is .Some(name) {
+        named.push(("observability_read", name.clone()))
+    }
+    if b.private_home_key is .Some(name) {
+        named.push(("private_homes.key", name.clone()))
+    }
+    // a secret two slots name is one line, naming both
+    let first_model_key = named.len()
+    for (slot, name) in b.model_keys {
+        match named[first_model_key..].find_index({ pair => pair.1 == name }) {
+            .Some(i) => named[first_model_key + i].0.push(", models.$slot.key"),
+            .None => named.push(("models.$slot.key", name.clone())),
+        }
+    }
+    for (provider, name) in b.operator_keys {
+        named.push(("providers: $provider's key", name.clone()))
+    }
+    for (provider, name) in b.connection_secrets {
+        named.push(("providers: $provider's OAuth client secret", name.clone()))
+    }
+    named
+}
+
+/// Every name the config gives a store secret is one (the store's
+/// characters, `devstack::store::valid_name`), and the host secret and the
+/// one before it are two.
+pub fn check_names(b: fragment.devstack.store.Bound) fails { base.Oops } {
+    for (field, name) in named_secrets(b) {
+        if !fragment.devstack.store.valid_name(name) {
+            let path = if name.contains("/") || name.starts_with("~") {
+                " It looks like a file's path: the secrets are no files now. Move the file into the store (cargo xtask secret set <name> --config <file> --from-file <path>) and name it here"
+            } else {
+                ""
+            }
+            fail base.oops("$field is ${base.quoted(name)}, which is no Secrets Store secret's name (1-${fragment.devstack.store.NAME_MAX_BYTES} of A-Z, a-z, 0-9, _ and -).$path")
+        }
+    }
+    if b.host_secret_previous == .Some(b.host_secret.clone()) {
+        fail base.oops("host_secret_previous names the host secret itself: a rotation names the new one as host_secret and the one before as host_secret_previous")
+    }
+
+}
+
+/// What a deploy says when the store lacks secrets the config names (or
+/// there is no store): each one, the field naming it, and the command that
+/// sets it.
+pub fn refusal(config: str, store: Option<fragment.devstack.store.AccountStore>, missing: [(str, str)]) -> str requires missing.len > 0 {
+    let head = match store {
+        .Some(s) => "the account's Secrets Store ${s.name} (${s.id}) lacks ${missing.len} of the secrets this config names",
+        .None => "the account has no Secrets Store yet (the first `cargo xtask secret set` makes it), so it lacks every secret this config names",
+    }
+    "$head; nothing was built or deployed. Set each, then deploy again:\n${std.text.join(set_commands(config, missing), "\n")}\n(set asks for the value in a terminal, reads it from standard input, or takes --from-file <path>; `cargo xtask secret gen <name>` makes a host secret; docs/secrets.md)"
+}
+
+/// A line for each missing secret: the field naming it, and the command
+/// that sets it.
+pub fn set_commands(config: str, missing: [(str, str)]) -> Vec<str> {
+    let width = seq.most(seq.map(missing, { pair => pair.0.len() })) ?? 0
+    seq.map(missing, { pair => "  ${sh.column(pair.0, width)}  cargo xtask secret set ${pair.1} --config $config" })
+}
+
+/// The account's store, holding every secret `bound` names: read-only,
+/// before anything is built or made. Refused (`refusal`) otherwise.
+pub fn preflight(tools: fragment.devstack.Tools, d: Deployment, config: str, bound: fragment.devstack.store.Bound) -> fragment.devstack.store.AccountStore needs { task.All } fails { base.Oops } {
+    let named = named_secrets(bound)
+    let store = (fragment.devstack.store.account_store(tools, d.account_id) catch { e => fail base.oops("$e") }) ?? fail base.oops(refusal(config, .None, named))
+    let listed = fragment.devstack.store.list(tools, fragment.devstack.store.Store.Account { account_id: d.account_id.clone(), store_id: store.id.clone() }) catch { e => fail base.oops("$e") }
+    let missing = fragment.devstack.store.missing(named, listed)
+    if !missing.is_empty() {
+        fail base.oops(refusal(config, .Some(store), missing))
+    }
+    store
+}
+
+pub fn expand(path: str) -> str needs { os.All } {
+    match paths.strip_prefix(path, "~") {
+        .Some(rest) => paths.join(base.must(os.env("HOME"), "HOME is set"), rest),
+        .None => path.clone(),
+    }
+}
+
+/// A local file's secret (the DNS token's, a branch's test secret's; never
+/// printed): the two the deploying machine holds itself.
+pub fn read_secret(path: str) -> str needs { task.All } fails { base.Oops } {
+    let path = expand(path)
+    let text = base.trim(sh.read_text(path) catch { e => fail base.within(e, "read the secret file $path") })
+    if text.is_empty() { fail base.oops("the secret file $path is empty") }
+    text.clone()
+}
+
+/// The move's stage bucket is private: no r2.dev URL and no custom domain
+/// (docs/migrations.md, "Who may read a stage"), read from Cloudflare's
+/// own answer. A deploy refuses one that is not, before its Worker goes out.
+pub fn stage_is_private(api: fragment.xtask.cloudflare.Api, bucket: str) needs { task.All } fails { base.Oops } {
+    let managed = stage_asked(api, bucket, "/r2/buckets/$bucket/domains/managed")?
+    let custom = stage_asked(api, bucket, "/r2/buckets/$bucket/domains/custom")?
+    if private(managed, custom) is .Err(why) {
+        fail base.oops("the move's stage bucket $bucket $why: only the platform may read it (`wrangler r2 bucket dev-url disable`, `wrangler r2 bucket domain remove`), then deploy again")
+    }
+}
+
+priv fn stage_asked(api: fragment.xtask.cloudflare.Api, bucket: str, path: str) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let (status, body) = api.call("GET", path, .None)?
+    if !(status == 200 && js.is_true(body, "success")) { fail base.oops("the move's stage bucket $bucket ($path): ${fragment.xtask.cloudflare.errors(status, body)}") }
+    js.at(body, "result")
+}
+
+/// Whether a bucket's r2.dev URL (`managed`) and custom domains (`custom`),
+/// as Cloudflare answers them, leave it private. Anything else is not.
+pub fn private(managed: std.json.Value, custom: std.json.Value) -> Result<(), str> {
+    if js.at(managed, "enabled").as_bool() != .Some(false) {
+        return .Err("has its r2.dev URL on, or says not that it is off (${std.json.encode(js.at(managed, "enabled"))})")
+    }
+    let .Some(domains) = js.array(js.at(custom, "domains")) else { return .Err("names no list of its custom domains") }
+    if domains.is_empty() { return .Ok(()) }
+    .Err("has custom domains (${std.text.join(domains.map({ d => js.at(d, "domain").as_str() ?? "?" }), ", ")})")
+}
+
+/// The move's stage bucket's lifecycle rules (docs/migrations.md,
+/// "Deletion"): its own deletion's backstop. A phase 1 stage goes 16 days
+/// after it was written (its keep is 14), a phase 2 one after 100 (its keep
+/// is 90 past the cutoff), and an upload left unfinished after a day.
+pub fn stage_lifecycle() -> std.json.Value {
+    js.obj([
+        ("rules", js.list([expires("p1-after-16-days", "p1/", 16), expires("p2-after-100-days", "p2/", 100), js.obj([
+            ("id", js.text("unfinished-uploads-after-a-day")),
+            ("enabled", js.yes(true)),
+            ("conditions", js.obj([("prefix", js.text(""))])),
+            ("abortMultipartUploadsTransition", js.obj([("condition", js.obj([("type", js.text("Age")), ("maxAge", js.of(DAY_S))]))])),
+        ])])),
+    ])
+}
+
+priv const DAY_S: u64 = 24 * 60 * 60
+
+priv fn expires(id: str, prefix: str, days: u64) -> std.json.Value {
+    js.obj([
+        ("id", js.text(id)),
+        ("enabled", js.yes(true)),
+        ("conditions", js.obj([("prefix", js.text(prefix))])),
+        ("deleteObjectsTransition", js.obj([("condition", js.obj([("type", js.text("Age")), ("maxAge", js.of(days * DAY_S))]))])),
+    ])
+}
+
+/// Its people's private homes (`private_homes`): the name in the
+/// account's Secrets Store of the nostr key (64 hex) the operators' admin
+/// signs its asks to their doors with, whose npub each home's door trusts
+/// (`passkeys.inviter`); and whose home is where, each `{npub, door}`
+/// (`FRAGMENT_PRIVATE_HOMES`; `fragment_core::private_home::parse_homes`).
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct PrivateHomes {
+    pub key: str,
+    pub homes: Vec<std.json.Value>,
+}
+
+/// The finite.computer move's settings (docs/migrations.md): the mover's
+/// key, which alone signs its routes (it holds the key; the deployment
+/// holds only this npub), and phase 2's cutoff, if set.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Migrations {
+    pub mover: str,
+    @std.Json(default: true)
+    pub cutoff_ms: Option<i64>,
+}
+
+/// The names and hosts one deployment has.
+pub struct Names {
+    /// `fragment` or `fragment-<branch>`: the platform Worker's.
+    pub cell: str,
+    /// The operators' admin Worker's (cell/src/admin.rs), which the cell's
+    /// `ADMIN` binding names: the cell's and `--admin` (`admin_of`).
+    pub admin: str,
+    /// The disks' cleaner Worker's (cell/src/cleaner.rs), which the cell's
+    /// `CLEANER` binding names: the cell's and `--cleaner`.
+    pub cleaner: str,
+    pub jobs: str,
+    pub deliveries: str,
+    pub dead: str,
+    /// The meters' queue (cell/src/meter.rs).
+    pub ledger: str,
+    pub bucket: str,
+    /// The finite.computer move's stages (docs/migrations.md): made and
+    /// bound only when the config names `migrations`.
+    pub stage: str,
+    pub platform_host: str,
+    pub suffix: str,
+    /// `--<branch>`, for a branch.
+    pub label_suffix: Option<str>,
+    pub routes: Vec<Route>,
+    /// The hosts those routes answer on, which must be proxied.
+    pub dns: Vec<fragment.xtask.dns.Wanted>,
+    /// Repos this deployment makes are named with this before them.
+    pub repo_prefix: Option<str>,
+}
+
+/// A Worker route, and the zone it is in (wrangler's `zone_name`).
+@derive(Eq)
+pub struct Route {
+    pub pattern: str,
+    pub zone: str,
+}
+
+pub fn names(d: Deployment, branch: Option<str>) -> Names fails { base.Oops } {
+    if !d.preview_oauth.is_empty() {
+        let managed = branch is .Some(b) && fragment.xtask.deploy.preview.managed_branch(b)
+        if !(managed && d.zone == .Some("finite.build")) { fail base.oops("preview_oauth requires a managed Branch Preview on finite.build") }
+    }
+    match (branch, d.platform_host, d.fragment_suffix) {
+        (.Some(b), .None, .None) => {
+            if !fragment.proto.valid_branch(b) { fail base.oops("a branch is 1-16 of a-z, 0-9 and single dashes inside, not ${base.quoted(b)}") }
+            branch_names(b, d.zone ?? fail base.oops("a --branch deploys at <branch>.<zone>: the config names its zone"))
+        }
+        (.None, .Some(platform), .Some(suffix)) => {
+            if d.zone is .Some(zone) {
+                fail base.oops("zone ($zone) is a branch deployment's: a deployment of its own is on its hosts' zones, platform_host's and fragment_suffix's. Remove it")
+            }
+            own_names(platform, suffix)
+        }
+        (.Some(_), _, _) => fail base.oops("a config naming platform_host or fragment_suffix deploys one deployment of its own: no --branch"),
+        (.None, _, _) => fail base.oops("name a --branch (or give the config both platform_host and fragment_suffix)"),
+    }
+}
+
+/// A branch deployment's.
+priv fn branch_names(b: str, zone: str) -> Names {
+    Names {
+        cell: "fragment-$b",
+        admin: admin_of("fragment-$b"),
+        cleaner: cleaner_of("fragment-$b"),
+        jobs: "fragment-jobs-$b",
+        deliveries: "fragment-deliveries-$b",
+        dead: "fragment-deliveries-dead-$b",
+        ledger: "fragment-ledger-$b",
+        bucket: "fragment-blobs-$b",
+        stage: "fragment-migrations-stage-$b",
+        platform_host: "$b.$zone",
+        suffix: zone.clone(),
+        label_suffix: .Some("--$b"),
+        routes: [Route { pattern: "$b.$zone/*", zone: zone.clone() }, Route { pattern: "*--$b.$zone/*", zone: zone.clone() }],
+        // one wildcard covers every branch's platform and fragments
+        dns: [fragment.xtask.dns.Wanted { zone: zone.clone(), name: "*.$zone" }],
+        repo_prefix: .Some("$b--"),
+    }
+}
+
+/// A deployment of its own's.
+priv fn own_names(platform: str, suffix: str) -> Names {
+    // each host a zone's own name: its route is in that zone. A
+    // wildcard never matches its apex, so the suffix's own name
+    // (which the cell redirects to the platform) is routed apart,
+    // unless it is the platform's too.
+    let routes: Vec<Route> = [Route { pattern: "$platform/*", zone: platform.clone() }]
+    let dns: Vec<fragment.xtask.dns.Wanted> = [fragment.xtask.dns.Wanted { zone: platform.clone(), name: platform.clone() }]
+    if suffix != platform {
+        routes.push(Route { pattern: "$suffix/*", zone: suffix.clone() })
+        dns.push(fragment.xtask.dns.Wanted { zone: suffix.clone(), name: suffix.clone() })
+    }
+    routes.push(Route { pattern: "*.$suffix/*", zone: suffix.clone() })
+    dns.push(fragment.xtask.dns.Wanted { zone: suffix.clone(), name: "*.$suffix" })
+    Names {
+        cell: "fragment",
+        admin: admin_of("fragment"),
+        cleaner: cleaner_of("fragment"),
+        jobs: "fragment-jobs",
+        deliveries: "fragment-deliveries",
+        dead: "fragment-deliveries-dead",
+        ledger: "fragment-ledger",
+        bucket: "fragment-blobs",
+        stage: "fragment-migrations-stage",
+        platform_host: platform.clone(),
+        suffix: suffix.clone(),
+        label_suffix: .None,
+        routes,
+        dns,
+        repo_prefix: .None,
+    }
+}
+
+/// The admin Worker's name beside the cell named `cell`: `<cell>--admin`.
+/// No cell's name holds `--` (a branch's never does: `valid_branch`), so
+/// no deployment's admin is ever another's cell, which a deploy uploads
+/// over and a teardown deletes by name (`fragment-admin-preview` was the
+/// cell of a branch `admin-preview`).
+pub fn admin_of(cell: str) -> str {
+    assert !cell.contains("--") // a cell's name holds no `--`: {cell}
+    "$cell--admin"
+}
+
+/// The disks' cleaner Worker's name beside the cell named `cell`, as the
+/// admin's (`admin_of`): `<cell>--cleaner`.
+pub fn cleaner_of(cell: str) -> str {
+    assert !cell.contains("--") // a cell's name holds no `--`: {cell}
+    "$cell--cleaner"
+}
+
+/// The test secret's file a deploy of `branch` takes, if the config names
+/// one: a branch deployment's alone. A deployment of its own is refused
+/// outright (its levers would be production's), before anything is read.
+pub fn test_secret_file(d: Deployment, branch: Option<str>) -> Option<str> fails { base.Oops } {
+    if d.test_secret_file.is_some() && branch.is_none() {
+        fail base.oops("test_secret_file is a branch deployment's (a preview's): a deployment of its own never has test levers. Remove it, or deploy a --branch")
+    }
+    d.test_secret_file.clone()
+}
+
+/// The test secret, from its file, checked as the cell checks it (never printed).
+pub fn read_test_secret(file: str) -> str needs { task.All } fails { base.Oops } {
+    let secret = read_secret(file)?
+    fragment.core.levers.check(secret) catch { why => fail base.oops("test_secret_file $file: ${why.message()}") }
+    secret
+}
+
+pub fn load(config: str) -> Deployment needs { task.All } fails { base.Oops } {
+    load_at(config, fragment.devstack.repo_root())?
+}
+
+pub fn load_at(config: str, root: str) -> Deployment needs { task.All } fails { base.Oops } {
+    let v = read_json(config)?
+    for (field, now) in FIELDS_GONE {
+        if v.get_view(field).is_some() {
+            fail base.oops("$config: $field is gone; name it as $now")
+        }
+    }
+    // a connection named by its row (`{"row": …}`) is that row, read from
+    // this checkout: the release's own, never a deployment's copy
+    // (devstack::rows)
+    if js.array(js.at(v, "providers")) is .Some(named) {
+        let rows = fragment.devstack.rows.resolved(named, root) catch { e => fail base.within(e, "check $config") }
+        js.put(mut v, "providers", js.list(rows))
+    }
+    let d = js.read<Deployment>(v) catch { e => fail base.oops("parse $config: ${js.says(e)}") }
+    checked(d) catch { e => fail base.within(e, "check $config") }
+    d
+}
+
+/// A config file's JSON (its comments dropped), unchecked.
+pub fn read_json(config: str) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let text = sh.read_text(config) catch { e => fail base.within(e, "read $config") }
+    sh.parse(fragment.devstack.strip_comments(text)) catch { e => fail base.within(e, "parse $config") }
+}
+
+/// What `cargo xtask secret` takes from a deployment's config: read
+/// leniently, so a config that does not load as a deploy loads it still
+/// names its account (and `secret list` says why it does not load).
+pub struct SecretsOf {
+    pub account_id: str,
+    /// The host secret's names (`host_secret`, `host_secret_previous`):
+    /// secrets never set again in place.
+    pub host_secrets: Vec<str>,
+    /// Each store secret the config names, with the field naming it; or
+    /// why the config does not load as a deploy loads it.
+    pub named: Result<Vec<(str, str)>, str>,
+}
+
+pub fn secrets_of(config: str) -> SecretsOf needs { task.All } fails { base.Oops } {
+    let v = read_json(config)?
+    let account_id = js.word(v, "account_id")
+    if account_id.is_empty() { fail base.oops("$config names no account_id") }
+    let host_secrets = seq.filter_map(["host_secret", "host_secret_previous"], { k => js.at(v, k).as_str() })
+    let named: Result<Vec<(str, str)>, str> = match (try bound_in(config)) {
+        .Ok(b) => .Ok(named_secrets(b)),
+        .Err(e) => .Err("$e"),
+    }
+    SecretsOf { account_id, host_secrets, named }
+}
+
+priv fn bound_in(config: str) -> fragment.devstack.store.Bound needs { task.All } fails { base.Oops } {
+    bound(load(config)?)?
+}
+
+/// The container classes a rendered Worker config names, in its order:
+/// each one's application is what a deploy's `finish` checks.
+pub fn container_classes(cell: std.json.Value) -> Vec<str> {
+    seq.filter_map(js.items(js.at(cell, "containers")), { c => js.at(c, "class_name").as_str() })
+}
+
+/// What the cell would refuse at its first request, refused before a
+/// deploy: the provider catalog, a default image it has, its store
+/// secrets' names, and its models (`models_of`, through `bound`); and a
+/// variable Cloudflare would refuse at the upload (`config_vars`).
+pub fn checked(d: Deployment) fails { base.Oops } {
+    check_names(bound(d)?)?
+    let _ = config_vars(d)?
+    if d.computers is .Some(c) {
+        computers_ok(d, c)?
+    }
+    if d.doors is .Some(doors) && doors.image is .Pinned(p) && !pinned_ok(p.image, d.account_id) {
+        fail base.oops("doors: the image is ${base.quoted(p.image)}, not one pinned by digest in this account's registry ($REGISTRY/${d.account_id}/<repository>@sha256:<64 hex>)")
+    }
+    if d.support_url is .Some(u) && !fragment.core.computer.notices.support_url_ok(u) {
+        fail base.oops("support_url: ${base.quoted(u)} is no https: page or mailto: address of at most ${fragment.core.computer.notices.SUPPORT_URL_MAX_BYTES} visible characters")
+    }
+    if d.changelog_fragment is .Some(c) && !fragment.core.notice.changelog_target_ok(c) {
+        fail base.oops("changelog_fragment: ${base.quoted(c)} is neither a fragment name (<label>--<suffix>) nor an https:// URL of at most ${fragment.core.notice.CHANGELOG_TARGET_MAX_BYTES} characters")
+    }
+    if d.upload_max_bytes is .Some(n) && !(n >= 1 && n <= fragment.proto.limits.BLOB_MAX_BYTES) {
+        fail base.oops("upload_max_bytes: $n is not 1 to ${fragment.proto.limits.BLOB_MAX_BYTES} bytes (a blob's most)")
+    }
+    if d.mail_from is .Some(f) {
+        let _ = fragment.core.mail.Sender.parse(f) catch { e => fail base.oops("mail_from: $e") }
+    }
+    if d.connectors is .Some(c) {
+        let _ = fragment.core.connectors.Policy.new(c.clone()) catch { e => fail base.oops("connectors: $e") }
+    }
+}
+
+priv fn computers_ok(d: Deployment, c: Computers) fails { base.Oops } {
+    if !c.images.contains(c.default_image) {
+        fail base.oops("computers: the default image ${base.quoted(c.default_image)} is not one of its images")
+    }
+    if c.disks.find({ d => !c.images.contains(d) }) is .Some(d) {
+        fail base.oops("computers: the disk image ${base.quoted(d)} is not one of its images")
+    }
+    let doors: u64 = if d.doors.is_some() { 1 } else { 0 }
+    if c.images.len() + doors > fragment.xtask.prepare.IMAGES_MAX {
+        fail base.oops("computers: ${c.images.len()} images (and the doors' $doors), more than the ${fragment.xtask.prepare.IMAGES_MAX} a deploy prepares")
+    }
+    for (name, image) in c.images.entries_view() {
+        if image is .Pinned(p) && !pinned_ok(p.image, d.account_id) {
+            fail base.oops("computers: the image ${base.quoted(name)} is ${base.quoted(p.image)}, not one pinned by digest in this account's registry ($REGISTRY/${d.account_id}/<repository>@sha256:<64 hex>)")
+        }
+    }
+}
+
+/// The operator's egress allowlist as the cell's `FRAGMENT_EGRESS_ALLOW`,
+/// checked against this deployment's own hosts (which it never opens), or
+/// none when it lists nothing.
+pub fn egress_allow(d: Deployment, n: Names) -> Option<str> fails { base.Oops } {
+    let _ = fragment.core.egress.Allow.parse(d.egress_allow, n.platform_host, n.suffix) catch { e => fail base.oops("egress_allow: $e") }
+    if d.egress_allow.is_empty() { .None } else { .Some(fragment.core.egress.Allow.var(d.egress_allow)) }
+}

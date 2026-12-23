@@ -1,0 +1,243 @@
+/// Base64 as the Rust's `base64` crate reads and writes it: strict, and
+/// its refusals in the crate's own words.
+namespace base64
+
+/// `STANDARD`: `+` and `/`, padded.
+pub fn encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+/// `STANDARD_NO_PAD`.
+pub fn encode_bare(bytes: [u8]) -> str {
+    let text = encode(bytes)
+    text[0..text.len() - (3 - bytes.len() % 3) % 3].clone()
+}
+
+/// `URL_SAFE_NO_PAD`: `-` and `_`, no padding.
+pub fn encode_url(bytes: [u8]) -> str {
+    encode_bare(bytes).replace("+", "-").replace("/", "_")
+}
+
+/// What `STANDARD` decodes: padding must be there, and canonical.
+pub fn decode(text: str) -> Vec<u8> fails { base.Oops } {
+    read(std.bytes.of_str(text), '+', '/', true)?
+}
+
+/// What `URL_SAFE_NO_PAD` decodes: padding refuses.
+pub fn decode_url(text: str) -> Vec<u8> fails { base.Oops } {
+    read(std.bytes.of_str(text), '-', '_', false)?
+}
+
+/// A symbol's six bits; 64 for none.
+priv fn bits(c: u8, plus: u8, slash: u8) -> u32 {
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_u32() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_u32() + 26 }
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() + 52 }
+    if c == plus { return 62 }
+    if c == slash { 63 } else { 64 }
+}
+
+priv fn bad_symbol(c: u8, at: u64) -> base.Oops {
+    base.oops("Invalid symbol $c, offset $at.")
+}
+
+priv fn read(s: [u8], plus: u8, slash: u8, padded: bool) -> Vec<u8> fails { base.Oops } {
+    let out: Vec<u8> = []
+    if s.len() == 0 { return out }
+    let over = s.len() % 4
+    // A newline at the end, say, is told apart from a wrong length.
+    if over == 1 && s[s.len() - 1] != '=' && bits(s[s.len() - 1], plus, slash) == 64 {
+        fail bad_symbol(s[s.len() - 1], s.len() - 1)
+    }
+    let whole = s.len() - (if over == 0 { 4u64 } else { over })
+    let held = 0u32
+    for i in 0..whole {
+        let b = bits(s[i], plus, slash)
+        if b == 64 { fail bad_symbol(s[i], i) }
+        held = (held << 6) | b
+        if i % 4 == 3 {
+            out.push((held >> 16).to_u8())
+            out.push((held >> 8 & 255).to_u8())
+            out.push((held & 255).to_u8())
+            held = 0
+        }
+    }
+    last(s, whole, plus, slash, padded, mut out)?
+    out
+}
+
+/// The last quad, whole or not, where padding may be.
+priv fn last(s: [u8], from: u64, plus: u8, slash: u8, padded: bool, mut out: Vec<u8>) fails { base.Oops } {
+    let held = 0u32
+    let symbols = 0u64
+    let pads = 0u64
+    for i in from..s.len() {
+        if s[i] == '=' {
+            if i - from < 2 { fail bad_symbol('=', i) }
+            pads += 1
+            continue
+        }
+        if pads > 0 { fail bad_symbol('=', i - pads) }
+        let b = bits(s[i], plus, slash)
+        if b == 64 { fail bad_symbol(s[i], i) }
+        held = (held << 6) | b
+        symbols += 1
+    }
+    if symbols < 2 { fail base.oops("Invalid input length: ${from + symbols}") }
+    if (if padded { (pads + symbols) % 4 != 0 } else { pads > 0 }) { fail base.oops("Invalid padding") }
+    let bytes = symbols * 6 / 8
+    held = held << (6 * (4 - symbols)).to_u32()
+    if held & (0xFFFFFFu32 >> (8 * bytes).to_u32()) != 0 {
+        let at = from + symbols - 1
+        fail base.oops("Invalid last symbol ${s[at]}, offset $at.")
+    }
+    for k in 0..bytes {
+        out.push((held >> (16 - 8 * k).to_u32() & 255).to_u8())
+    }
+}
+
+/// `application/x-www-form-urlencoded`, as the Rust's `form_urlencoded`
+/// crate reads and writes it.
+namespace forms
+
+/// The crate's `Serializer`.
+pub struct Form {
+    priv text: str,
+}
+
+pub fn new() -> Form {
+    Form { text: "" }
+}
+
+pub fn Form.add(mut f: Form, key: str, value: str) {
+    if !f.text.is_empty() { f.text.push("&") }
+    std.url.encode_form(mut f.text, key)
+    f.text.push("=")
+    std.url.encode_form(mut f.text, value)
+}
+
+/// `add`, for a form said in one line.
+pub fn Form.pair(move f: Form, key: str, value: str) -> Form {
+    f.add(key, value)
+    f
+}
+
+pub fn Form.finish(f: Form) -> str {
+    f.text.clone()
+}
+
+/// `byte_serialize`: one name or value alone.
+pub fn escape(text: str) -> str {
+    let out = ""
+    std.url.encode_form(mut out, text)
+    out
+}
+
+/// `parse`: every pair, in order. It refuses nothing: a broken escape
+/// stays as it is, and bytes that are no text are U+FFFD.
+pub fn pairs(form: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let from = 0u64
+    while from < form.len() {
+        let to = from
+        while to < form.len() && form[to] != '&' { to += 1 }
+        if to > from {
+            let eq = from
+            while eq < to && form[eq] != '=' { eq += 1 }
+            out.push((plain(form[from..eq]), if eq < to { plain(form[eq + 1..to]) } else { "" }))
+        }
+        from = to + 1
+    }
+    out
+}
+
+priv fn plain(s: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < s.len() {
+        if s[i] == '%' && i + 2 < s.len() {
+            match (std.enc.hex_nibble(s[i + 1]), std.enc.hex_nibble(s[i + 2])) {
+                (.Some(a), .Some(b)) => {
+                    out.push(a * 16 + b)
+                    i += 3
+                    continue
+                }
+                _ => {}
+            }
+        }
+        out.push(if s[i] == '+' { ' ' } else { s[i] })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+namespace base
+
+/// `x` as Rust's `{:spec}` writes it, for the specs whole numbers use here:
+/// a width, zeros in front of it, and `x`, `X` or `o`.
+pub fn fmt<T: Show>(x: T, spec: str) -> str {
+    let said = std.text.show(x)
+    let kind = if spec.ends_with("x") || spec.ends_with("X") || spec.ends_with("o") { spec[spec.len() - 1..spec.len()] } else { "" }
+    let wide = spec[0..spec.len() - kind.len()]
+    let width = if wide.is_empty() { 0u64 } else { std.num.parse_u64(wide) catch { _ => broken("no such spec: $spec") } }
+    let digits = if kind.is_empty() { said.clone() } else {
+        in_radix(std.num.parse_u64(said) catch { _ => broken("$said in $spec") }, kind)
+    }
+    let minus = digits.starts_with("-")
+    let out = if minus { "-" } else { "" }
+    let pad = if wide.starts_with("0") { "0" } else { " " }
+    for _ in digits.len()..std.num.max(width, digits.len()) { out.push(pad) }
+    out.push(digits[(if minus { 1u64 } else { 0u64 })..digits.len()])
+    out
+}
+
+priv fn in_radix(n: u64, kind: str) -> str {
+    let radix = if kind == "o" { 8u64 } else { 16u64 }
+    let signs = if kind == "X" { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let out: Vec<u8> = []
+    let left = n
+    loop {
+        out.push(std.bytes.of_str(signs)[left % radix])
+        left = left / radix
+        if left == 0 { break }
+    }
+    std.text.from_utf8_lossy(seq.reversed(out))
+}
+
+/// `{:.1}` of what a person reads as a size or a price: exact, a tie to
+/// the even digit, as Rust rounds it.
+pub fn tenths(x: f64) -> str requires x >= 0.0 && x < 9_007_199_254_740_992.0 {
+    fixed(x, 1)
+}
+
+/// `{:.N}`, for up to three places: exact, a tie to the even digit. With
+/// `fmt`'s width beside it, `{:06.3}` is `padded(fixed(x, 3), 6)`.
+pub fn fixed(x: f64, places: u64) -> str requires x >= 0.0 && x < 9_007_199_254_740_992.0 && places >= 1 && places <= 3 {
+    let scale = if places == 1 { 10u64 } else { if places == 2 { 100u64 } else { 1000u64 } }
+    let raw = x.to_bits()
+    let power = (raw >> 52).to_i64()
+    let whole = if power == 0 { 0u64 } else { ((raw & 0xF_FFFF_FFFF_FFFF) | 0x10_0000_0000_0000) * scale }
+    let down = 1075 - power
+    let n = if power == 0 || down >= 64 { 0u64 } else {
+        if down <= 0 { whole << (-down).to_u32() } else {
+            let q = whole >> down.to_u32()
+            let rest = whole - (q << down.to_u32())
+            let half = 1u64 << (down - 1).to_u32()
+            if rest > half || rest == half && q % 2 == 1 { q + 1 } else { q }
+        }
+    }
+    "${n / scale}.${padded("${n % scale}", places)}"
+}
+
+/// `s` with zeros in front, to `width` bytes.
+pub fn padded(s: str, width: u64) -> str {
+    let out = ""
+    for _ in s.len()..std.num.max(width, s.len()) { out.push("0") }
+    out.push(s)
+    out
+}
+
+/// Rust's `char::is_control`.
+pub fn is_control(c: std.text.Char) -> bool {
+    c < 32 || c >= 127 && c < 160
+}

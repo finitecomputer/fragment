@@ -1,0 +1,278 @@
+namespace fragment.devstack
+
+/// Goal: the cargo xtask starts is told nothing of xtask's own package,
+/// so it builds as cargo run by hand does. Before, it inherited what
+/// `cargo xtask` (a `cargo run`) sets for xtask, and ring's build
+/// script, which reads `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME`, was
+/// rerun whenever a build by hand followed one of xtask's or the other
+/// way round: ring, reqwest and every crate of ours above them, built
+/// again. Method: `env` started as xtask starts cargo, from this test,
+/// for which `cargo test` sets the same variables. Valid: every other
+/// variable is passed on, cargo's own settings among them.
+test "what is started outside cargo is told nothing of this package" {
+    provide { os.Host } {
+        // (cargo sets these for the Rust's test, as it does for xtask;
+        // nothing sets them for this one, so its child is started with them)
+        let text = heard(proc.Command.new(child_program()).arg("env").env("CARGO_MANIFEST_DIR", "/x").env("CARGO_PKG_NAME", "xtask").env("CARGO_PKG_VERSION_MAJOR", "0"))?
+        let names: Vec<str> = seq.filter_map(std.text.lines(text), { l => base.split_once(l, "=").map({ move p => p.0.clone() }) })
+        let own = seq.keep(names, { n => n.starts_with("CARGO_PKG_") || n.starts_with("CARGO_MANIFEST_") })
+        assert own.is_empty() // passed on: {own:?}
+        for kept in ["PATH", "HOME", "CARGO_TERM_COLOR"] {
+            assert seq.has(names, kept) // {kept} is passed on: {names:?}
+        }
+    }
+}
+
+/// The checked-in config as a staged copy of it is, in a scratch folder.
+fn staged_config(what: str) -> str needs { os.All } fails { base.Oops } {
+    let dir = scratch(what)?
+    let config = read_config(cell_dir())?
+    absolute_images(mut config, cell_dir())?
+    files.write_text(paths.join(dir, "wrangler.jsonc"), std.json.encode(config)) catch { e => fail base.oops("$e") }
+    for c in [ADMIN_CONFIG, CLEANER_CONFIG] {
+        let _ = files.copy(paths.join(cell_dir(), c), paths.join(dir, c)) catch { e => fail base.oops("$e") }
+    }
+    dir
+}
+
+/// The config a node of `project` runs, read back.
+fn written(path: str) -> std.json.Value needs { os.All } fails { base.Oops } {
+    let text = files.read_to_string(path) catch { e => fail base.oops("$e") }
+    js.parse(text) catch { e => fail base.oops("${js.says(e)}") }
+}
+
+priv fn classes(dir: str, computers: bool, doors: bool) -> Vec<str> needs { os.All } fails { base.Oops } {
+    let config = written(write_local_config(dir, [], [], [], computers, doors, .None, true)?)?
+    seq.map(js.items(js.at(config, "containers")), { c => js.word(c, "class_name") })
+}
+
+/// Goal: a local node's config holds the container classes it runs,
+/// and no other: wrangler builds every image its config names as it
+/// boots. Valid: computers and doors, either, or neither (no image at
+/// all). Invalid: computer images beside the config's own (dev's
+/// Hermes) for a node that runs no computers. Method: the checked-in
+/// config, written as a staged copy is.
+test "a node config holds only the containers it runs" {
+    provide { os.Host } {
+        let dir = staged_config("classes")?
+        assert classes(dir, true, true)? == [COMPUTER_CLASS, DOOR_CLASS]
+        assert classes(dir, true, false)? == [COMPUTER_CLASS]
+        assert classes(dir, false, true)? == [DOOR_CLASS]
+        assert classes(dir, false, false)?.is_empty() // no container, so no image built at boot
+        let hermes = [("hermes", js.obj([("dockerfile", js.text("/x/Dockerfile")), ("build_context", js.text("/x"))]))]
+        assert (try write_local_config(dir, [], [], hermes, false, false, .None, true)).is_err() // a computer image for a node with no computers
+        // a box's doors: its pinned image in place of the Dockerfile, which
+        // no node then builds; refused for a node that runs no doors
+        let pinned = js.obj([("image", js.text("ghcr.io/finitecomputer/fragment-door@sha256:${std.text.repeat("d", 64)}"))])
+        for _ in 0..2u64 {
+            let config = written(write_local_config(dir, [], [], [], true, true, .Some(pinned.clone()), false)?)?
+            let door = seq.find(js.items(js.at(config, "containers")), { c => js.word(c, "class_name") == DOOR_CLASS }) ?? base.broken("the door's class")
+            assert js.at(door, "images") == js.obj([("door", pinned.clone())]) // the pinned image alone
+        }
+        assert "${base.refusal((try write_local_config(dir, [], [], [], true, false, .Some(pinned), false)))}".contains("runs doors")
+        files.remove_dir_all(dir)?
+    }
+}
+
+priv fn stub_dockerfile(config: std.json.Value) -> str {
+    js.word(js.at(js.at(js.nth(js.at(config, "containers"), 0), "images"), "stub"), "dockerfile")
+}
+
+/// Goal: a wrangler node builds each image from a Dockerfile of the
+/// project's own (labeled for it), and a celld node from the image's
+/// own, so its krun engine is given the same image by every run.
+/// Method: the checked-in config, written for each.
+test "only a wrangler node labels its images" {
+    provide { os.Host } {
+        let dir = staged_config("labels")?
+        let source = stub_dockerfile(written(paths.join(dir, "wrangler.jsonc"))?)
+        let wrangler = stub_dockerfile(written(write_local_config(dir, [], [], [], true, false, .None, true)?)?)
+        assert wrangler.starts_with(fragment.devstack.containers.images_dir(dir)) // {wrangler}
+        assert files.read_to_string(wrangler)?.contains(fragment.devstack.containers.PROJECT_LABEL)
+        assert stub_dockerfile(written(write_local_config(dir, [], [], [], true, false, .None, false)?)?) == source // celld's: the image's own Dockerfile
+        files.remove_dir_all(dir)?
+    }
+}
+
+priv fn imports(file: str) -> Vec<str> needs { os.All } {
+    let text = files.read_to_string(paths.join(cell_dir(), file)) catch { e => base.broken("$file reads: $e") }
+    let out: Vec<str> = []
+    for l in std.text.lines(text) {
+        let head = base.trimmed(l)
+        if !(head.starts_with("import ") || (head.starts_with("export ") && l.contains(" from "))) {
+            continue
+        }
+        let parts = std.text.split(l, " from \"./")
+        if parts.len() < 2 {
+            continue
+        }
+        let path = std.text.split(parts[1], "\"")[0]
+        if !path.starts_with("build/") {
+            out.push(path.clone())
+        }
+    }
+    out
+}
+
+/// Goal: a staged cell (dev's, the e2e's) holds every module its shim
+/// imports from beside it, as the source tree a deploy runs from does
+/// (a module left out failed the e2e's build: "Could not resolve
+/// ./backup-reads.mjs"), and nothing it does not. Method: entry.mjs's
+/// relative imports, read, against `SHIM_FILES`.
+test "the staged shim holds what it imports" {
+    provide { os.Host } {
+        // entry.mjs, then what each staged module imports from beside it,
+        // in the order first met (a module's own imports included: door.mjs's)
+        let beside: Vec<str> = ["entry.mjs"]
+        let at = 0u64
+        // bounded: each file enters once, and the cell has a handful
+        while at < beside.len() {
+            for i in imports(beside[at]) {
+                if !seq.has(beside, i) {
+                    beside.push(i.clone())
+                }
+            }
+            at += 1
+            assert at < 32 // the shim's modules are few
+        }
+        assert beside == SHIM_FILES // SHIM_FILES is entry.mjs and what it imports from beside it, and theirs
+    }
+}
+
+/// Why `cell` is not paired with the checked-in admin's config.
+priv fn refused_admin(cell_dir: str, cell: std.json.Value) -> Option<str> needs { os.All } {
+    let (cell, admin) = (cell.clone(), base.sure((try read_admin_config(cell_dir)), "the admin's config"))
+    match (try pair_admin(mut cell, mut admin, "a")) {
+        .Ok(_) => .None,
+        .Err(e) => .Some("$e"),
+    }
+}
+
+/// Goal: the admin Worker reaches every one of the cell's objects, by
+/// the cell's own bindings' names and classes in the cell's script,
+/// under the cell's compatibility date, and the cell's binding names
+/// the admin, for whatever names a deployment gives the two; a config
+/// out of that shape is refused, never guessed at. Method: the
+/// checked-in configs, paired under a branch's names, then broken.
+test "the admin takes the cells objects from the cells config" {
+    provide { os.Host } {
+        let cell_dir = cell_dir()
+        let cell = read_config(cell_dir)?
+        js.put(mut cell, "name", js.text("fragment-b"))
+        let admin = read_admin_config(cell_dir)?
+        assert !has_key(admin, "durable_objects") && !has_key(admin, "compatibility_date") // the checked-in admin config names neither: the cell's are written in
+        pair_admin(mut cell, mut admin, "fragment-b--admin")?
+        assert js.nth(js.at(cell, "services"), 0) == js.obj([("binding", js.text(ADMIN_BINDING)), ("service", js.text("fragment-b--admin"))])
+        assert js.word(admin, "name") == "fragment-b--admin"
+        assert js.at(admin, "compatibility_date") == js.at(cell, "compatibility_date")
+        let ours = js.items(js.at(js.at(cell, "durable_objects"), "bindings"))
+        let theirs = js.items(js.at(js.at(admin, "durable_objects"), "bindings"))
+        assert ours.len() >= 8 && ours.len() == theirs.len() // every class
+        for i in 0..ours.len() {
+            let (o, t) = (ours[i].clone(), theirs[i].clone())
+            assert js.at(t, "name") == js.at(o, "name")
+            assert js.at(t, "class_name") == js.at(o, "class_name")
+            assert js.at(t, "script_name") == js.text("fragment-b") // {t}
+        }
+        assert !has_key(admin, "migrations") // the admin defines no class
+        // the mail and the release's files, as the cell's
+        assert js.at(admin, "send_email") == js.at(cell, "send_email")
+        assert js.at(admin, "assets") == js.at(cell, "assets")
+        assert js.at(admin, "r2_buckets") == js.list([js.obj([("binding", js.text("STAGE")), ("bucket_name", js.text("fragment-migrations-stage"))])]) // the move's stages alone, not the blobs
+        // refused: paired twice (the admin's config already names the cell's),
+        // a cell with no binding to it, or one with another service too, or
+        // with its services out of their order
+        let again = admin.clone()
+        assert "${base.refusal((try pair_admin(mut cell, mut again, "fragment-b--admin")))}".contains("names no compatibility_date")
+        let lone = cell.clone()
+        let _ = js.drop(mut lone, "services")
+        assert refused_admin(cell_dir, lone) is .Some(_)
+        let services = js.items(js.at(cell, "services"))
+        let two = cell.clone()
+        js.put(mut two, "services", js.list(seq.joined(services, [js.obj([("binding", js.text("OTHER")), ("service", js.text("x"))])])))
+        assert (refused_admin(cell_dir, two) ?? "").contains("no other service")
+        let turned = cell.clone()
+        js.put(mut turned, "services", js.list(seq.reversed(services)))
+        assert (refused_admin(cell_dir, turned) ?? "").contains("no other service")
+        let foreign = read_config(cell_dir)?
+        let objects = js.at(foreign, "durable_objects")
+        let bindings = js.items(js.at(objects, "bindings"))
+        js.put(mut bindings[0], "script_name", js.text("elsewhere"))
+        js.put(mut objects, "bindings", js.list(bindings))
+        js.put(mut foreign, "durable_objects", objects)
+        assert (refused_admin(cell_dir, foreign) ?? "").contains("its own classes")
+    }
+}
+
+priv fn refused_cleaner(cell_dir: str, cell: std.json.Value) -> str needs { os.All } {
+    let (cell, cleaner) = (cell.clone(), base.sure((try read_cleaner_config(cell_dir)), "the cleaner's config"))
+    "${base.refusal((try pair_cleaner(mut cell, mut cleaner, "a")))}"
+}
+
+/// Goal (FIN-783): the cleaner Worker binds the cell's blobs' bucket and
+/// nothing else of the cell's (no object, no secret, no other bucket),
+/// under the cell's compatibility date, and the cell's `CLEANER` binding
+/// names it, for whatever names a deployment gives the two; a config
+/// out of that shape is refused. Method: the checked-in configs, paired
+/// under a branch's names, then broken.
+test "the cleaner takes the cells blobs alone" {
+    provide { os.Host } {
+        let cell_dir = cell_dir()
+        let cell = read_config(cell_dir)?
+        let cleaner = read_cleaner_config(cell_dir)?
+        pair_cleaner(mut cell, mut cleaner, "fragment-b--cleaner")?
+        assert js.nth(js.at(cell, "services"), 1) == js.obj([("binding", js.text(CLEANER_BINDING)), ("service", js.text("fragment-b--cleaner"))])
+        assert js.word(cleaner, "name") == "fragment-b--cleaner"
+        assert js.at(cleaner, "compatibility_date") == js.at(cell, "compatibility_date")
+        assert js.at(cleaner, "r2_buckets") == js.list([js.obj([("binding", js.text("BLOBS")), ("bucket_name", js.text("fragment-blobs"))])]) // the blobs' bucket alone
+        let keys = seq.map(js.members(cleaner), { m => m.0.clone() })
+        keys.sort()
+        assert keys == ["compatibility_date", "main", "name", "r2_buckets"] // nothing else of the cell's
+        let again = cleaner.clone()
+        assert "${base.refusal((try pair_cleaner(mut cell, mut again, "a")))}".contains("names no compatibility_date")
+        let no_blobs = read_config(cell_dir)?
+        let buckets = seq.keep(js.items(js.at(no_blobs, "r2_buckets")), { b => js.word(b, "binding") != "BLOBS" })
+        js.put(mut no_blobs, "r2_buckets", js.list(buckets))
+        assert refused_cleaner(cell_dir, no_blobs).contains("once")
+        let lone = read_config(cell_dir)?
+        js.put(mut lone, "services", js.list([js.nth(js.at(lone, "services"), 0)]))
+        assert refused_cleaner(cell_dir, lone).contains("no other service")
+    }
+}
+
+/// A node's subjects, as its Registry keeps them: one issuer's alone,
+/// its other SQLite (metadata) passed over; a node with no state has none.
+test "a nodes subjects are read from its registry" {
+    provide { os.Host, rusqlite.Raw } {
+        let project = paths.join(os.temp_dir(), "devstack-subjects-${os.pid()}")
+        let _ = try files.remove_dir_all(project)
+        assert signed_in_subjects(project, "workos:client")?.is_empty() // no state: no one
+        let dir = paths.join(state_dir(project), "v3/do/fragment-Registry")
+        files.create_dir_all(dir)?
+        let db = rusqlite.Connection.open(paths.join(dir, "0123abcd.sqlite"))?
+        db.execute_batch(
+            "CREATE TABLE subjects (issuer TEXT NOT NULL, subject TEXT NOT NULL, identity TEXT NOT NULL, linked_at INTEGER NOT NULL, email TEXT NOT NULL, signed_in_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject));
+             INSERT INTO subjects VALUES ('workos:client', 'user_00000000000000000000000004', 'npub1b', 0, 'second@example.test', 0);
+             INSERT INTO subjects VALUES ('workos:client', 'user_00000000000000000000000002', 'npub1a', 0, 'first@example.test', 0);
+             INSERT INTO subjects VALUES ('e2e', 'e2e:x', 'npub1c', 0, 'x@e2e.test', 0);",
+        )?
+        db.close()?
+        let other = rusqlite.Connection.open(paths.join(dir, "metadata.sqlite"))?
+        other.execute_batch("CREATE TABLE other (x);")?
+        other.close()?
+        let found = signed_in_subjects(project, "workos:client")?
+        assert found == [("user_00000000000000000000000002", "first@example.test"), ("user_00000000000000000000000004", "second@example.test")]
+        files.remove_dir_all(project)?
+    }
+}
+
+/// Comments go, strings keep what looks like one, and the result is JSON.
+test "jsonc comments are stripped outside strings" {
+    provide { os.Host } {
+        let text = "{\n  // a comment\n  \"url\": \"http://a//b\", // trailing\n  \"q\": \"say \\\"//\\\"\"\n}"
+        let v = js.parse(strip_comments(text))?
+        assert js.word(v, "url") == "http://a//b"
+        assert js.word(v, "q") == "say \"//\""
+        assert js.object(js.at(read_config(cell_dir())?, "durable_objects")) is .Some(_)
+    }
+}

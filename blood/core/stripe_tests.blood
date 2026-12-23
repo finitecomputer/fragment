@@ -1,0 +1,231 @@
+namespace fragment.core.stripe
+
+priv const SECRET: str = "whsec_test"
+
+test "a signature verifies once fresh and untouched" {
+    let body = b"{\"id\":\"evt_1\"}"
+    let h = sign(SECRET, 1_000, body)
+    assert (try verify(.Some(h.clone()), body, SECRET, 1_000)) == .Ok(1_000)
+    assert (try verify(.Some(h.clone()), body, SECRET, 1_300)) == .Ok(1_000) // at the tolerance's edge
+    assert base.refusal((try verify(.Some(h.clone()), body, SECRET, 1_301))) == SignatureError.Stale
+    assert base.refusal((try verify(.Some(h.clone()), body, SECRET, 699))) == SignatureError.Stale // from the future too
+    assert base.refusal((try verify(.Some(h.clone()), b"{\"id\":\"evt_2\"}", SECRET, 1_000))) == SignatureError.Mismatch // a tampered body
+    assert base.refusal((try verify(.Some(h.clone()), body, "whsec_other", 1_000))) == SignatureError.Mismatch // another endpoint's secret
+    assert base.refusal((try verify(.None, body, SECRET, 1_000))) == SignatureError.Missing
+    assert base.refusal((try verify(.Some("v1=abc"), body, SECRET, 1_000))) == SignatureError.Malformed
+    assert base.refusal((try verify(.Some("t=1000"), body, SECRET, 1_000))) == SignatureError.Malformed
+    assert base.refusal((try verify(.Some("t=1000,v1=zz"), body, SECRET, 1_000))) == SignatureError.Mismatch // a v1 that is not hex
+}
+
+test "any v1 may match while a secret rolls over" {
+    let body = b"{}"
+    let old = sign("whsec_old", 5, body)
+    let new = sign(SECRET, 5, body)
+    let (_, v1) = base.must(base.split_once(old, ","), "it is there")
+    let both = "$new,$v1,v0=ignored"
+    assert (try verify(.Some(both.clone()), body, "whsec_old", 5)) == .Ok(5)
+    assert (try verify(.Some(both.clone()), body, SECRET, 5)) == .Ok(5)
+}
+
+test "a form encodes brackets and keeps its order" {
+    let f = Form.new().push("items[0][price]", "price_1").push("metadata[fragment_org]", "org-1 &x")
+    assert f.encode() == "items%5B0%5D%5Bprice%5D=price_1&metadata%5Bfragment_org%5D=org-1+%26x"
+}
+
+priv fn subscription(status: str, move items: std.json.Value) -> Subscription {
+    base.sure((try shape.read<Subscription>(js.obj([
+        ("id", js.text("sub_1")),
+        ("object", js.text("subscription")),
+        ("status", shape.of(status)),
+        ("customer", js.text("cus_1")),
+        ("metadata", js.obj([("fragment_deployment", js.text("https://p.example")), ("fragment_org", js.text("org-0123456789abcdef"))])),
+        ("items", js.obj([("object", js.text("list")), ("data", items), ("has_more", js.yes(false))])),
+        ("trial_end", shape.of(1_700_000_000i64)),
+        ("cancel_at_period_end", js.yes(false)),
+        ("unknown_field", shape.of(1i64)),
+    ]))), "it holds")
+}
+
+priv fn item(id: str, key: str, q: u64, end: i64) -> std.json.Value {
+    js.obj([
+        ("id", shape.of(id)),
+        ("quantity", shape.of(q)),
+        ("current_period_end", shape.of(end)),
+        ("price", js.obj([("id", shape.of("price_$key")), ("lookup_key", shape.of(key))])),
+    ])
+}
+
+test "a subscription reads as its seats" {
+    let s = subscription("active", js.list([item("si_a", SEAT_LOOKUP_KEY, 3, 20)]))
+    let snap = s.snapshot()?
+    assert snap.status == fragment.core.org.Status.Active
+    assert (snap.item, snap.seats) == ("si_a", 3)
+    assert snap.period_end == .Some(20) // its item's period end
+    assert ours(s.metadata, "https://p.example")
+    assert !ours(s.metadata, "https://q.example") // another deployment's
+    assert !ours(sorted.Map.new<str, str>(), "https://p.example") // finite-mono's: no deployment of ours
+    let trialing = subscription("trialing", js.list([item("si_a", SEAT_LOOKUP_KEY, 1, 10)])).snapshot()?
+    assert trialing.period_end == .Some(1_700_000_000) // a trial ends at its trial's end
+}
+
+test "a subscription fragment did not make is refused" {
+    assert base.refusal((try subscription("active", js.list([item("si_a", "finite_standard", 1, 10)])).snapshot())).says.contains("no seat's")
+    // the $100 seat's price, no longer sold (Paul, 2026-10-15)
+    assert base.refusal((try subscription("active", js.list([item("si_a", "fragment_seat_month", 1, 10)])).snapshot())).says.contains("no seat's")
+    let two = subscription("active", js.list([item("si_a", SEAT_LOOKUP_KEY, 1, 10), item("si_b", SEAT_LOOKUP_KEY, 1, 10)]))
+    assert base.refusal((try two.snapshot())).says.contains("2 items")
+    assert base.refusal((try subscription("active", js.list([])).snapshot())).says.contains("0 items")
+    assert base.refusal((try subscription("bogus", js.list([])).snapshot())).says.contains("status")
+}
+
+test "a quantity form brings the item to the seats" {
+    let snap = subscription("active", js.list([item("si_a", SEAT_LOOKUP_KEY, 2, 10)])).snapshot()?
+    assert quantity_form(snap, 2) == .None // matching: nothing to change
+    let f = base.must(quantity_form(snap, 3), "it is there")
+    assert seq.map(f.pairs(), { pair => let (k, v) = pair; "$k=$v" }) == ["items[0][id]=si_a", "items[0][quantity]=3", "proration_behavior=create_prorations"]
+}
+
+test "the last seat never goes through a quantity form" {
+    let snap = subscription("active", js.list([item("si_a", SEAT_LOOKUP_KEY, 1, 10)])).snapshot()?
+    // should_panic(expected = "keeps a seat")
+    provide { std.test.TrapChild } { std.test.expect_trap({ => let _ = quantity_form(snap, 0) }) }
+}
+
+priv fn pending(v: std.json.Value) -> InvoiceItem {
+    base.sure((try shape.read<InvoiceItem>(v)), "an invoice item")
+}
+
+/// Goal: a pending invoice item names the subscription it prorates only
+/// through its parent of that type; anything else is no subscription's.
+/// Method: the shape Stripe answers, another parent, and none.
+test "a pending item names its subscription through its parent" {
+    let proration = pending(js.obj([
+        ("id", js.text("ii_1")),
+        ("object", js.text("invoiceitem")),
+        ("parent", js.obj([
+            ("type", js.text("subscription_details")),
+            ("subscription_details", js.obj([("subscription", js.text("sub_1")), ("subscription_item", js.text("si_1"))])),
+        ])),
+        ("proration", js.yes(true)),
+    ]))
+    assert proration.subscription() == .Some("sub_1")
+    let other = pending(js.obj([
+        ("id", js.text("ii_2")),
+        ("parent", js.obj([("type", js.text("quote_details")), ("subscription_details", js.obj([("subscription", js.text("sub_1"))]))])),
+    ]))
+    assert other.subscription() == .None // only a parent of the subscription's type names one
+    assert pending(js.obj([("id", js.text("ii_3")), ("parent", .Null)])).subscription() == .None
+    assert pending(js.obj([("id", js.text("ii_4"))])).subscription() == .None
+}
+
+/// A subscription of two seats, as the registry keeps it.
+priv fn two_seats(status: str) -> Snapshot {
+    base.sure((try subscription(status, js.list([item("si_a", SEAT_LOOKUP_KEY, 2, 10)])).snapshot()), "a snapshot")
+}
+
+/// Goal: an org's seats bring its subscription to their count while it
+/// is good, cancel it once none is left (whatever it is, unless it has
+/// ended: an unpaid one could charge again), and touch nothing else.
+/// Method: each status at zero, one and the count it has.
+test "no paid seat left cancels and a count is pushed while good" {
+    for s in ["active", "trialing", "past_due", "unpaid", "paused", "incomplete"] {
+        assert push(two_seats(s), 0) == Push.Cancel // {s}, no seat left
+    }
+    for s in ["canceled", "incomplete_expired"] {
+        assert push(two_seats(s), 0) == Push.Nothing // {s}: it bills nothing already
+        assert push(two_seats(s), 3) == Push.Nothing // {s}: it buys again, through Checkout
+    }
+    assert push(two_seats("active"), 2) == Push.Nothing // it bills them already
+    assert (push(two_seats("past_due"), 3) is .Quantity(_)) // past due is good
+    assert push(two_seats("unpaid"), 3) == Push.Nothing // lapsed: no count is pushed to it
+    assert push(two_seats("active"), 1) == Push.Quantity(base.must(quantity_form(two_seats("active"), 1), "it is there"))
+}
+
+/// Valid: an operator moves a running trial's end later (FIN-898's
+/// month more) or earlier (a mistake undone), up to the cap; Stripe
+/// charges nothing now.
+test "a running trial ends when an operator says" {
+    let now = 1_000_000
+    let snap = subscription("trialing", js.list([item("si_a", SEAT_LOOKUP_KEY, 1, 10)])).snapshot()?
+    let later = base.must((trial_end_form(snap, .None, now + 30 * DAY_S, now)?), "it is there")
+    assert seq.map(later.pairs(), { pair => let (k, v) = pair; "$k=$v" }) == ["trial_end=${now + 30 * DAY_S}", "proration_behavior=none"]
+    assert trial_end_form(snap, .None, now + 1, now)?.is_some() // earlier, a second from now
+    assert trial_end_form(snap, .None, now + TRIAL_END_AHEAD_MAX_S, now)?.is_some() // at the cap
+}
+
+/// Replay: the end it has already changes nothing, so a second click
+/// asks Stripe nothing.
+test "a trial that ends then already needs no change" {
+    let snap = subscription("trialing", js.list([item("si_a", SEAT_LOOKUP_KEY, 1, 10)])).snapshot()?
+    assert (try trial_end_form(snap, .None, 1_700_000_000, 1_000_000)) == .Ok(.None)
+}
+
+/// Invalid: a subscription in no trial, an end not in the future, and
+/// one past the cap.
+test "a trial end is refused outside a trial or its window" {
+    let now = 1_000_000
+    for s in ["active", "past_due", "canceled", "unpaid"] {
+        let snap = subscription(s, js.list([item("si_a", SEAT_LOOKUP_KEY, 1, 10)])).snapshot()?
+        let refused = base.refusal((try trial_end_form(snap, .None, now + DAY_S, now)))
+        assert refused == TrialEndRefused.NotTrialing(snap.status) // {s}
+        assert refused.message().contains(s) // {s}: {}
+    }
+    let snap = subscription("trialing", js.list([item("si_a", SEAT_LOOKUP_KEY, 1, 10)])).snapshot()?
+    assert base.refusal((try trial_end_form(snap, .None, now, now))) == TrialEndRefused.Past
+    assert base.refusal((try trial_end_form(snap, .None, now - DAY_S, now))) == TrialEndRefused.Past
+    assert base.refusal((try trial_end_form(snap, .None, now + TRIAL_END_AHEAD_MAX_S + 1, now))) == TrialEndRefused.TooFar
+    assert TrialEndRefused.TooFar.message().contains("90 days")
+}
+
+/// Invalid: a trial its payer canceled (at its end, or at a time of
+/// Stripe's flexible mode, which a move would not carry), and one
+/// within the hour of its end, which Stripe may be ending now (a move
+/// then could start a second trial on a subscription just paid).
+test "a trial canceled or ending now is left alone" {
+    let now = 1_000_000
+    let snap = subscription("trialing", js.list([item("si_a", SEAT_LOOKUP_KEY, 1, 10)])).snapshot()?
+    assert base.refusal((try trial_end_form(snap, .Some(1_700_000_000), now + DAY_S, now))) == TrialEndRefused.Canceling
+    snap.cancel_at_period_end = true
+    assert base.refusal((try trial_end_form(snap, .None, now + DAY_S, now))) == TrialEndRefused.Canceling
+    assert TrialEndRefused.Canceling.message().contains("portal")
+    snap.cancel_at_period_end = false
+    let end = 1_700_000_000
+    assert base.refusal((try trial_end_form(snap, .None, end + DAY_S, end - TRIAL_END_SETTLING_S))) == TrialEndRefused.Ending
+    assert base.refusal((try trial_end_form(snap, .None, end + DAY_S, end + 60))) == TrialEndRefused.Ending // past its end, Stripe not yet done
+    assert trial_end_form(snap, .None, end + DAY_S, end - TRIAL_END_SETTLING_S - 1)?.is_some() // an hour and a second before
+    assert TrialEndRefused.Ending.message().contains("hour")
+}
+
+test "only the always on seat is for sale and events are four" {
+    assert (try for_sale(fragment.proto.org.SeatKind.SeatAlwaysOn)) == .Ok(fragment.proto.org.SeatKind.SeatAlwaysOn)
+    assert base.refusal((try for_sale(fragment.proto.org.SeatKind.Seat))) == NotSold { v0: fragment.proto.org.SeatKind.Seat }
+    assert NotSold { v0: fragment.proto.org.SeatKind.Seat }.message().contains("$200")
+    assert (SEAT_LOOKUP_KEY, SEAT_CENTS) == ("fragment_seat_always_on_month", 20_000)
+    // what a page shows is these, the always-on seat's included credit the ledger's
+    let o = offer()
+    assert (o.kind, o.seat_micros, o.included_micros, o.pack_micros) == (fragment.proto.org.SeatKind.SeatAlwaysOn, 200_000_000, fragment.core.ledger.SEAT_ALWAYS_ON_INCLUDED, 25_000_000)
+    assert EVENTS.len() == 4
+}
+
+/// Valid: the org's last payer buys again on its own customer.
+test "the orgs last payer buys on its customer" {
+    assert checkout_customer("ann", .Some("ann"), .Some("cus_org")) == .Some("cus_org")
+}
+
+/// Invalid: anyone else in the org, an admin or a seat's holder, buys
+/// on a customer of their own, as does anyone once the org's payer is
+/// forgotten; an org with no customer (comped) lends none.
+test "anyone but the last payer buys on a customer of their own" {
+    assert checkout_customer("fay", .Some("ann"), .Some("cus_org")) == .None // a seat's holder
+    assert checkout_customer("ann", .None, .Some("cus_org")) == .None // no payer kept
+    assert checkout_customer("ann", .Some("ann"), .None) == .None // no customer to lend
+    assert checkout_customer("fay", .None, .None) == .None
+}
+
+/// Becoming invalid: the org's customer was its payer's; once another
+/// person's Checkout pays for it, the first buys on one of their own.
+test "a new payer takes the orgs customer from the last" {
+    assert checkout_customer("ann", .Some("ann"), .Some("cus_org")) == .Some("cus_org")
+    assert checkout_customer("ann", .Some("dee"), .Some("cus_org")) == .None
+    assert checkout_customer("dee", .Some("dee"), .Some("cus_org")) == .Some("cus_org")
+}

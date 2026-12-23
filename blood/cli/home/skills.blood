@@ -1,0 +1,319 @@
+/// An agent's skills, each with where it came from (FIN-463 §6): the
+/// ones its person or the agent made come over; a platform's own (one
+/// Hermes bundled, its hub's, a managed one) does not, since this
+/// platform has its own, unless it was edited, when its changes are kept.
+/// Decided by content, as the old export did (`export.py`
+/// `skill_provenance`): a skill counts as a platform's only when it is
+/// byte for byte the platform's copy.
+namespace fragment.cli.home.skills
+
+/// Lines naming the old platform one skill lists, at most.
+priv const ATTENTION_PER_SKILL: u64 = 100
+/// Skills one survey lists, at most.
+priv const SKILLS_MAX: u64 = 2_000
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Provenance {
+    /// Made by its person, or by hand: comes over.
+    Custom,
+    /// Made by the agent (Hermes' usage record says so): comes over.
+    AgentCreated,
+    /// One of Hermes' bundled skills, edited.
+    ModifiedBundled,
+    /// A copy of one of its platform's managed skills, unchanged.
+    Managed,
+    /// One of its platform's managed skills, edited: its changes are kept.
+    ModifiedManaged,
+    /// Installed unchanged from Hermes' skills hub.
+    Hub,
+    /// From the hub, edited.
+    ModifiedHub,
+    /// From the hub, with nothing recorded to check it against.
+    HubUnchecked,
+}
+
+pub fn Provenance.comes_over(move me: Provenance) -> bool {
+    (me is .Custom | .AgentCreated)
+}
+
+priv fn Provenance.reason(move me: Provenance) -> Option<str> {
+    .Some(match me {
+        .Custom | .AgentCreated => return .None,
+        .ModifiedBundled => "one of Hermes' own skills, edited there: keep the changes, not the skill",
+        .Managed => "an unchanged copy of one of its platform's skills: this platform has its own",
+        .ModifiedManaged => "one of its platform's skills, edited there: keep the changes, not the skill",
+        .Hub => "installed unchanged from Hermes' skills hub",
+        .ModifiedHub => "from Hermes' skills hub, edited there: keep the changes, not the skill",
+        .HubUnchecked => "from Hermes' skills hub, with nothing recorded to check it against: read it for changes of its own",
+    })
+}
+
+@derive(std.Json)
+pub struct Skill {
+    pub name: str,
+    /// Its folder, relative to the Hermes home's `skills/`.
+    pub path: str,
+    pub provenance: Provenance,
+    pub comes_over: bool,
+    @std.Json(omit_empty: true)
+    pub reason: Option<str>,
+    pub description: Option<str>,
+    @std.Json(omit_empty: true)
+    pub author: Option<str>,
+    pub files: u64,
+    pub bytes: u64,
+    /// For one edited from its platform's managed copy: the files that
+    /// differ from it (added, removed or changed).
+    @std.Json(omit_empty: true)
+    pub changed: Vec<str>,
+    @std.Json(omit_empty: true)
+    pub attention: Vec<fragment.cli.home.survey.Line>,
+}
+
+@derive(std.Json)
+pub struct Skills {
+    pub listed: Vec<Skill>,
+    /// Hermes' bundled skills as shipped: not listed, since every Hermes
+    /// has them.
+    pub bundled_as_shipped: u64,
+}
+
+/// The folders under `root` holding a `SKILL.md`, not inside another
+/// skill (whose references may hold one), with no hidden or dependency
+/// folder on the way: each relative to `root`.
+priv fn skill_dirs(src: fragment.cli.home.source.Source, root: str) -> Vec<str> {
+    let skip = "$root/".len()
+    let found: Vec<str> = []
+    for e in src.under(root) {
+        let named = (try e.path[skip..].strip_suffix("/SKILL.md"))
+        let .Ok(dir) = named else { continue }
+        if dir.split("/").any({ c => c.starts_with(".") || fragment.cli.home.rules.dependency_dir(c) }) {
+            continue
+        }
+        found.push(dir.clone())
+    }
+    found.sort()
+    // a skill inside another is the other's
+    let out: Vec<str> = []
+    for d in found {
+        if !out.any({ o => d.starts_with("$o/") }) {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// A skill's files: (path relative to its folder, source path).
+priv fn files_of(src: fragment.cli.home.source.Source, dir: str, without_caches: bool) -> Vec<(str, str)> {
+    let skip = "$dir/".len()
+    let out: Vec<(str, str)> = []
+    for e in src.under(dir) {
+        let rel = e.path[skip..].clone()
+        if !(without_caches && rel.split("/").any({ c => c == "__pycache__" })) {
+            out.push((rel, e.path.clone()))
+        }
+    }
+    out
+}
+
+/// Hermes' change hash of a skill (`tools/skills_sync.py` `_dir_hash`):
+/// MD5 over each file's relative path and bytes, in path order (Python's,
+/// folder by folder).
+priv fn dir_hash(src: fragment.cli.home.source.Source, dir: str, without_caches: bool) -> str needs { fcli.All } fails { fcli.Error } {
+    let all = files_of(src, dir, without_caches)
+    all.sort_by_key({ f => f.0.split("/") })
+    let h = fragment.cli.home.md5.Md5.new()
+    for (rel, path) in all {
+        h.update(rel)
+        src.with_reader(path, "", { b => h.update(b) })?
+    }
+    std.enc.hex_str(h.finalize())
+}
+
+/// The hash Hermes' hub records for a skill in its lock
+/// (`tools/skills_guard.py` `_content_digest`): SHA-256 over each file's
+/// relative path, a NUL and its bytes, in the order of the paths as text.
+priv fn hub_hash(src: fragment.cli.home.source.Source, dir: str, without_caches: bool) -> str needs { fcli.All } fails { fcli.Error } {
+    let all = files_of(src, dir, without_caches)
+    all.sort()
+    let h = std.crypto.Sha256.new()
+    for (rel, path) in all {
+        h.update(rel)
+        h.update([0u8])
+        src.with_reader(path, "", { b => h.update(b) })?
+    }
+    std.enc.hex_str(h.finish())
+}
+
+/// Each file's SHA-256, by its path relative to `dir`.
+priv fn file_hashes(src: fragment.cli.home.source.Source, dir: str) -> sorted.Map<str, str> needs { fcli.All } fails { fcli.Error } {
+    let out = sorted.Map.new<str, str>()
+    for (rel, path) in files_of(src, dir, true) {
+        let h = std.crypto.Sha256.new()
+        src.with_reader(path, "", { b => h.update(b) })?
+        let _ = out.insert(rel.clone(), std.enc.hex_str(h.finish()))
+    }
+    out
+}
+
+/// The files of `edited` that differ from `original`'s: added, removed or changed.
+priv fn changed(src: fragment.cli.home.source.Source, edited: str, original: str) -> Vec<str> needs { fcli.All } fails { fcli.Error } {
+    let (a, b) = (file_hashes(src, original)?, file_hashes(src, edited)?)
+    let names = sorted.Set.of(seq.joined(a.keys(), b.keys()))
+    seq.keep(names.items_view(), { n => a.get(n) != b.get(n) })
+}
+
+/// A JSON file of the source's; null when it has none, or it is no JSON.
+priv fn json(src: fragment.cli.home.source.Source, path: str) -> std.json.Value needs { fcli.All } {
+    if src.get(path).is_none() {
+        return std.json.Value.Null
+    }
+    let read = (try src.read(path))
+    let .Ok(bytes) = read else { return std.json.Value.Null }
+    fragment.cli.home.rules.parsed(bytes)
+}
+
+/// A text file of the source's; empty when it has none, or it is no text.
+priv fn text_of(src: fragment.cli.home.source.Source, path: str) -> str needs { fcli.All } {
+    if src.get(path).is_none() {
+        return ""
+    }
+    base.flat((try src.text(path)).ok()) ?? ""
+}
+
+priv fn last_name(path: str) -> str {
+    match base.rsplit_once(path, "/") {
+        .Some((_, name)) => name.clone(),
+        .None => path.clone(),
+    }
+}
+
+/// Hermes' records of where the skills came from, and its platform's own.
+priv struct Known {
+    /// Hermes' bundled skills: the hash each shipped with.
+    bundled: sorted.Map<str, str>,
+    /// Its hub's lock.
+    hub: std.json.Value,
+    /// Those the agent made.
+    made: sorted.Set<str>,
+    /// Its platform's managed copies, by name.
+    managed: sorted.Map<str, str>,
+}
+
+priv fn known(src: fragment.cli.home.source.Source, home_skills: str, managed: Option<str>) -> Known needs { fcli.All } {
+    let bundled = sorted.Map.new<str, str>()
+    for l in fragment.cli.home.rules.lines(text_of(src, "$home_skills/.bundled_manifest")) {
+        if base.split_once(l, ":") is .Some((n, h)) {
+            let _ = bundled.insert(base.trim(n), base.trim(h))
+        }
+    }
+    let hub = json(src, "$home_skills/.hub/lock.json")
+    let made = sorted.Set.new<str>()
+    for (n, r) in js.members(json(src, "$home_skills/.usage.json")) {
+        if js.word(r, "created_by") == "agent" || js.is_true(r, "agent_created") {
+            let _ = made.insert(n.clone())
+        }
+    }
+    let managed_dirs = sorted.Map.new<str, str>()
+    if managed is .Some(m) {
+        for d in skill_dirs(src, m) {
+            let _ = managed_dirs.insert(last_name(d), "$m/$d")
+        }
+    }
+    Known { bundled, hub, made, managed: managed_dirs }
+}
+
+/// Where the skill `name` in `dir` came from, and the files that differ
+/// from its platform's managed copy; none for one Hermes bundled, as shipped.
+priv fn Known.provenance(me: Known, src: fragment.cli.home.source.Source, name: str, dir: str) -> Option<(Provenance, Vec<str>)> needs { fcli.All } fails { fcli.Error } {
+    if me.bundled.get(name) is .Some(recorded) {
+        if recorded == dir_hash(src, dir, false)? || recorded == dir_hash(src, dir, true)? {
+            return .None
+        }
+        return .Some((Provenance.ModifiedBundled, []))
+    }
+    if me.managed.get(name) is .Some(original) {
+        let differs = changed(src, dir, original)?
+        let p = if differs.is_empty() { Provenance.Managed } else { Provenance.ModifiedManaged }
+        return .Some((p, differs))
+    }
+    let entry = js.at(js.at(me.hub, "installed"), name)
+    if entry is .Object { keys: _, values: _ } {
+        let recorded = std.text.ascii_lower_str(past_algorithm(js.word(entry, "content_hash")))
+        let p = if recorded.len() < 16 {
+            Provenance.HubUnchecked
+        } else if hub_hash(src, dir, false)?.starts_with(recorded) || hub_hash(src, dir, true)?.starts_with(recorded) {
+            Provenance.Hub
+        } else {
+            Provenance.ModifiedHub
+        }
+        return .Some((p, []))
+    }
+    .Some((if me.made.contains(name) { Provenance.AgentCreated } else { Provenance.Custom }, []))
+}
+
+/// `s.trim_start_matches("sha256:")`.
+priv fn past_algorithm(s: str) -> str {
+    let from = 0u64
+    while s[from..].starts_with("sha256:") {
+        from += "sha256:".len()
+    }
+    s[from..].clone()
+}
+
+/// Every skill in the Hermes home's `skills/` but Hermes' bundled ones as
+/// shipped, each with its provenance; `managed`, its platform's copies of
+/// its managed skills (the layout's), if any.
+pub fn skills(src: fragment.cli.home.source.Source, home_skills: str, managed: Option<str>, words: [str]) -> Skills needs { fcli.All } fails { fcli.Error } {
+    let known = known(src, home_skills, managed)
+    let listed: Vec<Skill> = []
+    let shipped = 0u64
+    for rel in seq.first_of(skill_dirs(src, home_skills), SKILLS_MAX) {
+        let dir = "$home_skills/$rel"
+        let name = last_name(rel)
+        let .Some((provenance, differs)) = known.provenance(src, name, dir)? else {
+            shipped += 1
+            continue
+        }
+        let meta = fragment.cli.home.survey.frontmatter(text_of(src, "$dir/SKILL.md"))
+        let (count, bytes) = (src.under(dir).len(), 0u64)
+        for e in src.under(dir) {
+            bytes += e.size
+        }
+        // what the import reads (its own, or an edit to keep) is what it adapts
+        let read = !(provenance is .Managed | .Hub)
+        listed.push(Skill {
+            name,
+            path: rel.clone(),
+            comes_over: provenance.comes_over(),
+            reason: provenance.reason(),
+            provenance,
+            description: meta.get("description"),
+            author: meta.get("author"),
+            files: count,
+            bytes,
+            changed: differs,
+            attention: if read { attention(src, dir, words) } else { [] },
+        })
+    }
+    Skills { listed, bundled_as_shipped: shipped }
+}
+
+/// The lines naming the old platform in the files of the skill in `dir`.
+priv fn attention(src: fragment.cli.home.source.Source, dir: str, words: [str]) -> Vec<fragment.cli.home.survey.Line> needs { fcli.All } {
+    let out: Vec<fragment.cli.home.survey.Line> = []
+    for e in src.under(dir) {
+        if out.len() >= ATTENTION_PER_SKILL {
+            break
+        }
+        if e.size > fragment.cli.home.survey.SCAN_MAX_BYTES {
+            continue
+        }
+        if base.flat((try src.text(e.path)).ok()) is .Some(t) {
+            out.append_cloned(fragment.cli.home.survey.attention_lines(e.path[dir.len() + 1..].clone(), t, words))
+        }
+    }
+    out.truncate(ATTENTION_PER_SKILL)
+    out
+}

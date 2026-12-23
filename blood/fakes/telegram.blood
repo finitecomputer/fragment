@@ -1,0 +1,404 @@
+/// Telegram's Bot API, for the Telegram connector's lane (templates/telegram):
+/// `getMe`, `setWebhook`, `getWebhookInfo`, `sendMessage` (its inline keyboard kept),
+/// `sendRichMessage`, `sendChatAction`, `setMyCommands`,
+/// `answerCallbackQuery`, `editMessageReplyMarkup`, `getFile`, and
+/// `sendDocument`, `sendPhoto`, `sendVoice` and `sendAudio` (an upload: a
+/// `multipart/form-data` body, its file one part, as Telegram takes one)
+/// at `/bot<token>/<method>`, and a file's bytes at
+/// `/file/bot<token>/<path>`, each refused (401) for any token but its bot's. It keeps the webhook its
+/// bot was given (its URL and `secret_token`: a lane delivers updates there
+/// as Telegram would, the secret in its header; and the updates it asked
+/// for, `allowed_updates`), and records each message the bot sent, with
+/// the id Telegram gave it (from `SENT_IDS`, apart from the ids of the
+/// messages a lane delivers, as one chat's ids are), and each chat action,
+/// with how many messages it had sent before it. A lane gives it files (`file`), which `getFile` names by
+/// their path and the file route serves as Telegram does, every one
+/// `application/octet-stream`; one too big for a bot (`too_big`) `getFile`
+/// refuses as Telegram does past its 20 MB. It counts what was asked of
+/// each, and keeps each file the bot sent (`uploads`), the bot's `/` menu
+/// (`commands`), each tap answered (`answers`) and each keyboard taken off
+/// a message (`unbuttoned`). A lane taps a button as Telegram delivers a
+/// tap (`tap`).
+namespace fragment.fakes.telegram
+
+/// The bot's id and username, as `getMe` answers them.
+pub const BOT_ID: i64 = 7_001_000
+pub const BOT_USERNAME: str = "e2e_fragment_bot"
+
+/// The first id of a message the bot sends: a chat's messages share one
+/// count in Telegram, so the bot's never take an id a lane's update does.
+pub const SENT_IDS: i64 = 20_000
+
+struct World {
+    /// The webhook's URL and `secret_token`, as `setWebhook` set them last.
+    webhook: Option<(str, str)> = .None,
+    /// The update types its webhook takes, as `setWebhook` set them last.
+    allowed: Option<std.json.Value> = .None,
+    /// How many times `setWebhook` was called.
+    hooks: u64 = 0,
+    /// The bot's `/` menu, as `setMyCommands` set it last.
+    commands: Option<std.json.Value> = .None,
+    /// Taps answered (`answerCallbackQuery`): `{callback_query_id, text}`.
+    answers: Vec<std.json.Value> = [],
+    /// Keyboards taken off (`editMessageReplyMarkup`): `{chat_id,
+    /// message_id, reply_markup}`.
+    unbuttoned: Vec<std.json.Value> = [],
+    /// What the bot sent: `{chat_id, text, message_id}`, with `reply_to`,
+    /// the message it answers (`reply_parameters`), and its `reply_markup`
+    /// (an inline keyboard), each when it has one.
+    sent: Vec<std.json.Value> = [],
+    /// Its chat actions: `{chat_id, action, after}`, `after` how many
+    /// messages it had sent before it.
+    actions: Vec<std.json.Value> = [],
+    /// Its files by `file_id`: their path and bytes, none for one too big
+    /// for a bot.
+    files: sorted.Map<str, (str, Option<Vec<u8>>)> = sorted.Map.new(),
+    /// `getFile` asks, by `file_id`, and downloads, by path.
+    file_asks: sorted.Map<str, u64> = sorted.Map.new(),
+    downloads: sorted.Map<str, u64> = sorted.Map.new(),
+    /// The files the bot sent, in order.
+    uploads: Vec<Upload> = [],
+}
+
+/// A file the bot sent (`sendDocument`, `sendPhoto`, `sendVoice`,
+/// `sendAudio`), as its form carried it.
+@derive(Eq)
+pub struct Upload {
+    pub method: str,
+    /// Its form's `chat_id`.
+    pub chat_id: str,
+    /// Its file's part: its field, its file name and type, its bytes.
+    pub field: str,
+    pub name: Option<str>,
+    pub content_type: Option<str>,
+    pub bytes: Vec<u8>,
+    /// The request said its whole length (`content-length`), and it was so:
+    /// a body sent with its length, not in chunks.
+    pub with_length: bool,
+}
+
+/// An upload's form, read as Telegram reads one: its `chat_id`, and the
+/// part named `field` that is a file; else why not, as Telegram says it.
+priv fn upload(req: fragment.fakes.http.Request, method: str, field: str) -> Upload fails { base.Oops } {
+    let boundary = fragment.core.multipart.boundary(req.header("content-type") ?? "") catch { _ => fail base.oops("Bad Request: an upload is multipart/form-data") }
+    let parts = fragment.core.multipart.parts(req.body, boundary) catch { _ => fail base.oops("Bad Request: the form is malformed") }
+    let chat_id = (parts.find({ p => p.name == "chat_id" && p.filename.is_none() }).map({ move p => std.text.from_utf8_lossy(p.data(req.body)) }) ?? fail base.oops("Bad Request: chat_id is empty"))
+    let file = (parts.find({ p => p.name == field && p.filename.is_some() }) ?? fail base.oops(match field {
+        "photo" => "Bad Request: there is no photo in the request",
+        "voice" => "Bad Request: there is no voice in the request",
+        "audio" => "Bad Request: there is no audio in the request",
+        _ => "Bad Request: there is no document in the request",
+    }))
+    let with_length = base.flat(req.header("content-length").map({ move l => nums.read_u64(l) })) == .Some(req.body.len())
+    Upload { method: method.clone(), chat_id, field: field.clone(), name: file.filename.clone(), content_type: file.content_type.clone(), bytes: file.data(req.body).to_vec(), with_length }
+}
+
+pub struct Telegram {
+    pub url: str,
+    token: str,
+    world: std.sync.Mutex<World>,
+    server: fragment.fakes.http.Server,
+}
+
+priv fn answer(move result: std.json.Value) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(200, js.obj([("ok", js.yes(true)), ("result", js.of(result))]))
+}
+
+/// Its bot's token is `token`.
+pub fn Telegram.start(token: str) -> Telegram needs { task.All } fails { os.Error } {
+    let server = fragment.fakes.http.Server.start(0)?
+    Telegram { url: server.url.clone(), token: token.clone(), world: std.sync.Mutex.new(World {}), server }
+}
+
+/// Answers until `stop`: fork it.
+pub fn Telegram.serves(me: Telegram) needs { task.All } {
+    me.server.serves({ req => me.handles(req) })
+}
+
+pub fn Telegram.stop(me: Telegram) {
+    me.server.stop()
+}
+
+pub fn Telegram.free(move me: Telegram) needs { task.All } {
+    let Telegram { world, server, .. } = move me
+    let _ = std.sync.Mutex.into_inner(move world)
+    server.free()
+}
+
+/// Its answer to one request, as its server gives it.
+pub fn Telegram.handles(me: Telegram, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    me.world.with({ mut world => respond(mut world, me.token, req) })
+}
+
+priv fn param(req: fragment.fakes.http.Request, body: std.json.Value, k: str) -> Option<str> {
+    base.either(req.query.lookup(k), js.at(body, k).as_str())
+}
+
+priv fn respond(mut world: World, token: str, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    if (try req.path.strip_prefix("/file/bot$token/")).ok() is .Some(path) {
+        world.downloads.edit(path.clone(), 0, { mut n => n += 1 })
+        let found = seq.find(world.files.values(), { f => f.0 == path })
+        return match found {
+            .Some((_, .Some(bytes))) => fragment.fakes.http.Response.bytes(200, "application/octet-stream", bytes),
+            _ => fragment.fakes.http.Response.json(404, js.obj([("ok", js.yes(false)), ("error_code", js.of(404i64)), ("description", js.text("Not Found"))])),
+        }
+    }
+    let .Some(method) = (try req.path.strip_prefix("/bot$token/")).ok() else {
+        return fragment.fakes.http.Response.json(401, js.obj([("ok", js.yes(false)), ("error_code", js.of(401i64)), ("description", js.text("Unauthorized"))]))
+    }
+    let body: std.json.Value = js.parse_bytes(req.body) ?? std.json.Value.Null
+    match method {
+        "getMe" => answer(js.obj([
+            ("id", js.of(BOT_ID)),
+            ("is_bot", js.yes(true)),
+            ("first_name", js.text("Fragment")),
+            ("username", js.of(BOT_USERNAME)),
+        ])),
+        "setWebhook" => {
+            let refused = js.obj([("ok", js.yes(false)), ("description", js.text("Bad Request: url and secret_token"))])
+            let url = param(req, body, "url") ?? return fragment.fakes.http.Response.json(400, refused)
+            let secret = param(req, body, "secret_token") ?? return fragment.fakes.http.Response.json(400, refused)
+            world.webhook = .Some((url, secret))
+            world.allowed = param(req, body, "allowed_updates").and_then({ move a => (try js.parse(a)).ok() })
+            world.hooks += 1
+            answer(js.yes(true))
+        }
+        // as Telegram answers it: its URL ("" for none) and the
+        // update types it takes, never its secret
+        "getWebhookInfo" => {
+            let url = (match world.webhook { .Some((u, _)) => u.clone(), .None => "" })
+            let info = js.obj([("url", js.of(url)), ("has_custom_certificate", js.yes(false)), ("pending_update_count", js.of(0i64))])
+            if world.allowed is .Some(a) {
+                js.put(mut info, "allowed_updates", a.clone())
+            }
+            answer(info)
+        }
+        "sendMessage" => {
+            let id = SENT_IDS + world.sent.len().to_i64()
+            let sent = js.obj([("chat_id", js.of(js.at(body, "chat_id"))), ("text", js.of(js.at(body, "text"))), ("message_id", js.of(id))])
+            if !js.at(js.at(body, "reply_parameters"), "message_id").is_null() {
+                js.put(mut sent, "reply_to", js.at(js.at(body, "reply_parameters"), "message_id").clone())
+            }
+            if !js.at(body, "reply_markup").is_null() {
+                js.put(mut sent, "reply_markup", js.at(body, "reply_markup").clone())
+            }
+            world.sent.push(sent)
+            answer(js.obj([("message_id", js.of(id))]))
+        }
+        "sendRichMessage" => {
+            let text = js.at(js.at(body, "rich_message"), "markdown").clone()
+            let id = SENT_IDS + world.sent.len().to_i64()
+            let sent = js.obj([
+                ("chat_id", js.of(js.at(body, "chat_id"))),
+                ("text", js.of(text)),
+                ("rich_message", js.of(js.at(body, "rich_message"))),
+                ("message_id", js.of(id)),
+            ])
+            if !js.at(js.at(body, "reply_parameters"), "message_id").is_null() {
+                js.put(mut sent, "reply_to", js.at(js.at(body, "reply_parameters"), "message_id").clone())
+            }
+            world.sent.push(sent)
+            answer(js.obj([("message_id", js.of(id))]))
+        }
+        "getFile" => {
+            let id = param(req, body, "file_id") ?? ""
+            world.file_asks.edit(id.clone(), 0, { mut n => n += 1 })
+            match world.files.get(id) {
+                .Some((path, .Some(bytes))) => answer(js.obj([
+                    ("file_id", js.of(id)),
+                    ("file_unique_id", js.of("u-$id")),
+                    ("file_size", js.of(bytes.len())),
+                    ("file_path", js.of(path)),
+                ])),
+                .Some((_, .None)) => fragment.fakes.http.Response.json(400, js.obj([("ok", js.yes(false)), ("error_code", js.of(400i64)), ("description", js.text("Bad Request: file is too big"))])),
+                .None => fragment.fakes.http.Response.json(400, js.obj([("ok", js.yes(false)), ("error_code", js.of(400i64)), ("description", js.text("Bad Request: invalid file_id"))])),
+            }
+        }
+        "sendDocument" | "sendPhoto" | "sendVoice" | "sendAudio" => {
+            let field = match method {
+                "sendPhoto" => "photo",
+                "sendVoice" => "voice",
+                "sendAudio" => "audio",
+                _ => "document",
+            }
+            match (try upload(req, method, field)) {
+                .Ok(up) => {
+                    world.uploads.push(up)
+                    answer(js.obj([("message_id", js.of(10_000 + world.uploads.len()))]))
+                }
+                .Err(why) => fragment.fakes.http.Response.json(400, js.obj([("ok", js.yes(false)), ("error_code", js.of(400i64)), ("description", js.text(why.says))])),
+            }
+        }
+        "setMyCommands" => {
+            world.commands = .Some(js.at(body, "commands").clone())
+            answer(js.yes(true))
+        }
+        "answerCallbackQuery" => {
+            world.answers.push(js.obj([("callback_query_id", js.of(js.at(body, "callback_query_id"))), ("text", js.of(js.at(body, "text")))]))
+            answer(js.yes(true))
+        }
+        "editMessageReplyMarkup" => {
+            if !world.sent.any({ m => js.at(m, "message_id") == js.at(body, "message_id") }) {
+                return fragment.fakes.http.Response.json(400, js.obj([
+                    ("ok", js.yes(false)),
+                    ("error_code", js.of(400i64)),
+                    ("description", js.text("Bad Request: message to edit not found")),
+                ]))
+            }
+            world.unbuttoned.push(js.obj([
+                ("chat_id", js.of(js.at(body, "chat_id"))),
+                ("message_id", js.of(js.at(body, "message_id"))),
+                ("reply_markup", js.of(js.at(body, "reply_markup"))),
+            ]))
+            answer(js.obj([("message_id", js.of(js.at(body, "message_id")))]))
+        }
+        "sendChatAction" => {
+            let after = world.sent.len()
+            world.actions.push(js.obj([("chat_id", js.of(js.at(body, "chat_id"))), ("action", js.of(js.at(body, "action"))), ("after", js.of(after))]))
+            answer(js.yes(true))
+        }
+        _ => fragment.fakes.http.Response.json(404, js.obj([("ok", js.yes(false)), ("description", js.text("Not Found"))])),
+    }
+}
+
+/// The webhook its bot was given last: its URL and secret.
+pub fn Telegram.webhook(me: Telegram) -> Option<(str, str)> {
+    me.world.with({ mut s => s.webhook.clone() })
+}
+
+/// The update types its webhook was told to take last.
+pub fn Telegram.allowed(me: Telegram) -> Option<std.json.Value> {
+    me.world.with({ mut s => s.allowed.clone() })
+}
+
+/// Its webhook taking `allowed` alone, as a release before set it (a
+/// lane's connection made before, its URL and secret as they are).
+pub fn Telegram.as_before(me: Telegram, move allowed: std.json.Value) {
+    me.world.with({ mut s => s.allowed = .Some(allowed.clone()) })
+}
+
+/// How many times its webhook was set (`setWebhook`).
+pub fn Telegram.hooks(me: Telegram) -> u64 {
+    me.world.with({ mut s => s.hooks })
+}
+
+/// The bot's `/` menu, as `setMyCommands` set it last.
+pub fn Telegram.commands(me: Telegram) -> Option<std.json.Value> {
+    me.world.with({ mut s => s.commands.clone() })
+}
+
+/// The taps answered, in order: `{callback_query_id, text}`.
+pub fn Telegram.answers(me: Telegram) -> Vec<std.json.Value> {
+    me.world.with({ mut s => s.answers.clone() })
+}
+
+/// The keyboards taken off its messages, in order.
+pub fn Telegram.unbuttoned(me: Telegram) -> Vec<std.json.Value> {
+    me.world.with({ mut s => s.unbuttoned.clone() })
+}
+
+/// A file its bot may fetch: `file_id`, at `path`, these bytes.
+pub fn Telegram.file(me: Telegram, id: str, path: str, bytes: [u8]) {
+    let _ = me.world.with({ mut s => s.files.insert(id.clone(), (path.clone(), .Some(bytes.to_vec()))) })
+}
+
+/// A file past what Telegram hands a bot: `getFile` refuses it.
+pub fn Telegram.too_big(me: Telegram, id: str) {
+    let _ = me.world.with({ mut s => s.files.insert(id.clone(), ("documents/$id", .None)) })
+}
+
+/// How many times `getFile` was asked for `file_id`.
+pub fn Telegram.file_asks(me: Telegram, id: str) -> u64 {
+    me.world.with({ mut s => s.file_asks.get(id) ?? 0 })
+}
+
+/// How many times the file at `path` was downloaded.
+pub fn Telegram.downloads(me: Telegram, path: str) -> u64 {
+    me.world.with({ mut s => s.downloads.get(path) ?? 0 })
+}
+
+/// The files the bot sent, in order.
+pub fn Telegram.uploads(me: Telegram) -> Vec<Upload> {
+    me.world.with({ mut s => s.uploads.clone() })
+}
+
+/// What the bot sent, in order.
+pub fn Telegram.sent(me: Telegram) -> Vec<std.json.Value> {
+    me.world.with({ mut s => s.sent.clone() })
+}
+
+/// Its chat actions, in order: `{chat_id, action, after}`.
+pub fn Telegram.actions(me: Telegram) -> Vec<std.json.Value> {
+    me.world.with({ mut s => s.actions.clone() })
+}
+
+/// A direct message, as an update: `text` from user `from`, in its
+/// private chat with the bot (whose id is the user's).
+pub fn Telegram.message(update_id: i64, from: i64, name: str, text: str) -> std.json.Value {
+    js.obj([
+        ("update_id", js.of(update_id)),
+        ("message", js.obj([
+            ("message_id", js.of(update_id)),
+            ("date", js.of(1_790_000_000i64)),
+            ("from", js.obj([("id", js.of(from)), ("is_bot", js.yes(false)), ("first_name", js.of(name))])),
+            ("chat", js.obj([("id", js.of(from)), ("type", js.text("private")), ("first_name", js.of(name))])),
+            ("text", js.of(text)),
+        ])),
+    ])
+}
+
+/// Its sender's edit of their direct message `message_id`, as an
+/// update (`edited_message`): its text now `text`.
+pub fn Telegram.edited(update_id: i64, from: i64, name: str, message_id: i64, text: str) -> std.json.Value {
+    js.obj([
+        ("update_id", js.of(update_id)),
+        ("edited_message", js.obj([
+            ("message_id", js.of(message_id)),
+            ("date", js.of(1_790_000_000i64)),
+            ("edit_date", js.of(1_790_000_060i64)),
+            ("from", js.obj([("id", js.of(from)), ("is_bot", js.yes(false)), ("first_name", js.of(name))])),
+            ("chat", js.obj([("id", js.of(from)), ("type", js.text("private")), ("first_name", js.of(name))])),
+            ("text", js.of(text)),
+        ])),
+    ])
+}
+
+/// A tap on a button of the bot's message `message`, as an update:
+/// from user `from`, in its private chat with the bot, its button's
+/// `callback_data` `data`.
+pub fn Telegram.tap(update_id: i64, from: i64, name: str, message: i64, data: str) -> std.json.Value {
+    js.obj([
+        ("update_id", js.of(update_id)),
+        ("callback_query", js.obj([
+            ("id", js.of("cq-$update_id")),
+            ("from", js.obj([("id", js.of(from)), ("is_bot", js.yes(false)), ("first_name", js.of(name))])),
+            ("message", js.obj([
+                ("message_id", js.of(message)),
+                ("date", js.of(1_790_000_000i64)),
+                ("chat", js.obj([("id", js.of(from)), ("type", js.text("private")), ("first_name", js.of(name))])),
+            ])),
+            ("chat_instance", js.text("e2e")),
+            ("data", js.of(data)),
+        ])),
+    ])
+}
+
+/// A direct message carrying a file, as an update: `media` is the
+/// message's own fields (`photo`, `document`, …), with `caption` if
+/// one is given.
+pub fn Telegram.media(update_id: i64, from: i64, name: str, move media: std.json.Value, caption: Option<str>) -> std.json.Value {
+    let message = js.obj([
+        ("message_id", js.of(update_id)),
+        ("date", js.of(1_790_000_000i64)),
+        ("from", js.obj([("id", js.of(from)), ("is_bot", js.yes(false)), ("first_name", js.of(name))])),
+        ("chat", js.obj([("id", js.of(from)), ("type", js.text("private")), ("first_name", js.of(name))])),
+    ])
+    for (k, v) in js.members(media) {
+        js.put(mut message, k, v.clone())
+    }
+    if caption is .Some(c) {
+        js.put(mut message, "caption", js.of(c))
+    }
+    js.obj([("update_id", js.of(update_id)), ("message", js.of(message))])
+}
+

@@ -1,0 +1,65 @@
+namespace fragment.core.own_signin
+
+/// The challenge is RFC 7636's (its appendix B's example).
+test "the challenge is s256" {
+    assert challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert b64url([0xfb, 0xff]) == "-_8"
+    assert nonce_key("a").len() == 64
+    assert valid_token(challenge("v")) && !valid_token(std.text.repeat("a", 42)) && !valid_token("${std.text.repeat("a", 42)}!")
+}
+
+/// A nonce is a round trip's state and names nothing else: no computer
+/// rides in it for a callback to trust.
+test "a nonce is a bare state" {
+    let n = nonce([0xab; 32])
+    assert n == std.text.repeat("ab", NONCE_BYTES)
+    assert fragment.core.roundtrip.valid_state(n) && !n.contains(".")
+    assert valid_code("abc-123") && !valid_code("") && !valid_code("a b") && !valid_code(std.text.repeat("a", CODE_MAX_BYTES + 1))
+}
+
+/// The authorization keeps the row's own query and adds the five.
+test "the authorization names the callback challenge and state" {
+    let o = fragment.core.catalog.KeyOAuth { authorize: "https://openrouter.ai/auth?ref=x", exchange: "https://openrouter.ai/api/v1/auth/keys", manage: "https://openrouter.ai/settings/keys" }
+    let u = std.url.parse(authorize_url(o, "https://fragment.test/api/connections/openrouter/callback", "ch", "st"))?
+    let q = forms.of_url(u)
+    let want: Vec<(str, str)> = [("ref", "x"), ("callback_url", "https://fragment.test/api/connections/openrouter/callback"), ("code_challenge", "ch"), ("code_challenge_method", "S256"), ("state", "st"), ("key_label", KEY_LABEL)]
+    assert q == want
+    assert u.host == "openrouter.ai" && u.path == "/auth"
+    assert exchange_body("c", "v") == js.obj([("code", js.text("c")), ("code_verifier", js.text("v")), ("code_challenge_method", js.text("S256"))])
+}
+
+/// Valid: a 200 with a key. Invalid: a refusal (the person connects
+/// again), a failure, and an answer with no key that could be sent.
+test "an exchange answers a key or why not" {
+    assert (try key_of(200, js.obj([("key", js.text("sk-or-v1-abc"))]))) == .Ok("sk-or-v1-abc")
+    assert (try key_of(403, js.obj([("error", js.obj([("message", js.text("Invalid code or code_verifier"))]))]))) == .Err(ExchangeError.Refused(403, "Invalid code or code_verifier"))
+    assert base.refusal((try key_of(403, std.json.Value.Null))).message().contains("connect again")
+    assert ((try key_of(502, std.json.Value.Null)) is .Err(.Failed(_)))
+    for bad in [js.obj([]), js.obj([("key", js.text(""))]), js.obj([("key", js.text("two words"))]), js.obj([("key", shape.of(5i64))]), js.obj([("key", shape.of(std.text.repeat("k", OWN_KEY_MAX_BYTES + 1)))])] {
+        assert ((try key_of(200, bad)) is .Err(.Failed(_))) // {bad}
+    }
+}
+
+/// Valid: a printable token, trimmed, up to its bound. Invalid: none, a
+/// space within, a control character, or past its bound.
+test "a key given is a printable token" {
+    assert given("  sk-or-v1-abc\n") == .Some("sk-or-v1-abc")
+    assert given(std.text.repeat("k", OWN_KEY_MAX_BYTES)).map({ move k => k.len() }) == .Some(OWN_KEY_MAX_BYTES)
+    for bad in ["", "   ", "two words", "tab\there", "é-key", std.text.repeat("k", OWN_KEY_MAX_BYTES + 1)] {
+        assert given(bad) == .None // {bad:?}
+    }
+    assert key_ok("a") && !key_ok(" a") && !key_ok("a\u{7f}")
+}
+
+/// Valid: `{"key": "…"}`, trimmed (another field beside it is let be).
+/// Invalid: anything else, refused in words that never quote the body,
+/// which may be the key itself sent bare (Codex, #1345).
+test "a put names its key and a refusal quotes nothing" {
+    assert (try key_put(b"{\"key\": \" sk-or-v1-abc \"}")) == .Ok("sk-or-v1-abc")
+    assert (try key_put(b"{\"key\": \"sk-or-v1-abc\", \"note\": 1}")) == .Ok("sk-or-v1-abc")
+    let secret = "sk-or-v1-bare-7e1d"
+    for bad in ["${base.quoted(secret)}", "[${base.quoted(secret)}]", "{\"key\": 5, \"also\": ${base.quoted(secret)}}", "{\"value\": ${base.quoted(secret)}}", "{\"key\": \"two $secret\"}", "$secret", "null", ""] {
+        let refused = base.refusal((try key_put(std.bytes.of_str(bad))))
+        assert !refused.says.contains(secret) && !refused.says.contains("sk-or") // {refused}
+    }
+}

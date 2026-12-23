@@ -1,0 +1,2158 @@
+/// The model route's bounds (docs/cloudflare-v1.md, decisions 23 and 61;
+/// "Lessons from cloudflare/agents" 7 and 8; spike S4). Pure:
+/// cell/src/models.rs makes the calls and meters them on the payer's ledger.
+///
+/// A deployment's `models` (`Models`) are its slots, each where one model
+/// runs, and its routes, what a person picks for an agent (Paul,
+/// 2026-11-17: "we don't want to hardcode what they all mean"): each route
+/// a name, a label, the slot its turns run on, its vision and its Deep, one
+/// the default. Nothing here reads a name for what it means: a route is
+/// private, sees images, falls back, by what its config says.
+///
+/// A call names one of the route's slots (`Named`): a route, by its name,
+/// which picks the model and caps what one call may write; `vision`, its
+/// caller's route's vision model, for an agent runtime's calls about an
+/// image (Hermes' auxiliary vision, which reads its `computer_use`
+/// screenshots); or `fallback`, its caller's route's fallback, for a
+/// runtime's own switch when its model stalls (Hermes'
+/// `fallback_providers`, after its stale detector gives up on a call that
+/// streams nothing). Neither of those two is a route: an agent, a job's
+/// step or a manifest names none but the routes. An agent's call may name
+/// a slot by its model's id instead (`Models::named`; Paul, 2026-10-16: "be
+/// able to run `/model` with hermes and see the real model"): its route's
+/// slot when it says its route (`TIER_HEADER`) and that slot runs the id,
+/// else the first that does. `Models::ids` are what it may name (`GET
+/// /v1/models`).
+///
+/// Each slot runs where the deployment says: a Workers AI model through
+/// its AI Gateway, or a model on an OpenAI-compatible API, its key a
+/// Secrets Store secret (`Upstream`). A deployment that names none runs
+/// two routes on Workers AI (`default_config`); Finite's own runs Private
+/// on Finite Private and Standard through OpenRouter (Paul, 2026-10-15;
+/// decision 61). What the
+/// platform sends is the client's OpenAI-shaped chat completion with only
+/// these changes (`bound`): no `model` (the route's is the call's),
+/// `max_tokens` at most the slot's cap, `reasoning_effort` one of
+/// `EFFORTS`, `low`, `high` or `max`, and any other `low` (GLM takes a
+/// missing or unknown one as `max`, the dearest, which a call buys only by
+/// its name; Finite Private's limiter fills in `high` only when none is
+/// sent), and usage asked for when it streams. On an OpenAI-compatible API, only the client's chat completion
+/// fields of `CLIENT_KEYS` go (`plugins`, `provider` and the like are
+/// dropped), and the deployment's own fields for it over them
+/// (`Upstream::Openai`'s `body`: OpenRouter's provider routing;
+/// `openai_request`). Nothing else of the client's reaches the vendor: no
+/// header, no key.
+///
+/// A call that its model fails before answering anything (it is not
+/// reached, or it answers 429 or a 5xx; on an OpenAI-compatible API, whose
+/// key is the platform's, also 401, 402, 403 or 404) is made once more, the
+/// same, on its slot's own fallback (`Tries`, `falls_back`,
+/// `Models::fallback_of`; Paul, 2026-10-08: "we def need fallback
+/// models"): the one its slot names, whether the call named the slot by a
+/// route's name, an alias or its model's id. Not a race: the second call is made only after the first has
+/// failed. An answer that began is final, and the fallback's failure is
+/// the call's.
+///
+/// What a call cost is read from its answer's usage (`usage_of`), priced
+/// as the model that answered it, and charged after it (decision 62). A streamed answer
+/// carries usage on every chunk, each a per-chunk delta, then a line of its
+/// own with the whole call's (spike S4): only that last, cumulative one is
+/// metered, and the client reads OpenAI's shape, usage once on a last chunk
+/// with no choices (`Stream`). An OpenAI-compatible API streams that shape
+/// already, and is metered from its last chunk. A stream's answer is whole
+/// at its `[DONE]`: a reader stops there (the gateway has held a stream
+/// open for minutes after it, 2026-10-07).
+///
+/// A job's text step (`text_body`) is such a call, streamed, its tools
+/// bounded (`TOOLS_MAX`, `TOOLS_MAX_BYTES`) and its request too
+/// (`AI_TEXT_MAX_BYTES`), its answer read into one message as it streams
+/// (`Stream::answering`, `Answer`): the text, the tool calls, why it
+/// stopped, and never the model's reasoning, of which only its length is
+/// counted (a draft's "thinking").
+namespace fragment.core.models
+
+/// DeepSeek V4.1 Flash and Inkling 2 Small, as Workers AI's catalog names
+/// them: each id once, each role below naming its model. Both take tools,
+/// images and `reasoning_effort` `low`, `high` and `max`, with 1,048,576
+/// tokens of context (developers.cloudflare.com/workers-ai/models/
+/// deepseek-v4.1-flash-1017/ and inkling-2-small/, read 2026-11-16). They
+/// replace GLM-5.3 Flash (`@cf/zai-org/glm-5.3-flash`) and DeepSeek V4
+/// Flash (`@cf/deepseek-ai/deepseek-v4-flash-0731`), which Workers AI
+/// answers `410 Gone` from 2026-11-20 (its changelog, 2026-11-05: "Planned
+/// model deprecations on Workers AI"); their rows stay in the price book
+/// (crate::price::DEFAULT_MODELS) for the usage stored and queued under them.
+pub const DEEPSEEK_FLASH: str = "@cf/deepseek-ai/deepseek-v4.1-flash-1017"
+pub const INKLING_SMALL: str = "@cf/thinkingmachines/inkling-2-small"
+/// Finite Private's GLM-5.3 Flash, as its API names it: Finite's own
+/// GLM-5.3 Flash (`zai-org/GLM-5.3-Flash` on SGLang, 393,216 tokens of
+/// context) on Tinfoil, behind finite-mono's `finite-private-limiter` at
+/// `https://finite-private.finite.containers.tinfoil.dev/v1` (finite-mono
+/// `infra/tinfoil/confidential-finite-private`, read 2026-10-14). It calls
+/// tools and streams; its images are not qualified (decision 61). Also its
+/// row in the price book.
+pub const FINITE_PRIVATE_FLASH: str = "glm-5-3-flash"
+/// GLM-5.3 Flash as OpenRouter names it (`https://openrouter.ai/api/v1`):
+/// Finite's tiers' since 2026-10-15 (decision 61), on the providers its
+/// slot's `body` lets OpenRouter route to (zero data retention, the
+/// highest throughput under a price ceiling). 34 provider endpoints on
+/// 2026-10-15 (`/api/v1/models/z-ai/glm-5.3-flash/endpoints`), each taking
+/// tools, `reasoning_effort` and `max_tokens`. Priced, as any model there,
+/// at its slot's ceiling (`Upstream::ceiling`); its row in the price book
+/// stays for its usage queued past a switch.
+pub const OPENROUTER_FLASH: str = "z-ai/glm-5.3-flash"
+/// OpenRouter's API's host: a slot there names its price ceiling
+/// (`Upstream::ceiling`).
+pub const OPENROUTER_HOST: str = "openrouter.ai"
+/// The highest ceiling a slot names, in dollars a million tokens: far past
+/// any model's list price (Opus 5.5's output is $20), so one higher is a
+/// typo, refused rather than charged.
+pub const CEILING_MAX_USD: u32 = 1_000
+/// The default config's routes' models (`DEFAULT_CONFIG`; decision 23):
+/// what a deployment that names no `models` runs, the dev stack's and the
+/// e2e's plain node's. Its first route runs DeepSeek V4.1 Flash, Inkling 2
+/// Small its fallback (`FALLBACK_MODEL_DEFAULT`). Until 2026-11-20 it was
+/// GLM-5.3 Flash with DeepSeek V4 Flash behind it (Paul, 2026-10-09: "GLM
+/// default, DeepSeek fallback"), both retired then. DeepSeek V4.1 Flash
+/// is Workers AI's suggested replacement for both, and the cheaper of
+/// the two that take the route's requests (tools, `reasoning_effort` up to
+/// `max`, `max_tokens` up to `MAX_TOKENS`) per agent turn, whose input is
+/// mostly cached: $0.006 a million cached tokens, Inkling's $0.10.
+pub const CHEAP_MODEL: str = DEEPSEEK_FLASH
+pub const MEDIUM_MODEL: str = "@cf/zai-org/glm-5.3"
+/// The route's name for a caller's route's vision model (`Named::Vision`).
+pub const VISION: str = "vision"
+/// The route's name for a caller's route's fallback model (`Named::Fallback`).
+pub const FALLBACK: str = "fallback"
+/// The default config's vision model (Paul, 2026-10-05, then GLM-5.3
+/// Flash): DeepSeek V4.1 Flash, "Vision: Yes" in Workers AI's catalog
+/// (read 2026-11-16), and its first route's, as GLM-5.3 Flash was.
+/// GLM-5.3, its second route's, takes no images.
+pub const VISION_MODEL_DEFAULT: str = DEEPSEEK_FLASH
+/// The default config's fallback model (Paul, 2026-10-08: "we def need
+/// fallback models"): Inkling 2 Small, on Workers AI, a model of its own
+/// beside DeepSeek (its own replicas, its own rate limit). A fallback is
+/// another model (`Tries::after`), and of Workers AI's that take the
+/// route's requests it is the only one neither route runs: Qwen 3.8 27B
+/// takes `reasoning_effort` `low`, `medium` or `xhigh` only, and Gemma 4
+/// 26B none at all (their catalog entries, read 2026-11-16). It reads
+/// images, but the default config does not say so, so its vision model has
+/// no fallback.
+pub const FALLBACK_MODEL_DEFAULT: str = INKLING_SMALL
+/// The most slots a deployment's `models` names: one key binding each.
+/// Twelve leaves room to add a route by config alone beside production's
+/// eight; the deploy bounds the whole config by its Workers variable's
+/// 5 KB too (xtask/src/deploy.rs).
+pub const SLOTS_MAX: u64 = 12
+/// The most routes a deployment offers: a menu's entries.
+pub const ROUTES_MAX: u64 = 8
+/// A slot's or a route's name's most bytes.
+pub const SLOT_NAME_MAX_BYTES: u64 = 24
+
+/// Whether `name` may name a slot of a deployment's `models`, or a route:
+/// 1 to `SLOT_NAME_MAX_BYTES` of lower-case letters, digits and `_`, a
+/// letter first (a slot's key's binding is its name in capitals:
+/// `secrets_store::model_key`; a route's is stored in agents' `agent.json`
+/// and said in `TIER_HEADER`).
+pub fn valid_slot_name(name: str) -> bool {
+    let b = base.bytes(name)
+    ((b.len()) >= 1 && (b.len()) <= SLOT_NAME_MAX_BYTES) && std.text.is_ascii_lower(b[0]) && b.all({ c => std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '_' })
+}
+/// The header an agent's runtime says its route in (`Models::named`), by
+/// the route's name: of two slots running the id a call names, its route's
+/// is the call's (Hermes' `model.default_headers`). Optional; it names no
+/// model by itself. Named for the tiers the routes were before 2026-11-17.
+pub const TIER_HEADER: str = "x-fragment-tier"
+/// The largest image Hermes sends for its vision call after a size
+/// refusal: it shrinks one to this many bytes of base64 data URL and tries
+/// again once (its `tools/vision_tools.py`, `_RESIZE_TARGET_BYTES`, which
+/// its config does not set).
+pub const IMAGE_DATA_URL_MAX_BYTES: u64 = 5 * 1024 * 1024
+/// A call's request: an image of `IMAGE_DATA_URL_MAX_BYTES` and a MiB for
+/// the rest of it (Hermes' prompt about a screenshot carries the screen's
+/// element list), so the call Hermes retries after a 413 fits. GLM's
+/// million-token window is about 4 MB of text; an agent's window sends a
+/// few hundred KiB. Finite Private's limiter takes at most 2 MiB a request
+/// (its 413 past that is the call's): a text tier's call there is that
+/// size at most, and `vision` stays on Workers AI (decision 61).
+pub const MODEL_BODY_MAX_BYTES: u64 = IMAGE_DATA_URL_MAX_BYTES + 1024 * 1024
+// the cap fits Hermes' shrunk image, and stays near it
+priv const HOLDS_1: () = { assert MODEL_BODY_MAX_BYTES > IMAGE_DATA_URL_MAX_BYTES && MODEL_BODY_MAX_BYTES < 8 * 1024 * 1024 }
+/// The most one call may write, reasoning included: a job's text step may
+/// ask for up to this.
+/// It bounds what one call can cost: GLM-5.3's is $0.11 of output at
+/// list price, before its input. A slot may name its own (`"max_tokens"`,
+/// at most `MAX_TOKENS_MAX`): Deep's, which thinks at `max` (Paul,
+/// 2026-10-27: 32,768).
+pub const MAX_TOKENS: u32 = 16_384
+/// The most a slot's own cap may be (`SlotOpts::max_tokens`): DeepSeek V4.1
+/// Flash's 65,536 tokens of output at Tinfoil's $1.45 a million is $0.095
+/// at list, before its input.
+pub const MAX_TOKENS_MAX: u32 = 65_536
+/// The reasoning efforts a call is sent as it asked: `low`, `high`, and
+/// `max`, the dearest, by its name alone (a mode thinks at it: Deep, Paul,
+/// 2026-10-27). Anything else asked for is `low`: GLM maps `none`,
+/// `minimal`, `medium` and `xhigh` to `max`, its default, so passing them
+/// on would buy the most expensive unasked (Hermes' custom provider sends
+/// `medium` when its config names none).
+pub const EFFORTS: [str; 3] = ["low", "high", "max"]
+/// One line of a streamed answer: Workers AI's chunks are a few hundred
+/// bytes. A longer line is passed through unread, and the call reports no
+/// usage (its usage cannot be trusted): charged nothing, said aloud.
+pub const SSE_LINE_MAX: u64 = 1024 * 1024
+/// A text step's tools: at most this many, in at most this many bytes of
+/// JSON (what the model reads on every call).
+pub const TOOLS_MAX: u64 = 64
+pub const TOOLS_MAX_BYTES: u64 = 64 * 1024
+/// A function's name, as OpenAI takes one: 1 to 64 of letters, digits,
+/// `_` and `-`.
+pub const TOOL_NAME_MAX_BYTES: u64 = 64
+/// The tool calls one answer is read for: a delta for a later index is
+/// out of the stream's contract, and dropped.
+pub const TOOL_CALLS_MAX: u64 = 128
+/// A text step's arguments (its messages and tools, as JSON): half a
+/// Workflow step's result, which carries them to the supervisor
+/// (`limits::RESULT_MAX_BYTES`), so a long tool loop is refused in the
+/// app's realm (platform.mjs) and here, saying why, never by the Workflow.
+pub const AI_TEXT_MAX_BYTES: u64 = 512 * 1024
+priv const HOLDS_2: () = { assert AI_TEXT_MAX_BYTES * 2 <= fragment.proto.limits.RESULT_MAX_BYTES && AI_TEXT_MAX_BYTES < MODEL_BODY_MAX_BYTES }
+
+/// Where one of the route's models runs (a deployment's `models`, each
+/// slot one of these, `provider` its kind). Its `model` is also its row in
+/// the price book (the code's, or its slot's ceiling: `ceiling`): a call is
+/// priced as the model that answered it. Read as its fields
+/// (`UpstreamFields`), not as serde's internally tagged reading, which
+/// buffers each slot to find its `provider`: about 10 KB of the cell's Wasm.
+@derive(Eq)
+pub enum Upstream {
+    /// A Workers AI model by its catalog id, through the deployment's AI
+    /// Gateway (the Worker's AI binding; dev and the e2e, the fake at
+    /// `FRAGMENT_AI_URL`).
+    WorkersAi { model: str },
+    /// A model on an OpenAI-compatible API (OpenRouter's, Finite
+    /// Private's, Tinfoil's): `POST <base_url>/chat/completions`, its
+    /// `model` the id there, with the key the deployment binds for the slot
+    /// naming it (`secrets_store::model_key`) as a bearer token. `body`,
+    /// when named, is fields of the API's own that every call to it
+    /// carries, over any of the client's of the same name
+    /// (`openai_request`): OpenRouter's `provider` routing, say. It names
+    /// none of the keys the route writes (`ROUTE_KEYS`), in at most
+    /// `UPSTREAM_BODY_MAX_BYTES` (`check`). `price`, when named, is its
+    /// model's list price there (`ListPrice`; `Upstream::own_price`).
+    Openai {
+        base_url: str,
+        model: str,
+        body: Option<sorted.Map<str, std.json.Value>>,
+        price: Option<sorted.Map<str, std.json.Value>>,
+    },
+}
+
+/// An `Upstream` as it is read: both providers' fields, flat, none unknown.
+pub struct UpstreamFields {
+    pub provider: Provider,
+    pub model: str,
+    pub base_url: Option<str>,
+    pub body: Option<sorted.Map<str, std.json.Value>>,
+    pub price: Option<sorted.Map<str, std.json.Value>>,
+}
+
+pub fn UpstreamFields.read(bytes: [u8], mut at: u64, depth: u64) -> UpstreamFields fails { std.json.Bad } {
+    let start = at
+    let f = js.fields(bytes, mut at, depth)?
+    let base_url: Option<str> = f.or("base_url", Option<str>.None)?
+    let body: Option<sorted.Map<str, std.json.Value>> = match f.given_value("body")? {
+        .Some(v) => fields(v) catch { e => fail js.refused(start, e.says) },
+        .None => Option<sorted.Map<str, std.json.Value>>.None,
+    }
+    let model: Option<str> = f.given("model")?
+    let price: Option<sorted.Map<str, std.json.Value>> = match f.given_value("price")? {
+        .Some(v) => price_fields(v) catch { e => fail js.refused(start, e.says) },
+        .None => Option<sorted.Map<str, std.json.Value>>.None,
+    }
+    let provider: Option<js.Tag<Provider>> = f.given("provider")?
+    f.done()?
+    let provider = (provider ?? fail js.refused(start, "missing field `provider`")).it
+    let model = (model ?? fail js.refused(start, "missing field `model`"))
+    UpstreamFields { provider, model, base_url, body, price }
+}
+
+/// A slot's `provider`: read as an identifier, a string alone, as the
+/// tagged reading read its tag (a derived enum also takes `{"<name>": null}`,
+/// so it is read through `js.Tag`).
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum Provider {
+    WorkersAi,
+    Openai,
+}
+
+/// The provider its `provider` names, with that provider's fields alone.
+pub fn Upstream.from_upstream_fields(move f: UpstreamFields) -> Upstream fails { base.Oops } {
+    match f.provider {
+        .WorkersAi => match seq.find([("base_url", f.base_url.is_some()), ("body", f.body.is_some()), ("price", f.price.is_some())], { pair => pair.1 }) {
+            .Some((field, _)) => fail base.oops("unknown field `$field`: a Workers AI model is its `model` alone"),
+            .None => Upstream.WorkersAi { model: f.model.clone() },
+        },
+        .Openai => Upstream.Openai { base_url: (f.base_url.clone() ?? fail base.oops("missing field `base_url`")), model: f.model.clone(), body: f.body.clone(), price: f.price.clone() },
+    }
+}
+
+priv const UPSTREAM: str = "Upstream:provider,base_url=?,model,body=?,price=?"
+
+impl shape.Serde for Upstream {
+    fn write_json(x: Self, mut w: shape.Writer) {
+        w.open(UPSTREAM)
+        match x {
+            .WorkersAi { model } => {
+                w.str("workers_ai")
+                w.skip()
+                w.str(model)
+                w.skip()
+                w.skip()
+            }
+            .Openai { base_url, model, body, price } => {
+                w.str("openai")
+                w.some()
+                w.str(base_url)
+                w.str(model)
+                body.write_json(mut w)
+                price.write_json(mut w)
+            }
+        }
+        w.close()
+    }
+    fn read_json(mut r: shape.Reader) -> Self {
+        r.open("UpstreamFields^:provider,model,base_url=,body=~,price=~")
+        let provider: js.Tag<Provider> = shape.Serde.read_json(mut r)
+        let model = r.str()
+        let base_url: Option<str> = shape.Serde.read_json(mut r)
+        let body = given_fields(mut r, false)
+        let price = given_fields(mut r, true)
+        r.close()
+        Upstream.from_upstream_fields(UpstreamFields { provider: provider.it, model, base_url, body, price }) catch { e => {
+            r.refuse(e.says)
+            Upstream.WorkersAi { model: "" }
+        } }
+    }
+}
+
+/// A slot's `body` or `price`, whichever it names: a JSON object.
+priv fn given_fields(mut r: shape.Reader, price: bool) -> Option<sorted.Map<str, std.json.Value>> {
+    let given: Option<std.json.Value> = shape.Serde.read_json(mut r)
+    let .Some(v) = given else { return .None }
+    let read = try { if price { price_fields(v)? } else { fields(v)? } }
+    match read {
+        .Ok(of) => of,
+        .Err(e) => {
+            r.refuse(e.says)
+            .None
+        }
+    }
+}
+
+impl std.Json for Upstream {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        match x {
+            .WorkersAi { model } => {
+                o.field("provider", "workers_ai")
+                o.field("model", model)
+            }
+            .Openai { base_url, model, body, price } => {
+                o.field("provider", "openai")
+                o.field("base_url", base_url)
+                o.field("model", model)
+                o.field_if(body.is_some(), "body", body)
+                o.field_if(price.is_some(), "price", price)
+            }
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Upstream.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = UpstreamFields.read(bytes, mut at, depth)?
+        Upstream.from_upstream_fields(f) catch { e => fail js.refused(start, e.says) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a slot")
+    }
+}
+
+/// The fields a slot's `price` names (`Upstream::own_price`): a model's
+/// list price at an API that is not OpenRouter, as its vendor lists it,
+/// dollars a million tokens of input (uncached), of cached input (`input`'s
+/// when unnamed: never cheaper than it could be), and of output. Its row
+/// in the book is that list, with the book's credits fee and margin on it
+/// as on any model's (a vendor billing a card bills no such fee: such a
+/// model is charged that much above its cost, never below). A cache write,
+/// which none of these APIs bills, is at `input`. So a model on any
+/// OpenAI-compatible API is the config's alone (Paul, 2026-10-22: "we try
+/// a config out on preview, if we don't like it we revert it"). Read as
+/// JSON, as a ceiling is, so it costs the cell's wasm no serde of its own.
+pub const PRICE_FIELDS: [str; 3] = ["input", "cached_input", "output"]
+
+/// A slot's `price`: a JSON object, or refused saying so.
+pub fn price_fields(v: std.json.Value) -> Option<sorted.Map<str, std.json.Value>> fails { base.Oops } {
+    match v {
+        .Object { .. } => .Some(sorted.Map.of(js.members(v))),
+        other => fail base.oops("price is a JSON object, {\"input\": <$>, \"cached_input\"?: <$>, \"output\": <$>} a million tokens, not ${other.encode()}"),
+    }
+}
+
+/// Dollars a million tokens as the book's micro-dollars a million, rounded
+/// up past a float's last digit (never below what was named), or `None`
+/// when they are not from 0 to `CEILING_MAX_USD`.
+pub fn usd_a_million(v: f64) -> Option<i64> {
+    (if (v >= 0.0 && v <= CEILING_MAX_USD.to_f64()) { .Some(std.num.max((v * 1e6 - 1e-6).ceil(), 0.0).to_i64()) } else { .None })
+}
+
+/// A slot's `body`: a JSON object, or refused saying so.
+pub fn fields(v: std.json.Value) -> Option<sorted.Map<str, std.json.Value>> fails { base.Oops } {
+    match v {
+        .Object { .. } => .Some(sorted.Map.of(js.members(v))),
+        other => fail base.oops("body is a JSON object of the fields every call to this API carries, not ${other.encode()}"),
+    }
+}
+
+/// The keys the route itself writes into a call's body (`bound`,
+/// `text_body`, `openai_request`): a slot's `body` names none of them, so
+/// the tier's model, its cap, its effort, the stream and its usage, and
+/// the messages and tools stay the route's.
+pub const ROUTE_KEYS: [str; 9] = ["model", "messages", "stream", "stream_options", "tools", "tool_choice", "max_tokens", "max_completion_tokens", "reasoning_effort"]
+/// A slot's `body`, as JSON: an API's own fields (OpenRouter's provider
+/// routing is about 150 bytes), never a prompt. Two slots this large
+/// would not fit FRAGMENT_MODELS, a Workers variable of at most 5 KB: the
+/// deploy checks the whole variable (xtask/src/deploy.rs).
+pub const UPSTREAM_BODY_MAX_BYTES: u64 = 4 * 1024
+
+/// The client's fields an OpenAI-compatible API is sent (`openai_request`):
+/// OpenAI's chat completion fields that the route, our jobs and Hermes use
+/// (Hermes v0.21.6 sends a custom provider `messages`, `tools`,
+/// `temperature`, `max_tokens` or `max_completion_tokens`, `stream` and
+/// `stream_options`: its `agent/transports/chat_completions.py`). Any other
+/// (`plugins`, `web_search_options`, `transforms`, `provider`, `models`,
+/// `n`, `user`, …) is dropped: a vendor's paid extra the book does not
+/// price, a route to another model, or a parameter its endpoints may not
+/// take (under OpenRouter's `require_parameters`, one would leave none).
+pub const CLIENT_KEYS: [str; 14] = [
+    "messages", "tools", "tool_choice", "temperature", "top_p", "max_tokens", "max_completion_tokens", "stop", "response_format", "seed", "reasoning_effort", "parallel_tool_calls", "stream", "stream_options",
+]
+
+/// The body a call to an OpenAI-compatible API sends, as JSON: the bounded
+/// `input`'s fields of `CLIENT_KEYS` and no other, the slot's `body` fields
+/// over them, and the model's `id`. Written from the input's own values
+/// (a prompt is up to `MODEL_BODY_MAX_BYTES`), their keys sorted as a
+/// `Map`'s are.
+pub fn openai_request(input: std.json.Value, id: str, body: Option<sorted.Map<str, std.json.Value>>) -> str {
+    let input = base.must(js.object(input), "a bounded input is an object")
+    let request = sorted.Map.new<str, std.json.Value>()
+    for (k, v) in input.pairs() {
+        if seq.has(CLIENT_KEYS, k) {
+            request.insert(k.clone(), v.clone())
+        }
+    }
+    if body is .Some(more) {
+        for (k, v) in more.pairs() {
+            assert !seq.has(ROUTE_KEYS, k) // a slot's body names none of the route's keys (`check`)
+            request.insert(k.clone(), v.clone())
+        }
+    }
+    request.insert("model", js.text(id))
+    shape.text(request)
+}
+
+/// Its model's id, and its row in the price book.
+pub fn Upstream.model(me: Upstream) -> str {
+    match me {
+        .WorkersAi { model } | .Openai { model, .. } => model.clone(),
+    }
+}
+
+/// Its model's row in the price book when its slot sets one: the
+/// ceiling OpenRouter's provider routing in its `body` routes under
+/// (`provider.max_price`, dollars a million tokens of `prompt` and of
+/// `completion`; openrouter.ai/docs/guides/routing/provider-selection).
+/// OpenRouter bills a call its provider's price, at most that ceiling,
+/// so the book charges the ceiling, never less than it could bill
+/// (docs/ledger.md, OpenRouter's price): every input token, cached and
+/// written ones too (no endpoint's cache price is bounded by it), at
+/// `prompt`, and output at `completion`, each grossed up for
+/// OpenRouter's fee against the book's credits fee, `credits_fee_bp`
+/// (`price::openrouter`). Whatever model a slot runs
+/// there is priced so, by the config alone (Paul, 2026-10-22). None
+/// without a ceiling; refused, saying why: a slot on OpenRouter's own
+/// API (`OPENROUTER_HOST`) without one, and a ceiling that is not two
+/// numbers from 0 to `CEILING_MAX_USD`.
+pub fn Upstream.ceiling(me: Upstream, credits_fee_bp: u32) -> Option<fragment.core.price.book.TokenPrices> fails { base.Oops } {
+    let .Openai { base_url, body, .. } = me else { return .None }
+    let .Some(max) = max_price(body) else {
+        if on_openrouter(base_url) {
+            fail base.oops("a model on OpenRouter is priced at the ceiling its calls route under: name it in body.provider.max_price, {\"prompt\": <$>, \"completion\": <$>} a million tokens")
+        }
+        return .None
+    }
+    let (prompt, completion) = (ceiling_usd(max, "prompt", credits_fee_bp)?, ceiling_usd(max, "completion", credits_fee_bp)?)
+    .Some(fragment.core.price.book.TokenPrices { input: prompt, cached_input: prompt, cache_write: prompt, output: completion })
+}
+
+/// A slot's `body.provider.max_price`, when it names one.
+priv fn max_price(body: Option<sorted.Map<str, std.json.Value>>) -> Option<std.json.Value> {
+    let .Some(b) = body else { return .None }
+    let .Some(provider) = b.get("provider") else { return .None }
+    (try provider.get("max_price")).ok()
+}
+
+/// One field of a ceiling, as the book's micro-dollars a million tokens.
+priv fn ceiling_usd(max: std.json.Value, field: str, credits_fee_bp: u32) -> i64 fails { base.Oops } {
+    let said = (try max.get(field)).ok()
+    let micros = match said {
+        .Some(v) => v.as_f64().and_then({ move x => usd_a_million(x) }),
+        .None => Option<i64>.None,
+    }
+    match micros {
+        // never below the ceiling, with OpenRouter's fee
+        .Some(micros) => fragment.core.price.defaults.openrouter(micros, credits_fee_bp),
+        .None => {
+            let not = match said { .Some(v) => v.encode(), .None => "nothing" }
+            fail base.oops("body.provider.max_price.$field is the dollars a million tokens its calls are priced at, from 0 to $CEILING_MAX_USD, not $not")
+        }
+    }
+}
+
+/// Its model's row in the price book when its slot sets one: the list
+/// price it names (`ListPrice`), or, on OpenRouter, its ceiling
+/// (`ceiling`). None when it names neither (the book's row of its id
+/// prices it). Refused, saying why: a `price` on OpenRouter (which
+/// bills each call its provider's price, up to the ceiling: the ceiling
+/// is the price), a `price` beside a ceiling, and a `price` that is not
+/// dollars from 0 to `CEILING_MAX_USD`.
+pub fn Upstream.own_price(me: Upstream, credits_fee_bp: u32) -> Option<fragment.core.price.book.TokenPrices> fails { base.Oops } {
+    let .Openai { base_url, price: .Some(p), .. } = me else { return me.ceiling(credits_fee_bp)? }
+    if on_openrouter(base_url) {
+        fail base.oops("a model on OpenRouter is priced at its ceiling (body.provider.max_price), not a price of its own: OpenRouter bills each call its provider's price, up to the ceiling")
+    }
+    if me.ceiling(credits_fee_bp)?.is_some() {
+        fail base.oops("name its price, or a ceiling (body.provider.max_price), not both")
+    }
+    if p.keys().find({ k => !seq.has(PRICE_FIELDS, k) }) is .Some(other) {
+        fail base.oops("price names ${base.quoted(other)}: it names input, cached_input (optional) and output")
+    }
+    let input = listed_usd(p, "input")? ?? fail not_listed("input", "nothing")
+    let cached_input = listed_usd(p, "cached_input")? ?? input
+    let output = listed_usd(p, "output")? ?? fail not_listed("output", "nothing")
+    .Some(fragment.core.price.book.TokenPrices { input, cached_input, cache_write: input, output })
+}
+
+/// One field of a slot's `price`, as the book's micro-dollars a million
+/// tokens; none where it is not named.
+priv fn listed_usd(p: sorted.Map<str, std.json.Value>, field: str) -> Option<i64> fails { base.Oops } {
+    let .Some(v) = p.get(field) else { return .None }
+    let micros = v.as_f64().and_then({ move x => usd_a_million(x) }) ?? fail not_listed(field, v.encode())
+    .Some(micros)
+}
+
+priv fn not_listed(field: str, not: str) -> base.Oops {
+    base.oops("price.$field is the dollars a million tokens its API lists, from 0 to $CEILING_MAX_USD, not $not")
+}
+
+/// What OpenRouter's answers say each call cost (FIN-616): `usage.cost`,
+/// dollars of its credits (on every answer, a stream's on its last usage
+/// chunk: openrouter.ai/docs/cookbook/administration/usage-accounting,
+/// read 2026-11-21), as the book's units of it, nano-dollars: a name with a
+/// `/`, which no catalog row's charge can take (`catalog::Charge::priced_as`).
+pub const OPENROUTER_COST: str = "openrouter/nanousd"
+/// A nano-dollar of OpenRouter's credits at list, as the book prices it:
+/// micro-dollars per nano-dollars, grossed up by OpenRouter's fee on the
+/// credits (`price::OPENROUTER_FEE_BP`), which marks up no call's cost.
+pub const OPENROUTER_COST_PRICE: (i64, u64) = ((1_000 * (fragment.core.price.limits.BP + fragment.core.price.defaults.OPENROUTER_FEE_BP) / fragment.core.price.limits.BP).to_i64(), 1_000_000)
+// a dollar of OpenRouter's credits costs $1.055
+priv const HOLDS_3: () = { assert OPENROUTER_COST_PRICE.0 == 1_055 }
+
+/// What one call on this upstream used, as its answer's `usage` says
+/// (FIN-616): on OpenRouter, the cost it names (`OPENROUTER_COST`'s
+/// nano-dollars, rounded to the nearest), charged as it is, never its
+/// slot's ceiling; else, or with none, its tokens (`usage_of`), priced
+/// at its model's row. A cost that is no finite, non-negative number of
+/// dollars under `price::CHARGE_MAX` is none: its tokens price it.
+pub fn Upstream.used(me: Upstream, model: str, usage: std.json.Value) -> Option<fragment.core.price.usage.Usage> {
+    let reported = match me {
+        .Openai { base_url, .. } if on_openrouter(base_url) => js.at(usage, "cost").as_f64(),
+        _ => Option<f64>.None,
+    }
+    let max = fragment.core.price.limits.CHARGE_MAX.to_f64() / 1e6
+    match reported.filter({ usd => usd.is_finite() && (usd >= 0.0 && usd <= max) }) {
+        .Some(usd) => .Some(fragment.core.price.usage.Usage.Key { key: "$OPENROUTER_COST", units: (usd * 1e9).round().to_u64() }),
+        .None => usage_of(model, usage),
+    }
+}
+
+/// Whether an OpenAI-compatible API's `base_url` is OpenRouter's or one of
+/// its subdomains: by its host as `check` reads it (`catalog::row_url`,
+/// parsed and normalized: lower case, https's port 443 dropped), so no
+/// spelling of the URL that reaches OpenRouter passes for another API's.
+pub fn on_openrouter(base_url: str) -> bool {
+    ((try fragment.core.catalog.row_url(base_url, true)) is .Ok(host) && ((try host.strip_suffix(OPENROUTER_HOST)).ok() is .Some(sub) && (sub.is_empty() || sub.ends_with("."))))
+}
+
+/// The deployment's models (`FRAGMENT_MODELS`: the deploy config's
+/// `models`, less its keys): its slots, each where one model runs and what
+/// it says of itself, and its routes, what a person picks for an agent
+/// (Paul, 2026-11-17: "I should easily be able to list out models I want
+/// available, and change models. so we have a model list. we can have pet
+/// names for them. but we don't want to hardcode what they all mean."). A
+/// route does only what its config says: it is private when its slot says
+/// so, its images go to the slot it names as its vision, its calls fall
+/// back as its slot does. Nothing here reads a route's or a slot's name for
+/// what it means. A deployment that names none runs `default_config`.
+@derive(Eq)
+pub struct Models {
+    /// Every slot, in its name's order (its config's object's).
+    pub slots: Vec<ModelSlot>,
+    /// The routes, in the order Settings offers them.
+    pub routes: Vec<Route>,
+    /// The route that agents, jobs' steps and calls naming none run on: its
+    /// place in `routes`.
+    pub default: u64,
+    /// Where the route's embeddings run, and their space (`models.
+    /// embeddings`, crate::embed): no chat slot, so no call names it as
+    /// one, and no route falls back to it.
+    pub embeddings: fragment.core.embed.Slot,
+    /// Where the route's transcriptions run, and their price (`models.
+    /// transcription`, crate::transcribe), when the deployment names one:
+    /// no chat slot either. Unnamed, it transcribes nothing.
+    pub transcription: Option<fragment.core.transcribe.Slot>,
+}
+
+/// A slot (`models.slots.<name>`): where its model runs, whether it says
+/// its model reads images (`"images": true`: an image call falls back only
+/// to one that does, `fallback_for_input`) and is private (`"private":
+/// true`: confidential inference that keeps nothing, Finite Private's or
+/// Tinfoil's; never Workers AI or OpenRouter), the slot its calls are made
+/// on once more when its model fails before answering (`"fallback"`), and
+/// what it says of its calls (`SlotOpts`). What it reads and keeps is read
+/// off it before it is parsed as an `Upstream`: what a model reads is not
+/// where it runs, and a field of the upstream's own would cost the cell's
+/// wasm 10 KB of serde.
+@derive(Eq)
+pub struct ModelSlot {
+    pub name: str,
+    pub upstream: Upstream,
+    pub images: bool,
+    pub private: bool,
+    /// Its fallback's place in `Models::slots`.
+    pub fallback: Option<u64>,
+    pub opts: SlotOpts,
+}
+
+/// A route (`models.routes[]`): its name, which an agent's `agent.json`
+/// stores (`tier`) and its calls say (`TIER_HEADER`); what Settings calls
+/// it (`label`; its name when it has none); the slot its turns run on (its
+/// Fast); the slot its images go to (`vision`: its own slot unless named);
+/// and the slot its agents' delegates run on (`deep`: Paul, 2026-10-27).
+/// Paul, 2026-10-24: "A fallback on private should fall back to something
+/// private, a fallback on normal should fall back to something normal": a
+/// route falls back as its slot does, and a private route reaches only
+/// private slots (`reached`, `private_closed`).
+@derive(Eq)
+pub struct Route {
+    pub name: str,
+    pub label: Option<str>,
+    pub slot: u64,
+    pub vision: u64,
+    pub deep: Option<u64>,
+}
+
+/// What a slot says of the calls run on it, beside where it runs: the
+/// effort a mode on it thinks at (`"reasoning"`, one of `EFFORTS`: a
+/// route's Fast's, and its Deep's; Paul, 2026-10-27), which the computer's
+/// view carries for its runtime to send; and the most one call of it
+/// writes (`"max_tokens"`, 1 to `MAX_TOKENS_MAX`; `MAX_TOKENS` unnamed).
+@derive(Eq, Default)
+pub struct SlotOpts {
+    pub reasoning: Option<str>,
+    pub max_tokens: Option<u32>,
+}
+
+/// A slot's `"reasoning"` and `"max_tokens"`, taken off it (`at`, where
+/// it is; `o`, its object). Refused, saying why: an effort the route does
+/// not pass (`EFFORTS`), a cap that is no count of 1 to `MAX_TOKENS_MAX`.
+pub fn opts_named(at: str, mut o: sorted.Map<str, std.json.Value>) -> SlotOpts fails { base.Oops } {
+    let reasoning = match o.remove("reasoning") {
+        .None => Option<str>.None,
+        .Some(v) => Option<str>.Some(v.as_str().filter({ e => seq.has(EFFORTS, e) }) ?? fail base.oops("$at: reasoning is ${std.text.join(seq.map(EFFORTS, { s => s.clone() }), ", ")}, not ${v.encode()}")),
+    }
+    let max_tokens = match o.remove("max_tokens") {
+        .None => Option<u32>.None,
+        .Some(v) => nums.to_u32(v.as_u64().filter({ n => n >= 1 && n <= MAX_TOKENS_MAX.to_u64() }) ?? fail base.oops("$at: max_tokens is the most one call of it writes, 1 to $MAX_TOKENS_MAX, not ${v.encode()}")),
+    }
+    SlotOpts { reasoning, max_tokens }
+}
+
+/// A label's most characters: a menu entry's words.
+pub const LABEL_MAX_CHARS: u64 = 40
+
+/// The models a deployment that names none runs (dev's, a plain e2e
+/// node's): two routes on Workers AI, `cheap` (the default) on
+/// `CHEAP_MODEL` and `medium` on `MEDIUM_MODEL`, each falling back to
+/// `FALLBACK_MODEL_DEFAULT` and sending images to `VISION_MODEL_DEFAULT`,
+/// no label (Settings offers each by its name). A config, as a
+/// deployment's: nothing here gives the names a meaning.
+pub fn default_config() -> std.json.Value {
+    let slots = sorted.Map.new<str, std.json.Value>()
+    for (name, model) in [("cheap", CHEAP_MODEL), ("medium", MEDIUM_MODEL)] {
+        let slot = on_workers_ai(model)
+        js.put(mut slot, FALLBACK, js.text("fallback"))
+        slots.insert(name.clone(), slot)
+    }
+    slots.insert("fallback", on_workers_ai(FALLBACK_MODEL_DEFAULT))
+    slots.insert("vision", on_workers_ai(VISION_MODEL_DEFAULT))
+    js.obj([
+        ("default", js.text("cheap")),
+        ("routes", js.list([seeing("cheap"), seeing("medium")])),
+        ("slots", shape.of(slots)),
+    ])
+}
+
+/// A slot on Workers AI, as a config names it.
+priv fn on_workers_ai(model: str) -> std.json.Value {
+    js.obj([("provider", js.text("workers_ai")), ("model", js.text(model))])
+}
+
+/// A route on the slot of its own name, its images to `vision`.
+priv fn seeing(name: str) -> std.json.Value {
+    js.obj([("name", js.text(name)), ("slot", js.text(name)), ("vision", js.text("vision"))])
+}
+
+/// The slots of a deployment's `models` (`models.slots`), each with its
+/// flags, options and fallback's name, which is checked once every slot is
+/// read. Refused, saying why: none or more than `SLOTS_MAX`, a name that is
+/// no slot's (`valid_slot_name`), a slot out of shape (`Upstream`'s
+/// refusals).
+pub fn slots_of(slots: sorted.Map<str, std.json.Value>) -> Vec<(ModelSlot, Option<str>)> fails { base.Oops } {
+    if slots.is_empty() || slots.len() > SLOTS_MAX {
+        fail base.oops("models.slots: 1 to $SLOTS_MAX slots, each where a model runs, not ${slots.len()}")
+    }
+    let out: Vec<(ModelSlot, Option<str>)> = Vec.with_capacity(slots.len())
+    for (name, row) in slots.pairs() {
+        let at = "models.slots.$name"
+        if !valid_slot_name(name) {
+            fail base.oops("models.slots: ${base.quoted(name)} is no slot's name: 1 to $SLOT_NAME_MAX_BYTES of a-z, 0-9 and _, a letter first")
+        }
+        // a slot's key is bound by its name (`secrets_store::model_key`)
+        if seq.has([fragment.core.embed.EMBEDDINGS, fragment.core.transcribe.TRANSCRIPTION], name) {
+            fail base.oops("models.slots: ${base.quoted(name)} is models.$name's own name, whose key is bound by it: name the chat slot otherwise")
+        }
+        let o = js.object(row) ?? fail base.oops("$at: a slot is where a model runs, an object")
+        let fallback = match o.remove(FALLBACK) {
+            .None => Option<str>.None,
+            .Some(other) => Option<str>.Some(other.as_str() ?? fail base.oops("$at: fallback names the slot its calls fall back to, not ${other.encode()}")),
+        }
+        let opts = opts_named(at, mut o)?
+        let images = flag(mut o, at, "images", "its model reads images")?
+        let private = flag(mut o, at, "private", "its model is private: confidential inference that keeps nothing")?
+        let upstream: Upstream = shape.decode(shape.text(o)) catch { e => fail base.oops("$at: ${js.says(e)}") }
+        out.push((ModelSlot { name: name.clone(), upstream, images, private, fallback: .None, opts }, fallback))
+    }
+    out
+}
+
+/// A slot's flag, taken off it: false where it is not named.
+priv fn flag(mut o: sorted.Map<str, std.json.Value>, at: str, key: str, means: str) -> bool fails { base.Oops } {
+    match o.remove(key) {
+        .None => false,
+        .Some(v) => v.as_bool() ?? fail base.oops("$at: $key is true ($means) or false, not ${v.encode()}"),
+    }
+}
+
+/// The routes of a deployment's `models` (`models.routes`), their slots by
+/// place (`slot_at`). Refused, saying why: none or more than `ROUTES_MAX`,
+/// a route that is no object, a name that is no route's (a slot's rule, and
+/// neither `vision` nor `fallback`, which a call names its route's by) or
+/// one named twice, a label that is not 1 to `LABEL_MAX_CHARS` characters of
+/// plain text, a slot, vision or deep that is no slot, a deep that is its
+/// own slot, a key it does not take.
+pub fn routes_of(routes: [std.json.Value], slot_at: (str) -> Option<u64>) -> Vec<Route> fails { base.Oops } {
+    if routes.is_empty() || routes.len() > ROUTES_MAX {
+        fail base.oops("models.routes: 1 to $ROUTES_MAX routes, the ones people pick, not ${routes.len()}")
+    }
+    let out: Vec<Route> = Vec.with_capacity(routes.len())
+    for row in routes {
+        let .Some(o) = js.object(row) else { fail base.oops("models.routes: each is {name, label?, slot, vision?, deep?}") }
+        let said = o.remove("name") ?? std.json.Value.Null
+        let name = said.as_str().filter({ n => valid_slot_name(n) && n != VISION && n != FALLBACK }) ?? fail base.oops("models.routes: a route's name is 1 to $SLOT_NAME_MAX_BYTES of a-z, 0-9 and _, a letter first, and neither vision nor fallback, not ${said.encode()}")
+        let at = "models.routes.$name"
+        if out.any({ r => r.name == name }) {
+            fail base.oops("$at: a route is named once")
+        }
+        let label = match o.remove("label") {
+            .None => Option<str>.None,
+            .Some(label) => Option<str>.Some(label_text(label) ?? fail base.oops("$at: label is 1 to $LABEL_MAX_CHARS characters of plain text, not ${label.encode()}")),
+        }
+        let slot = slot_named(mut o, at, "slot", slot_at)? ?? fail base.oops("$at: slot names the slot its turns run on")
+        let vision = slot_named(mut o, at, VISION, slot_at)? ?? slot
+        let deep = slot_named(mut o, at, "deep", slot_at)?
+        if deep == .Some(slot) {
+            fail base.oops("$at: its deep is its own slot: name another, or none")
+        }
+        if o.first() is .Some((key, _)) {
+            fail base.oops("$at: $key is none of name, label, slot, vision, deep")
+        }
+        out.push(Route { name, label, slot, vision, deep })
+    }
+    out
+}
+
+/// A route's label, trimmed, when it is one.
+priv fn label_text(label: std.json.Value) -> Option<str> {
+    let said = label.as_str()?
+    let text = base.trim(said)
+    let chars = std.text.char_count(text)
+    (if chars >= 1 && chars <= LABEL_MAX_CHARS && !seq.chars(text).any({ c => base.is_control(c) }) { .Some(text.clone()) } else { .None })
+}
+
+/// The slot a route's `key` names, taken off it; none where it names none.
+priv fn slot_named(mut o: sorted.Map<str, std.json.Value>, at: str, key: str, slot_at: (str) -> Option<u64>) -> Option<u64> fails { base.Oops } {
+    let .Some(v) = o.remove(key) else { return .None }
+    let s = v.as_str() ?? fail base.oops("$at: $key names a slot, not ${v.encode()}")
+    .Some(slot_at(s) ?? fail base.oops("$at: its $key is ${base.quoted(s)}, which is no slot of the deployment's"))
+}
+
+/// Whether `upstream` keeps what it is sent where a private slot may not:
+/// Workers AI's, or OpenRouter's.
+pub fn open(upstream: Upstream) -> bool {
+    (upstream is .WorkersAi { .. }) || (upstream is .Openai { base_url, .. } && on_openrouter(base_url))
+}
+
+/// Whether each private route is private throughout: every slot its
+/// agents' calls reach (`Models::reached`) is private; and no slot on
+/// Workers AI or OpenRouter is marked private. Refused, naming the slot to
+/// change and why the route's agents reach it.
+pub fn private_closed(models: Models) fails { base.Oops } {
+    for s in models.slots {
+        if s.private && open(s.upstream) {
+            fail base.oops("models.slots.${s.name}: Workers AI and OpenRouter are not private: only a confidential API (Finite Private's, Tinfoil's) is marked private")
+        }
+    }
+    if models.embeddings.private && open(models.embeddings.upstream) {
+        fail base.oops("models.embeddings: Workers AI and OpenRouter are not private: only a confidential API (Finite Private's, Tinfoil's) is marked private")
+    }
+    if (models.transcription is .Some(t) && t.private && open(t.upstream)) {
+        fail base.oops("models.transcription: Workers AI and OpenRouter are not private: only a confidential API (Finite Private's, Tinfoil's) is marked private")
+    }
+    for at in 0..models.routes.len() { let route = models.routes[at];
+        if !models.slots[route.slot].private {
+            continue
+        }
+        if models.reached(at).find({ pair => let (slot, _) = pair; !models.slot_private(slot) }) is .Some((slot, why)) {
+            fail base.oops("models.slots.$slot: the route ${route.name} is private, and its agents' $why reach $slot, so mark a private model there (\"private\": true)")
+        }
+    }
+
+}
+
+/// The names of the two routes the computer's view carried before it
+/// carried the list (`ModelIds::cheap`, `medium` and `routes`): an image
+/// older than the list (`ModelIds::choices`) decodes them and nothing
+/// else, so each is the route of that name, else the default
+/// (`Models::ids_by_name`). Debt (docs/technical-debt-ledger.md): gone
+/// once every deployment's pinned image reads the list, by 2027-01-31.
+/// The old configs' tiers (`legacy`) are named by it too, a debt of their
+/// own.
+pub const VIEW_ROUTES: [str; 2] = ["cheap", "medium"]
+
+/// A deployment's `models` as configs named them before 2026-11-17 (four
+/// slots: `cheap` and `medium` its tiers, each labelled and naming its
+/// route's `fallback`, `vision` and `deep`; `fallback` and `vision` the
+/// deployment's; and up to four beside them), as a list of routes over its
+/// slots, meaning the same: each of the four it does not name, the default
+/// config's model; each tier a route of its name on its slot, which falls
+/// back to the slot it names (`fallback` unless it names another), its
+/// images to `vision` unless it names another; `cheap` the default; and
+/// `vision` falling back to `fallback` when it names none and that slot
+/// says it reads images. Models already named as a list are passed as
+/// they are. xtask reads a deployment's config through this (deploy.rs
+/// `models_cell`): debt (docs/technical-debt-ledger.md), gone once
+/// fragment-deploy's configs and self-hosted boxes' model files name
+/// their routes.
+pub fn legacy(models: std.json.Value) -> std.json.Value fails { base.Oops } {
+    let .Some(old) = js.object(models) else { fail base.oops("models is an object: its default, routes and slots") }
+    if old.contains("routes") {
+        return models.clone()
+    }
+    let out = sorted.Map.new<str, std.json.Value>()
+    for own in [fragment.core.embed.EMBEDDINGS, fragment.core.transcribe.TRANSCRIPTION] {
+        if old.remove(own) is .Some(e) {
+            out.insert(own.clone(), e)
+        }
+    }
+    let slots = sorted.Map.new<str, std.json.Value>()
+    for (name, model) in [("cheap", CHEAP_MODEL), ("medium", MEDIUM_MODEL), (FALLBACK, FALLBACK_MODEL_DEFAULT), (VISION, VISION_MODEL_DEFAULT)] {
+        slots.insert(name.clone(), (old.remove(name) ?? on_workers_ai(model)))
+    }
+    let routes: Vec<std.json.Value> = []
+    for tier in VIEW_ROUTES {
+        let route = js.obj([("name", js.text(tier)), ("slot", js.text(tier)), ("vision", js.text(VISION))])
+        if slots.get(tier).and_then({ move s => js.object(s) }) is .Some(slot) {
+            for key in ["label", VISION, "deep"] {
+                if slot.remove(key) is .Some(v) {
+                    js.put(mut route, key, v)
+                }
+            }
+            if !slot.contains(FALLBACK) {
+                slot.insert(FALLBACK.clone(), js.text(FALLBACK))
+            }
+            slots.insert(tier.clone(), shape.of(slot))
+        }
+        routes.push(route)
+    }
+    let fallback_sees = js.at(slots.get(FALLBACK) ?? std.json.Value.Null, "images").as_bool() == .Some(true)
+    if slots.get(VISION).and_then({ move s => js.object(s) }) is .Some(vision) && fallback_sees && !vision.contains(FALLBACK) {
+        vision.insert(FALLBACK.clone(), js.text(FALLBACK))
+        slots.insert(VISION.clone(), shape.of(vision))
+    }
+    for (name, slot) in old.pairs() {
+        slots.insert(name.clone(), slot.clone())
+    }
+    out.insert("default", js.text(VIEW_ROUTES[0]))
+    out.insert("routes", js.list(routes))
+    out.insert("slots", shape.of(slots))
+    shape.of(out)
+}
+
+/// The default config's models (`default_config`).
+pub fn Models.defaults() -> Models {
+    base.sure((try Models.parse(.None, fragment.core.price.book.PriceBook.defaults(), false)), "the default config is a deployment's")
+}
+
+/// A deployment's models: `named` (`FRAGMENT_MODELS`: `{default,
+/// routes, slots, embeddings?, transcription?}`), or `default_config`
+/// when it names none (no transcription), checked. Refused, saying why: a key it does not take, a
+/// default that is none of its routes, the slots' and routes' own
+/// refusals (`slots_of`, `routes_of`), a fallback that is no other
+/// slot, or one that reads no images behind a slot a route sends its
+/// images to, a `reasoning` on a slot that runs no route's Fast or
+/// Deep; a provider that is neither, a model neither the price book nor
+/// its slot's ceiling prices (a ledger would charge none of its calls;
+/// `Upstream::ceiling`, which refuses a slot on OpenRouter without
+/// one), an OpenAI-compatible API's `base_url` that is not https on a
+/// host name (`loopback`: or a local fleet's fake at
+/// `http://127.0.0.1:<port>`), or names a query or a trailing `/`, and
+/// its `body` when it is no object, is past `UPSTREAM_BODY_MAX_BYTES`,
+/// or names a key the route writes (`ROUTE_KEYS`); a model id two slots
+/// name at two places (`same_place`) or at two ceilings: a call names a
+/// model by its id (`named`), so an id is one model, and one row of the
+/// book (`priced`), wherever slots name it; and a private route whose
+/// agents could reach a slot that is not (`private_closed`).
+pub fn Models.parse(named: Option<str>, book: fragment.core.price.book.PriceBook, loopback: bool) -> Models fails { base.Oops } {
+    let v = match named {
+        .Some(text) => js.parse(text) catch { e => fail base.oops("models: ${js.says(e)}") },
+        .None => default_config(),
+    }
+    let embeddings = fragment.core.embed.slot_of(mut v)?
+    let transcription = fragment.core.transcribe.slot_of(mut v)?
+    let .Some(top) = js.object(v) else { fail base.oops("models is an object: its default, routes and slots") }
+    let said = top.remove("default") ?? std.json.Value.Null
+    let default = said.as_str() ?? fail base.oops("models.default names the route agents run on unless they name another, not ${said.encode()}")
+    let .Some(routes) = top.remove("routes").and_then({ move r => js.array(r) }) else { fail base.oops("models.routes is the list of routes people pick: [{name, label?, slot, vision?, deep?}]") }
+    let .Some(slots) = top.remove("slots").and_then({ move s => js.object(s) }) else { fail base.oops("models.slots is an object of slots by name, each where a model runs") }
+    if top.first() is .Some((key, _)) {
+        fail base.oops("models: $key is none of default, routes, slots, embeddings, transcription")
+    }
+    let read = slots_of(slots)?
+    let routes = routes_of(routes, { name => place_named(read, name) })?
+    let slots: Vec<ModelSlot> = Vec.with_capacity(read.len())
+    for (s, to) in read {
+        let fallback = match to {
+            .None => Option<u64>.None,
+            .Some(to) => Option<u64>.Some(place_named(read, to).filter({ at => read[at].0.name != s.name }) ?? fail base.oops("models.slots.${s.name}: its fallback is ${base.quoted(to)}, which is no other slot of the deployment's")),
+        }
+        slots.push(ModelSlot { fallback, ..s.clone() })
+    }
+    let default = routes.find_index({ r => r.name == default }) ?? fail base.oops("models.default is ${base.quoted(default)}, which is none of its routes")
+    let models = Models { slots, routes, default, embeddings, transcription }
+    for (at, s) in seq.numbered(models.slots) {
+        if s.opts.reasoning.is_some() && !models.routes.any({ r => r.slot == at || r.deep == .Some(at) }) {
+            fail base.oops("models.slots.${s.name}: reasoning is a mode's, a route's own slot's or its deep's")
+        }
+        if s.fallback is .Some(to) && models.routes.any({ r => r.vision == at }) && !models.slots[to].images {
+            fail base.oops("models.slots.${s.name}: a route's images go to ${s.name}, so its fallback reads them too: ${models.slots[to].name} says no \"images\": true")
+        }
+    }
+    for (i, s) in seq.numbered(models.slots) {
+        let id = s.upstream.model()
+        check(s.upstream, book, loopback) catch { e => fail base.oops("models.slots.${s.name}: $e") }
+        let before = seq.first_of(models.slots, i)
+        if before.find({ f => f.upstream.model() == id && !same_place(f.upstream, s.upstream) }) is .Some(first) {
+            fail base.oops("models.slots.${s.name}: ${base.quoted(id)} is models.slots.${first.name}'s model too, where it runs elsewhere: a call names a model by its id, so name it where models.slots.${first.name} does, or name another")
+        }
+        if before.find({ f => f.upstream.model() == id && !same_price(f.upstream, s.upstream, book.credits_fee_bp) }) is .Some(first) {
+            fail base.oops("models.slots.${s.name}: ${base.quoted(id)} is models.slots.${first.name}'s model too, at another price: a model is one row of the price book, so name the price (or max_price) models.slots.${first.name} does")
+        }
+    }
+    let embeddings = models.embeddings.upstream.clone()
+    check(embeddings, book, loopback) catch { e => fail base.oops("models.embeddings: $e") }
+    if models.slots.find({ s => s.upstream.model() == embeddings.model() }) is .Some(s) {
+        fail base.oops("models.embeddings: ${base.quoted(embeddings.model())} is models.slots.${s.name}'s model, a chat model: an embeddings slot runs a model of its own")
+    }
+    if models.transcription is .Some(t) {
+        place(t.upstream, loopback, fragment.core.transcribe.OPENAI_PATH) catch { e => fail base.oops("models.transcription: $e") }
+    }
+    private_closed(models)?
+    models
+}
+
+/// The place of the slot named `name` among those read.
+priv fn place_named(read: [(ModelSlot, Option<str>)], name: str) -> Option<u64> {
+    read.find_index({ pair => pair.0.name == name })
+}
+
+/// Whether two slots set one price of their own, or none (or are refused
+/// alike).
+priv fn same_price(a: Upstream, b: Upstream, credits_fee_bp: u32) -> bool {
+    match (try a.own_price(credits_fee_bp)) {
+        .Ok(x) => match (try b.own_price(credits_fee_bp)) { .Ok(y) => x == y, .Err(_) => false },
+        .Err(x) => match (try b.own_price(credits_fee_bp)) { .Ok(_) => false, .Err(y) => x.says == y.says },
+    }
+}
+
+/// Why this deployment embeds nothing, if it does not: a route is
+/// private and its embeddings slot is not (Paul's rule: Finite Private
+/// never falls back to a model that is not private, so content is not
+/// sent to one to be embedded either). Its deploy is not refused: its
+/// search answers by words alone.
+pub fn Models.embeddings_refused(me: Models) -> Option<str> {
+    (if (me.private_route() && !me.embeddings.private) { .Some(("a route of this deployment's is private and its embeddings slot is not: nothing is embedded rather than sent to a model that is not private (name a private embeddings slot)")) } else { .None })
+}
+
+/// Why this deployment transcribes no memo on its slot, if it does not:
+/// a route is private and its transcription slot is not (Paul's rule,
+/// as for embeddings: a memo is never sent to a model that is not
+/// private, nor falls back to one). The whole deployment's, as its
+/// embeddings': an agent's speech client says no route (Hermes' `stt`
+/// names a base URL, a key and a model alone), so no memo is known to
+/// be a Standard agent's.
+pub fn Models.transcription_refused(me: Models) -> Option<str> {
+    let open = (me.transcription is .Some(t) && !t.private)
+    (if (me.private_route() && open) { .Some(("a route of this deployment's is private and its transcription slot is not: no memo is transcribed rather than sent to a model that is not private (name a private transcription slot)")) } else { .None })
+}
+
+/// Whether a route of this deployment's is private (its slot is).
+pub fn Models.private_route(me: Models) -> bool {
+    me.routes.any({ r => me.slots[r.slot].private })
+}
+
+/// `book` with each slot's own price (`Upstream::own_price`: its list
+/// price, or its ceiling) as its model's row, over any row of that id:
+/// the book the deployment charges with, so a change to its config
+/// re-prices its calls with the deploy.
+pub fn Models.priced(me: Models, move book: fragment.core.price.book.PriceBook) -> fragment.core.price.book.PriceBook {
+    let upstreams = seq.map(me.slots, { s => s.upstream.clone() })
+    upstreams.push(me.embeddings.upstream.clone())
+    for upstream in upstreams {
+        if (base.sure((try upstream.own_price(book.credits_fee_bp)), "a slot's price is checked as it is parsed")) is .Some(price) {
+            let model = upstream.model()
+            book.models.retain({ m => m.model != model })
+            book.models.push(fragment.core.price.book.ModelPrice { model, price })
+        }
+    }
+    book
+}
+
+/// The book's rows for what a slot's API says a call cost (FIN-616):
+/// OpenRouter's (`Upstream::used`), whatever the slots, so a row queued
+/// before a deploy that moved its slot off OpenRouter is still priced;
+/// and what a transcription on an OpenAI-compatible API cost
+/// (`transcribe::cost_key`), the same way.
+pub fn Models.cost_keys(me: Models) -> Vec<fragment.core.price.book.KeyPrice> {
+    let (micros, per) = OPENROUTER_COST_PRICE
+    let keys: Vec<fragment.core.price.book.KeyPrice> = [fragment.core.price.book.KeyPrice { key: "$OPENROUTER_COST", micros, per }]
+    // and what a transcription on an OpenAI-compatible API cost, also
+    // whatever the slots
+    keys.push(fragment.core.transcribe.cost_key())
+    keys
+}
+
+/// The place of the slot named `name`.
+pub fn Models.slot_at(me: Models, name: str) -> Option<u64> {
+    me.slots.find_index({ s => s.name == name })
+}
+
+/// The place of the route named `name` (an agent's `tier`, a job's
+/// step's `model`, a call's `TIER_HEADER`).
+pub fn Models.route_named(me: Models, name: str) -> Option<u64> {
+    me.routes.find_index({ r => r.name == name })
+}
+
+/// The route a job's step names (`ai.text`'s `model`): the default when
+/// it names none, refused naming the routes when it names another.
+pub fn Models.step_route(me: Models, name: Option<str>) -> u64 fails { UnknownRoute } {
+    match name {
+        .None => me.default,
+        .Some(n) => me.route_named(n) ?? fail me.unknown_route(),
+    }
+}
+
+/// The refusal of a name that is none of the routes'.
+pub fn Models.unknown_route(me: Models) -> UnknownRoute {
+    UnknownRoute { allowed: seq.map(me.routes, { r => r.name.clone() }) }
+}
+
+/// The slot at `at`, called as `named`.
+pub fn Models.model_at(me: Models, at: u64, named: Named) -> Model {
+    let s = me.slots[at].clone()
+    Model { named, upstream: s.upstream.clone(), slot: s.name.clone() }
+}
+
+/// How a call naming the slot at `at` by its model's id names it: the
+/// first route whose turns run on it, else the slot itself.
+pub fn Models.named_slot(me: Models, at: u64) -> Named {
+    match me.routes.find_index({ r => r.slot == at }) {
+        .Some(r) => Named.Route(base.must(nums.to_u8(r), "at most ROUTES_MAX routes")),
+        .None => Named.Slot(base.must(nums.to_u8(at), "at most SLOTS_MAX slots")),
+    }
+}
+
+/// What `named` is called in a call's log line: its route's name, the
+/// alias it named, or its slot's name.
+pub fn Models.name_of(me: Models, named: Named) -> str {
+    match named {
+        .Route(r) => me.routes[r.to_u64()].name.clone(),
+        .Vision => VISION,
+        .Fallback => FALLBACK,
+        .Slot(s) => me.slots[s.to_u64()].name.clone(),
+    }
+}
+
+/// The route's models' ids, each once, its routes' own slots' first:
+/// what a call may name besides the route's names (`named`), and what
+/// `GET /v1/models` lists (`listed`).
+pub fn Models.ids(me: Models) -> Vec<str> {
+    let ids: Vec<str> = Vec.with_capacity(SLOTS_MAX)
+    let own = seq.map(me.routes, { r => me.slots[r.slot].upstream.model() })
+    for id in seq.joined(own, seq.map(me.slots, { s => s.upstream.model() })) {
+        if !seq.has(ids, id) {
+            ids.push(id.clone())
+        }
+    }
+    ids
+}
+
+/// `GET /v1/models`, OpenAI's list (its `created` unknown, 0): each of
+/// `ids`, and nothing of where it runs or with what key. The route's
+/// names are taken (`named`) and not listed.
+pub fn Models.listed(me: Models) -> std.json.Value {
+    let data: Vec<std.json.Value> = seq.map(me.ids(), { id => js.obj([("id", js.text(id)), ("object", js.text("model")), ("created", shape.of(0i64)), ("owned_by", js.text("fragment"))]) })
+    js.obj([("object", js.text("list")), ("data", js.list(data))])
+}
+
+/// The slot whose id the computer's view names as the deployment's
+/// fallback (`ModelIds::fallback`, which an image older than routes
+/// names for every stall): the default route's fallback, else its own
+/// slot (which a runtime takes as none: #527).
+pub fn Models.view_fallback(me: Models) -> u64 {
+    let d = me.routes[me.default]
+    (me.slots[d.slot].fallback ?? d.slot)
+}
+
+/// The deployment's routes as a computer's guest and its owner's
+/// Settings read them in its view (`GET /api/computer`'s and `GET
+/// /api/computers`' `models`): every route in the config's order
+/// (`choices`), each its name, label, whether it is private, its
+/// model's, fallback's and vision model's ids, the effort its turns
+/// think at, and its Deep (its id, effort and fallback's id); the
+/// default route's name; and the ids of the models that read images.
+/// Beside them, for an image older than the list, the two routes it
+/// reads (`VIEW_ROUTES`, each the route of that name, else the
+/// default) and the default route's fallback and vision ids as the
+/// deployment's: debt (docs/technical-debt-ledger.md, "The computer's
+/// view carries two fixed routes beside the list").
+pub fn Models.ids_by_name(me: Models) -> fragment.proto.computer.ModelIds {
+    let choices: Vec<fragment.proto.computer.RouteChoice> = []
+    for r in me.routes {
+        let s = me.slots[r.slot].clone()
+        let deep = match r.deep {
+            .Some(d) => Option<fragment.proto.computer.RouteMode>.Some(fragment.proto.computer.RouteMode { id: me.id_at(d), reasoning: me.slots[d].opts.reasoning.clone(), fallback: me.slots[d].fallback.map({ move at => me.id_at(at) }) }),
+            .None => Option<fragment.proto.computer.RouteMode>.None,
+        }
+        choices.push(fragment.proto.computer.RouteChoice { name: r.name.clone(), label: r.label.clone(), private: s.private, id: me.id_at(r.slot), fallback: me.id_at(s.fallback ?? r.slot), vision: me.id_at(r.vision), reasoning: s.opts.reasoning.clone(), deep })
+    }
+    let cheap = choices[me.route_named(VIEW_ROUTES[0]) ?? me.default].clone()
+    let medium = choices[me.route_named(VIEW_ROUTES[1]) ?? me.default].clone()
+    let images: Vec<str> = []
+    for s in me.slots {
+        let id = s.upstream.model()
+        if s.images && !seq.has(images, id) {
+            images.push(id)
+        }
+    }
+    fragment.proto.computer.ModelIds {
+        cheap: cheap.id.clone(),
+        medium: medium.id.clone(),
+        fallback: me.id_at(me.view_fallback()),
+        vision: me.id_at(me.routes[me.default].vision),
+        routes: .Some(fragment.proto.computer.TierRoutes { cheap: tier_route(cheap), medium: tier_route(medium) }),
+        images: .Some(images),
+        default: .Some(me.routes[me.default].name.clone()),
+        choices,
+    }
+}
+
+/// The id of the model the slot at `at` runs.
+priv fn Models.id_at(me: Models, at: u64) -> str {
+    me.slots[at].upstream.model()
+}
+
+/// A route as an image older than the list reads it.
+priv fn tier_route(c: fragment.proto.computer.RouteChoice) -> fragment.proto.computer.TierRoute {
+    fragment.proto.computer.TierRoute { label: c.label.clone(), private: c.private, fallback: c.fallback.clone(), vision: c.vision.clone(), reasoning: c.reasoning.clone(), deep: c.deep.clone() }
+}
+
+/// What a call naming `model` runs, as the route reads its body's
+/// `model` and its caller's `route` (`TIER_HEADER`): none named, the
+/// default route; `vision` or `fallback`, that alias (`route_for` reads
+/// the caller's route's); a route's name, that route; a model's id, the
+/// caller's route's slot when it runs it, else its Deep when that runs
+/// it, else the first route whose slot runs it, else the first slot
+/// that does (`slots`' order). Anything else names none (`UnknownModel`).
+pub fn Models.named(me: Models, model: Option<str>, route: Option<u64>) -> Named fails { UnknownModel } {
+    let .Some(name) = model else { return route_at(me.default) }
+    if name == VISION {
+        return Named.Vision
+    }
+    if name == FALLBACK {
+        return Named.Fallback
+    }
+    if me.route_named(name) is .Some(r) {
+        return route_at(r)
+    }
+    if route is .Some(r) {
+        if me.id_at(me.routes[r].slot) == name {
+            return route_at(r)
+        }
+        if me.routes[r].deep is .Some(d) && me.id_at(d) == name {
+            return me.named_slot(d)
+        }
+    }
+    if me.routes.find_index({ r => me.id_at(r.slot) == name }) is .Some(r) {
+        return route_at(r)
+    }
+    if me.slots.find_index({ s => s.upstream.model() == name }) is .Some(s) {
+        return me.named_slot(s)
+    }
+    fail me.unknown()
+}
+
+priv fn route_at(r: u64) -> Named {
+    Named.Route(base.must(nums.to_u8(r), "at most ROUTES_MAX routes"))
+}
+
+/// The refusal of a `model` that names none of the route's models.
+pub fn Models.unknown(me: Models) -> UnknownModel {
+    UnknownModel { allowed: me.ids() }
+}
+
+/// The model a call naming `named` runs, whoever calls (`route_for`
+/// with no route: the default's aliases).
+pub fn Models.route(me: Models, named: Named) -> Model {
+    me.route_for(named, .None)
+}
+
+/// The model a call naming `named` runs for a caller on `route` (its
+/// `TIER_HEADER`; a job's step's route): a route's own slot; `vision`,
+/// its route's vision; `fallback`, its route's slot's fallback, or that
+/// slot when it has none; a slot, that slot. A caller that says no
+/// route is the default's.
+pub fn Models.route_for(me: Models, named: Named, route: Option<u64>) -> Model {
+    let r = me.routes[(route ?? me.default)].clone()
+    match named {
+        .Route(at) => me.model_at(me.routes[at.to_u64()].slot, named),
+        .Vision => me.model_at(r.vision, named),
+        .Fallback => me.model_at((me.slots[r.slot].fallback ?? r.slot), named),
+        .Slot(at) => me.model_at(at.to_u64(), named),
+    }
+}
+
+/// The model a call that the slot named `slot` fails before answering
+/// is made on once more (`Tries`), whoever called and however it named
+/// the slot (its name, an alias, its model's id: #589's review): the
+/// slot it names as its fallback. None for a slot that names none.
+pub fn Models.fallback_of(me: Models, slot: str) -> Option<Model> {
+    let to = me.slots[me.slot_at(slot)?].fallback?
+    .Some(me.model_at(to, Named.Fallback))
+}
+
+/// Native image calls may fall back only to another model that reads
+/// images. Text calls keep their existing chain, including older images.
+pub fn Models.fallback_for_input(me: Models, slot: str, input: std.json.Value) -> Option<Model> {
+    let fallback = me.fallback_of(slot)?
+    let images = js.items(js.at(input, "messages")).any({ m => js.items(js.at(m, "content")).any({ p => js.at(p, "type").as_str() == .Some("image_url") }) })
+    if images && !(me.slot_at(fallback.slot) is .Some(at) && me.slots[at].images) {
+        return .None
+    }
+    .Some(fallback)
+}
+
+/// What the slot named `slot` says of the calls run on it.
+pub fn Models.opts(me: Models, slot: str) -> SlotOpts {
+    match me.slot_at(slot) {
+        .Some(at) => me.slots[at].opts.clone(),
+        .None => SlotOpts.default(),
+    }
+}
+
+/// The route at `route`'s Deep: the slot its agents' delegates run on,
+/// when it names one (`Route::deep`).
+pub fn Models.deep_of(me: Models, route: u64) -> Option<Model> {
+    let d = me.routes[route].deep?
+    .Some(me.model_at(d, me.named_slot(d)))
+}
+
+/// Whether the slot named `slot` says its model is private.
+pub fn Models.slot_private(me: Models, slot: str) -> bool {
+    (me.slot_at(slot) is .Some(at) && me.slots[at].private)
+}
+
+/// The slots an agent on the route at `route` can reach, and why, as
+/// Hermes v0.21.7 and the route send its calls: its slot (its turns;
+/// and Hermes' recovery of an auxiliary call to the main model, a
+/// vision call's included, after that call and its fallback fail:
+/// `agent/auxiliary_client.py`, `_try_main_agent_model_fallback`), its
+/// slot's fallback (Hermes' own switch on a stall, an auxiliary call's
+/// `fallback_providers`), its vision (Hermes' auxiliary vision) and its
+/// Deep (its delegates). A private route's are all private
+/// (`private_closed`).
+///
+/// And what a stall's call reaches: it names its fallback's id with its
+/// route unsaid (Hermes' `fallback_providers` carries no header of
+/// ours), as an image before its route was read (#590) names the view's
+/// fallback's (`view_fallback`); such a call runs the slot `named`
+/// finds for the id, which is reached too. A call to any slot reached is
+/// made once more on that slot's own fallback (`fallback_of`), which is
+/// reached too, and so on.
+pub fn Models.reached(me: Models, route: u64) -> Vec<(str, str)> {
+    let r = me.routes[route].clone()
+    let fallback = me.slots[r.slot].fallback
+    let reached: Vec<(str, str)> = [(me.slots[r.slot].name.clone(), "turns and recovered calls")]
+    add(mut reached, fallback.map({ move at => me.slots[at].name.clone() }), "failures and stalls")
+    add(mut reached, .Some(me.slots[r.vision].name.clone()), "images")
+    add(mut reached, r.deep.map({ move at => me.slots[at].name.clone() }), "delegates")
+    add(mut reached, me.by_id(me.view_fallback()), "stalls on an older image (its route unsaid)")
+    let deep_stall = match r.deep { .Some(d) => me.slots[d].fallback, .None => Option<u64>.None }
+    for stall in [fallback, deep_stall] {
+        if stall is .Some(at) {
+            add(mut reached, me.by_id(at), "stalls (by its model's id)")
+        }
+    }
+    let at = 0u64
+    while at < reached.len() {
+        let next = me.fallback_of(reached[at].0).map({ move m => m.slot.clone() })
+        add(mut reached, next, "failures")
+        at += 1
+    }
+    reached
+}
+
+/// The slot a call runs on that names the model of the slot at `at` by its
+/// id, its route unsaid.
+priv fn Models.by_id(me: Models, at: u64) -> Option<str> {
+    match (try me.named(.Some(me.id_at(at)), .None)) {
+        .Ok(n) => .Some(me.route(n).slot.clone()),
+        .Err(_) => .None,
+    }
+}
+
+/// `route`'s model, and the most one call of it writes.
+pub fn Models.capped(me: Models, named: Named) -> Capped {
+    me.capped_for(named, .None)
+}
+
+/// `route_for`'s model, and the most one call of it writes.
+pub fn Models.capped_for(me: Models, named: Named, route: Option<u64>) -> Capped {
+    let model = me.route_for(named, route)
+    Capped { model, max_tokens: (me.opts(model.slot).max_tokens ?? MAX_TOKENS) }
+}
+
+pub fn add(mut reached: Vec<(str, str)>, slot: Option<str>, why: str) {
+    if slot is .Some(slot) && !reached.any({ pair => pair.0 == slot }) {
+        reached.push((slot.clone(), why.clone()))
+    }
+}
+
+/// Whether two slots make one call alike: one model at one place, sent the
+/// same body, whatever price each names (a price is the book's, and two
+/// slots of one id name one: `parse`). A fallback that runs so is none
+/// (`Tries`; #526's review, P3).
+pub fn same_call(a: Upstream, b: Upstream) -> bool {
+    match (a, b) {
+        (.WorkersAi { model: x }, .WorkersAi { model: y }) => x == y,
+        (.Openai { base_url: u, model: x, body: bx, .. }, .Openai { base_url: v, model: y, body: by, .. }) => u == v && x == y && bx == by,
+        _ => false,
+    }
+}
+
+/// Whether two slots naming one id run it at one place: both on Workers AI,
+/// or both on one OpenAI-compatible API (their keys and bodies may differ).
+pub fn same_place(a: Upstream, b: Upstream) -> bool {
+    match (a, b) {
+        (.WorkersAi { .. }, .WorkersAi { .. }) => true,
+        (.Openai { base_url: x, .. }, .Openai { base_url: y, .. }) => x == y,
+        _ => false,
+    }
+}
+
+/// A call's `model` that names none of the route's models (`Models::named`):
+/// a 400 that lists what it may name.
+@derive(Eq)
+pub struct UnknownModel {
+    /// `Models::ids`.
+    pub allowed: Vec<str>,
+}
+
+pub fn UnknownModel.message(me: UnknownModel) -> str {
+    "model is one of this deployment's models, as GET /v1/models lists them: ${std.text.join(me.allowed, ", ")}"
+}
+
+/// A name that is none of the deployment's routes (`Models::route_named`):
+/// a job's step's `model`, a call's `TIER_HEADER`. A 400 that lists them.
+@derive(Eq)
+pub struct UnknownRoute {
+    /// The routes' names, in their order.
+    pub allowed: Vec<str>,
+}
+
+/// What the name should have been, after what names it ("model names").
+pub fn UnknownRoute.message(me: UnknownRoute) -> str {
+    "one of this deployment's routes: ${std.text.join(me.allowed, ", ")} (a model id is never one)"
+}
+
+/// Where a slot's model runs, checked: its id, and an OpenAI-compatible
+/// API's `base_url` https on a host name (`loopback`: or a local fleet's
+/// fake), without a query or a trailing `/`, as the route adds `path`.
+pub fn place(upstream: Upstream, loopback: bool, path: str) fails { base.Oops } {
+    if upstream is .Openai { base_url, .. } {
+        fragment.core.catalog.row_url(base_url, loopback) catch { e => fail base.oops("base_url: $e") }
+        if base_url.ends_with("/") || base_url.contains("?") {
+            fail base.oops("base_url is named without a query or a trailing /: the route adds $path")
+        }
+    }
+    let model = upstream.model()
+    if !fragment.core.catalog.valid_model_id(model) {
+        fail base.oops("${base.quoted(model)} is no model id (1-${fragment.core.catalog.MODEL_ID_MAX_BYTES} of letters, digits and . _ - : / @)")
+    }
+
+}
+
+/// One slot's model, checked (`Models::parse`).
+pub fn check(upstream: Upstream, book: fragment.core.price.book.PriceBook, loopback: bool) fails { base.Oops } {
+    if upstream is .Openai { body, .. } {
+        place(upstream, loopback, "/chat/completions")?
+        if body is .Some(body) {
+            let bytes = shape.bytes(body).len()
+            if bytes > UPSTREAM_BODY_MAX_BYTES {
+                fail base.oops("body is $bytes bytes of JSON, past $UPSTREAM_BODY_MAX_BYTES: an API's own fields, not a prompt")
+            }
+            let named = seq.keep(body.keys(), { k => seq.has(ROUTE_KEYS, k) })
+            if !named.is_empty() {
+                fail base.oops("body names ${std.text.join(named, ", ")}, which the route writes itself (${std.text.join(seq.map(ROUTE_KEYS, { s => s.clone() }), ", ")}): name only the API's own fields")
+            }
+        }
+    }
+    let model = upstream.model()
+    if upstream.own_price(book.credits_fee_bp)?.is_none() && !book.models.any({ m => m.model == model }) {
+        let priced = seq.map(book.models, { m => m.model.clone() })
+        fail base.oops("the model ${base.quoted(model)} is not in the price book, which prices ${std.text.join(priced, ", ")}: name its list price at its API (price: {\"input\": <$>, \"cached_input\"?: <$>, \"output\": <$>} a million tokens), or, on OpenRouter, the ceiling it is priced at (body.provider.max_price), or name one of those")
+    }
+
+}
+
+/// A model the route calls: the name it is called under, where it runs,
+/// and the slot it runs as (whose key an OpenAI-compatible API's call
+/// carries: `secrets_store::model_key`).
+@derive(Eq)
+pub struct Model {
+    pub named: Named,
+    pub upstream: Upstream,
+    pub slot: str,
+}
+
+/// Its model's id, and its row in the price book.
+pub fn Model.id(me: Model) -> str {
+    me.upstream.model()
+}
+
+/// A call's model and the most one call of it writes.
+@derive(Eq)
+pub struct Capped {
+    pub model: Model,
+    pub max_tokens: u32,
+}
+
+/// The slot a call to the route runs on: a route's (`Route`, its place in
+/// `Models::routes`), named by its name or by its model's id; `vision` or
+/// `fallback`, named by those aliases, which follow the caller's route
+/// (`Models::route_for`); or a slot named by its model's id (`Slot`, its
+/// place in `Models::slots`), which runs that slot exactly. Each call
+/// falls back as the slot it runs does (`Models::fallback_of`). Its log
+/// line names it by `Models::name_of`.
+@derive(Copy, Eq)
+pub enum Named {
+    Route(u8),
+    Vision,
+    Fallback,
+    Slot(u8),
+}
+
+/// Why a model call is refused before anything is sent.
+@derive(Copy, Eq)
+pub enum Refusal {
+    /// The body is not a JSON object.
+    NotAnObject,
+    /// No `messages`, or none in it: the route makes chat completions only.
+    NoMessages,
+    /// A `max_tokens` (or `max_completion_tokens`) that is not a positive integer.
+    MaxTokens,
+    /// A `stream` that is not true or false.
+    Stream,
+    /// A step's tools past `TOOLS_MAX` or `TOOLS_MAX_BYTES`, one not shaped
+    /// as OpenAI's function (a key it does not take), a name that is not a
+    /// function's, or one named twice.
+    Tools,
+    /// A tool whose `parameters` is no object schema (`{"type": "object", …}`).
+    ToolSchema,
+    /// A `tool_choice` with no tools, or naming a function not among them.
+    ToolChoice,
+    /// A draft to a channel that is no app's, or under a turn that is not
+    /// `^[A-Za-z0-9._:-]{1,128}$`.
+    Draft,
+    /// A step's arguments past `AI_TEXT_MAX_BYTES`.
+    TextTooLarge,
+}
+
+/// The refusal for people (and agents, which show it).
+pub fn Refusal.message(move me: Refusal) -> str {
+    match me {
+        .NotAnObject => ("a chat completion is a JSON object"),
+        .NoMessages => "a chat completion has messages: at least one",
+        .MaxTokens => "max_tokens is a positive integer (at most $MAX_TOKENS is used)",
+        .Stream => ("stream is true or false"),
+        .Tools => "ai.text takes at most $TOOLS_MAX tools in $TOOLS_MAX_BYTES bytes, each {\"type\": \"function\", \"function\": {name, description?, parameters?, strict?}} and no other key, named 1 to $TOOL_NAME_MAX_BYTES letters, digits, '_' or '-', once",
+        .ToolSchema => ("a tool's parameters is a JSON Schema of an object: {\"type\": \"object\", \"properties\": {…}}"),
+        .ToolChoice => ("tool_choice is none, auto, required, or a function among the tools"),
+        .Draft => "a draft names an app's channel and a turn matching ^[A-Za-z0-9._:-]{1,128}$",
+        .TextTooLarge => "job.ai.text's arguments are at most $AI_TEXT_MAX_BYTES bytes of JSON",
+    }
+}
+
+pub fn valid_tool_name(name: str) -> bool {
+    ((name.len()) >= 1 && (name.len()) <= TOOL_NAME_MAX_BYTES) && base.bytes(name).all({ b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' })
+}
+
+/// The keys a tool's `function` takes (OpenAI's); any other is refused, as
+/// a tool the model would read otherwise than the app meant.
+pub const FUNCTION_KEYS: [str; 4] = ["name", "description", "parameters", "strict"]
+
+/// A step's tools, OpenAI's functions (`{type: "function", function:
+/// {name, description?, parameters?, strict?}}`), within their bounds: their
+/// names, or why not.
+pub fn tool_names(tools: [std.json.Value]) -> Vec<str> fails { Refusal } {
+    let bytes = js.list(seq.map(tools, { t => t.clone() })).encode().len()
+    if tools.len() > TOOLS_MAX || bytes > TOOLS_MAX_BYTES {
+        fail Refusal.Tools
+    }
+    let names: Vec<str> = Vec.with_capacity(tools.len())
+    for tool in tools {
+        let o = js.object(tool) ?? fail Refusal.Tools
+        let f = js.object(js.at(tool, "function")) ?? fail Refusal.Tools
+        let name = (f.get("name") ?? fail Refusal.Tools).as_str().filter({ n => valid_tool_name(n) }) ?? fail Refusal.Tools
+        let shaped = o.len() == 2
+            && js.at(tool, "type").as_str() == .Some("function")
+            && f.keys().all({ k => seq.has(FUNCTION_KEYS, k) })
+            && !(f.get("description") is .Some(d) && !d.is_str())
+            && !(f.get("strict") is .Some(s) && !s.is_bool())
+        if !shaped || seq.has(names, name) {
+            fail Refusal.Tools
+        }
+        let schema = !(f.get("parameters") is .Some(p) && js.at(p, "type").as_str() != .Some("object"))
+        if !schema {
+            fail Refusal.ToolSchema
+        }
+        names.push(name)
+    }
+    names
+}
+
+/// A job's text step as the chat completion it asks for (`bound` bounds it
+/// for its tier): its messages (or its prompt, as one user message), and
+/// what it named of `max_tokens`, `reasoning_effort`, `tools` and
+/// `tool_choice`. Refused, typed, before anything is sent: tools past
+/// their bounds or not a function's, a choice of none of them, a draft out
+/// of shape (the cell checks the app declares its channel), a request past
+/// `AI_TEXT_MAX_BYTES`.
+pub fn text_body(t: fragment.core.steps.AiText) -> std.json.Value fails { Refusal } {
+    let messages = match (t.messages.clone(), t.prompt.clone()) {
+        (.Some(m), _) => js.list(m),
+        (.None, .Some(prompt)) => js.list([js.obj([("role", js.text("user")), ("content", js.text(prompt))])]),
+        (.None, .None) => fail Refusal.NoMessages,
+    }
+    let body = js.obj([("messages", messages)])
+    if t.max_tokens is .Some(n) {
+        js.put(mut body, "max_tokens", shape.of(n))
+    }
+    if t.reasoning_effort is .Some(effort) {
+        js.put(mut body, "reasoning_effort", js.text(effort))
+    }
+    let tools: Vec<std.json.Value> = t.tools.clone() ?? []
+    let names = tool_names(tools)?
+    if !tools.is_empty() {
+        js.put(mut body, "tools", js.list(tools.clone()))
+    }
+    if t.tool_choice is .Some(choice) {
+        if tools.is_empty() || !among(choice, names) {
+            fail Refusal.ToolChoice
+        }
+        js.put(mut body, "tool_choice", choice.clone())
+    }
+    if t.draft.is_some() && draft_of(t).is_none() {
+        fail Refusal.Draft
+    }
+    // within what platform.mjs counts (the step's arguments) before the
+    // Workflow carries them
+    if body.encode().len() > AI_TEXT_MAX_BYTES {
+        fail Refusal.TextTooLarge
+    }
+    body
+}
+
+/// Whether a `tool_choice` is a mode, or names a function among `names`.
+priv fn among(choice: std.json.Value, names: [str]) -> bool {
+    match choice {
+        .Str { value: mode } => seq.has(["none", "auto", "required"], mode),
+        .Object { .. } => {
+            let function = js.at(choice, "function")
+            choice.len() == 2 && js.at(choice, "type").as_str() == .Some("function") && function.is_object() && function.len() == 1 && (js.at(function, "name").as_str() is .Some(n) && seq.has(names, n))
+        }
+        _ => false,
+    }
+}
+
+/// A text step's draft, `{channel, turn}` and no other key: an app's
+/// channel (never a built-in one) and a turn `^[A-Za-z0-9._:-]{1,128}$`;
+/// `None` when it names none, or one out of shape (`text_body` refuses it).
+pub fn draft_of(t: fragment.core.steps.AiText) -> Option<(str, str)> {
+    let .Some(said) = t.draft else { return .None }
+    let d = js.object(said)?
+    let (channel, turn) = (js.at(said, "channel").as_str()?, js.at(said, "turn").as_str()?)
+    (if (d.len() == 2 && fragment.proto.valid_channel_name(channel) && !seq.has(fragment.proto.BUILTIN_CHANNELS, channel) && fragment.proto.valid_op_id(turn)) { .Some((channel, turn)) } else { .None })
+}
+
+/// One tool call of an answer: OpenAI's `{id, type: "function", function:
+/// {name, arguments}}` (`Answer::message`).
+@derive(Default, Eq)
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    /// JSON text, as the model wrote it (it may not parse).
+    pub arguments: str,
+}
+
+/// What a text call answered, folded from its stream's deltas
+/// (`Stream::answering`): its text, its tool calls, and why it stopped.
+/// The model's reasoning is never kept.
+@derive(Default, Eq)
+pub struct Answer {
+    pub content: str,
+    pub tool_calls: Vec<ToolCall>,
+    pub finish_reason: Option<str>,
+}
+
+/// One streamed choice's delta, and its finish reason when it has one.
+pub fn Answer.take(mut me: Answer, choice: std.json.Value) {
+    let delta = js.at(choice, "delta")
+    if js.at(delta, "content").as_str() is .Some(text) {
+        me.content.push(text)
+    }
+    for (n, call) in seq.numbered(js.items(js.at(delta, "tool_calls"))) {
+        let index = js.at(call, "index").as_u64() ?? n
+        if index < TOOL_CALLS_MAX {
+            me.fold_call(index, call)
+        }
+    }
+    if js.at(choice, "finish_reason").as_str() is .Some(reason) {
+        me.finish_reason = .Some(reason)
+    }
+}
+
+/// A delta of a tool call: its id and name as given, its arguments
+/// appended.
+pub fn Answer.fold_call(mut me: Answer, index: u64, call: std.json.Value) {
+    assert index < TOOL_CALLS_MAX // a tool call's index is bounded before it is folded
+    while me.tool_calls.len() <= index {
+        me.tool_calls.push(ToolCall.default())
+    }
+    if js.at(call, "id").as_str().filter({ s => !s.is_empty() }) is .Some(id) {
+        me.tool_calls[index].id = id
+    }
+    let function = js.at(call, "function")
+    if js.at(function, "name").as_str().filter({ s => !s.is_empty() }) is .Some(name) {
+        me.tool_calls[index].name = name
+    }
+    if js.at(function, "arguments").as_str() is .Some(args) {
+        me.tool_calls[index].arguments.push(args)
+    }
+}
+
+/// The assistant's message, as the next call's messages take it back:
+/// `{role, content, tool_calls?}`.
+pub fn Answer.message(me: Answer) -> std.json.Value {
+    let m = js.obj([("role", js.text("assistant")), ("content", shape.of(me.content))])
+    if !me.tool_calls.is_empty() {
+        let calls = seq.map(me.tool_calls, { c => js.obj([
+            ("id", shape.of(c.id)),
+            ("type", js.text("function")),
+            ("function", js.obj([("name", shape.of(c.name)), ("arguments", shape.of(c.arguments))])),
+        ])
+        })
+        js.put(mut m, "tool_calls", js.list(calls))
+    }
+    m
+}
+
+/// Whether an answer's status from `upstream`, before any of its body,
+/// sends the call on to the fallback model: the vendor's rate limit (429:
+/// Finite Private's limiter answers it when its key's window is spent), or
+/// its own failure (5xx: tonight's Workers AI answered 502 "could not route
+/// request to AI model", then 500, for five minutes; Finite Private's
+/// limiter answers 502 when its model fails and 503 when finite.computer,
+/// which admits each call, does not answer). On an OpenAI-compatible API,
+/// whose key is the platform's, also the platform's own trouble there: its
+/// key refused (401) or denied (403), its account out of credit (402), or
+/// no endpoint left by its slot's routing (OpenRouter's 404): a call is
+/// not the caller's to fail for the platform's account (decision 61, as
+/// decided 2026-10-15). A refusal of the request itself (400 and any other
+/// 4xx) would be the fallback's too, and a 200 has begun the answer, which
+/// is final.
+pub fn falls_back(upstream: Upstream, status: u16) -> bool {
+    let platforms = (upstream is .Openai { .. }) && seq.has(PLATFORM_KEY_REFUSALS, status)
+    status == 429 || (status >= 500 && status <= 599) || platforms
+}
+
+/// The statuses an OpenAI-compatible API answers about the platform's own
+/// key and account there (`falls_back`): refused, out of credit, denied,
+/// and nothing left to route to.
+pub const PLATFORM_KEY_REFUSALS: [u16; 4] = [401, 402, 403, 404]
+
+/// Why a try that answered `status` from `upstream` says the platform's own
+/// key there wants someone (its log line, loud: every call to it falls
+/// back, or fails where it has no fallback, until it is fixed): refused
+/// (401) or out of credit (402). Said of any try: the fallback's too, which
+/// may be on a key of its own (Tinfoil's, behind Finite Private).
+pub fn key_alarm(upstream: Upstream, status: u16) -> Option<str> {
+    match (upstream, status) {
+        (.Openai { .. }, 401) => .Some("the platform's key for this API is refused: its calls fall back, or fail with no fallback, until it is set again (cargo xtask secret set)"),
+        (.Openai { .. }, 402) => .Some("the platform's account at this API is out of credit: its calls fall back, or fail with no fallback, until it is topped up"),
+        _ => .None,
+    }
+}
+
+/// What one try of a call came to, before any of its answer's body.
+@derive(Copy, Eq)
+pub enum Tried {
+    /// The model was not reached: the transport failed.
+    Unreached,
+    /// It answered this status.
+    Answered(u16),
+}
+
+/// A call's tries: its model, then, when that one fails before answering
+/// anything (`falls_back`, or not reached), the fallback model, once. At
+/// most two tries, and the second only after the first has failed: no
+/// race. A fallback that runs where the call's own model runs is none.
+@derive(Eq)
+pub struct Tries {
+    pub first: Model,
+    pub fallback: Option<Model>,
+    pub fell: bool,
+    /// A try's answer was the call's: what follows (a stream that breaks
+    /// after it began) is no try.
+    pub done: bool,
+}
+
+pub fn Tries.new(move model: Model, move fallback: Option<Model>) -> Tries {
+    let fallback = fallback.filter({ f => !same_call(f.upstream, model.upstream) })
+    Tries { first: model, fallback, fell: false, done: false }
+}
+
+/// The model the next try calls, and, once the tries are done, the one
+/// whose answer is the call's: its usage is priced as that model's.
+pub fn Tries.model(me: Tries) -> Model {
+    match me.fallback {
+        .Some(f) if me.fell => f.clone(),
+        _ => me.first.clone(),
+    }
+}
+
+/// Whether the call fell back to the fallback model.
+pub fn Tries.fell(me: Tries) -> bool {
+    me.fell
+}
+
+/// After a try: the model to try next, or `None` when this try's
+/// answer is the call's (it answered, it refused the request, or it
+/// was the fallback's).
+pub fn Tries.after(mut me: Tries, tried: Tried) -> Option<Model> {
+    let failed = match tried {
+        .Unreached => true,
+        .Answered(status) => falls_back(me.model().upstream, status),
+    }
+    let next = if !me.done && failed && !me.fell { me.fallback.clone() } else { Option<Model>.None }
+    let .Some(next) = next else {
+        me.done = true
+        return .None
+    }
+    me.fell = true
+    assert !same_call(next.upstream, me.first.upstream) // a fallback is another model
+    .Some(next)
+}
+
+/// What a guest's key says to name its agent: `agent:<label>--<suffix>`.
+pub const AGENT_KEY_PREFIX: str = "agent:"
+
+/// Why a guest's model call names no agent to bill.
+@derive(Copy, Eq)
+pub enum Unnamed {
+    /// Neither the header nor the key names one.
+    Missing,
+    /// The header, or a key that says `agent:`, names no agent fragment.
+    Malformed,
+    /// The header and the key name two agents.
+    Disagree,
+}
+
+pub fn Unnamed.message(move me: Unnamed) -> str {
+    match me {
+        .Missing => "name the agent this call is for (x-fragment-agent, or the key agent:<label>--<suffix>): its owner pays for it",
+        .Malformed => "the agent a call names is an agent fragment's name, <label>--<suffix>",
+        .Disagree => "x-fragment-agent and the key agent:<…> name two agents",
+    }
+}
+
+/// Who a guest's model call is for (docs/computers.md, Models), one rule
+/// for every model route: the agent its `x-fragment-agent` names, or, from
+/// a client that sends no header of its own (OpenAI's SDKs take a base URL
+/// and a key, nothing more), its key, `Authorization: Bearer
+/// agent:<label>--<suffix>`. A key that does not say `agent:` is the
+/// guest's own placeholder (Hermes' `fragment-model`), not a name. Named
+/// both ways, the two agree. The computer signs only for an agent that runs
+/// on it, so a key names no more than the header could.
+pub fn agent_named(header: Option<str>, authorization: Option<str>) -> str fails { Unnamed } {
+    let from_key = match authorization { .Some(a) => key_named(a), .None => Option<str>.None }
+    match header {
+        .None => agent_name(from_key ?? fail Unnamed.Missing)?,
+        .Some(h) => {
+            let h = agent_name(base.trim(h))?
+            if from_key is .Some(k) && agent_name(k)? != h {
+                fail Unnamed.Disagree
+            }
+            h
+        }
+    }
+}
+
+/// What a bearer key that says `agent:` names.
+priv fn key_named(authorization: str) -> Option<str> {
+    let (scheme, k) = base.split_once(base.trim(authorization), " ")?
+    if !std.text.eq_ignore_ascii_case(scheme, "bearer") {
+        return .None
+    }
+    match (try base.trim(k).strip_prefix(AGENT_KEY_PREFIX)) {
+        .Ok(name) => .Some(name.clone()),
+        .Err(_) => .None,
+    }
+}
+
+priv fn agent_name(n: str) -> str fails { Unnamed } {
+    if !fragment.proto.valid_fragment_name(n) {
+        fail Unnamed.Malformed
+    }
+    n.clone()
+}
+
+/// The request the platform sends for one call, and what it may cost.
+@derive(Eq)
+pub struct Bounded {
+    pub model: Model,
+    /// What it asks for, at most the tier's cap.
+    pub max_tokens: u32,
+    /// The input `env.AI.run` takes: the body less `model`, bounded (an
+    /// OpenAI-compatible API's call adds its model's id).
+    pub input: std.json.Value,
+    pub stream: bool,
+}
+
+/// A positive token count from a body's field, if it names one.
+pub fn tokens(v: Option<std.json.Value>) -> Option<u64> fails { Refusal } {
+    match v {
+        .None | .Some(.Null) => .None,
+        .Some(n) => {
+            let n = n.as_u64().filter({ n => n >= 1 }) ?? fail Refusal.MaxTokens
+            .Some(n)
+        }
+    }
+}
+
+/// `body`, an OpenAI-shaped chat completion, bounded for its model `t`
+/// (`Models::capped`).
+pub fn bound(t: Capped, body: std.json.Value, stream: bool) -> Bounded fails { Refusal } {
+    let .Some(input) = js.object(body) else { fail Refusal.NotAnObject }
+    if js.items(js.at(body, "messages")).is_empty() {
+        fail Refusal.NoMessages
+    }
+    if (input.get("stream") is .Some(s) && !s.is_bool() && !s.is_null()) {
+        fail Refusal.Stream
+    }
+    // the smallest of what it asked for (in either name) and the cap
+    let max_tokens = t.max_tokens.to_u64()
+    for asked in [tokens(input.get("max_tokens"))?, tokens(input.get("max_completion_tokens"))?] {
+        if asked is .Some(n) && n < max_tokens {
+            max_tokens = n
+        }
+    }
+    let effort = js.at(body, "reasoning_effort").as_str().filter({ e => seq.has(EFFORTS, e) }) ?? EFFORTS[0].clone()
+    let _ = input.remove("model")
+    let _ = input.remove("max_completion_tokens")
+    input.insert("max_tokens", shape.of(max_tokens))
+    input.insert("reasoning_effort", js.text(effort))
+    input.insert("stream", js.yes(stream))
+    if stream {
+        input.insert("stream_options", js.obj([("include_usage", js.yes(true))]))
+    } else {
+        let _ = input.remove("stream_options")
+    }
+    let max_tokens = base.must(nums.to_u32(max_tokens), "at most the tier's cap, a u32")
+    assert max_tokens >= 1 && max_tokens <= t.max_tokens // a call writes at least a token and at most its tier's cap
+    Bounded { model: t.model.clone(), max_tokens, input: shape.of(input), stream }
+}
+
+/// A count from a usage object's field.
+pub fn count(v: std.json.Value, k: str) -> Option<u64> {
+    match v.get_view(k) {
+        .None | .Some(.Null) => .Some(0),
+        .Some(n) => n.as_u64(),
+    }
+}
+
+/// A call's usage, OpenAI-shaped (Workers AI's and the gateway's), as the
+/// ledger meters it: `prompt_tokens` counts cached input and cache writes,
+/// so the input is what is left of it. A usage that does not read so (a
+/// field missing or negative, more cached than prompted) is `None`: the
+/// call is charged nothing, said aloud (decision 62).
+pub fn usage_of(model: str, usage: std.json.Value) -> Option<fragment.core.price.usage.Usage> {
+    let prompt = js.at(usage, "prompt_tokens").as_u64()?
+    let output = js.at(usage, "completion_tokens").as_u64()?
+    let details = js.at(usage, "prompt_tokens_details")
+    let cached = count(details, "cached_tokens")?
+    let cache_write = match count(details, "cache_write_tokens")? {
+        0 => count(usage, "cache_creation_input_tokens")?,
+        n => n,
+    }
+    let uncached = (try prompt.checked_sub(cached)).ok()?
+    let input = (try uncached.checked_sub(cache_write)).ok()?
+    .Some(fragment.core.price.usage.Usage.Tokens { model: "$model", input, cached_input: cached, cache_write, output })
+}
+
+/// A streamed answer read line by line (server-sent events): what the
+/// client is sent, and the usage to meter. Workers AI puts a per-chunk
+/// delta of usage on every chunk and ends with `{"response": "", "usage":
+/// {…}}`, no choices, carrying the whole call's: the client gets OpenAI's
+/// semantics (usage dropped from chunks with choices, and that last line as
+/// a chunk with none), and only the last cumulative usage is metered. A
+/// provider that sends OpenAI's own last chunk (`choices: []` with usage)
+/// is metered from that, when no line of Workers AI's follows. An
+/// OpenAI-compatible API's usage is the whole call's wherever it comes
+/// (`on`): OpenRouter's comes on a last chunk that keeps one choice, a
+/// content-free delta repeating the finish reason (its "accounting frame",
+/// openrouter.ai/docs/api-reference/streaming, read 2026-10-15), which the
+/// client gets as that chunk without it and then OpenAI's last chunk.
+@derive(Default)
+pub struct Stream {
+    pub line: Vec<u8>,
+    /// Each usage the stream carries is the whole call's: an
+    /// OpenAI-compatible API's (`on`), never Workers AI's per-chunk deltas.
+    pub whole: bool,
+    /// The usage of the last line with no `choices` (Workers AI's whole call).
+    pub cumulative: Option<std.json.Value>,
+    /// The usage of the last chunk with an empty `choices` (OpenAI's last).
+    pub trailing: Option<std.json.Value>,
+    /// The answer's id, for the rewritten last line.
+    pub id: Option<std.json.Value>,
+    /// A line past `SSE_LINE_MAX`: the stream is out of its contract.
+    pub overlong: bool,
+    pub lines: u64,
+    /// A `data:` line was read: the answer began.
+    pub began: bool,
+    /// `[DONE]` was read: the answer and its usage are whole, whether or
+    /// not the connection stays open after it (the gateway's may, for
+    /// minutes). Nothing after it is read.
+    pub done: bool,
+    /// The answer so far, when one is read (`answering`).
+    pub answer: Option<Answer>,
+    /// Characters of reasoning read (`reasoning_content`, or `reasoning`),
+    /// none of them kept.
+    pub thought: u64,
+}
+
+/// A stream whose answer is read as it comes (a job's text step), as
+/// well as its usage.
+pub fn Stream.answering() -> Stream {
+    Stream { answer: .Some(Answer.default()), ..Stream.default() }
+}
+
+/// The stream, read as `upstream` streams: an OpenAI-compatible API's
+/// usage is the whole call's on whichever chunk carries it.
+pub fn Stream.on(move me: Stream, upstream: Upstream) -> Stream {
+    Stream { whole: (upstream is .Openai { .. }), ..me }
+}
+
+/// The answer so far (`answering`'s; `None` for a stream only metered).
+pub fn Stream.answer(me: Stream) -> Option<Answer> {
+    me.answer.clone()
+}
+
+/// Whether `[DONE]` was read: a reader stops there.
+pub fn Stream.done(me: Stream) -> bool {
+    me.done
+}
+
+/// Whether a `data:` line was read: when the model began to answer.
+pub fn Stream.began(me: Stream) -> bool {
+    me.began
+}
+
+/// Characters of reasoning read so far (`answering`'s).
+pub fn Stream.thought(me: Stream) -> u64 {
+    me.thought
+}
+
+/// Takes the next bytes; the client's lines go on the end of `out` (none
+/// when only metering). Bytes after `[DONE]` are none of the answer's.
+pub fn Stream.push(mut me: Stream, chunk: [u8], mut out: Option<Vec<u8>>) {
+    // bounded by the chunk: each pass takes one line out of it
+    let from = 0u64
+    while from < chunk.len() {
+        if me.done {
+            return
+        }
+        let to = from
+        while to < chunk.len() && chunk[to] != '\n' {
+            to += 1
+        }
+        let whole = to < chunk.len()
+        if whole {
+            to += 1
+        }
+        me.line.push_bytes(chunk[from..to])
+        from = to
+        if whole {
+            let line = std.mem.take(mut me.line)
+            me.take_line(line, mut out)
+        } else if me.line.len() > SSE_LINE_MAX {
+            me.overlong = true
+            let line = std.mem.take(mut me.line)
+            base.edit(mut out, { mut o => o.push_bytes(line) })
+        }
+    }
+}
+
+/// The end of the stream: a last line without its newline.
+pub fn Stream.finish(mut me: Stream, mut out: Option<Vec<u8>>) {
+    if !me.line.is_empty() && !me.done {
+        let line = std.mem.take(mut me.line)
+        me.take_line(line, mut out)
+    }
+}
+
+/// The usage to meter, when the stream told it whole.
+pub fn Stream.usage(me: Stream) -> Option<std.json.Value> {
+    if me.overlong {
+        return .None
+    }
+    base.either(me.cumulative.clone(), me.trailing.clone())
+}
+
+/// Lines read so far.
+pub fn Stream.lines(me: Stream) -> u64 {
+    me.lines
+}
+
+pub fn Stream.take_line(mut me: Stream, line: [u8], mut out: Option<Vec<u8>>) {
+    me.lines += 1
+    let rewritten = me.read_line(line)
+    base.edit(mut out, { mut o =>
+        match rewritten {
+            .Some(other) => o.push_bytes(other),
+            .None => o.push_bytes(line),
+        }
+    })
+}
+
+/// One line, read for its usage; the line the client gets instead, when
+/// it is not the line as it came.
+pub fn Stream.read_line(mut me: Stream, line: [u8]) -> Option<Vec<u8>> {
+    let text = (try std.text.from_utf8_slice(line)).ok()?
+    let data = base.trim((try text.strip_prefix("data:")).ok()?)
+    me.began = true
+    let ending = if text.ends_with("\r\n") { "\r\n" } else { "\n" }
+    if data == "[DONE]" {
+        // the last event, ended by its blank line: nothing after it is read
+        me.done = true
+        return .Some(std.bytes.of_str("data: [DONE]$ending$ending"))
+    }
+    let .Ok(chunk) = try js.parse(data) else { return .None }
+    if !chunk.is_object() {
+        return .None
+    }
+    let id = js.at(chunk, "id")
+    if !id.is_null() {
+        me.id = .Some(id)
+    }
+    let choices = (try chunk.get("choices")).ok()
+    let choice = match choices { .Some(c) => (try c.at(0)).ok(), .None => Option<std.json.Value>.None }
+    if me.answer.is_some() && choice is .Some(choice) {
+        base.edit(mut me.answer, { mut a => a.take(choice) })
+        let delta = js.at(choice, "delta")
+        let reasoning = js.at(delta, "reasoning_content").as_str() ?? js.at(delta, "reasoning").as_str() ?? ""
+        me.thought += std.text.char_count(reasoning)
+    }
+    let end = if text.ends_with("\n") { ending.clone() } else { "" }
+    let usage = (try chunk.get("usage")).ok()?
+    let .Some(choices) = choices else {
+        let last = me.last_chunk(usage)
+        me.cumulative = .Some(usage)
+        return .Some(std.bytes.of_str("data: ${last.encode()}$end"))
+    }
+    if choices.is_array() && choices.len() == 0 {
+        me.trailing = .Some(usage)
+        return .None
+    }
+    let _ = js.drop(mut chunk, "usage")
+    if me.whole && !usage.is_null() {
+        // OpenRouter's accounting frame: its choice, then OpenAI's last chunk
+        let last = me.last_chunk(usage)
+        me.trailing = .Some(usage)
+        return .Some(std.bytes.of_str("data: ${chunk.encode()}$ending${ending}data: ${last.encode()}$end"))
+    }
+    .Some(std.bytes.of_str("data: ${chunk.encode()}$end"))
+}
+
+/// OpenAI's last chunk: no choices, and the whole call's usage.
+priv fn Stream.last_chunk(me: Stream, usage: std.json.Value) -> std.json.Value {
+    js.obj([
+        ("id", me.id.clone() ?? std.json.Value.Null),
+        ("object", js.text("chat.completion.chunk")),
+        ("choices", js.list([])),
+        ("usage", usage.clone()),
+    ])
+}

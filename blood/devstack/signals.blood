@@ -1,0 +1,172 @@
+/// Termination signals (a terminal's Ctrl-C, SIGTERM, a closed terminal's
+/// SIGHUP), turned into work a task does. native's `child.signals` does the
+/// part a signal handler is in: its handler only writes to a pipe, which a
+/// task of ours reads. What it has no say in is here: that a signal the
+/// process was started ignoring stays ignored, and that a process outlives
+/// a Ctrl-C to its node, and knows whether one came (`outlive_interrupt`).
+namespace fragment.devstack.signals
+
+/// The signals that end a run: Ctrl-C (SIGINT), SIGTERM, SIGHUP.
+priv const TERMINATION: [i32; 3] = [child.INT, child.TERM, child.HUP]
+
+/// What this process has done about its signals, and what came: a `Stack`'s
+/// (the Rust's statics).
+struct Said {
+    /// Whether `on_termination` has run: it runs once per process.
+    handled: std.sync.Atomic<bool>,
+    /// Whether `outlive_interrupt` has run: Ctrl-C is then its, never
+    /// `on_termination`'s.
+    outlived: std.sync.Atomic<bool>,
+    /// Whether `on_termination`'s signal has come: set before it kills what
+    /// the process started, so a task that sees one of them exit knows why.
+    terminating: std.sync.Atomic<bool>,
+}
+
+fn Said.new() -> Said {
+    Said { handled: std.sync.Atomic.new(false), outlived: std.sync.Atomic.new(false), terminating: std.sync.Atomic.new(false) }
+}
+
+/// Whether the process is ending on a termination signal
+/// (`on_termination`): its own task kills what the process started and
+/// then ends the process, so no other task need act on those exits.
+pub fn terminating(stack: fragment.devstack.Stack) -> bool {
+    stack.said.terminating.load(.SeqCst)
+}
+
+/// Waits for the process's end when it is ending on a termination signal:
+/// an exit that signal's kill caused is no failure of the caller's, and
+/// the termination's task ends the process (bounded by that task).
+pub fn wait_if_terminating(stack: fragment.devstack.Stack) needs { os.All } {
+    while terminating(stack) {
+        os.sleep_ms(1000)
+    }
+}
+
+/// The termination signals this process does not ignore, kept from ending
+/// it: `run` it in a task of its own (`fork { t.run(stack, { signal => … }) }`),
+/// and `free` it once that task has ended.
+pub struct Termination {
+    /// Its listener, until `run` takes it.
+    signals: std.sync.Mutex<Option<child.Signals>>,
+}
+
+/// Takes the termination signals this process does not ignore, for
+/// `Termination.run`. Once per process.
+pub fn on_termination(stack: fragment.devstack.Stack) -> Termination needs { task.All } fails { base.Oops } {
+    if stack.said.handled.swap(true, .SeqCst) {
+        fail base.oops("termination is handled once per process")
+    }
+    // Ctrl-C, once `outlive_interrupt` has it, is its own: the node stops
+    // on it, and this process outlives the node
+    let outlived = stack.said.outlived.load(.SeqCst)
+    let handled = seq.keep(TERMINATION, { signal => !child.ignored(signal) && !(outlived && signal == child.INT) })
+    // its pipe is close-on-exec: the processes it starts (wrangler,
+    // Chrome) inherit neither end
+    let heard = child.signals(handled) catch { e => fail base.oops("$e") }
+    Termination { signals: std.sync.Mutex.new(Option.Some(move heard)) }
+}
+
+/// When the process gets one of the termination signals: kills everything
+/// the process started (`kill_started`), deaf to further signals until that
+/// is done, then runs `then` with the signal's number and exits as that
+/// signal would have it (128 + its number). A second signal during `then`
+/// ends the process at once, by that signal's own default; one during the
+/// kill could not, as the kill stops each process before it kills them all
+/// (tree.blood), and an exit between the two would leave them stopped for
+/// good.
+///
+/// A failure of `then`'s still ends the process, as the signal would; a trap
+/// in it ends it by the trap, so what may be refused (a print to a terminal
+/// that closed, as its SIGHUP's) is a failure there: `print`. Returns only
+/// when its task is cancelled, the signals at their defaults again.
+pub fn Termination.run(me: Termination, stack: fragment.devstack.Stack, then: |i32| -> Result<(), base.Oops> from {}) needs { task.All } {
+    let taken = me.signals.with({ mut at => std.mem.replace(mut at, .None) })
+    let .Some(signals) = move taken else { return }
+    let came = signals.recv()
+    if came is .Some(_) {
+        stack.said.terminating.store(true, .SeqCst)
+        fragment.devstack.kill_started(stack)
+    }
+    // what the process started is killed: from here on each takes its
+    // default action
+    signals.free()
+    if came is .Some(signal) {
+        let _ = then(signal)
+        os.exit<()>((128 + signal).to_u8())
+    }
+}
+
+/// Its signals at their defaults again, where `run` never took them.
+pub fn Termination.free(move me: Termination) needs { task.All } {
+    let Termination { signals } = move me
+    match std.sync.Mutex.into_inner(move signals) {
+        .Some(s) => s.free(),
+        .None => {}
+    }
+}
+
+/// A line on stdout, refused rather than trapped on when it cannot be
+/// written.
+pub fn print(text: str) needs { os.All } fails { base.Oops } {
+    std.sys.Stdio.write_out("$text\n") catch { e => fail base.oops("failed printing to stdout: $e") }
+}
+
+/// Ctrl-C from `outlive_interrupt` on: whether one came, which tells a
+/// stop asked for (a terminal's Ctrl-C, or a service manager's SIGINT to
+/// the whole group) from a node that ended by itself.
+pub struct Interrupt {
+    /// Reads a byte for each Ctrl-C, when one can reach this process: not
+    /// when it was started ignoring SIGINT (a background job), which it
+    /// keeps.
+    ear: Option<i32>,
+    came: bool,
+}
+
+/// Whether a Ctrl-C has come since `outlive_interrupt`.
+pub fn Interrupt.heard(mut me: Interrupt) -> bool needs { os.All } {
+    if me.ear is .Some(fd) {
+        let one: [u8; 1] = [0]
+        if (try std.os.Libc.read(fd, mut one)) is .Ok(n) && n == 1 {
+            me.came = true
+        }
+    }
+    me.came
+}
+
+/// From here on this process ignores Ctrl-C, and the processes it
+/// starts inherit the ignore: a cleanup's, which a second Ctrl-C must
+/// not cut short. Whether one came before.
+pub fn Interrupt.settle(mut me: Interrupt) -> bool needs { task.All } fails { base.Oops } {
+    if me.ear.is_some() {
+        // SIG_IGN for SIGINT, in place of the listener's handler
+        child.ignore(child.INT) catch { e => fail base.oops("ignore SIGINT: $e") }
+    }
+    // read after the ignore: a Ctrl-C before it was noted
+    me.heard()
+}
+
+/// From here on Ctrl-C does not end this process, so that it outlives a
+/// node in the terminal's process group (which the same Ctrl-C stops) to
+/// clean up after it; it notes that one came (`Interrupt`). A handler, not
+/// an ignore, so a process it starts before `Interrupt.settle` starts with
+/// Ctrl-C at its default. Before `on_termination`, which then leaves
+/// Ctrl-C alone; call it once the node has started.
+pub fn outlive_interrupt(stack: fragment.devstack.Stack) -> Interrupt needs { task.All } fails { base.Oops } {
+    if stack.said.outlived.swap(true, .SeqCst) {
+        fail base.oops("Ctrl-C is outlived once per process")
+    }
+    if stack.said.handled.load(.SeqCst) {
+        fail base.oops("Ctrl-C is outlived before termination is handled, which would otherwise take it")
+    }
+    if child.ignored(child.INT) {
+        return Interrupt { ear: .None, came: false }
+    }
+    // the C's listener itself, not native's `Signals`, whose end would give
+    // Ctrl-C its default back: this one stays as long as the process
+    let fd = std.sys.SpawnStatus { value: -1 }
+    let at = os.Raw.signals_open(1u32 << child.INT.to_u32(), mut fd)
+    if at < 0 {
+        fail base.oops("note SIGINT: ${os.of(-at)}")
+    }
+    Interrupt { ear: .Some(fd.value), came: false }
+}

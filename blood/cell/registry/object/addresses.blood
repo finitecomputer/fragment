@@ -1,0 +1,24 @@
+namespace fragment.cell.registry.object.addresses
+
+pub fn fragment.cell.registry.object.RegistryCell.address_of(me: fragment.cell.registry.object.RegistryCell, query: fragment.cell.registry.calls.AddressOf) -> Option<fragment.core.address.Address> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match query {
+        .Label { label } => me.row("SELECT label, fragment, npub FROM public_addresses WHERE label = ?", [label.bound()])?,
+        .Fragment { fragment, npub } => me.row("SELECT label, fragment, npub FROM public_addresses WHERE fragment = ? AND npub = ?", [fragment.bound(), npub.bound()])?,
+    }
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.claim_address(me: fragment.cell.registry.object.RegistryCell, claim: fragment.cell.registry.calls.ClaimAddress) -> fragment.core.address.Address needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let a = claim.address
+    if !fragment.core.address.valid(a.label, me.cfg.host_label_suffix()) || !fragment.proto.valid_fragment_name(a.fragment) || !fragment.core.npub.is_identity(a.npub) {
+        fail fragment.cell.error.CellError.invalid("invalid public address binding")
+    }
+    // No await between the attempted insert and reading its winner.
+    // Both keys are unique: the address and this life of the app.
+    me.exec("INSERT OR IGNORE INTO public_addresses (label, fragment, npub) VALUES (?, ?, ?)", [a.label.bound(), a.fragment.bound(), a.npub.bound()])?
+    let found = me.address_of(fragment.cell.registry.calls.AddressOf.Label { label: a.label.clone() })?
+    match found {
+        .Some(found) if found == a => found,
+        .Some(_) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.AlreadyExists, "that address is already taken"),
+        .None => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.AlreadyExists, "this app already has a public address"),
+    }
+}

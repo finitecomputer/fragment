@@ -1,0 +1,128 @@
+/// The config file, the host the CLI calls, and whom it calls as.
+namespace fragment.cli
+
+pub struct Config {
+    pub host: Option<str>,
+    pub secret_key: Option<str>,
+}
+
+pub fn config_path() -> str needs { fcli.All } {
+    paths.join(fcli.config_dir() ?? ".", "fragment/config.json")
+}
+
+/// Writes a secret into its own file, readable by its owner only (0600).
+pub fn write_secret_file(path: str, secret: str) needs { fcli.All } fails { fcli.Error } {
+    try {
+        if paths.parent(path) is .Some(dir) && !dir.is_empty() {
+            files.create_dir_all(dir)?
+        }
+        let f = files.Open { write: true, create: true, truncate: true, mode: 0o600, ..files.how() }.open(path)?
+        let written = try {
+            files.set_mode(path, 0o600)?
+            f.write_all(std.bytes.of_str("$secret\n"))?
+        }
+        f.close()
+        written?
+    } catch { e => fail fcli.own(e) }
+}
+
+/// Sets one key of the config, keeping the others; the file holds the
+/// secret key, so it stays 0600.
+pub fn save_config(key: str, value: str) -> str needs { fcli.All } fails { fcli.Error } {
+    let p = config_path()
+    let obj = held_config()
+    if !obj.is_object() {
+        obj = js.obj([])
+    }
+    js.put(mut obj, key, js.text(value))
+    write_secret_file(p, fcli.pretty(obj))?
+    p
+}
+
+/// The config file's JSON, `{}` when there is none or it is none.
+priv fn held_config() -> std.json.Value needs { fcli.All } {
+    let b = files.read(config_path()) catch { _ => return js.obj([]) }
+    js.parse_bytes(b) catch { _ => js.obj([]) }
+}
+
+pub fn load_config() -> Config needs { fcli.All } {
+    let v = held_config()
+    Config { host: js.at(v, "host").as_str(), secret_key: js.at(v, "secret_key").as_str() }
+}
+
+pub fn resolve_host(cli_host: Option<str>, cfg: Config) -> str needs { fcli.All } {
+    host_of(cli_host, fcli.env("FRAGMENT_HOST"), cfg)
+}
+
+/// The host: `--host`, else `FRAGMENT_HOST`, else the config's (the one
+/// `fragment login` last reached, or `fragment host` set), else
+/// production's.
+pub fn host_of(cli_host: Option<str>, env_host: Option<str>, cfg: Config) -> str {
+    base.either(cli_host.clone(), base.either(env_host.clone(), cfg.host.clone())) ?? DEFAULT_HOST
+}
+
+/// An agent doc as this CLI prints it, its blanks filled with its host
+/// (an agent's too: the platform's, never its computer's internal API,
+/// which no person opens).
+pub fn agent_doc(text: str, cli_host: Option<str>) -> str needs { fcli.All } {
+    fragment.templates.agent_doc(text, base.trim_end(resolve_host(cli_host, load_config()), "/"), fragment.templates.ANY_FRAGMENT)
+}
+
+pub fn agent_mode() -> Option<fragment.cli.api.AgentMode> needs { fcli.All } fails { fcli.Error } {
+    agent_mode_of(fcli.env("FRAGMENT_AS_AGENT"), fcli.env("FRAGMENT_FOR"))?
+}
+
+pub fn agent_mode_of(agent: Option<str>, acting_for: Option<str>) -> Option<fragment.cli.api.AgentMode> fails { fcli.Error } {
+    let (agent, acting_for) = (set(agent), set(acting_for))
+    let .Some(agent) = agent else {
+        return match acting_for {
+            .Some(_) => fail usage("FRAGMENT_FOR names whom an agent acts for: set FRAGMENT_AS_AGENT too"),
+            .None => .None,
+        }
+    }
+    if !fragment.proto.valid_fragment_name(agent) {
+        fail usage("FRAGMENT_AS_AGENT names an agent fragment (<label>--<suffix>), not ${base.quoted(agent)}")
+    }
+    if acting_for is .Some(who) && !identity(who) {
+        fail usage("FRAGMENT_FOR names an identity (an npub), not ${base.quoted(who)}")
+    }
+    .Some(fragment.cli.api.AgentMode { agent, acting_for })
+}
+
+/// What a variable says, its blanks off; `None` when that is nothing.
+priv fn set(v: Option<str>) -> Option<str> {
+    let said = base.trimmed(v ?? return .None)
+    if said.is_empty() { .None } else { .Some(said) }
+}
+
+/// An identity as the platform names one (an npub: the platform checks
+/// it exactly, and only an agent's owner is honored).
+priv fn identity(s: str) -> bool {
+    let rest = s.strip_prefix("npub1") ?? return false
+    rest.len() >= 1 && rest.len() <= 96 && std.bytes.of_str(rest).all({ b => b >= 'a' && b <= 'z' || b >= '0' && b <= '9' })
+}
+
+/// Where an agent reaches the platform: `--host`, else `FRAGMENT_HOST`, else
+/// the computer's `FRAGMENT_API`. Never the config's host or the default:
+/// an agent's requests carry no signature until its computer's egress
+/// signs them, so they mean nothing anywhere else.
+pub fn agent_host(cli_host: Option<str>, fragment_host: Option<str>, fragment_api: Option<str>) -> str fails { fcli.Error } {
+    base.either(set(cli_host), base.either(set(fragment_host), set(fragment_api)))
+        ?? fail usage("an agent reaches the platform through its computer's API: set FRAGMENT_HOST (or FRAGMENT_API) to it, e.g. http://api.fragment.internal")
+}
+
+pub fn require_client(cli_host: Option<str>, verbose: bool) -> fragment.cli.api.Client needs { fcli.All } fails { fcli.Error } {
+    if agent_mode()? is .Some(mode) {
+        let host = agent_host(cli_host, fcli.env("FRAGMENT_HOST"), fcli.env("FRAGMENT_API"))?
+        let c = fragment.cli.api.Client.new(host, fragment.cli.api.Signer.Agent(mode))
+        c.verbose = verbose
+        return c
+    }
+    let cfg = load_config()
+    let host = resolve_host(cli_host, cfg)
+    let sk = cfg.secret_key ?? fail fcli.coded(.AuthFailed, "no keypair — run `fragment login` first")
+    let id = fragment.cli.auth.Identity.from_secret_hex(sk) ?? fail fcli.oops("the config's secret_key is not a 64-hex secp256k1 secret (${config_path()})")
+    let c = fragment.cli.api.Client.new(host, id)
+    c.verbose = verbose
+    c
+}

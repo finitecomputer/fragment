@@ -1,0 +1,106 @@
+namespace fragment.core.tools.declared
+
+priv fn search() -> Declared {
+    base.sure((try shape.read<Declared>(js.obj([
+        ("name", js.text("web-search")),
+        ("description", js.text("Search the web.")),
+        ("method", js.text("POST")),
+        ("host", js.text("api.search.test")),
+        ("path", js.text("/v2/search")),
+        ("input", js.obj([
+            ("type", js.text("object")),
+            ("required", js.list([js.text("query")])),
+            ("properties", js.obj([("query", js.obj([("type", js.text("string"))]))])),
+        ])),
+        ("fixed", js.obj([("limit", shape.of(5i64))])),
+        ("answer", js.text("/data/web")),
+        ("sends", js.text("Your query goes to api.search.test, outside Finite.")),
+    ]))), "a declaration")
+}
+
+/// Whether a declaration so changed is refused.
+priv fn refused(f: (mut Declared) -> ()) -> bool {
+    let d = search()
+    f(mut d)
+    (try check(d)).is_err()
+}
+
+/// Valid and invalid: a declaration says what it calls, where, and
+/// where what it is sent goes, each within its bounds; a name of the
+/// platform's, a host or path that could reach elsewhere, or words
+/// that don't name the host are refused.
+test "a declaration says what it calls and where it sends" {
+    assert (try check(search())) .is_ok()
+    assert refused({ mut d => d.name = "fragment-search" }) // the platform's
+    assert refused({ mut d => d.name = "Web" })
+    assert refused({ mut d => d.method = "DELETE" })
+    assert refused({ mut d => d.host = "api.search.test/x" })
+    assert refused({ mut d => d.host = "localhost" })
+    assert refused({ mut d => d.path = "v2/search" })
+    assert refused({ mut d => d.path = "/v2/search?all=1" })
+    assert refused({ mut d => d.path = "/v2/../team" })
+    assert refused({ mut d => d.path = "/v2/%2e%2e/team" })
+    assert refused({ mut d => d.input = js.obj([("type", js.text("string"))]) })
+    assert refused({ mut d => d.answer = .Some("data") })
+    assert refused({ mut d => d.sends = "Your query goes outside Finite." }) // its host unnamed
+    assert refused({ mut d =>
+        d.method = "GET"
+        let _ = d.fixed.insert("deep", js.obj([("a", shape.of(1i64))]))
+    })
+}
+
+priv fn args(v: std.json.Value) -> sorted.Map<str, std.json.Value> {
+    base.must(js.object(v), "it is there")
+}
+
+/// A POST's body is the model's arguments, the fields its input names
+/// alone, with the fixed fields; a GET's query is theirs, encoded; what
+/// the model reads is what the answer's pointer names.
+test "a call carries its named and fixed fields and is read where it points" {
+    let d = search()
+    let (url, body) = request(d, args(js.obj([("query", js.text("queens"))])))?
+    assert (url, body) == ("https://api.search.test/v2/search", .Some(js.obj([("query", js.text("queens")), ("limit", shape.of(5i64))])))
+    assert base.refusal((try request(d, args(js.obj([("query", js.text("queens")), ("actions", js.list([js.obj([("type", js.text("click"))])]))]))))).says == "web-search takes no actions: only query" // a field it doesn't name is never sent
+    assert (try request(d, args(js.obj([("query", js.text("queens")), ("limit", shape.of(99i64))])))).is_err() // nor a fixed one
+    let unnamed = Declared { input: js.obj([("type", js.text("object"))]), ..d.clone() }
+    assert (try check(unnamed)).is_err() && (try request(unnamed, args(js.obj([("query", js.text("queens"))])))).is_err() // an input names its properties
+    let get = Declared { method: "GET", ..d.clone() }
+    let (url, body) = request(get, args(js.obj([("query", js.text("a b&c"))])))?
+    assert (url, body) == ("https://api.search.test/v2/search?limit=5&query=a+b%26c", .None)
+    assert (try request(get, args(js.obj([("query", js.list([js.text("a")]))])))).is_err() // a GET's field is a scalar
+    let said = js.obj([
+        ("success", js.yes(true)),
+        ("data", js.obj([("web", js.list([js.obj([("url", js.text("https://x.test"))])]))])),
+    ]).encode()
+    assert answered(d, said.clone()) == r#"[{"url":"https://x.test"}]"#
+    let text = Declared { answer: .Some("/data/markdown"), ..d.clone() }
+    assert answered(text, js.obj([("data", js.obj([("markdown", js.text("# Hi"))]))]).encode()) == "# Hi"
+    assert answered(text, said.clone()) == said // nothing there: the answer as it came
+    assert answered(d, "not json") == "not json"
+    assert js.at(spec(d), "description") == shape.of("Search the web. Your query goes to api.search.test, outside Finite.")
+}
+
+/// The index's tools as a turn is offered them: each checked, a name
+/// once, at most `OFFERED_MAX`; each other said why.
+test "a turn is offered each checked tool once" {
+    let bad = Declared { name: "fragment-x", ..search() }
+    let other = Declared { name: "web-scrape", ..search() }
+    let index = Index { skills: [Skill { skill: "a", tools: [search(), bad, other.clone()] }, Skill { skill: "b", tools: [search()] }] }
+    let (offered_, not) = offered(index)
+    assert offered_ == [search(), other]
+    assert not.len() == 2 // {not:?}
+    let many = Index { skills: [Skill { skill: "c", tools: seq.range(0, 20).map({ i => Declared { name: "t$i", ..search() } }) }] }
+    assert offered(many).0.len() == OFFERED_MAX
+}
+
+priv fn f(name: str, kind: fragment.proto.FragmentKind, owned: bool) -> fragment.proto.ListedFragment {
+    base.sure((try shape.read<fragment.proto.ListedFragment>(js.obj([("name", shape.of(name)), ("role", shape.of(if owned { "owner" } else { "editor" })), ("kind", shape.of(kind.as_str()))]))), "a listed fragment")
+}
+
+/// The owner's skills fragment, as Hermes picks it: theirs, labelled
+/// `skills` first, else the first by name; none shared with them.
+test "the owners skills fragment is picked as hermes picks it" {
+    assert pick([f("b--k3x9", fragment.proto.FragmentKind.Skills, true), f("skills--zz99", fragment.proto.FragmentKind.Skills, true)]) == .Some("skills--zz99")
+    assert pick([f("b--k3x9", fragment.proto.FragmentKind.Skills, true), f("a--k3x9", fragment.proto.FragmentKind.Skills, true)]) == .Some("a--k3x9")
+    assert pick([f("skills--k3x9", fragment.proto.FragmentKind.Skills, false), f("bees--k3x9", fragment.proto.FragmentKind.Brain, true)]) == .None
+}

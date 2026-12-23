@@ -1,0 +1,76 @@
+/// The texts of times and the named zones. The Rust had no tests of these
+/// (they were chrono's and jiff's own); the zones' numbers are the same as
+/// Python's `zoneinfo`, by jiff's documented rule for a skipped or repeated hour.
+namespace native.clock_tests
+
+test "a time in the words the programs use" {
+    // 2026-12-23T08:05:09.250Z
+    let at = 1_798_013_109_250i64
+    assert clock.said(at, "%Y-%m-%dT%H:%M:%SZ") == .Some("2026-12-23T08:05:09Z") // finite-agent's ms_to_iso
+    assert clock.said(at, "%Y-%m-%dT%H%M%SZ") == .Some("2026-12-23T080509Z") // offload's folder
+    assert clock.said(at, "%Y-%m-%d at %H:%M UTC") == .Some("2026-12-23 at 08:05 UTC")
+    assert clock.said(at, "%Y-%m-%d") == .Some("2026-12-23")
+    assert clock.said(at, "%H:%M UTC") == .Some("08:05 UTC") // awake's
+    assert clock.said(-1, "%F %T") == .Some("1969-12-31 23:59:59")
+    assert clock.said(951_782_400_000, "%F") == .Some("2000-02-29")
+    assert clock.said(std.i64.MAX, "%F") == .None
+    assert clock.said(std.i64.MIN, "%F") == .None
+    provide { task.Host } {
+        let now = clock.wall_ms()
+        assert now > 1_790_000_000_000
+        assert (clock.said(now, "%Y") ?? "").len() == 4
+    }
+}
+
+test "a time read: with its offset, and without" {
+    assert clock.instant("2026-11-09T12:00:00Z") == .Some(1_794_225_600)
+    assert clock.instant("2026-11-09T07:00:00-05:00") == .Some(1_794_225_600)
+    assert clock.instant("2026-11-09 12:00:00.123456+00:00") == .Some(1_794_225_600) // Python's str(datetime)
+    assert clock.instant("1969-12-31T23:59:58.5Z") == .Some(-1) // toward zero, as jiff's as_second
+    for bad in ["", "2026-11-09", "2026-11-09T12:00:00", "2026-02-30T12:00:00Z", "2026-11-09T24:00:00Z", "at noon", "2026-11-09T12:00:00Zz"] {
+        assert clock.instant(bad) == .None
+    }
+    let noon = clock.civil("2026-11-09T12:00:00")
+    assert noon.map({ move d => clock.utc_seconds(d) }) == .Some(1_794_225_600)
+    assert clock.civil("2026-11-09 12:00:00.5").map({ move d => clock.utc_seconds(d) }) == .Some(1_794_225_600)
+    assert clock.civil("2026-11-09T12:00").map({ move d => clock.utc_seconds(d) }) == .Some(1_794_225_600)
+    assert clock.civil("2026-11-09").map({ move d => clock.utc_seconds(d) }) == .Some(1_794_182_400)
+    for bad in ["", "2026-11-0", "2026-13-01", "2026-11-09T12:00:00Z", "2026-11-09T12:00:00+01:00", "2026-11-09T25:00"] {
+        assert clock.civil(bad) is .None
+    }
+}
+
+test "a named zone: its offset, its summer, and the hours it skips and repeats" {
+    let z = base.must(zone.named("America/New_York"), "New York")
+    assert zone.offset(z, 1_794_225_600) == -5 * 3600 // November
+    assert zone.offset(z, 1_782_907_200) == -4 * 3600 // July
+    assert zone.offset(z, 4_102_444_800) == -5 * 3600 // 2100, by its closing rule
+    assert there(z, "2027-01-01T09:00:00") == clock.instant("2027-01-01T14:00:00Z")
+    assert there(z, "2026-03-08T02:30:00") == clock.instant("2026-03-08T03:30:00-04:00") // skipped
+    assert there(z, "2026-11-01T01:30:00") == clock.instant("2026-11-01T01:30:00-04:00") // comes twice
+    assert zone.offset(base.must(zone.named("asia/KOLKATA"), "any case"), 0) == 19_800
+    assert zone.offset(base.must(zone.named("US/Pacific"), "an old name"), 1_794_225_600) == -8 * 3600
+    assert zone.offset(base.must(zone.named("utc"), "utc"), 1_794_225_600) == 0
+    for bad in ["", "Nowhere/Town", "America/", "America", "America/New York", "America/New_York ", "America/New_York 164932"] {
+        assert zone.named(bad) is .None
+    }
+}
+
+priv fn there(z: time.TimeZone, at: str) -> Option<i64> {
+    clock.civil(at).map({ move d => zone.instant(z, d) })
+}
+
+test "every zone answers what Python's zoneinfo does of the same file" {
+    let all = zone.names()
+    assert all.len() == 598
+    // of 60 moments each, 1906 to 2093
+    let sum = 0i64
+    for name in all {
+        let z = base.must(zone.named(name), name)
+        for i in 0i64..60 {
+            let off = zone.offset(z, i * 100_007_919 - 2_000_000_000)
+            sum = (sum * 31 + off + 100_000) % 1_000_000_007
+        }
+    }
+    assert sum == 432_657_446
+}

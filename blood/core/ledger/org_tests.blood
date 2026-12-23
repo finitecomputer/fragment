@@ -1,0 +1,185 @@
+namespace fragment.core.ledger.org
+
+/// 2026-10-01T00:00:00Z.
+priv const T0: i64 = 1_790_812_800_000
+priv const ORG: str = "org-0123456789abcdef"
+priv const APP: str = "board--0a1b"
+
+priv fn pack(session: str) -> fragment.proto.ledger.GrantCredit {
+    fragment.proto.ledger.GrantCredit { id: "pack:$session", micros: 25 * fragment.core.price.limits.USD, by: "stripe", why: "a $25 credit pack" }
+}
+
+priv fn budget(id: str, micros: i64) -> fragment.proto.ledger.OrgBudget {
+    fragment.proto.ledger.OrgBudget { id: id.clone(), micros }
+}
+
+priv fn step_row(reference: str, fragment: str, at_ms: i64) -> fragment.core.ledger.MeterRow {
+    fragment.core.ledger.MeterRow { reference: reference.clone(), usage: fragment.core.price.usage.Usage.Neurons { milli: 100_000_000 }, fragment: .Some(fragment.clone()), agent: .None, computer: .None, at_ms }
+}
+
+/// The head and store written and read back, as the Durable Object's
+/// are across a restart: an org's bound again from its terms as kept.
+priv fn restarted(ledger: fragment.core.ledger.Ledger, store: fragment.core.ledger.Memory) -> (fragment.core.ledger.Ledger, fragment.core.ledger.Memory) fails { std.json.Bad } {
+    let head: fragment.core.ledger.Ledger = shape.decode(shape.text(ledger))?
+    if ledger.org_terms() is .Some(terms) {
+        head.bind_org(OrgTerms.of(terms.budget()))
+    }
+    let kept: fragment.core.ledger.Memory = shape.decode(shape.text(store))?
+    assert head == ledger && kept == store // the state reads back as it was written
+    (head, kept)
+}
+
+/// A rollback (Alex's and the review's M1): a release that knows no
+/// org reads an org's head and rewrites it on its sweep, keeping only
+/// the fields it knows. Rolled forward, the ledger is the org's still,
+/// its budget and money whole: neither was in the head.
+test "org terms survive an older release sweep" {
+    let (l, s) = (fragment.core.ledger.Ledger.new_org(T0), fragment.core.ledger.Memory.default())
+    s.grant(mut l, pack("cs_1"), T0)?
+    s.set_budget(mut l, budget("b1", 10 * fragment.core.price.limits.USD), T0)?
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let kept_budget = base.must(l.org_terms(), "an org's").budget()
+    let written = shape.of(l)
+    assert written.get_view("org").is_none() // the head names nothing of an org's: {written}
+    // the older release's head: the fields it knows, rewritten whole
+    let old: std.json.Value = js.obj([("money", shape.of(js.at(written, "money"))), ("holds", js.obj([])), ("book", shape.of(book))])
+    let forward: fragment.core.ledger.Ledger = shape.read(old)?
+    s.sweep(mut forward, T0 + 2 * fragment.core.ledger.DAY_MS)
+    let forward: fragment.core.ledger.Ledger = shape.read(shape.of(forward))?
+    forward.bind_org(OrgTerms.of(kept_budget))
+    let status = s.org_status(forward, ORG, T0 + 2 * fragment.core.ledger.DAY_MS, book)?
+    assert (status.balance_micros, status.budget_micros, status.standing) == (25 * fragment.core.price.limits.USD, 10 * fragment.core.price.limits.USD, fragment.proto.ledger.Standing.Ok)
+    assert (try forward.gate(fragment.core.ledger.Spend.Write, T0 + 2 * fragment.core.ledger.DAY_MS)).is_ok()
+}
+
+test "payers are named as their ledgers" {
+    let person = fragment.core.npub.encode(std.text.repeat("ab", 32))
+    assert Payer.parse(person) == .Some(Payer.Person(person.clone()))
+    assert Payer.parse("org:$ORG") == .Some(Payer.Org(ORG.clone()))
+    assert Payer.Org(ORG.clone()).name() == "org:$ORG"
+    for bad in ["org:", "org:org-xyz", "org:npub1", ORG, "", "someone"] {
+        assert Payer.parse(bad) == .None // {bad:?} names no ledger
+    }
+}
+
+/// Valid: a pack credits the org's ledger, which has no plan, seat,
+/// included credit or overdraft, and is writable only while funded.
+test "org pack credits org" {
+    let (l, s) = (fragment.core.ledger.Ledger.new_org(T0), fragment.core.ledger.Memory.default())
+    assert l.standing(T0) == fragment.proto.ledger.Standing.ReadOnly { why: fragment.proto.ledger.Why.Overdrawn } // unfunded: read-only, no overdraft
+    assert base.refusal((try l.gate(fragment.core.ledger.Spend.Create, T0))) == fragment.core.ledger.Refused.ReadOnly { why: fragment.proto.ledger.Why.Overdrawn }
+    s.grant(mut l, pack("cs_1"), T0)?
+    let status = s.org_status(l, ORG, T0, fragment.core.price.book.PriceBook.defaults())?
+    assert (status.balance_micros, status.budget_micros, status.spent_micros, status.standing) == (25 * fragment.core.price.limits.USD, 0, 0, fragment.proto.ledger.Standing.Ok)
+    assert (try l.gate(fragment.core.ledger.Spend.Write, T0)).is_ok()
+    // a month on, nothing is included and nothing expires
+    let november = T0 + 31 * fragment.core.ledger.DAY_MS
+    assert s.org_status(l, ORG, november, fragment.core.price.book.PriceBook.defaults())?.balance_micros == 25 * fragment.core.price.limits.USD
+    assert l.totals().included == 0
+    // a person's own status is not an org's
+    assert base.refusal((try s.org_status(fragment.core.ledger.Ledger.new(T0), ORG, T0, fragment.core.price.book.PriceBook.defaults()))) == fragment.core.ledger.Refused.OrgsOnly
+}
+
+/// Invalid: an org's credit pays for nothing of a person's, and a
+/// person's ledger takes no budget.
+test "org credit pays nothing personal" {
+    let (l, s) = (fragment.core.ledger.Ledger.new_org(T0), fragment.core.ledger.Memory.default())
+    s.grant(mut l, pack("cs_1"), T0)?
+    let before = (l.clone(), s.clone())
+    assert base.refusal((try l.gate(fragment.core.ledger.Spend.AgentTurn, T0))) == fragment.core.ledger.Refused.PersonsOnly
+    assert base.refusal((try l.gate(fragment.core.ledger.Spend.Wake, T0))) == fragment.core.ledger.Refused.PersonsOnly
+    assert base.refusal((try s.set_plan(mut l, fragment.proto.ledger.SetPlan { id: "p", plan: fragment.proto.ledger.Plan.SeatAlwaysOn }, T0))) == fragment.core.ledger.Refused.PersonsOnly
+    assert base.refusal((try s.set_seat(mut l, fragment.proto.ledger.SetSeat { id: "s", seat: fragment.proto.ledger.SeatState.Active, seq: 1 }, T0))) == fragment.core.ledger.Refused.PersonsOnly
+    assert base.refusal((try s.set_overdraft(mut l, fragment.proto.ledger.SetOverdraft { id: "o", micros: fragment.core.price.limits.USD }, T0))) == fragment.core.ledger.Refused.PersonsOnly
+    assert l == before.0 && s == before.1 // a refusal changes nothing
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let rows: Vec<fragment.core.ledger.MeterRow> = [
+        fragment.core.ledger.MeterRow { agent: .Some("npub1agent"), ..step_row("aig:1", APP, T0) },
+        fragment.core.ledger.MeterRow { computer: .Some("cmp-1"), usage: fragment.core.price.usage.Usage.Awake { instance: "standard-1", ms: 60_000 }, fragment: .None, ..step_row("awake:1", APP, T0) },
+        fragment.core.ledger.MeterRow { fragment: .None, ..step_row("step:x", APP, T0) },
+    ]
+    let answer = s.meter(mut l, Payer.Org(ORG.clone()), fragment.core.ledger.Meter { batch: "frag:1", rows }, T0, book)?
+    assert (answer.charged, answer.refused.map({ r => r.why })) == (0, seq.repeat(fragment.core.ledger.Refused.PersonsOnly, 3))
+    let (person, ps) = (fragment.core.ledger.Ledger.new(T0), fragment.core.ledger.Memory.default())
+    assert base.refusal((try ps.set_budget(mut person, budget("b", fragment.core.price.limits.USD), T0))) == fragment.core.ledger.Refused.OrgsOnly
+    assert base.refusal((try s.set_budget(mut l, budget("too-much", BUDGET_MAX + 1), T0))) == fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Amount }
+    assert base.refusal((try s.set_budget(mut l, budget("negative", -1), T0))) == fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Amount }
+}
+
+/// The router's check of a grant's or budget's body (an org's is in
+/// its log before its ledger takes it) refuses just what the ledger
+/// does: the log never names a command its ledger refused.
+test "the routers check is the ledgers" {
+    let grants = [
+        fragment.proto.ledger.GrantCredit { micros: fragment.core.price.limits.USD, ..pack("ok") },
+        fragment.proto.ledger.GrantCredit { micros: 0, ..pack("zero") },
+        fragment.proto.ledger.GrantCredit { micros: fragment.core.ledger.GRANT_MAX + 1, ..pack("too-much") },
+        fragment.proto.ledger.GrantCredit { by: "a by with spaces", ..pack("by") },
+        fragment.proto.ledger.GrantCredit { why: std.text.repeat("x", fragment.core.ledger.NOTE_MAX_BYTES + 1), ..pack("why") },
+    ]
+    for g in grants {
+        let (l, s) = (fragment.core.ledger.Ledger.new_org(T0), fragment.core.ledger.Memory.default())
+        assert fragment.core.ledger.grant_invalid(g) == (try s.grant(mut l, g, T0)).err() // {}
+    }
+    for c in [budget("ok", fragment.core.price.limits.USD), budget("none", 0), budget("negative", -1), budget("too-much", BUDGET_MAX + 1)] {
+        let (l, s) = (fragment.core.ledger.Ledger.new_org(T0), fragment.core.ledger.Memory.default())
+        assert budget_invalid(c) == (try s.set_budget(mut l, c, T0)).err() // {}
+    }
+}
+
+/// The budget is explicit, sums every fragment, stops AI steps and not
+/// writes, and the cap meets every caller: no owner passes it.
+test "org admin cannot bypass budget or cap" {
+    let (l, s) = (fragment.core.ledger.Ledger.new_org(T0), fragment.core.ledger.Memory.default())
+    s.grant(mut l, fragment.proto.ledger.GrantCredit { micros: 500 * fragment.core.price.limits.USD, ..pack("cs_1") }, T0)?
+    assert base.refusal((try s.may_spend(l, fragment.core.ledger.Spend.AiStep, .Some(APP), true, T0))) == fragment.core.ledger.Refused.BudgetReached { budget: 0, spent: 0 } // zero until set
+    s.set_budget(mut l, budget("b1", 10 * fragment.core.price.limits.USD), T0)?
+    assert (try s.may_spend(l, fragment.core.ledger.Spend.AiStep, .Some(APP), true, T0)).is_ok()
+    s.add_spent(fragment.core.ledger.Month.of(T0), APP, fragment.core.ledger.CAP_DEFAULT)
+    assert base.refusal((try s.may_spend(l, fragment.core.ledger.Spend.AiStep, .Some(APP), true, T0))) == fragment.core.ledger.Refused.CapReached { cap: fragment.core.ledger.CAP_DEFAULT, spent: fragment.core.ledger.CAP_DEFAULT } // by_owner passes no org cap
+    assert (try s.may_spend(l, fragment.core.ledger.Spend.AiStep, .Some("other--0a1b"), true, T0)).is_ok()
+    for n in 0..3 {
+        s.add_spent(fragment.core.ledger.Month.of(T0), "f$n--0a1b", 2 * fragment.core.price.limits.USD)
+    }
+    assert base.refusal((try s.may_spend(l, fragment.core.ledger.Spend.AiStep, .Some("fresh--0a1b"), true, T0))) == fragment.core.ledger.Refused.BudgetReached { budget: 10 * fragment.core.price.limits.USD, spent: 11 * fragment.core.price.limits.USD } // the budget is every fragment's spend, past the status's list
+    assert (try s.may_spend(l, fragment.core.ledger.Spend.Write, .Some("fresh--0a1b"), true, T0)).is_ok() // a budget stops AI steps, not writes
+    let november = T0 + 31 * fragment.core.ledger.DAY_MS
+    assert (try s.may_spend(l, fragment.core.ledger.Spend.AiStep, .Some(APP), true, november)).is_ok() // a new month, a new budget
+}
+
+/// Replay: a pack's grant is once by its session, a budget once by its
+/// id; another body under either id is refused.
+test "pack session granted once" {
+    let (l, s) = (fragment.core.ledger.Ledger.new_org(T0), fragment.core.ledger.Memory.default())
+    s.grant(mut l, pack("cs_1"), T0)?
+    let once = (l.clone(), s.clone())
+    s.grant(mut l, pack("cs_1"), T0 + 1)?
+    assert l == once.0 && s == once.1 // the webhook and the return are one grant
+    assert base.refusal((try s.grant(mut l, fragment.proto.ledger.GrantCredit { micros: 26 * fragment.core.price.limits.USD, ..pack("cs_1") }, T0))) == fragment.core.ledger.Refused.ConflictingBody
+    s.set_budget(mut l, budget("b1", 10 * fragment.core.price.limits.USD), T0)?
+    s.set_budget(mut l, budget("b1", 10 * fragment.core.price.limits.USD), T0)?
+    assert base.refusal((try s.set_budget(mut l, budget("b1", 20 * fragment.core.price.limits.USD), T0))) == fragment.core.ledger.Refused.ConflictingBody
+    assert s.org_status(l, ORG, T0, fragment.core.price.book.PriceBook.defaults())?.budget_micros == 10 * fragment.core.price.limits.USD
+}
+
+/// Restart: the org's head reads back, bound as an org's from what is
+/// kept beside it (a person's head is written as before), and a pack
+/// paid after it is still granted once.
+test "paid pack survives restart" {
+    let (l, s) = (fragment.core.ledger.Ledger.new_org(T0), fragment.core.ledger.Memory.default())
+    s.grant(mut l, pack("cs_1"), T0)?
+    s.set_budget(mut l, budget("b1", 10 * fragment.core.price.limits.USD), T0)?
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let rows: Vec<fragment.core.ledger.MeterRow> = [step_row("step:a", APP, T0)]
+    s.meter(mut l, Payer.Org(ORG.clone()), fragment.core.ledger.Meter { batch: "frag:1", rows: rows.clone() }, T0, book)?
+    let (l, s) = restarted(l, s)?
+    assert l.is_org()
+    s.grant(mut l, pack("cs_1"), T0 + 2 * fragment.core.ledger.DAY_MS)?
+    s.grant(mut l, pack("cs_2"), T0 + 2 * fragment.core.ledger.DAY_MS)?
+    let replayed = s.meter(mut l, Payer.Org(ORG.clone()), fragment.core.ledger.Meter { batch: "frag:1", rows }, T0 + 2 * fragment.core.ledger.DAY_MS, book)?
+    assert replayed.rows_before + replayed.rows_new == 1 // the batch answers as it did
+    let status = s.org_status(l, ORG, T0 + 2 * fragment.core.ledger.DAY_MS, book)?
+    assert (status.budget_micros, status.balance_micros + status.spent_micros) == (10 * fragment.core.price.limits.USD, 50 * fragment.core.price.limits.USD)
+    assert !shape.text(fragment.core.ledger.Ledger.new(T0)).contains("org") // a person's head is written as before
+    assert (OrgTerms.of(BUDGET_MAX + 1).budget(), OrgTerms.of(-1).budget()) == (BUDGET_MAX, 0) // a budget kept past today's limit reads as the limit
+}

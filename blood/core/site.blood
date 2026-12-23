@@ -1,0 +1,498 @@
+/// Serving a fragment's `site/` from its live pin: file lookup, types,
+/// caching, cookies, and the Open Graph tags `meta` asks for; and where a
+/// browser returns to after signing in.
+namespace fragment.core.site
+
+/// A `return=` path the platform keeps for a browser's way back.
+pub const RETURN_PATH_MAX_BYTES: u64 = 2048
+
+pub fn mime_for_path(path: str) -> str {
+    let ext = (base.rsplit_once(path, ".").map({ move pair => let (_, e) = pair; std.text.ascii_lower_str(e) }) ?? std.Default.default())
+    match ext {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" | "cjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "webp" => "image/webp",
+        "txt" => "text/plain; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8",
+        "wasm" => "application/wasm",
+        "pdf" => "application/pdf",
+        "xml" => "application/xml",
+        "csv" => "text/csv; charset=utf-8",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "webmanifest" => "application/manifest+json",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        _ => "application/octet-stream",
+    }
+}
+
+/// What a browser makes of a response it opens as a document (a top-level
+/// navigation, a frame), by its `Content-Type`: whether the router sandboxes
+/// it (`ScriptableMedia`, on every answer of a fragment's origin) or the
+/// content plane does (`Page`, on `__file`, where a file is data).
+@derive(Copy, Eq)
+pub enum Opened {
+    /// HTML: a page, whose script runs on the origin that served it.
+    Page,
+    /// SVG and the XML types (`application/xml`, `text/xml`, `text/xsl`,
+    /// any `+xml`, `application/xhtml+xml` among them): a picture or data
+    /// to the site that uses it, yet, opened directly, a document whose
+    /// script runs on the origin as a page's does.
+    ScriptableMedia,
+    /// Anything else: shown, played, read as text, or downloaded, never a
+    /// document of the origin's that runs script (`nosniff`, on every
+    /// answer, keeps a browser to the type it names).
+    Inert,
+}
+
+/// `Opened` for a `Content-Type` header's value, by each type's essence:
+/// its `type/subtype`, without parameters, in any case (WHATWG MIME
+/// Sniffing, 2.1). A value that names more than one type (`a, b`: an app
+/// may append a second, and headers join them) is scriptable media when
+/// any of them is: a browser takes the last it can parse, and a reading
+/// that disagrees about which must err toward the sandbox. Commas inside a
+/// quoted parameter split here too, which only ever adds a part: a type a
+/// browser parses begins after a comma and holds none in its essence, so
+/// this reads its essence too.
+pub fn opened_as(content_type: str) -> Opened {
+    let opened = Opened.Inert
+    // bounded by the header's length: one turn per comma
+    for named in content_type.split(",") {
+        match opened_as_one(named) {
+            .ScriptableMedia => return Opened.ScriptableMedia,
+            .Page => opened = Opened.Page,
+            .Inert => {}
+        }
+    }
+    opened
+}
+
+/// What of `s` stands before its first `sep`, all of it without one.
+priv fn first_part(s: str, sep: str) -> str {
+    if base.split_once(s, sep) is .Some((first, _)) { first } else { "$s" }
+}
+
+/// `Opened` for one media type (`type/subtype; parameters`).
+priv fn opened_as_one(media_type: str) -> Opened {
+    let essence = std.text.ascii_lower_str(base.trim(first_part(media_type, ";")))
+    let .Some((kind, subtype)) = base.split_once(essence, "/") else {
+        // no type at all: with nosniff, a browser sniffs no document from it
+        return Opened.Inert
+    }
+    match (kind, subtype) {
+        ("text", "html") => Opened.Page,
+        // Blink renders text/xsl as XML too; any +xml covers SVG and XHTML
+        ("application", "xml") | ("text", "xml") | ("text", "xsl") => Opened.ScriptableMedia,
+        // a type with no name of its own (`image/+xml`, `/svg+xml`) too:
+        // whether a browser renders it, the sandbox costs nothing there
+        (_, subtype) if subtype.ends_with("+xml") => Opened.ScriptableMedia,
+        _ => Opened.Inert,
+    }
+}
+
+/// The fragment's own organs, hidden from `__files` and `__file`.
+pub fn is_machinery(path: str) -> bool {
+    (path is "fragment.json" | "app.mjs" | "rooms.mjs" | "_index.md")
+        || ["workflows/", "applib/", "lib/", "node_modules/"].any({ p => path.starts_with(p) })
+        || path.split("/").any({ seg => seg.starts_with(".") })
+}
+
+/// The repo paths a site path may name, in order: `a/` → `site/a/index.html`;
+/// `a` → `site/a`, then `site/a/index.html`.
+pub fn site_candidates(rest: str) -> Vec<str> {
+    if rest.is_empty() {
+        return ["site/index.html"]
+    }
+    if (try rest.strip_suffix("/")).ok() is .Some(dir) {
+        return ["site/$dir/index.html"]
+    }
+    ["site/$rest", "site/$rest/index.html"]
+}
+
+/// Whether `path` is a name the platform's own build gave a file of its
+/// release, its bytes' hash in it (`shell.f7db3bbd91f7.js`: 12 hex digits
+/// or more, a digit and a letter among them; crates/templates/bundle.rs):
+/// the shell's and a blessed template's (cell/src/shell.rs `asset`,
+/// cell/src/serve.rs `blessed_page`), kept for good by their name.
+///
+/// Never a person's own file. A name is no promise that its bytes never
+/// change: a file pinned by a wrong guess keeps its old bytes in a browser
+/// for a year, and the person's change never shows, while a miss costs a
+/// 304. Their site's files are kept for good only where its fragment.json
+/// says (`immutable`, `declared_immutable`). Deliberately not pinned by
+/// their name alone (FIN-391):
+///
+/// - a bundler's: Vite's and Rollup's `index-Ikq0sZO3.js`, esbuild's
+///   `index-S4M26L7U.js`, webpack's and Parcel's `app.3f9a1c2e.js`,
+///   Next.js's `main-3f9a2c1b4d5e6f70.js` (each a site declares instead);
+/// - a hand-made, dated or versioned one: `menu-Summer24.css`,
+///   `hero-V2final.png`, `report-Nov2024a.pdf`, `styles-col2Grid.css`,
+///   `backup.20241105.tar`, `jquery-3.7.1.min.js`;
+/// - a UUID or a git SHA in a name: `data-550e8400-e29b-41d4-a716-44665544abcd.json`,
+///   `build-3f9a1c2e.js`;
+/// - a page, even where a site declares it.
+pub fn hashed(path: str) -> bool {
+    let base = base.last_part(path, "/")
+    seq.after(seq.reversed(base.split(".")), 1).any({ part =>
+        let b = std.bytes.of_str(part)
+        b.len() >= 12 && b.all(std.text.is_ascii_hexdigit) && b.any(std.text.is_ascii_digit) && b.any(std.text.is_ascii_alpha)
+    })
+}
+
+/// A site's `immutable` paths as its install stored them, with the live
+/// commit they were read from (cell/src/plane.rs `install_code`): they
+/// describe that commit's tree alone.
+@derive(std.Json, shape.Serde)
+pub struct Declared {
+    pub commit: str,
+    pub paths: Vec<str>,
+}
+
+/// Whether a fragment's own site file (`site_path`, under `site/`), served
+/// from the live commit `live`, is kept for good: one the paths stored for
+/// that very commit match (`Declared`; file trigger patterns, under
+/// `site/`), never a page. Stored for another commit (live moved and its
+/// install was refused, or is still to come), stored in another shape, or
+/// none: revalidated. Nothing else is kept for good, what its name looks
+/// like aside: a dated, versioned or hand-made name (`report-Nov2024a.pdf`,
+/// `menu-Summer24.css`) is revalidated.
+pub fn declared_immutable(stored: Option<str>, live: str, site_path: str) -> bool {
+    let .Some(text) = stored else { return false }
+    let .Ok(declared) = (try shape.decode<Declared>(text)) else { return false }
+    declared.commit == live && !live.is_empty() && !mime_for_path(site_path).starts_with("text/html") && declared.paths.any({ p => fragment.core.glob.matches_path(p, site_path) })
+}
+
+/// Cache policy for a served file, kept for good when `pinned` (its name
+/// the platform's hash, `hashed`, or its fragment's declared,
+/// `declared_immutable`). Anything behind a share link or membership is
+/// `private`: a shared cache must never hand it to someone else.
+pub fn cache_control(pinned: bool, public_fragment: bool) -> str {
+    match (pinned, public_fragment) {
+        (true, _) => pinned_cache(public_fragment),
+        (false, true) => "public, max-age=60",
+        (false, false) => "private, no-cache",
+    }
+}
+
+/// Cache policy for bytes whose URL never names other bytes (a hashed
+/// file name, a versioned `__file`): kept for good, `private` unless the
+/// fragment is public.
+pub fn pinned_cache(public_fragment: bool) -> str {
+    if public_fragment {
+        "public, max-age=31536000, immutable"
+    } else {
+        "private, max-age=31536000, immutable"
+    }
+}
+
+/// Whether `v` can be a file's version in `__file?path=&v=` (FIN-340): the
+/// commit that last changed it, as its tree row and `files.stat` name it,
+/// 40 (SHA-1) or 64 (SHA-256) lowercase hex characters.
+pub fn valid_version(v: str) -> bool {
+    (v.len() is 40 | 64) && base.bytes(v).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// A site file's entity tag: its tree row's last commit, which with its
+/// path names its bytes. A strong validator: the file's bytes change only
+/// with a commit that touches it.
+pub fn file_etag(last_commit: str) -> str {
+    "\"$last_commit\""
+}
+
+/// A page served with Open Graph tags: its body also follows the live
+/// commit's `fragment.json` (its `meta`) and the fragment's name (`og`,
+/// `og_tag`), which moves with no commit, so the tag names both too, and
+/// is weak (the page is made, not stored).
+pub fn page_etag(last_commit: str, live: str, og: str) -> str {
+    "W/\"$last_commit.$live.$og\""
+}
+
+/// A word naming the Open Graph tags a page carries (`inject_og`) beyond
+/// its live commit: its title, which its face sets with no commit.
+pub fn og_tag(title: Option<str>) -> str {
+    "${base.fmt(content_hash(base.bytes((title ?? ""))), "016x")}"
+}
+
+/// A hash of bytes compiled into the cell (the browser library, the
+/// service worker), taken at build time for their entity tags: 64-bit
+/// FNV-1a, which needs no dependency and runs in a `const`. Not for
+/// anything an adversary chooses: these bytes are the platform's own.
+pub fn content_hash(bytes: [u8]) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    let i = 0
+    // bounded: one turn per byte of a constant
+    while i < bytes.len() {
+        hash ^= bytes[i].to_u64()
+        hash = hash.wrapping_mul(0x0100_0000_01b3)
+        i += 1
+    }
+    hash
+}
+
+/// The entity tag for a `content_hash`.
+pub fn hash_etag(hash: u64) -> str {
+    "\"${base.fmt(hash, "016x")}\""
+}
+
+/// Whether an `If-None-Match` header names `etag`, so the answer is 304:
+/// `*`, or any of its tags by the weak comparison `If-None-Match` uses
+/// (RFC 9110 13.1.2: a `W/` prefix on either side is ignored).
+pub fn not_modified(if_none_match: str, etag: str) -> bool {
+    let wanted = opaque(etag)
+    // bounded by the header's length: one turn per comma
+    base.trim(if_none_match) == "*" || if_none_match.split(",").any({ tag => opaque(tag) == wanted })
+}
+
+/// An entity tag without its `W/`, for the weak comparison.
+priv fn opaque(tag: str) -> str {
+    let tag = base.trim(tag)
+    if (try tag.strip_prefix("W/")) is .Ok(strong) { "$strong" } else { tag }
+}
+
+/// The share link's cookie on a fragment's origin: HttpOnly, so it is the
+/// one place a page's token is (`?view=` sets it and goes on without it).
+pub const VIEW_COOKIE: str = "fragview"
+
+/// An unsigned visitor's cookie on a fragment's origin: a random value
+/// whose hash names its anonymous principal.
+pub const ANON_COOKIE: str = "fragment_anon"
+
+/// Whether a query's pair is the share link's: its key, decoded, is `view`.
+priv fn names_view(pair: str) -> bool {
+    forms.pairs(base.bytes(pair)).any({ kv => kv.0 == "view" })
+}
+
+/// A query without its `view` pairs, each other pair as it came (not
+/// encoded again), or `None` when nothing is left: where a navigation that
+/// brought the share link goes on to, and what an app's `fetch` is handed,
+/// so no page's code reads the token from its address.
+pub fn query_without_view(query: str) -> Option<str> {
+    // bounded by the query's length: one turn per `&`
+    let kept: Vec<str> = (query
+        .split("&")
+        .filter({ pair => !pair.is_empty() && !names_view(pair) }))
+    let out = std.text.join(kept, "&")
+    assert out.len() <= query.len() // a query loses pairs, never gains them
+    (if (!out.is_empty()) { .Some(out) } else { .None })
+}
+
+/// Where a navigation that brought the share link goes on to (its
+/// `Location`): its path with one leading `/`, however many it came with
+/// (`//evil.example/` or `/\evil.example/` names another host to a
+/// browser), and its query without `view`.
+pub fn way_on(path: str, query: Option<str>) -> str {
+    let kept: Option<str> = if query is .Some(q) { query_without_view(q) } else { .None }
+    let query = if kept is .Some(q) { "?$q" } else { "" }
+    let i = 0
+    while i < path.len() && (base.bytes(path)[i] == '/' || base.bytes(path)[i] == '\\') {
+        i += 1
+    }
+    let location = "/${path[i..]}$query"
+    assert !location.starts_with("//") && !location.starts_with("/\\") // the way on is a path on this origin, never another host
+    assert !(base.split_once(location, "?") is .Some((_, q)) && !(query_without_view(q) == .Some(q))) // the way on names no `view`
+    location
+}
+
+/// One cookie's value from a `Cookie` header.
+pub fn cookie(header: str, name: str) -> Option<str> {
+    seq.find_map(header.split(";"), { pair =>
+        let (k, v) = base.split_once(pair, "=")?
+        (if (base.trim(k) == name) { .Some(base.trim(v)) } else { .None })
+    })
+}
+
+/// A platform cookie's name: `__Host-` first wherever it can be (https,
+/// `Path=/`). Every fragment's page shares its domain with the others,
+/// and may set a cookie for all of it; a browser takes a `__Host-` cookie
+/// only host-only and Secure, so none such can stand in for the
+/// platform's own or another fragment's. Plain http (the dev stack's
+/// `*.fragment.localhost`) can hold no such cookie, so there it is the
+/// plain name.
+pub fn cookie_name(base: str, secure: bool, path: str) -> str {
+    if secure && path == "/" {
+        "__Host-$base"
+    } else {
+        "$base"
+    }
+}
+
+/// A platform cookie's value on an origin, read under the name it is set
+/// by there (`cookie_name`, at `Path=/`) and no other.
+pub fn origin_cookie(header: str, base: str, secure: bool) -> Option<str> {
+    cookie(header, cookie_name(base, secure, "/"))
+}
+
+/// The path a browser returns to after signing in, from the `return=` it
+/// brought (a query value, so already percent-decoded once): the path when
+/// it is one on this origin, and `/` otherwise.
+///
+/// Kept: a path that begins with exactly one `/` and holds no byte at or
+/// below 0x20, no DEL, and no backslash, and that, percent-decoded once
+/// more, still does not begin with `//`, `/\`, or `/` and a control byte.
+/// The URL parser trims and drops control bytes and spaces, and a browser
+/// reads `\` as `/`: `/ //evil.example` once became the scheme-relative
+/// `//evil.example` and left the platform.
+pub fn return_path(raw: Option<str>) -> str {
+    match raw {
+        .Some(path) if returnable(path) => "$path",
+        _ => "/",
+    }
+}
+
+/// Where a browser returns to on `base` (an origin, or a fragment's base
+/// under one, ending in `/`), from the `return=` it brought: `return_path`
+/// joined under `base`, and `base` itself should the join name another
+/// origin.
+pub fn return_url(base: std.url.Url, raw: Option<str>) -> std.url.Url {
+    joined(base, return_path(raw))
+}
+
+priv fn returnable(path: str) -> bool {
+    let bytes = base.bytes(path)
+    if bytes.is_empty() || bytes.len() > RETURN_PATH_MAX_BYTES {
+        return false
+    }
+    if bytes.any({ b => b <= 0x20 || b == 0x7f || b == '\\' }) {
+        return false
+    }
+    plain_start(bytes) && plain_start(percent_decoded(bytes))
+}
+
+/// A path that begins with one `/`, not followed by another, a backslash,
+/// or a control byte or space (which a parser would drop, leaving `//`).
+priv fn plain_start(path: [u8]) -> bool {
+    if path.is_empty() || path[0] != '/' {
+        return false
+    }
+    if path.len() == 1 {
+        return true
+    }
+    let next = path[1]
+    !(next == '/' || next == '\\' || next <= 0x20 || next == 0x7f)
+}
+
+/// A hex digit's value.
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// The hex digit at `i`, should `bytes` reach so far and hold one there.
+priv fn hex_at(bytes: [u8], i: u64) -> Option<u8> {
+    if i < bytes.len() { hex(bytes[i]) } else { .None }
+}
+
+/// `bytes` with each `%XX` decoded; a malformed escape stays as it is.
+pub fn percent_decoded(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let i = 0
+    // bounded: `i` grows by one or three each turn
+    while i < bytes.len() {
+        let escape: Option<u8> = match (bytes[i], hex_at(bytes, i + 1), hex_at(bytes, i + 2)) {
+            ('%', .Some(high), .Some(low)) => .Some(high * 16 + low),
+            _ => .None,
+        }
+        match escape {
+            .Some(b) => {
+                out.push(b)
+                i += 3
+            }
+            .None => {
+                out.push(bytes[i])
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+/// `path` under `base`, as a path relative to it (`./…`: a colon in its
+/// first segment is never read as a scheme, nor a leading `//` as a host),
+/// or `base` itself when the result would name another origin. Neither the
+/// filter in `return_path` nor the `./` lets that happen; the origin check
+/// is the tripwire should both miss a form.
+priv fn joined(base: std.url.Url, path: str) -> std.url.Url {
+    assert path.starts_with("/") // a return path begins with /
+    if (try base.resolve(".$path")) is .Ok(url) && same_origin(url, base) {
+        return url.clone()
+    }
+    base.clone()
+}
+
+/// An opaque origin ("null") is no other's, its own copy's included.
+priv fn same_origin(a: std.url.Url, b: std.url.Url) -> bool {
+    a.origin() == b.origin() && a.origin() != "null"
+}
+
+pub fn html_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// Adds Open Graph tags to a page that has none.
+pub fn inject_og(html: str, name: str, meta: fragment.core.manifest.Meta, image_url: str) -> str {
+    if html.contains("og:title") {
+        return "$html"
+    }
+    // its title as every reader shows it (trimmed; none, or only spaces, its
+    // label), so a page reads its name here unambiguously: a title that is
+    // the fragment's name in full is said as such, never mistaken for none
+    let title = html_escape(fragment.core.face.agent_name(meta.title, name))
+    let page_title = if html.contains("<title") { "" } else { "<title>$title</title>" }
+    let tags = "<meta property=\"og:title\" content=\"$title\"><meta property=\"og:description\" content=\"${html_escape((meta.description ?? ""))}\"><meta property=\"og:image\" content=\"${html_escape((meta.image ?? image_url))}\"><meta name=\"twitter:card\" content=\"summary_large_image\">$page_title"
+    match (try html.find("<head>")).ok() {
+        .Some(i) => "${html[..i + 6]}$tags${html[i + 6..]}",
+        .None => "$tags$html",
+    }
+}
+
+/// Where a page finds the comment picker: its own origin's, whichever
+/// address it came by (a claimed one too), so a page is the same bytes at
+/// each.
+pub const COMMENTS_SRC: str = "/__comments.js"
+
+/// The comment picker's tag (docs/api.md, Comments; cell/comments.mjs):
+/// a script from the fragment's own origin (`src`), asleep until the
+/// platform's shell, at `platform`, wakes it over the frame messages. Each
+/// page of an app gets it once, after all of its own: nothing in the page is
+/// searched for a place (a `</body>` may be words in its script), and a
+/// browser puts what follows a document's end in its body.
+pub fn inject_comments(html: str, src: str, platform: str) -> str {
+    if html.contains("data-fragment-comments") {
+        return "$html"
+    }
+    "$html<script type=\"module\" src=\"${html_escape(src)}\" data-fragment-comments data-platform=\"${html_escape(platform)}\"></script>"
+}
+
+/// A word naming what `inject_comments` adds to a page, for its entity tag:
+/// a page the picker joined is another answer than the one before it.
+pub const COMMENTS_TAG: str = "c1"
+
+/// The generated preview image a page without `meta.image` points at.
+pub fn preview_svg(name: str) -> str {
+    let h = std.bytes.of_str(name).fold(0u32, { h, c => h.wrapping_mul(31).wrapping_add(c.to_u32()) })
+    let hue = h % 360
+    let letter = if name.is_empty() { "F" } else { std.text.ascii_upper_str(base.first_chars(name, 1)) }
+    let name = html_escape(name)
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"630\"><defs><linearGradient id=\"g\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0\" stop-color=\"hsl($hue,65%,22%)\"/><stop offset=\"1\" stop-color=\"hsl(${(hue + 60) % 360},70%,38%)\"/></linearGradient></defs><rect width=\"1200\" height=\"630\" fill=\"url(#g)\"/><circle cx=\"1050\" cy=\"90\" r=\"220\" fill=\"hsl(${(hue + 120) % 360},60%,45%)\" opacity=\"0.25\"/><text x=\"80\" y=\"330\" font-family=\"Georgia,serif\" font-size=\"260\" fill=\"hsl($hue,30%,92%)\">$letter</text><text x=\"84\" y=\"520\" font-family=\"ui-monospace,Menlo,monospace\" font-size=\"44\" fill=\"hsl($hue,25%,80%)\">$name</text></svg>"
+}
+

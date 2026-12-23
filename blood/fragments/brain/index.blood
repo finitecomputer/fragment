@@ -1,0 +1,374 @@
+/// The index, kept by the file trigger (or a member's start).
+///
+/// Search is the fragment's own index (docs/api.md, "A fragment's search"),
+/// by words and by meaning: each markdown page a source (its path; its
+/// bytes' sha256 under `FORMAT` the revision, so a new format writes every
+/// page again), cut into sections by sections.blood, a section's wiki links
+/// as their words. Each move of main runs `changed` (fragment.json's file
+/// trigger), and so does each install of a new release, a job: it marks the
+/// paths that moved (`mark`, a mutation, which open pages follow), then
+/// takes them in batches (`reindex`, a query that reads the files at main
+/// and writes the index) until none are left for it, and goes on in a run
+/// of its own past one run's steps. A batch claims its pages (a claim
+/// lapses in `CLAIM_MS`), so runs side by side take different pages and
+/// nothing is read or embedded twice. Each write and delete carries its
+/// batch's generation as a fence, and the index refuses one below the last
+/// it took for the page, so a batch that read a page before a newer one
+/// wrote or deleted it never lands over that. Every page a batch takes is
+/// written through its fence, its bytes unchanged too: the index writes
+/// (and embeds) nothing for a revision it holds, but takes the newer fence,
+/// so an older batch's write still on its way is refused.
+namespace brain
+
+// Files one reindex reads and writes: as many as its calls allow (50 calls
+// of a capability, 3 a page and 1 for a full pass's listing: app.mjs,
+// `CALLS_MAX`), and no more than 8 (each embedded: well inside a call's time).
+const BATCH: i64 = 8
+// A run's reindex steps (a job takes 256 steps; mark is one, and the next
+// run's start another).
+const STEPS_MAX: i64 = 240
+// Runs that go on from one another (a run's job call is one hop deeper, and
+// 16 hops is the platform's bound).
+const HOPS_MAX: i64 = 12
+// The paths one mark takes (what a file trigger passes: past it, `more`).
+const PATHS_MAX: u64 = 200
+// A page is read whole up to the platform's read limit; a larger one is a blob.
+const PAGE_MAX_BYTES: i64 = 1024 * 1024
+// A wait the search service asks for (429 `rate_limited`, its
+// `retry_after_ms`), within these bounds; one that names none, a minute (a
+// rate window's).
+const WAIT_DEFAULT_MS: i64 = 60 * 1000
+const WAIT_MIN_MS: f64 = 1000.0
+const WAIT_MAX_MS: f64 = 600000.0
+// What a source takes (fragment_proto::search and fragment_core::searchable).
+const SOURCE_MAX_BYTES: u64 = 512
+const TITLE_MAX_BYTES: u64 = 512
+const HEADING_MAX_BYTES: u64 = 512
+const CONTEXT_MAX: u64 = 8
+const CONTEXT_ITEM_MAX_BYTES: u64 = 256
+
+@derive(app.Shape) struct Mark { paths: Vec<str>, full: bool }
+@derive(app.Shape) struct Marked { marked: i64, full: bool, gen: i64, hint: str }
+@derive(app.Shape) struct WasMarked { marked: i64, full: bool }
+@derive(app.Shape) struct Left { claimed: i64, pending: i64, wait: Option<i64> }
+@derive(app.Shape) struct Hop { hop: i64 }
+@derive(app.Shape) struct Changed { marked: i64, full: bool, steps: i64, pending: i64, rated: i64, next: bool }
+
+/// A whole number JavaScript holds exactly (`Number.isSafeInteger`).
+fn whole(v: std.json.Value) -> Option<i64> {
+    let x = v.as_f64() ?? return .None
+    if x.floor() != x || x > 9007199254740991.0 || x < -9007199254740991.0 { .None } else { .Some(x.to_i64()) }
+}
+
+/// A run: mark what moved, then index it a batch at a time until no page
+/// is left for it; past its steps, a run of its own goes on. What is left
+/// that another batch holds, it waits out one claim for, then takes what a
+/// batch that died left.
+fn changed(input: std.json.Value, job: app.Job) -> Changed needs { app.Host } fails { base.Oops } {
+    let paths: Vec<str> = []
+    for p in js.items(js.at(input, "paths")) {
+        if paths.len() < PATHS_MAX && p.as_str() is .Some(path) { paths.push(path.clone()) }
+    }
+    // `full` (or more paths than a mark takes) reads every file again
+    let full = js.at(input, "full") == js.yes(true) || (whole(js.at(input, "more")) ?? 0) > 0
+    let hop = std.num.max(whole(js.at(input, "hop")) ?? 0, 0)
+    let marked: WasMarked = job.call("mark", Mark { paths, full })?
+    let last = Left { claimed: 0, pending: 0, wait: .None }
+    let steps = 0i64
+    let waited = false
+    let rated = 0i64
+    while steps < STEPS_MAX {
+        last = job.call("reindex", Nothing {})?
+        steps += 1
+        // the search service asked for a wait (its claims let go): slept out,
+        // a durable step, and the run goes on. In the run, not a run of its
+        // own: a rebuild may meet more rate windows than a chain has hops.
+        let wait = last.wait ?? 0
+        if wait > 0 {
+            job.sleep(wait)?
+            steps += 1
+            rated += 1
+            continue
+        }
+        if last.claimed > 0 { continue }
+        if last.pending == 0 || waited { break }
+        job.sleep(CLAIM_MS + 5000)?
+        steps += 1
+        waited = true
+    }
+    // its steps ran out with pages left: the work goes on in a run of its own
+    let next = (last.claimed > 0 || (last.wait ?? 0) > 0) && hop < HOPS_MAX
+    if next { job.tell("changed", Hop { hop: hop + 1 })? }
+    Changed { marked: marked.marked, full: marked.full, steps, pending: last.pending, rated, next }
+}
+
+/// The paths that moved, each at a new generation; `full`, an editor's (or
+/// a trigger's), asks for every file to be read again. Marking indexes
+/// nothing: `changed` does, which a move of main starts, and a wake only
+/// when main moved or its last run did not succeed. Its answer says so.
+fn mark(it: Mark, call: app.Call) -> Marked needs { app.Host } fails { base.Oops } {
+    let gen = bump("gen")?
+    let marked = 0i64
+    for p in it.paths {
+        if !indexable(p) { continue }
+        dirty(p, gen)?
+        marked += 1
+    }
+    let full = it.full && editor(call.role)
+    if full { keep("full", "1")? }
+    Marked { marked, full, gen, hint: "Marked, not indexed: call changed after mark (fragment call <this brain> changed --input '{}')" }
+}
+
+@derive(app.Shape) struct Again { full: Option<bool> }
+@derive(app.Shape) struct Batch { indexed: i64, unchanged: i64, removed: i64, skipped: i64, stale: i64, claimed: i64, pending: i64, wait: i64 }
+@derive(app.Shape) struct Claimed { path: str, gen: i64 }
+
+/// What came of a page. `Held`: the index held that revision already, no
+/// write; `Full`: refused for room; `Stale`: a newer batch's write or
+/// delete of the page was taken, and this one is not.
+enum Outcome { Indexed, Held, Full, Stale, Unchanged, Removed, Skipped }
+
+fn Batch.count(mut b: Batch, o: Outcome) {
+    match o {
+        .Indexed => b.indexed += 1,
+        .Held | .Unchanged => b.unchanged += 1,
+        .Removed => b.removed += 1,
+        .Skipped | .Full => b.skipped += 1,
+        .Stale => b.stale += 1,
+    }
+}
+
+/// The wait a 429 asks for, within bounds.
+fn wait_for(ms: Option<f64>) -> i64 {
+    let asked = ms ?? return WAIT_DEFAULT_MS
+    if !(asked > 0.0) { return WAIT_DEFAULT_MS }
+    std.num.min(std.num.max(asked.ceil(), WAIT_MIN_MS), WAIT_MAX_MS).to_i64()
+}
+
+/// One batch: up to `BATCH` marked files no other batch holds, claimed,
+/// read at main and written to the index. `full` (an editor's) reads every
+/// file again. `claimed` 0: nothing was left for it. A batch that fails
+/// lets go of what it holds, for the next to take at once. One the search
+/// service turns away for now (429) lets go too, and answers `wait`, its
+/// milliseconds: until then a batch claims nothing, and answers what is
+/// left of it.
+fn reindex(it: Again, call: app.Call) -> Batch needs { app.Host } fails { base.Oops } {
+    let batch = Batch { indexed: 0, unchanged: 0, removed: 0, skipped: 0, stale: 0, claimed: 0, pending: 0, wait: 0 }
+    // an editor's full pass is kept first: a pause defers it, never drops it
+    if (it.full ?? false) && editor(call.role) { keep("full", "1")? }
+    let until = kept_number("waiting")?
+    if until > app.now() { return Batch { pending: pending()?, wait: until - app.now(), ..batch } }
+    if until != 0 { unkeep("waiting")? }
+    if kept("full")?.is_some() { mark_all()? }
+    let now = app.now()
+    let by = app.uuid()?
+    let rows = app.sql("UPDATE dirty SET claimed = ?, by = ? WHERE path IN
+         (SELECT path FROM dirty WHERE claimed IS NULL OR claimed < ? ORDER BY path LIMIT ?)
+       RETURNING path, gen", [app.of(now), app.of(by), app.of(now - CLAIM_MS), app.of(BATCH)])?.all<Claimed>()?
+    batch.claimed = rows.len().to_i64()
+    for row in rows {
+        let came = try index(row, by)
+        match came {
+            .Ok(o) => batch.count(o),
+            .Err(e) => {
+                let why = app.fault()?
+                done("UPDATE dirty SET claimed = NULL, by = NULL WHERE by = ?", [app.of(by)])?
+                if why.code != .Some("rate_limited") { fail e }
+                let wait = wait_for(why.retry_after_ms)
+                keep("waiting", "${app.now() + wait}")?
+                return Batch { pending: pending()?, wait, ..batch }
+            }
+        }
+    }
+    Batch { pending: pending()?, ..batch }
+}
+
+@derive(app.Shape) struct Path { path: str }
+
+/// A full pass: every markdown file at main, and every page that left it.
+fn mark_all() needs { app.Host } fails { base.Oops } {
+    let listed: Vec<str> = []
+    for f in app.list()? { if indexable(f.path) { listed.push(f.path.clone()) } }
+    // the pass is still asked for (`full`) until every page of it is marked
+    let gen = bump("gen")?
+    let have: Set<str> = Set.new()
+    for p in listed { let _ = have.insert(p.clone()) }
+    let gone: Vec<str> = []
+    for r in app.sql("SELECT path FROM pages", [])?.all<Path>()? { if !have.contains(r.path) { gone.push(r.path.clone()) } }
+    for p in listed { dirty(p, gen)? }
+    for p in gone { dirty(p, gen)? }
+    unkeep("full")?
+}
+
+@derive(app.Shape) struct Section { id: str, text: str, context: Vec<str>, @app.Shape(omit_empty: true) heading: Option<str> }
+@derive(app.Shape) struct Fields { wiki: str }
+@derive(app.Shape) struct Source { source: str, revision: str, title: str, sections: Vec<Section>, @app.Shape(omit_empty: true) fields: Option<Fields>, fence: i64 }
+@derive(app.Shape) struct Wrote { cleared: Option<bool>, written: Option<bool> }
+@derive(app.Shape) struct Gone { source: str, fence: i64 }
+
+/// A page as its index's source: its sections, each with the headings above
+/// it as context, its wiki a field (a search narrows by it).
+fn source(path: str, move revision: str, page: Page, fence: i64) -> Source {
+    let wiki = wiki_field(path)
+    let sections: Vec<Section> = []
+    for i in 0..page.sections.len() {
+        let s = page.sections[i]
+        let text = clean(link_words(s.body))
+        if app.trim(text).is_empty() { continue }
+        let above = s.ancestry[if s.ancestry.len() > CONTEXT_MAX { s.ancestry.len() - CONTEXT_MAX } else { 0 }..]
+        let context: Vec<str> = []
+        for a in above { context.push(clip(clean(a), CONTEXT_ITEM_MAX_BYTES)) }
+        sections.push(Section { id: "s$i", text, context, heading: s.heading.clone().map({ move h => clip(clean(h), HEADING_MAX_BYTES) }) })
+    }
+    Source {
+        source: path.clone(), revision, title: clip(clean(page.title), TITLE_MAX_BYTES), sections,
+        fields: if wiki.is_empty() { .None } else { .Some(Fields { wiki }) }, fence,
+    }
+}
+
+/// The index was emptied (its embedding model changed): every page is
+/// written again.
+fn cleared() needs { app.Host } fails { base.Oops } { keep("full", "1")? }
+
+fn write(src: Source) -> Outcome needs { app.Host } fails { base.Oops } {
+    let wrote = try app.search<Source, Wrote>("upsert", src)
+    match wrote {
+        .Ok(wrote) => {
+            if wrote.cleared == .Some(true) { cleared()? }
+            if wrote.written == .Some(false) { .Held } else { .Indexed }
+        }
+        .Err(e) => {
+            let why = app.fault()?
+            // whatever came of the write, an index it emptied is written whole again
+            if why.cleared == .Some(true) { cleared()? }
+            if why.code == .Some("storage_full") { return .Full }
+            if why.code == .Some("conflict") && why.fence.is_some() { return .Stale }
+            fail e
+        }
+    }
+}
+
+/// `path` out of the index at fence `gen` (its tombstone stays): false if
+/// a newer batch's write or delete of it was taken.
+fn remove(path: str, gen: i64) -> bool needs { app.Host } fails { base.Oops } {
+    let deleted = try app.search<Gone, std.json.Value>("delete", Gone { source: path.clone(), fence: gen })
+    if deleted is .Err(e) {
+        let why = app.fault()?
+        if why.code == .Some("conflict") && why.fence.is_some() { return false }
+        fail e
+    }
+    true
+}
+
+/// A page as main holds it now: gone (or no longer searched), too large to
+/// read (its size), or its bytes.
+enum Main { Absent, Large(i64), Bytes(Vec<u8>) }
+
+@derive(app.Shape) struct Hash { hash: str }
+
+fn at_main(path: str) -> (Main, i64) needs { app.Host } fails { base.Oops } {
+    if !indexable(path) { return (.Absent, 0) }
+    for f in app.list(path)? {
+        if f.path != path { continue }
+        if f.blob == .Some(true) || f.size > PAGE_MAX_BYTES { return (.Large(f.size), f.size) }
+        // listed, and gone before it was read: the batch fails, and the next lists again
+        let bytes = app.read_bytes(path)? ?? fail app.type_error("Failed to execute 'digest' on 'SubtleCrypto': parameter 2 is not of type 'BufferSource'.")
+        return (.Bytes(bytes), f.size)
+    }
+    (.Absent, 0)
+}
+
+/// A page as it goes in `pages`.
+struct Entry { title: str, hash: str, bytes: i64, sections: u64, why: Option<str> }
+
+/// One page, as main holds it now, by the batch `by` that claimed it at
+/// `gen`: written to the index (which writes nothing for a revision it
+/// holds), or taken out when it is gone, each at fence `gen`. Answers what
+/// happened to it.
+fn index(row: Claimed, by: str) -> Outcome needs { app.Host } fails { base.Oops } {
+    let path = row.path
+    let known = app.sql("SELECT hash FROM pages WHERE path = ?", [app.of(path)])?.first<Hash>()?.is_some()
+    let (main, size) = at_main(path)?
+    // what the page is now: its bytes' hash, or its size when it is too large to read
+    let entry = Entry { title: stem(path), hash: "", bytes: size, sections: 0, why: .None }
+    let outcome: Outcome = .Skipped
+    match main {
+        .Absent => {
+            // gone, or no longer searched: out of the index, its tombstone kept
+            // (the platform forgets a file main deletes too)
+            outcome = if !remove(path, row.gen)? { .Stale } else if known { .Removed } else { .Unchanged }
+        }
+        .Large(bytes) => {
+            entry.hash = "large:$bytes"
+            outcome = left_out(path, row.gen, "1 MiB or more: a blob, not read", mut entry)?
+        }
+        .Bytes(bytes) => {
+            entry.hash = app.sha256(bytes)
+            if path.len() > SOURCE_MAX_BYTES {
+                outcome = left_out(path, row.gen, "its path is over $SOURCE_MAX_BYTES bytes", mut entry)?
+            } else if superseded(path)? {
+                outcome = left_out(path, row.gen, "superseded by a newer snapshot", mut entry)?
+            } else {
+                outcome = write_page(row, bytes, mut entry)?
+            }
+        }
+    }
+    settle(row, by, outcome, entry)?
+    outcome
+}
+
+fn left_out(path: str, gen: i64, why: str, mut entry: Entry) -> Outcome needs { app.Host } fails { base.Oops } {
+    entry.why = .Some(why.clone())
+    if remove(path, gen)? { .Skipped } else { .Stale }
+}
+
+/// A file's bytes as text (`new TextDecoder().decode`): its byte order mark is none of it.
+fn decoded(bytes: [u8]) -> str {
+    let marked = bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF
+    std.text.from_utf8_lossy(bytes[if marked { 3u64 } else { 0u64 }..])
+}
+
+fn write_page(row: Claimed, bytes: [u8], mut entry: Entry) -> Outcome needs { app.Host } fails { base.Oops } {
+    let page = sections(row.path, decoded(bytes))
+    let outcome = write(source(row.path, move "$FORMAT:${entry.hash}", page, row.gen))?
+    entry.title = page.title.clone()
+    match outcome {
+        .Indexed | .Held => {
+            entry.sections = page.sections.len()
+            if page.truncated { entry.why = .Some("only its first $SECTIONS_MAX sections") }
+        }
+        .Full => entry.why = .Some("the index is full: split this brain into child brains"),
+        _ => {}
+    }
+    outcome
+}
+
+@derive(app.Shape) struct Mine { gen: i64, by: Option<str> }
+
+/// Marked again while it was read, it stays marked, its claim let go, and
+/// a batch reads it again; taken by another batch (this one's claim
+/// lapsed), that batch decides, and the fences keep this one's effects
+/// from landing over its. The mark goes last: a page whose row could not be
+/// written is read again.
+fn settle(row: Claimed, by: str, outcome: Outcome, entry: Entry) needs { app.Host } fails { base.Oops } {
+    let path = row.path
+    let mine = app.sql("SELECT gen, by FROM dirty WHERE path = ?", [app.of(path)])?.first<Mine>()? ?? return
+    if (mine.by.clone() ?? "") != by { return }
+    match outcome {
+        .Unchanged | .Stale => {}
+        .Removed => {
+            done("DELETE FROM pages WHERE path = ?", [app.of(path)])?
+            let _ = bump("writes")?
+        }
+        _ => {
+            done("INSERT INTO pages (path, wiki, title, hash, bytes, sections, skipped, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (path) DO UPDATE SET wiki = excluded.wiki, title = excluded.title, hash = excluded.hash,
+           bytes = excluded.bytes, sections = excluded.sections, skipped = excluded.skipped, at = excluded.at", [
+                app.of(path), app.of(wiki_of(path)), app.of(entry.title), app.of(entry.hash), app.of(entry.bytes),
+                app.of(entry.sections.to_i64()), app.of(entry.why), app.of(app.now()),
+            ])?
+            if !(outcome is .Held) { let _ = bump("writes")? }
+        }
+    }
+    if mine.gen == row.gen { done("DELETE FROM dirty WHERE path = ?", [app.of(path)])? } else { done("UPDATE dirty SET claimed = NULL, by = NULL WHERE path = ?", [app.of(path)])? }
+}

@@ -1,0 +1,843 @@
+/// An app an agent made, working in a browser (2026-10-22: Paul's Hermes
+/// made a shared grocery list on his self-hosted stack, and its page sat on
+/// "connecting…" for good. Its own script threw before it asked for
+/// anything, and nothing told anyone). The check, `app_works`, opens the
+/// app as its owner does, at its own origin in Chrome, and reads what the
+/// page did from its DevTools events: the signals a preview card's shot
+/// hears (`card::Heard`), plus its socket's frames and its calls:
+///
+/// 1. it opens as its owner, signed in at its own origin through the
+///    platform's `/auth/fragment`, and loads;
+/// 2. it throws nothing and logs no error: an uncaught exception, a console
+///    error, a failed load or a refusal;
+/// 3. its live connection comes up: its socket to `__live` opens and the
+///    fragment says hello;
+/// 4. a second tab does the same, and when the app shares presence, each
+///    tab sees the other;
+/// 5. an item typed into the first tab's text box shows there (Enter adds
+///    it, as a person adds one) and, with no reload, in the second: in each
+///    tab's list (not a line of activity naming it), a run of its own query
+///    answering with it, and the page the one that loaded (`listed`);
+/// 6. the page's own query answers: every run of it returns a result, never
+///    an error.
+///
+/// Every event a watched page said is read, or each check of the whole
+/// visit fails, saying how many were not.
+///
+/// Each failure says what the page did ("the page threw: TypeError: …"),
+/// never only that a wait ran out.
+///
+/// Two lanes run it:
+///
+/// - **`hermes`** (local, by name) runs it on the app Hermes makes from its
+///   chat on the scripted model. That app is fixed (the todo template), so a
+///   failure is the platform's: serving, live, presence, origins, or a
+///   session's cookies on `*.localhost`.
+/// - **`agent-app`**, this section, runs it on what a real agent makes when
+///   asked in words for a shared grocery list, so it also tests what the
+///   agent made. It runs on a preview's Hermes image on its real model, by
+///   name (`cargo xtask e2e --hosted … --only agent-app`), for up to half an
+///   hour, spending up to `PAID_CALLS` of the run's paid calls. A local run
+///   never has a real agent (needs.rs `RealAgent`).
+namespace fragment.e2e.lanes.agent_app
+
+pub const SECTION: str = "agent-app"
+
+/// The paid calls the run lends the section's person: one turn that makes
+/// an app (a model call per tool step: a skill read, the app's files, its
+/// deploy, a look at it) and Hermes' title.
+priv const PAID_CALLS: u64 = 30
+/// A new computer's first start on a preview, to its agent following its chat.
+priv const FIRST_START: u64 = os.secs(10 * 60)
+/// The turn that makes the app and deploys it: a real model writing files.
+priv const WORK: u64 = os.secs(30 * 60)
+/// Its owner's sleep, asked until it is asleep.
+priv const SLEEP: u64 = os.secs(3 * 60)
+priv const POLL: u64 = os.secs(3)
+
+/// A page, through `/auth/fragment`'s sign-in, to its load.
+priv const LOAD: u64 = os.secs(30)
+/// A loaded page's socket to its hello.
+priv const LIVE: u64 = os.secs(20)
+/// After its hello, a page's scripts render for this long before it is read
+/// (as a card's shot waits: `card::SETTLE_MS`).
+priv const SETTLE: u64 = os.ms(fragment.core.card.limits.SETTLE_MS)
+/// An item added, to it showing in each tab.
+priv const CHANGE: u64 = os.secs(15)
+/// A page's query runs and calls, settled, to their answers.
+priv const ANSWERED: u64 = os.secs(5)
+/// What the detail of a failure lists of each kind (errors, queries, calls).
+priv const LISTED_MAX: u64 = 5
+
+/// Asks `f` every `POLL` until it answers, or `bound` passes.
+priv fn within<T>(bound: u64, f: || -> Option<T>) -> Option<T> needs { e2e.All } {
+    let at = "(its place is not known here)"
+    let t0 = clock.now()
+    loop {
+        if f() is .Some(v) {
+            return .Some(v)
+        }
+        if e2e.since(t0) >= bound {
+            os.line("      (a wait ran out its ${e2e.took(bound)} $at)")
+            return .None
+        }
+        e2e.sleep(POLL)
+    }
+}
+
+/// What the person's paid calls were, from their ledger.
+priv fn paid(api: fragment.e2e.api.Api, identity: str) -> u64 needs { e2e.All } {
+    fragment.e2e.lanes.ledger.entries(api, identity, "aig:").len() + fragment.e2e.lanes.ledger.entries(api, identity, "step:").len()
+}
+
+priv fn agent_app_following(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, chat_name: str, identity: str, id: str) -> Option<()> needs { e2e.All } {
+    let subs = (try api.signed(keys, "GET", "/api/f/$chat_name/subscriptions", .None)).ok()?
+    let follows = js.array(js.at(subs.body, "subscriptions"))?.any({ x => js.at(x, "wake") == js.yes(true) && js.at(x, "principal") == js.of(identity) && js.at(x, "channel") == js.text("chat") })
+    (if (fragment.e2e.lanes.computers.phase(api, keys, id) == "awake" && follows) { .Some(()) } else { .None })
+}
+
+priv fn agent_app_work(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, chat_name: str, turn: str) -> Vec<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, keys, chat_name, "work"), turn).map({ r => js.at(r, "body").clone() })
+}
+
+priv fn agent_app_line(t: str) -> str {
+    base.first_chars(t, 160).replace("\n", " ")
+}
+
+pub fn agent_app(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let why = "it asks a real agent on a Hermes computer to make an app, for up to half an hour, and spends up to $PAID_CALLS of the run's paid calls"
+    if !s.section_by_name(SECTION, [fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Computers, fragment.e2e.needs.Need.Models, fragment.e2e.needs.Need.Chrome, fragment.e2e.needs.Need.RealAgent], why) {
+        return
+    }
+    if !(api.signs_in_by_levers()) { fail base.oops("a real agent's person signs in through a preview's levers") }
+    let evidence = s.dir(SECTION)?
+    let keys = e2e.key()
+    let (session, owner_id) = api.e2e_sign_in(fragment.e2e.api.Api.email_of(keys), PAID_CALLS)?
+    let me = api.approve(session, keys)?
+    let email = "${(js.at(me.body, "email").as_str() ?? fail base.oops("the person has an email"))}"
+    os.line("      ($email as $owner_id, lent $PAID_CALLS paid calls)")
+    // their skills fragment, as the shell makes a person's: the managed
+    // skills (apps-finite among them) an agent making an app reads
+    let skills = api.create_with(keys, js.obj([("label", js.of(s.name("skills"))), ("template", js.text("skills"))]))?
+    let made = api.signed(keys, "POST", "/api/computers", .Some(js.obj([])))?
+    let id = "${(js.at(made.body, "computer").as_str() ?? "")}"
+    let label = s.name("juniper")
+    let (agent, identity) = fragment.e2e.lanes.agent_ask.agent(api, keys, id, label, "Juniper", "You are Juniper, $email's agent. Help with whatever they ask.\n", .Some("medium"))?
+    let chat = api.create_with(keys, js.obj([("label", js.of("$label-chat")), ("template", js.text("chat")), ("title", js.text("Juniper"))]))?
+    let chat_name = "${(js.at(chat.body, "name").as_str() ?? "")}"
+    let joined = api.signed(keys, "PUT", "/api/f/$chat_name/members/$identity", .Some(js.obj([("role", js.text("editor"))])))?
+    let _ = (try api.signed(keys, "POST", "/api/computers/$id/wake", .Some(js.obj([]))))
+    let set_up = skills.status == 200 && made.status == 200 && chat.status == 200 && joined.status == 200
+    s.ok("an e2e person's agent on their computer, as the shell makes it (their skills fragment too), and its chat with them", set_up, js.obj([("skills", js.of(skills.status)), ("computer", js.of(made.body)), ("chat", js.of(chat.body))]))
+    if !set_up {
+        return
+    }
+    let ready = within(FIRST_START, { => agent_app_following(api, keys, chat_name, identity, id) }).is_some()
+    let view = ((try api.signed(keys, "GET", "/api/computers/$id", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+    s.ok("its computer wakes, and the agent follows its chat", ready, view)
+    if !ready {
+        let _ = (try api.signed(keys, "POST", "/api/computers/$id/sleep", .Some(js.obj([]))))
+        return
+    }
+
+    // ---- asked in words for a shared list, as Paul asked his
+    let app_label = s.name("groceries")
+    let ask = "Make me a shared grocery list app called $app_label, and deploy it. One page: a text box where typing an item and pressing Enter adds it to the list, and the list updates live for everyone who has the page open. Keep the list in the app's own state, read by a query. Tell me when it's live."
+    let said = api.signed(keys, "POST", "/api/f/$chat_name/channels/chat", .Some(js.obj([("id", js.text("app-1")), ("body", js.obj([("text", js.of(ask))]))])))?
+    let seq = js.at(js.at(said.body, "record"), "seq").as_i64() ?? fail base.oops("a post answers its record's seq")
+    let turn = fragment.e2e.lanes.computers.turn_of(agent, chat_name, "chat", seq)
+    let t0 = clock.now()
+    let ended = within(WORK, { => agent_app_work(api, keys, chat_name, turn).find({ w => js.at(w, "kind") == js.text("turn.end") }) })
+    if ended.is_none() {
+        // stopped, as its asker would, so what it left is what is checked
+        let stop = js.obj([("id", js.text("app-stop")), ("body", js.obj([("kind", js.text("stop")), ("turn", js.of(turn))]))])
+        let _ = (try api.signed(keys, "POST", "/api/f/$chat_name/channels/chat", .Some(stop)))
+    }
+    let steps = agent_app_work(api, keys, chat_name, turn)
+    let tools: Vec<str> = (steps.filter({ w => js.at(w, "kind") == js.text("turn.step") }).map({ w => "${(js.at(w, "tool").as_str() ?? "")} ${agent_app_line((js.at(w, "args").as_str() ?? ""))}" }))
+    os.line("      (its turn: ${e2e.took_to(e2e.since(t0), 1)}, ended ${std.json.encode((ended.clone().map({ move e => js.at(e, "outcome").clone() }) ?? std.json.Value.Null))}; ${tools.len()} steps)")
+    for t in tools {
+        os.line("      (  $t)")
+    }
+    files.write(paths.join(evidence, "turn.json"), js.pretty_bytes(js.obj([("ask", js.of(ask)), ("work", js.of(steps))]))) catch { e => fail base.oops("$e") }
+    let live = fragment.e2e.lanes.agent_smoke.live_app(api, keys, app_label)
+    s.ok(
+        "asked for a shared grocery list called $app_label, the agent makes it and deploys it: theirs, and live, within ${e2e.seconds(WORK) / 60} min (model-dependent)",
+        live.is_some() && ended.is_some(),
+        js.obj([("live", js.of(live)), ("ended", js.of(ended)), ("steps", js.of(tools))]),
+    )
+    if live.and_then({ move v => js.at(js.at(v, "listed"), "name").as_str() }) is .Some(name) {
+        match move s.browser()? {
+            .None => s.ok("Chrome is installed to open the app (set CHROME_BIN)", false, "no Chrome found"),
+            .Some(chrome) => {
+                defer chrome.end()
+                app_works(mut s, api, mut chrome, session, keys, name, Made.ByAgent, evidence)?
+            }
+        }
+    }
+    let spent = paid(api, owner_id)
+    s.ok("its paid calls stay within the $PAID_CALLS lent", spent <= PAID_CALLS, spent)
+
+    // asleep at the end; the run's sweep deletes its `e2e-<run>-` fragments
+    e2e.sleep(fragment.e2e.lanes.computers.QUEUE_DRAIN)
+    let slept = within(SLEEP, { =>
+        let r = (try api.signed(keys, "POST", "/api/computers/$id/sleep", .Some(js.obj([])))).ok()?
+        (if (js.at(r.body, "phase") == js.text("asleep")) { .Some(()) } else { .None })
+    })
+    s.ok("its computer sleeps at the end", slept.is_some(), fragment.e2e.lanes.computers.phase(api, keys, id))
+    os.line("      (its turn and the app's pages: ${evidence})")
+
+}
+
+// ---- the check
+
+/// Who made the app the check opens, which says whose a failure is.
+@derive(Copy, Eq)
+pub enum Made {
+    /// Fixed commands on the scripted model: the todo template, so a
+    /// failure is the platform's.
+    Fixed,
+    /// A real agent, in words: a failure may be its page's.
+    ByAgent,
+}
+
+priv fn Made.what(move me: Made) -> str {
+    match me {
+        .Fixed => "the app Hermes made (the todo template)",
+        .ByAgent => "the app the agent made",
+    }
+}
+
+/// A script that says whether the page's list shows `item`: its list,
+/// not anywhere in the page, which a line of activity naming it also is
+/// (Alex's review of #547). With `listed`, whose evidence is the page's
+/// own query answering with it, this is the check that the list the
+/// query backs is what changed.
+priv fn Made.in_list(move me: Made, item: str) -> str {
+    let item = std.json.encode(std.text.lower(item))
+    match me {
+        // the todo template's list is `#todos`, an item's text its li's
+        // span; its activity feed, `#activity`, says `added “<item>”`
+        // (templates/todo/site/index.html)
+        .Fixed => "[...document.querySelectorAll('#todos > li > span')].some((e) => e.textContent.trim().toLowerCase() === $item)",
+        // an app whose markup the check cannot know: an element shown
+        // whose own text (its text nodes, not its children's) is the
+        // item, give or take marks around it (a bullet, an emoji, a ×).
+        // A list shows an item as itself; a line of activity says more
+        // around it (`added “<item>”`, `Ann added <item>`).
+        .ByAgent => IN_LIST_BY_AGENT.replace("ITEM", item),
+    }
+}
+
+priv const IN_LIST_BY_AGENT: str = "[...document.body.querySelectorAll('*')].some((e) => e.getClientRects().length > 0 && [...e.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.data).join('') .toLowerCase().replace(/\\s+/g, ' ').replace(/^[^\\p{L}\\p{N}]+|[^\\p{L}\\p{N}]+$/gu, '') === ITEM)"
+
+priv fn app_works_text(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page) -> std.json.Value needs { e2e.All } {
+    (chrome.eval(page, "document.body ? document.body.innerText.slice(0, 300) : ''") ?? std.json.Value.Null)
+}
+
+/// Why its list does not show the item, before what the page did.
+priv fn why_not(listed: Result<(), base.Oops>) -> str {
+    match listed {
+        .Ok(_) => "",
+        .Err(e) => "$e; ",
+    }
+}
+
+/// Opens the app `name` as its owner (`session`, their platform session) in
+/// two tabs at its own origin, and checks it works (the module's list),
+/// each failure saying what the page did. Its pages' shots and what each
+/// did go to `evidence`.
+pub fn app_works(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, mut chrome: fragment.e2e.browser.Browser, session: str, owner: fragment.nip98.Keys, name: str, made: Made, evidence: str) needs { e2e.All } fails { base.Oops } {
+    let what = made.what()
+    if made == Made.Fixed {
+        os.line("      (the app is fixed: what fails below is the platform's)")
+    }
+    let origin = api.site_origin(name)
+    let url = api.site_url(name, "")
+    // which of its operations are queries: its installed manifest's
+    let status = api.status(owner, name)?
+    let kinds: sorted.Map<str, str> =
+        sorted.Map.of(js.members(js.at(js.at(status.body, "code"), "operations")).map({ pair => let (op, o) = pair; (op.clone(), "${(js.at(o, "kind").as_str() ?? "")}") }))
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+
+    // ---- the first tab
+    let t0 = clock.now()
+    let a = chrome.open_watched(url)?
+    let (loaded, a_seen) = load(s, mut chrome, a, origin)?
+    // its document as it loaded, signed in: one more is a reload, and a
+    // page reloaded to show a change is no live update (Alex's review of #547)
+    let a_loads = a_seen.loads()
+    os.line("      ($name's first tab: loaded $loaded and live ${a_seen.live()} in ${e2e.took_to(e2e.since(t0), 1)})")
+    let opened = loaded && (a_seen.document() is .Some((at, status)) && status == 200 && at.starts_with(origin))
+    s.ok(
+        "$what: opened as its owner, its page loads at its own origin (signed in there through the platform's /auth/fragment)",
+        opened,
+        js.obj([("why", js.of(a_seen.why(kinds))), ("documents", js.twos(a_seen.documents)), ("said", js.of(app_works_text(mut chrome, a)))]),
+    )
+    s.ok("$what: its page throws nothing and logs no error as it loads (a card shot's signals)", a_seen.quiet(), a_seen.why(kinds))
+    s.ok("$what: its live connection comes up: its socket to $origin/__live opens, and the fragment says hello", a_seen.live(), a_seen.why(kinds))
+    if !opened {
+        let _ = (try chrome.screenshot(a, paths.join(evidence, "app-first-tab.png")))
+        write_seen(evidence, [("first", a_seen)], kinds)?
+        return
+    }
+
+    // ---- a second tab, the same person's
+    let b = chrome.open_watched(url)?
+    let (b_loaded, b_seen) = load(s, mut chrome, b, origin)?
+    let b_loads = b_seen.loads()
+    s.ok("$what: a second tab opens it the same way: it loads, throws nothing, and its live connection comes up", b_loaded && b_seen.quiet() && b_seen.live(), b_seen.why(kinds))
+    let a_seen = read(mut chrome, a, origin)?
+    let present = "$what: it shares presence, and each tab sees the other: the second's hello lists the first, and the first hears the second arrive"
+    match a_seen.presence_sent + b_seen.presence_sent {
+        0 => s.skip(present, "its page shares no presence"),
+        _ => {
+            let seen = s.eventually(CHANGE, { => ((try read(mut chrome, a, origin)) is .Ok(a) && a.others_heard > 0) })
+            let a_seen = read(mut chrome, a, origin)?
+            s.ok(present, seen && b_seen.present_at_hello() > 0, js.obj([("first", js.of(a_seen.presence())), ("second", js.of(b_seen.presence()))]))
+        }
+    }
+
+    // ---- an item added in the first tab, as a person adds one
+    let item = "oat milk ${base.fmt(fragment.e2e.api.now_s() % 0x10000, "04x")}"
+    let in_list = made.in_list(item)
+    let typed = chrome.eval(a, FOCUS_BOX)?.as_bool() == .Some(true)
+    let shown = if typed {
+        chrome.type_text(a, item)?
+        chrome.press(a, "Enter", false)?
+        chrome.until(a, in_list, CHANGE)
+    } else { false }
+    let a_seen = settled(mut chrome, a, origin)?
+    let a_listed: Result<(), base.Oops> = match typed {
+        true => (try listed_in(mut chrome, a, a_seen, kinds, shown, item, a_loads)),
+        false => .Err(base.oops("the page has no text box to type an item into (an enabled, visible input of type text)")),
+    }
+    let a_why = with_bodies(mut chrome, a, a_seen, kinds)
+    s.ok(
+        "$what: an item typed into the first tab's text box, Enter pressed, shows in its list there: its own query answers with it, and the page is the one that loaded",
+        a_listed.is_ok(),
+        "${why_not(a_listed)}$a_why; it says: ${e2e.said(app_works_text(mut chrome, a))}",
+    )
+    let b_shown = typed && chrome.until(b, in_list, CHANGE)
+    let b_seen = settled(mut chrome, b, origin)?
+    let b_listed: Result<(), base.Oops> = match typed {
+        true => (try listed_in(mut chrome, b, b_seen, kinds, b_shown, item, b_loads)),
+        false => .Err(base.oops("nothing was typed in the first tab")),
+    }
+    s.ok(
+        "$what: and, with no reload, it shows in the second tab's list (live): its query runs again and answers with it",
+        b_listed.is_ok(),
+        "${why_not(b_listed)}${b_seen.why(kinds)}; it says: ${e2e.said(app_works_text(mut chrome, b))}",
+    )
+
+    // ---- its own query, and the whole visit's errors
+    let answered: Result<(), base.Oops> = (try all_answered([("first", a_seen.clone()), ("second", b_seen.clone())], kinds))
+    s.ok(
+        "$what: the page's own query answers: it ran its query (over its socket or HTTP), and every run returned a result, never an error",
+        answered.is_ok(),
+        (answered.err().map({ move e => "$e" }) ?? ""),
+    )
+    s.ok("$what: neither tab threw or logged an error while it was used", a_seen.quiet() && b_seen.quiet(), "first: ${a_seen.why(kinds)}; second: ${b_seen.why(kinds)}")
+    let _ = (try chrome.screenshot(a, paths.join(evidence, "app-first-tab.png")))
+    let _ = (try chrome.screenshot(b, paths.join(evidence, "app-second-tab.png")))
+    write_seen(evidence, [("first", a_seen), ("second", b_seen)], kinds)?
+    chrome.close(b)?
+    chrome.close(a)?
+
+}
+
+/// `listed`, for a page open in `chrome`: the bodies of its query's runs
+/// over HTTP are read only when its socket's answers lack the item.
+fn listed_in(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, seen: Seen, kinds: sorted.Map<str, str>, shown: bool, item: str, loads: u64) needs { e2e.All } fails { base.Oops } {
+    let http: Vec<str> = match seen.answered_with(item) {
+        true => [],
+        false => seq.filter_map(
+            seq.first_of(seq.reversed(seen.calls).filter({ c => c.status == .Some(200) && (kinds.get_view(c.op) is .Some(k) && k == "query") }), LISTED_MAX),
+            { c => (try chrome.response_body(page, c.request)).ok() },
+        ),
+    }
+    listed(seen, shown, http, item, loads)?
+}
+
+/// Whether a tab's list shows `item`, from the app's own state: `shown`,
+/// its list shows it (`Made::in_list`, read in the page); a run of its own
+/// query answered with it, over its socket or HTTP (`http`, the bodies of
+/// its runs there), so what it shows is its query's, run again (Alex's
+/// review of #547: a line of activity names the item too, with the list
+/// never run again); its document is the one that loaded, its first `loads`
+/// documents and no more (a page reloaded to show a change is no live
+/// update); and every event it said was read. `Err` says what failed.
+fn listed(seen: Seen, shown: bool, http: [str], item: str, loads: u64) fails { base.Oops } {
+    let why: Vec<str> = []
+    if seen.loaded_since(loads) is .Some(at) {
+        why.push("the page loaded again while the item was added (at $at): a reload, which is no live update")
+    }
+    if !shown {
+        why.push("its list does not show “$item”")
+    }
+    if !seen.answered_with(item) && !http.any({ b => names(b, item) }) {
+        why.push("no run of its own query answered with “$item”: its list was not run again from the app's state")
+    }
+    why.append_move(seq.some(seen.unread()))
+    if !why.is_empty() { fail base.oops(std.text.join(why, "; ")) }
+}
+
+/// Whether every run of the pages' own query answered a result, never an
+/// error, and they ran one; with every event they said read (a run past
+/// what a watched page keeps may have failed). `Err` says why not.
+fn all_answered(pages: [(str, Seen)], kinds: sorted.Map<str, str>) fails { base.Oops } {
+    let queries: Vec<std.json.Value> = seq.flat_map(pages, { pair => let (_, seen) = pair; seen.queries(kinds) })
+    let why: Vec<str> = []
+    if queries.is_empty() {
+        let first = if pages.len() > 0 { pages[0].1.why(kinds) } else { "" }
+        why.push("the page ran no query of its own (its manifest's operations: ${std.json.encode(js.of(kinds))}); $first")
+    }
+    let failed: Vec<std.json.Value> = seq.first_of(queries.filter({ q => js.at(q, "answer") != js.text("result") }), LISTED_MAX)
+    if !failed.is_empty() {
+        why.push(std.json.encode(js.of(failed)))
+    }
+    why.append_move(seq.filter_map(pages, { pair => let (tab, seen) = pair; seen.unread().map({ move u => "the $tab tab: $u" }) }))
+    if !why.is_empty() { fail base.oops(std.text.join(why, "; ")) }
+}
+
+/// Focuses the page's text box (its first enabled, visible text input):
+/// whether there is one.
+priv const FOCUS_BOX: str = "(() => { const box = [...document.querySelectorAll('input:not([type]), input[type=text], input[type=search]')] .find((e) => !e.disabled && !e.readOnly && e.getClientRects().length > 0); if (!box) return false; box.scrollIntoView({ block: 'nearest' }); box.focus(); return document.activeElement === box; })()"
+
+/// A watched page to its load at `origin` (`LOAD`), then its live socket's
+/// hello (`LIVE`) and `SETTLE`: whether it loaded, and what it did.
+priv fn load(s: fragment.e2e.Suite, mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, origin: str) -> (bool, Seen) needs { e2e.All } fails { base.Oops } {
+    let at = "location.origin === ${std.json.encode(origin)} && document.readyState === 'complete'"
+    let loaded = chrome.until(page, at, LOAD)
+    if loaded {
+        s.eventually(LIVE, { => ((try read(mut chrome, page, origin)) is .Ok(seen) && seen.live()) })
+        e2e.sleep(SETTLE)
+    }
+    (loaded, read(mut chrome, page, origin)?)
+}
+
+/// What the page did, `SETTLE` after a change, once none of its query runs
+/// or calls is waiting on an answer (at most `ANSWERED` more): the reading
+/// that found none, so a run sent after it is not one left unanswered.
+priv fn settled(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, origin: str) -> Seen needs { e2e.All } fails { base.Oops } {
+    e2e.sleep(SETTLE)
+    let t0 = clock.now()
+    loop {
+        let seen = read(mut chrome, page, origin)?
+        if seen.pending() == 0 || e2e.since(t0) >= ANSWERED {
+            return seen
+        }
+        e2e.sleep(os.ms(200))
+    }
+}
+
+fn read(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, origin: str) -> Seen needs { e2e.All } fails { base.Oops } {
+    let w = chrome.watched(page)?
+    Seen.read(w.events, w.dropped, origin)
+}
+
+/// `why`, with the body of each of the page's calls that failed (what the
+/// fragment said: a schema's refusal, an operation it lacks).
+priv fn with_bodies(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, seen: Seen, kinds: sorted.Map<str, str>) -> str needs { e2e.All } {
+    let failed: Vec<str> = seq.first_of(seen.calls.filter({ c => (c.status is .Some(st) && st >= 400) }), LISTED_MAX)
+        .map({ c => "${c.op} answered ${(c.status ?? 0)}: ${base.first_chars((chrome.response_body(page, c.request) ?? ""), 300)}" })
+    match failed.is_empty() {
+        true => seen.why(kinds),
+        false => "${seen.why(kinds)}; ${std.text.join(failed, "; ")}",
+    }
+}
+
+priv fn write_seen(evidence: str, pages: [(str, Seen)], kinds: sorted.Map<str, str>) needs { e2e.All } fails { base.Oops } {
+    let summed: sorted.Map<str, std.json.Value> = sorted.Map.of(seq.map(pages, { pair => let (tab, seen) = pair; (tab.clone(), seen.summary(kinds)) }))
+    files.write(paths.join(evidence, "app-pages.json"), js.pretty_bytes(summed)) catch { e => fail base.oops("$e") }
+}
+
+// ---- what a page did, from its DevTools events
+
+/// One of the page's sockets to its fragment's `__live`.
+@derive(Default, Eq)
+struct Live {
+    request: str,
+    url: str,
+    /// Its handshake's answer: 101 when it opened.
+    status: Option<u16>,
+    /// Its hello: this page's id there, and how many were present.
+    hello: Option<(str, u64)>,
+    closed: bool,
+    /// A frame the browser could not read, or a failed handshake.
+    error: Option<str>,
+    /// The fragment's `error` frames.
+    said: Vec<str>,
+}
+
+/// One run of a query the page asked for, and its answer: `Ok` its result
+/// (as JSON), `Err` what the fragment answered instead.
+@derive(Eq)
+struct Query {
+    op: str,
+    /// Its socket's request and the query's id there.
+    id: str,
+    answer: Option<Result<str, str>>,
+}
+
+/// A call over HTTP to one of its operations (`__op/<op>`).
+@derive(Eq)
+struct HttpCall {
+    request: str,
+    op: str,
+    /// Its answer's status, once it came.
+    status: Option<u16>,
+    /// The browser's reason when it never came.
+    failed: Option<str>,
+}
+
+/// What a page did, read from its `Runtime`, `Log` and `Network` events.
+@derive(Default)
+struct Seen {
+    /// Its errors, as a preview card's shot hears them.
+    heard: fragment.core.card.heard.Heard,
+    /// Its documents' answers, in order: the redirects and the page (URLs
+    /// without their queries: a sign-in's token is no evidence).
+    documents: Vec<(str, u16)>,
+    sockets: Vec<Live>,
+    /// The runs of its queries over its sockets.
+    asked: Vec<Query>,
+    calls: Vec<HttpCall>,
+    /// Presence it sent, and others' it heard (not its own).
+    presence_sent: u64,
+    others_heard: u64,
+    /// Its main frame's documents, in order, each its loader's (a
+    /// navigation's, a reload's; a redirect is its request's, so the same
+    /// load) and where it ended: the first document's frame is its main one.
+    loads: Vec<(str, str)>,
+    main_frame: Option<str>,
+    /// Events it said past what a watched page keeps.
+    dropped: u64,
+}
+
+/// Whether `text` (a query's answer, an element's) names `item`, in any case.
+priv fn names(text: str, item: str) -> bool {
+    base.lower(text).contains(base.lower(item))
+}
+
+/// A URL without its query and fragment.
+priv fn bare(url: str) -> str {
+    seq.first(base.split_where(url, { c => c == '?' || c == '#' })) ?? ""
+}
+
+/// Whether `url` is a socket to `origin`'s `__live` (`http`'s origin is
+/// `ws`'s, `https`'s `wss`'s).
+fn is_live(url: str, origin: str) -> bool {
+    let ws = e2e.replace_first(e2e.replace_first(origin, "https://", "wss://"), "http://", "ws://")
+    bare(url) == "$ws/__live"
+}
+
+fn Seen.read(events: [std.json.Value], dropped: u64, origin: str) -> Seen {
+    let seen = Seen { dropped, ..Seen.default() }
+    let documents: sorted.Map<str, str> = sorted.Map.new()
+    for e in events {
+        seen.heard.hear(e)
+        let p = js.at(e, "params")
+        let request = "${(js.at(p, "requestId").as_str() ?? "")}"
+        match (js.at(e, "method").as_str() ?? "") {
+            "Network.requestWillBeSent" => {
+                let url = (js.at(js.at(p, "request"), "url").as_str() ?? "")
+                if js.at(p, "type") == js.text("Document") {
+                    if js.at(js.at(p, "redirectResponse"), "status").as_u64() is .Some(status) {
+                        seen.documents.push((bare((js.at(js.at(p, "redirectResponse"), "url").as_str() ?? "")), status.to_u16()))
+                    }
+                    documents.insert(request.clone(), "$url")
+                    let frame = (js.at(p, "frameId").as_str() ?? "")
+                    if base.get_or_insert(mut seen.main_frame, "$frame") == frame {
+                        let loader = "${(js.at(p, "loaderId").as_str() ?? request)}"
+                        let n = seen.loads.len()
+                        if n > 0 && seen.loads[n - 1].0 == loader {
+                            seen.loads[n - 1].1 = bare(url)
+                        } else {
+                            seen.loads.push((loader, bare(url)))
+                        }
+                    }
+                }
+                if (try bare(url).strip_prefix("$origin/__op/")).ok() is .Some(op) {
+                    if !seen.calls.any({ c => c.request == request }) {
+                        seen.calls.push(HttpCall { request, op: "$op", status: .None, failed: .None })
+                    }
+                }
+            }
+            "Network.responseReceived" => {
+                let status = (js.at(js.at(p, "response"), "status").as_u64() ?? 0).to_u16()
+                if js.at(p, "type") == js.text("Document") {
+                    seen.documents.push((bare((js.at(js.at(p, "response"), "url").as_str() ?? "")), status))
+                }
+                if seen.calls.find_index({ c => c.request == request }) is .Some(i) {
+                    seen.calls[i].status = .Some(status)
+                }
+            }
+            "Network.loadingFailed" => {
+                let why = "${(js.at(p, "errorText").as_str() ?? "failed")}"
+                if documents.get_view(request) is .Some(url) {
+                    seen.documents.push(("${bare(url)} ($why)", 0))
+                }
+                if seen.calls.find_index({ c => c.request == request }) is .Some(i) {
+                    seen.calls[i].failed = .Some(why)
+                }
+            }
+            "Network.webSocketCreated" => {
+                if is_live((js.at(p, "url").as_str() ?? ""), origin) {
+                    seen.sockets.push(Live { request, url: bare((js.at(p, "url").as_str() ?? "")), ..Live.default() })
+                }
+            }
+            "Network.webSocketHandshakeResponseReceived" => {
+                if seen.socket(request) is .Some(i) {
+                    seen.sockets[i].status = js.at(js.at(p, "response"), "status").as_u64().map({ move s => s.to_u16() })
+                }
+            }
+            "Network.webSocketFrameError" => {
+                if seen.socket(request) is .Some(i) {
+                    seen.sockets[i].error = js.at(p, "errorMessage").as_str().map({ move x => "$x" })
+                }
+            }
+            "Network.webSocketClosed" => {
+                if seen.socket(request) is .Some(i) {
+                    seen.sockets[i].closed = true
+                }
+            }
+            "Network.webSocketFrameSent" => if seen.has(request) {
+                let m: std.json.Value = js.parse(js.at(js.at(p, "response"), "payloadData").as_str() ?? "") ?? std.json.Value.Null
+                match js.at(m, "type").as_str() {
+                    .Some("query") => seen.asked.push(Query {
+                        op: "${(js.at(m, "op").as_str() ?? "")}",
+                        id: "$request/${(js.at(m, "id").as_str() ?? "")}",
+                        answer: .None,
+                    }),
+                    .Some("presence") => seen.presence_sent += 1,
+                    _ => {}
+                }
+            }
+            "Network.webSocketFrameReceived" => if seen.has(request) {
+                let m: std.json.Value = js.parse(js.at(js.at(p, "response"), "payloadData").as_str() ?? "") ?? std.json.Value.Null
+                let own: Option<str> = seen.socket(request).and_then({ move i => seen.sockets[i].hello.clone().map({ move pair => let (id, _) = move pair; id }) })
+                match js.at(m, "type").as_str() {
+                    .Some("hello") => {
+                        let hello = ("${(js.at(m, "id").as_str() ?? "")}", js.array(js.at(m, "presence")).map_or(0, { move x => x.len() }))
+                        if seen.socket(request) is .Some(i) {
+                            seen.sockets[i].hello = .Some(hello)
+                        }
+                    }
+                    .Some("result") => {
+                        let id = "$request/${(js.at(m, "id").as_str() ?? "")}"
+                        let e = js.at(m, "error")
+                        let answer: Result<str, str> = if e.is_null() {
+                            .Ok(std.json.encode(js.at(m, "result")))
+                        } else {
+                            .Err("${std.json.encode(js.at(m, "status"))} ${(e.as_str() ?? "")}: ${(js.at(m, "message").as_str() ?? "")}")
+                        }
+                        // a live query's runs share its id, one at a time
+                        if seen.asked.find_index({ q => q.id == id && q.answer.is_none() }) is .Some(i) {
+                            seen.asked[i].answer = .Some(answer)
+                        }
+                    }
+                    .Some("presence") if !js.at(m, "data").is_null() && (own is .Some(own) && js.at(m, "id").as_str() != .Some(own)) => seen.others_heard += 1,
+                    .Some("error") => {
+                        if seen.socket(request) is .Some(i) {
+                            seen.sockets[i].said.push("${(js.at(m, "message").as_str() ?? "")}")
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    seen
+}
+
+priv fn Seen.has(me: Seen, request: str) -> bool {
+    me.sockets.any({ l => l.request == request })
+}
+
+/// Where its socket of `request` stands in `sockets` (Rust's gives the
+/// socket itself, to change).
+priv fn Seen.socket(me: Seen, request: str) -> Option<u64> {
+    me.sockets.find_index({ l => l.request == request })
+}
+
+/// The page's document as it stands: the last answer, and where.
+fn Seen.document(me: Seen) -> Option<(str, u16)> {
+    seq.last(me.documents).map({ move pair => let (at, status) = pair; (at, status) })
+}
+
+/// Its live connection is up: a socket to `__live` that opened, was
+/// said hello, and is open still.
+fn Seen.live(me: Seen) -> bool {
+    me.sockets.any({ l => l.status == .Some(101) && l.hello.is_some() && !l.closed })
+}
+
+/// It threw nothing and logged no error, and every event it said was
+/// read (one past what a watched page keeps may be a throw).
+fn Seen.quiet(me: Seen) -> bool {
+    me.heard.errors.is_empty() && me.heard.dropped == 0 && me.dropped == 0
+}
+
+/// That some of what it did is unread: its events past what a watched
+/// page keeps (`Watched::keep` keeps the first).
+priv fn Seen.unread(me: Seen) -> Option<str> {
+    (if (me.dropped > 0) { .Some("${me.dropped} of its events came past the ${fragment.e2e.browser.WATCHED_EVENTS_MAX} a watched page keeps, so what it did after them is unread") } else { .None })
+}
+
+/// How many documents its main frame has loaded.
+fn Seen.loads(me: Seen) -> u64 {
+    me.loads.len()
+}
+
+/// Where its main frame loaded again after its first `loads` documents:
+/// the first such load's.
+priv fn Seen.loaded_since(me: Seen, loads: u64) -> Option<str> {
+    if loads < me.loads.len() { .Some(me.loads[loads].1.clone()) } else { .None }
+}
+
+/// Whether a run of its own query over its socket answered with `item`.
+priv fn Seen.answered_with(me: Seen, item: str) -> bool {
+    me.asked.any({ q => (q.answer is .Some(.Ok(result)) && names(result, item)) })
+}
+
+/// How many were present when its open socket was said hello.
+fn Seen.present_at_hello(me: Seen) -> u64 {
+    seq.find_map(seq.reversed(me.sockets), { l => l.hello.clone().map({ move pair => let (_, n) = move pair; n }) }) ?? 0
+}
+
+/// Runs of its queries not yet answered.
+fn Seen.pending(me: Seen) -> u64 {
+    me.asked.filter({ q => q.answer.is_none() }).len() + me.calls.filter({ c => c.status.is_none() && c.failed.is_none() }).len()
+}
+
+priv fn queries_answer(a: Option<Result<str, str>>) -> std.json.Value {
+    match a {
+    .None => js.text("no answer"),
+    .Some(.Ok(_)) => js.text("result"),
+    .Some(.Err(e)) => js.of(e),
+}
+}
+
+/// Every run of a query the page made: over its socket, and over HTTP
+/// (a call to an operation its manifest says is a query).
+fn Seen.queries(me: Seen, kinds: sorted.Map<str, str>) -> Vec<std.json.Value> {
+    let socket = me.asked.map({ q => js.obj([("op", js.of(q.op)), ("via", js.text("socket")), ("answer", js.of(queries_answer(q.answer)))]) })
+    let http = (me.calls.filter({ c => (kinds.get_view(c.op) is .Some(k) && k == "query") })).map({ c =>
+        let a: Option<Result<str, str>> = match (c.status, c.failed) {
+            (.Some(200), _) => .Some(.Ok("")),
+            (.Some(st), _) => .Some(.Err("$st")),
+            (.None, .Some(why)) => .Some(.Err(why.clone())),
+            (.None, .None) => .None,
+        }
+        js.obj([("op", js.of(c.op)), ("via", js.text("http")), ("answer", js.of(queries_answer(a)))])
+    })
+    seq.joined(socket, http)
+}
+
+priv fn Seen.presence(me: Seen) -> std.json.Value {
+    js.obj([
+        ("sent", js.of(me.presence_sent)),
+        ("othersHeard", js.of(me.others_heard)),
+        ("presentAtHello", js.of(me.present_at_hello())),
+    ])
+}
+
+priv fn errors_said(kind: fragment.proto.PageErrorKind) -> str {
+    match kind {
+    .Exception => "the page threw",
+    .Console => "the page logged an error",
+    .Network => "a load failed",
+    .Security => "the browser refused",
+}
+}
+
+/// The page's errors of `kinds` as said, each once (the same throw
+/// again, as a reload makes it, is counted), at most `LISTED_MAX`.
+priv fn Seen.errors(me: Seen, kinds: [fragment.proto.PageErrorKind]) -> Vec<str> {
+    // each: what it said, where it was first, and how many times
+    let listed: Vec<(str, str, u64)> = []
+    for e in me.heard.errors.filter({ e => kinds.to_vec().contains(e.kind) }) {
+        let text = "${errors_said(e.kind)}: ${(seq.first(e.text.lines()) ?? "")}"
+        match listed.find_index({ row => row.0 == text }) {
+            .Some(i) => listed[i].2 += 1,
+            .None => listed.push((text, (e.source.clone().map({ move s => " (at $s)" }) ?? ""), 1)),
+        }
+    }
+    seq.first_of(listed, LISTED_MAX).map({ row => let (t, at, n) = row; if n > 1 { "$t$at ($n times)" } else { "$t$at" } })
+}
+
+/// What went wrong, most telling first: what it threw, its document,
+/// its socket, its queries, its calls, then what it logged and the
+/// loads that failed (often their echoes); or that nothing did.
+fn Seen.why(me: Seen, kinds: sorted.Map<str, str>) -> str {
+    let why: Vec<str> = me.errors([fragment.proto.PageErrorKind.Exception])
+    match me.document() {
+        .None => why.push("no document answered"),
+        .Some((at, status)) if status != 200 => why.push("its document answered $status at $at"),
+        .Some(_) => {}
+    }
+    match seq.last(me.sockets) {
+        .None => why.push("it opened no socket to its fragment's __live: its script never asked for live (did it run?)"),
+        .Some(l) if (l.status is .Some(s) && s != 101) => why.push("its socket to __live was refused: ${(l.status ?? 0)}"),
+        .Some(l) if l.status.is_none() && l.error.is_none() => why.push("its socket to __live never got an answer"),
+        .Some(l) if l.error.is_some() => why.push("its socket to __live failed: ${(l.error ?? "")}"),
+        .Some(l) if l.hello.is_none() => why.push("its socket to __live opened, and the fragment never said hello"),
+        .Some(l) if l.closed => why.push("its socket to __live closed (${me.sockets.len()} sockets in all)"),
+        .Some(_) => {}
+    }
+    for l in me.sockets {
+        why.append_move(seq.first_of(l.said, LISTED_MAX).map({ m => "the fragment said: $m" }))
+    }
+    for q in seq.first_of(me.queries(kinds).filter({ q => js.at(q, "answer") != js.text("result") }), LISTED_MAX) {
+        why.push("its query ${(js.at(q, "op").as_str() ?? "")} (${(js.at(q, "via").as_str() ?? "")}) answered ${(js.at(q, "answer").as_str() ?? "")}")
+    }
+    for c in seq.first_of((me.calls.filter({ c => !(kinds.get_view(c.op) is .Some(k) && !(k != "query")) })).filter({ c => c.status != .Some(200) }), LISTED_MAX) {
+        match (c.status, c.failed) {
+            (.Some(st), _) => why.push("its call ${c.op} answered $st"),
+            (.None, .Some(f)) => why.push("its call ${c.op} failed: $f"),
+            (.None, .None) => why.push("its call ${c.op} has no answer yet"),
+        }
+    }
+    why.append_cloned(me.errors([fragment.proto.PageErrorKind.Console, fragment.proto.PageErrorKind.Network, fragment.proto.PageErrorKind.Security]))
+    if me.heard.dropped > 0 {
+        why.push("and ${me.heard.dropped} more errors")
+    }
+    why.append_move(seq.some(me.unread()))
+    match why.is_empty() {
+        true => "nothing went wrong that it said",
+        false => std.text.join(why, "; "),
+    }
+}
+
+priv fn kind_said(kind: fragment.proto.PageErrorKind) -> str {
+    match kind {
+        .Exception => "Exception",
+        .Console => "Console",
+        .Network => "Network",
+        .Security => "Security",
+    }
+}
+
+priv fn Seen.summary(me: Seen, kinds: sorted.Map<str, str>) -> std.json.Value {
+    js.obj([
+        ("why", js.of(me.why(kinds))),
+        ("errors", js.of(me.heard.errors.map({ e => js.obj([("kind", js.of(kind_said(e.kind))), ("text", js.of(e.text)), ("source", js.of(e.source))]) }))),
+        ("documents", js.twos(me.documents)),
+        ("sockets", js.of(me.sockets.map({ l => js.obj([
+            ("url", js.of(l.url)),
+            ("status", js.of(l.status)),
+            ("hello", js.of(l.hello.is_some())),
+            ("closed", js.of(l.closed)),
+            ("error", js.of(l.error)),
+            ("said", js.of(l.said)),
+        ])
+        }))),
+        ("queries", js.of(me.queries(kinds))),
+        ("calls", js.of(me.calls.map({ c => js.obj([("op", js.of(c.op)), ("status", js.of(c.status)), ("failed", js.of(c.failed))]) }))),
+        ("presence", js.of(me.presence())),
+        ("loads", js.of(me.loads.map({ row => row.1.clone() }))),
+        ("dropped", js.of(me.dropped)),
+    ])
+}
+

@@ -1,0 +1,97 @@
+namespace fragment.fakes.search
+
+priv fn post(mut index: Index, op: str, body: std.json.Value) -> (u16, std.json.Value) fails { std.json.Bad } {
+    let r = index.handle(op, fragment.fakes.http.Request.new("POST", "/$op", [], std.bytes.of_str(body.encode())))
+    (r.status, js.parse_bytes(r.body)?)
+}
+
+priv fn get(mut index: Index, target: str) -> std.json.Value fails { std.json.Bad } {
+    let (op, _) = (base.split_once(target, "?") ?? (target.clone(), ""))
+    let r = index.handle(op, fragment.fakes.http.Request.new("GET", target, [], []))
+    assert r.status == 200
+    js.parse_bytes(r.body)?
+}
+
+priv fn up(source: str, revision: str, ids: [str]) -> std.json.Value {
+    js.obj([
+        ("source", js.text(source)),
+        ("revision", js.text(revision)),
+        ("sections", js.list(seq.map(ids, { id => js.obj([("id", js.text(id)), ("text", js.text("x"))]) }))),
+    ])
+}
+
+/// Goal: the fake holds a writer to the contract: an upsert replaces its
+/// source, the same revision changes nothing, sources list in order a
+/// page at a time, and what breaks a limit is refused. Valid, replay,
+/// invalid.
+test "the fake holds a writer to the contract" {
+    let ix = Index {}
+    assert js.at(post(mut ix, "upsert", up("sessions/b.json", "1", ["t0", "t1"]))?.1, "written") == js.of(true)
+    assert js.at(post(mut ix, "upsert", up("sessions/b.json", "1", ["t0", "t1"]))?.1, "written") == js.of(false)
+    assert js.at(post(mut ix, "upsert", up("sessions/b.json", "2", ["t0"]))?.1, "chunks") == js.of(1u64)
+    assert base.must(ix.sources.get("sessions/b.json"), "it is held").sections.len() == 1 // an upsert replaces its source's sections
+    let stale = up("sessions/b.json", "3", ["t0"])
+    js.put(mut stale, "replaces", js.text("1"))
+    assert post(mut ix, "upsert", stale)? == (409u16, js.obj([
+        ("error", js.text("conflict")),
+        ("message", js.text("the source's revision is not the one this replaces")),
+        ("current", js.text("2")),
+    ]))
+    js.put(mut stale, "replaces", js.text("2"))
+    assert js.at(post(mut ix, "upsert", stale)?.1, "written") == js.of(true) // one naming the source's revision is written
+    let fresh = up("sessions/new.json", "1", ["t0"])
+    js.put(mut fresh, "replaces", js.text(""))
+    assert js.at(post(mut ix, "upsert", fresh)?.1, "written") == js.of(true) // "" replaces none
+    assert js.at(post(mut ix, "upsert", fresh)?.1, "written") == js.of(false) // the same revision again writes nothing, whatever it replaces
+    let _ = ix.sources.remove("sessions/new.json")
+    for s in ["sessions/a.json", "sessions/c.json"] {
+        let _ = post(mut ix, "upsert", up(s, "1", ["t0"]))?
+    }
+    let page = get(mut ix, "sources?limit=2")?
+    assert (js.at(js.nth(js.at(page, "sources"), 0), "source"), js.at(page, "next")) == (js.text("sessions/a.json"), js.text("sessions/b.json"))
+    let page = get(mut ix, "sources?limit=2&after=sessions%2Fb.json")?
+    assert (js.items(js.at(page, "sources")).len(), js.at(page, "next")) == (1u64, std.json.Value.Null)
+    assert js.at(post(mut ix, "delete", js.obj([("source", js.text("sessions/a.json"))]))?.1, "deleted") == js.of(true)
+    assert js.at(get(mut ix, "status")?, "sources") == js.of(2u64)
+
+    let long = std.text.repeat("y", fragment.proto.search.TEXT_MAX_CHARS + 1)
+    for bad in [
+        js.obj([
+            ("source", js.text("s")),
+            ("revision", js.text("1")),
+            ("sections", js.list([js.obj([("id", js.text("t0")), ("text", js.text("a"))]), js.obj([("id", js.text("t0")), ("text", js.text("b"))])])),
+        ]),
+        js.obj([
+            ("source", js.text("s")),
+            ("revision", js.text("1")),
+            ("sections", js.list([js.obj([("id", js.text("t0")), ("text", js.of(long))])])),
+        ]),
+        js.obj([
+            ("source", js.text("s")),
+            ("revision", js.text("1")),
+            ("sections", js.list([js.obj([("id", js.of(std.text.repeat("x", 65))), ("text", js.text("a"))])])),
+        ]),
+        js.obj([
+            ("source", js.text("s")),
+            ("revision", js.text("1")),
+            ("fields", js.obj([("a", js.text("1")), ("b", js.text("2")), ("c", js.text("3")), ("d", js.text("4")), ("e", js.text("5"))])),
+            ("sections", js.list([])),
+        ]),
+        js.obj([("revision", js.text("1")), ("sections", js.list([]))]),
+        js.obj([
+            ("source", js.text("s")),
+            ("revision", js.text("1")),
+            ("sections", js.list([js.obj([("id", js.text("t0")), ("text", js.text("a\u{7}"))])])),
+        ]),
+        js.obj([
+            ("source", js.text("s")),
+            ("revision", js.text("1")),
+            ("fields", js.obj([("kind", js.text("a=b"))])),
+            ("sections", js.list([])),
+        ]),
+    ] {
+        assert post(mut ix, "upsert", bad)?.0 == 400 // {bad}
+    }
+    let too_many: Vec<std.json.Value> = seq.map(seq.range(0, fragment.proto.search.SECTIONS_MAX + 1), { i => js.obj([("id", js.text("t$i")), ("text", js.text("a"))]) })
+    assert post(mut ix, "upsert", js.obj([("source", js.text("s")), ("revision", js.text("1")), ("sections", js.list(too_many))]))?.0 == 400
+}

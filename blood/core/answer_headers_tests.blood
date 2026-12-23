@@ -1,0 +1,121 @@
+namespace fragment.core.answer_headers
+
+/// Goal: an answer that says who may frame it keeps its policy as it
+/// came, so a page meant to be framed by any page stays framable and
+/// no answer carries the directive twice. Method: `frame-ancestors`
+/// named in each place a policy can name it, `*` among them.
+test "an answers own frame ancestors is kept" {
+    let floor = "frame-ancestors 'self' https://finite.chat"
+    for own in [
+        "frame-ancestors *",
+        "frame-ancestors 'self' https://finite.chat",
+        "default-src 'none'; style-src 'self'; frame-ancestors 'self'",
+        "sandbox, FRAME-ANCESTORS 'none'",
+        "frame-ancestors 'self', frame-ancestors 'self' https://finite.chat",
+    ] {
+        assert with_frame_floor(.Some(own.clone()), floor) == .None // {own:?}
+    }
+}
+
+priv fn policies(v: str) -> u64 {
+    v.split(",").len()
+}
+
+/// Goal: an answer that names no `frame-ancestors` gets the floor in
+/// its own policy, never as a second one: one header, as many
+/// policies as it had, its other directives untouched. Method: no
+/// policy, an empty one, one policy, one with a trailing `;`, two.
+test "the floor joins an answers own policy" {
+    let floor = "frame-ancestors 'self'"
+    let cases: Vec<(Option<str>, str)> = [
+        (.None, "frame-ancestors 'self'"),
+        (.Some(""), "frame-ancestors 'self'"),
+        (.Some("sandbox"), "sandbox; frame-ancestors 'self'"),
+        (.Some("default-src 'none'; style-src 'self';"), "default-src 'none'; style-src 'self'; frame-ancestors 'self'"),
+        (.Some("sandbox, default-src 'self' "), "sandbox, default-src 'self'; frame-ancestors 'self'"),
+        (.Some("report-uri https://x.example/frame-ancestors"), "report-uri https://x.example/frame-ancestors; frame-ancestors 'self'"),
+    ]
+    for (existing, after) in cases {
+        assert with_frame_floor(existing, floor) == .Some(after.clone()) // {existing:?}
+        assert policies(after) == (match existing { .Some(e) => policies(e), .None => 1 }) // {existing:?}
+    }
+}
+
+/// Goal: a floor is one `frame-ancestors` directive alone, so joined
+/// into a policy it adds nothing else. Method: a second directive.
+test "a floor is one directive" {
+    provide { std.test.TrapChild } { std.test.expect_trap({ => let _ = with_frame_floor(.None, "frame-ancestors 'self'; script-src *") }) }
+}
+
+/// Goal: the platform keeps an answer's own `frame-ancestors`, and
+/// adds its floor to any answer that names none, a mention elsewhere
+/// in a policy included. Method: present, absent and near misses.
+test "a policy names a directive only as one" {
+    for named in ["frame-ancestors 'none'", "default-src 'self'; FRAME-ANCESTORS 'self'", "sandbox, frame-ancestors 'self'"] {
+        assert names_directive(named, "frame-ancestors") // {named:?}
+    }
+    for unnamed in ["", "default-src 'self'", "report-uri https://x.example/frame-ancestors", "default-src 'self' frame-ancestors"] {
+        assert !names_directive(unnamed, "frame-ancestors") // {unnamed:?}
+    }
+}
+
+/// Goal: HSTS goes on every answer reached over HTTPS and none over
+/// HTTP. Method: the schemes a request arrives on, in either case.
+test "hsts only over https" {
+    assert hsts("https") == .Some("max-age=31536000")
+    assert hsts("HTTPS") == .Some(HSTS)
+    for plain in ["http", "ws", ""] {
+        assert hsts(plain) == .None // {plain:?}
+    }
+}
+
+/// Goal: the HSTS value lasts at least a year and binds no other
+/// name. Method: parse its directives.
+test "hsts binds this host for a year" {
+    let directives: Vec<str> = HSTS.split(";").map({ d => base.trim(d) })
+    let age = ints.u64_radix(directives[0].strip_prefix("max-age=")?, 10)?
+    assert age >= 31_536_000 // {age}
+    assert !std.text.ascii_lower_str(HSTS).contains("includesubdomains")
+    assert !std.text.ascii_lower_str(HSTS).contains("preload")
+}
+
+priv fn shown_on(platform: str) -> fragment.core.frames.Shown {
+    fragment.core.frames.Shown.new(platform, .None)
+}
+
+/// Goal: a fragment may be framed by its own pages and the
+/// platform's, and no one else. Method: the policy for a platform
+/// origin, and the one for a local fleet.
+test "fragment frames only self and platform" {
+    assert fragment_frame_ancestors(shown_on("https://finite.chat")) == "frame-ancestors 'self' https://finite.chat"
+    assert fragment_frame_ancestors(shown_on("http://127.0.0.1:8790")) == "frame-ancestors 'self' http://127.0.0.1:8790"
+}
+
+/// Goal: a platform origin that is not one cannot widen the policy.
+/// Method: a wildcard where the origin goes.
+test "fragment policy refuses a non origin" {
+    provide { std.test.TrapChild } { std.test.expect_trap({ => let _ = fragment_frame_ancestors(fragment.core.frames.Shown.new("https://*.finite.place", .None)) }) }
+}
+
+/// Goal: a published fragment's own page keeps its framing to its app,
+/// so a publisher's embed of it works as it did before the floor, while
+/// the platform's answers, on its host or a fragment's, get theirs.
+/// Method: each kind of answer.
+test "an apps own answer gets no floor" {
+    let shown = fragment.core.frames.Shown.new("https://finite.chat", .None)
+    assert floor(Answered.FragmentApp, shown) == .None
+    assert floor(Answered.Computer, shown) == .None
+    assert floor(Answered.FragmentPlatform, shown) == .Some((fragment_frame_ancestors(shown), .None))
+    assert floor(Answered.Platform, shown) == .Some(("frame-ancestors 'self'", .Some(PLATFORM_FRAME_OPTIONS)))
+}
+
+/// Goal: the platform's floor lets only its own pages frame it, and
+/// on a platform another site's page embeds, that page too, with no
+/// `X-Frame-Options` (which would refuse it).
+test "platform frames only itself" {
+    assert platform_frame_ancestors(fragment.core.frames.Shown.new("https://finite.chat", .None)) == "frame-ancestors 'self'"
+    assert PLATFORM_FRAME_OPTIONS == "SAMEORIGIN"
+    let embedded = fragment.core.frames.Shown.new("https://h1.example", .Some("https://finite.chat"))
+    assert floor(Answered.Platform, embedded) == .Some(("frame-ancestors 'self' https://finite.chat", .None))
+    assert floor(Answered.FragmentPlatform, embedded) == .Some(("frame-ancestors 'self' https://h1.example https://finite.chat", .None))
+}

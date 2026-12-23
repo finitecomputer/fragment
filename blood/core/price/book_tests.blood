@@ -1,0 +1,138 @@
+namespace fragment.core.price.book
+
+/// Goal: a row rounds once, from its exact sum, never part by part.
+/// Method: one Flash token in and one cached lists at 0.18 µ$ and
+/// charges ceil(0.2835) = 1, where rounding each part would charge 2.
+test "a row rounds up once" {
+    let book = PriceBook.defaults()
+    assert book.price(fragment.core.price.testing.tokens(fragment.core.price.testing.FLASH, 1, 1, 0, 0))? == Priced { list: 1, cost: 1, charge: 1 }
+    assert book.price(fragment.core.price.testing.tokens(fragment.core.price.testing.FLASH, 0, 0, 0, 0))? == Priced { list: 0, cost: 0, charge: 0 } // nothing costs nothing
+    // 0.45 µ$ a request: rounded up, never down to free
+    assert book.price(fragment.core.price.usage.Usage.Requests { count: 1 })? == Priced { list: 1, cost: 1, charge: 1 }
+    assert book.price(fragment.core.price.usage.Usage.Requests { count: 1_000_000 })? == Priced { list: 450_000, cost: 450_000, charge: 675_000 }
+}
+
+/// Goal: the margin and the fee are the operator's. Method: a book at
+/// no margin charges its cost basis; at 100% twice it; at no fee the
+/// cost basis is the list.
+test "the margin and fee are configurable" {
+    let turn = fragment.core.price.testing.tokens(fragment.core.price.testing.FLASH, 26_000, 0, 0, 200)
+    let book = PriceBook.defaults()
+    book.margin_bp = 0
+    assert book.price(turn)? == Priced { list: 4_000, cost: 4_200, charge: 4_200 }
+    book.margin_bp = 10_000
+    assert book.price(turn)?.charge == 8_400
+    book.credits_fee_bp = 0
+    assert book.price(turn)? == Priced { list: 4_000, cost: 4_000, charge: 8_000 }
+}
+
+priv fn with_tinfoil(book: PriceBook) -> PriceBook {
+    // a Tinfoil slot's price (its `price`, as `Models::priced` adds it)
+    let tinfoil = ModelPrice { model: "deepseek-v4-1-flash", price: TokenPrices { input: 650_000, cached_input: 130_000, cache_write: 650_000, output: 1_450_000 } }
+    let sold = book.clone()
+    sold.models.push(tinfoil)
+    assert (try sold.validate()).is_ok()
+    sold
+}
+
+/// Goal (FIN-1238): a self-hosted box's book charges what its provider
+/// lists, and the hosted book is the book it was. Method: the defaults
+/// as each setting makes them. Unset (`Marked`) keeps every byte, so
+/// its digest (`book:<digest>`) is the same and a hosted ledger keeps
+/// no new book. `list` changes only the fee and the margin, and charges
+/// every kind of usage its list: $50 of a Tinfoil slot's tokens is $50,
+/// where the hosted rates charge $78.75 (a $50 credit bought $31.75 of
+/// calls). Invalid: any other value of the setting.
+test "a box charges list and the hosted book is unchanged" {
+    let hosted = PriceBook.defaults()
+    let marked = Prices.parse(.None)?.book(hosted.clone())
+    assert shape.bytes(marked) == shape.bytes(hosted) // the hosted book, byte for byte
+    assert marked.digest() == hosted.digest()
+    assert Prices.Marked.var() == .None // a hosted deployment sets nothing
+
+    let at_list = Prices.parse(.Some("list"))?.book(hosted.clone())
+    assert (at_list.credits_fee_bp, at_list.margin_bp) == (0, 0)
+    assert PriceBook { credits_fee_bp: hosted.credits_fee_bp, margin_bp: hosted.margin_bp, ..at_list.clone() } == hosted // only the rates differ
+    assert at_list.digest() != hosted.digest() // a box's ledger keeps its book apart
+
+    let (box_book, hosted_book) = (with_tinfoil(at_list), with_tinfoil(hosted.clone()))
+    // 10M tokens in ($6.50) and 30M out ($43.50): $50 at list
+    let fifty = fragment.core.price.testing.tokens("deepseek-v4-1-flash", 10_000_000, 0, 0, 30_000_000)
+    assert box_book.price(fifty)? == Priced { list: 50 * fragment.core.price.limits.USD, cost: 50 * fragment.core.price.limits.USD, charge: 50 * fragment.core.price.limits.USD }
+    assert hosted_book.price(fifty)? == Priced { list: 50 * fragment.core.price.limits.USD, cost: 52_500_000, charge: 78_750_000 } // 1.575× list
+
+    let key = hosted.keys[0]
+    let every_kind = [
+        fragment.core.price.testing.tokens(fragment.core.price.testing.FLASH, 26_000, 1_000, 0, 200),
+        fragment.core.price.usage.Usage.Neurons { milli: 15_330 },
+        fragment.core.price.usage.Usage.Awake { instance: hosted.instances[0].instance.clone(), ms: 3_600_000 },
+        fragment.core.price.usage.Usage.Storage { class: fragment.core.price.usage.StorageClass.Sqlite, byte_hours: 1_000_000_000 * 720 },
+        fragment.core.price.usage.Usage.Requests { count: 1_000_000 },
+        fragment.core.price.usage.Usage.DynamicWorkers { count: 3 },
+        fragment.core.price.usage.Usage.Browser { ms: 60_000 },
+        fragment.core.price.usage.Usage.Images { count: 7 },
+        fragment.core.price.usage.Usage.Key { key: key.key.clone(), units: key.per },
+    ]
+    for usage in every_kind {
+        let (at_box, at_hosted) = (box_book.price(usage)?, hosted_book.price(usage)?)
+        assert (at_box.cost, at_box.charge) == (at_box.list, at_box.list) // {usage:?} at list on a box
+        assert at_box.list == at_hosted.list // {usage:?}: the same list
+        assert at_hosted.charge > at_hosted.list // {usage:?}: marked up when hosted
+    }
+
+    assert (try Prices.parse(Prices.List.var())) == .Ok(Prices.List)
+    for bad in ["", "List", "LIST", "marked", "list ", "at-list", "0"] {
+        assert (try Prices.parse(.Some(bad.clone()))).is_err() // {bad:?} is no setting
+    }
+}
+
+/// Goal: what the book cannot price is refused, typed, never charged
+/// at zero. Method: unknown names, bad names, quantities over the
+/// limit, and a charge over `CHARGE_MAX` at the largest quantities.
+test "what cannot be priced is refused" {
+    let book = PriceBook.defaults()
+    assert (try book.price(fragment.core.price.testing.tokens("@cf/other", 1, 0, 0, 1))) == .Err(PriceError.NoPrice)
+    assert (try book.price(fragment.core.price.usage.Usage.Awake { instance: "8vcpu", ms: 1 })) == .Err(PriceError.NoPrice)
+    assert (try book.price(fragment.core.price.usage.Usage.Key { key: "search", units: 1 })) == .Err(PriceError.NoPrice)
+    assert (try book.price(fragment.core.price.testing.tokens("", 1, 0, 0, 1))) == .Err(PriceError.Invalid(fragment.core.price.usage.UsageFault.Name))
+    assert (try book.price(fragment.core.price.testing.tokens("a model", 1, 0, 0, 1))) == .Err(PriceError.Invalid(fragment.core.price.usage.UsageFault.Name))
+    assert (try book.price(fragment.core.price.testing.tokens(std.text.repeat("m", fragment.core.price.limits.NAME_MAX_BYTES + 1), 1, 0, 0, 1))) == .Err(PriceError.Invalid(fragment.core.price.usage.UsageFault.Name))
+    assert (try book.price(fragment.core.price.testing.tokens(fragment.core.price.testing.FLASH, fragment.core.price.limits.QUANTITY_MAX + 1, 0, 0, 0))) == .Err(PriceError.Invalid(fragment.core.price.usage.UsageFault.Quantity))
+    assert (try book.price(fragment.core.price.usage.Usage.Requests { count: u64.MAX })) == .Err(PriceError.Invalid(fragment.core.price.usage.UsageFault.Quantity))
+    // the largest quantities at the largest price: refused, no overflow
+    let dear = PriceBook.defaults()
+    dear.margin_bp = fragment.core.price.limits.MARGIN_BP_MAX
+    dear.credits_fee_bp = fragment.core.price.limits.FEE_BP_MAX
+    dear.models[0].price = TokenPrices { input: fragment.core.price.limits.PRICE_MAX, cached_input: fragment.core.price.limits.PRICE_MAX, cache_write: fragment.core.price.limits.PRICE_MAX, output: fragment.core.price.limits.PRICE_MAX }
+    let q = fragment.core.price.limits.QUANTITY_MAX
+    assert (try dear.price(fragment.core.price.testing.tokens(fragment.core.price.testing.FLASH, q, q, q, q))) == .Err(PriceError.TooLarge)
+    assert (try dear.price(fragment.core.price.usage.Usage.DynamicWorkers { count: q })) == .Err(PriceError.TooLarge)
+}
+
+priv fn fault_of(f: (mut PriceBook) -> ()) fails { BookFault } {
+    let b = PriceBook.defaults()
+    f(mut b)
+    b.validate()?
+}
+
+/// Goal: a book that breaks a rule is refused with the rule. Method:
+/// one fault of each kind on the defaults.
+test "a bad book is refused" {
+    assert base.refusal((try fault_of({ mut b => b.margin_bp = fragment.core.price.limits.MARGIN_BP_MAX + 1 }))) == BookFault.Rate
+    assert base.refusal((try fault_of({ mut b => b.credits_fee_bp = fragment.core.price.limits.FEE_BP_MAX + 1 }))) == BookFault.Rate
+    assert base.refusal((try fault_of({ mut b => b.requests = -1 }))) == BookFault.Price
+    assert base.refusal((try fault_of({ mut b => b.models[1].price.output = fragment.core.price.limits.PRICE_MAX + 1 }))) == BookFault.Price
+    assert base.refusal((try fault_of({ mut b => b.keys.push(KeyPrice { key: "k", micros: 1, per: 0 }) }))) == BookFault.Price
+    assert base.refusal((try fault_of({ mut b => b.models[1].model = fragment.core.price.testing.FLASH.clone() }))) == BookFault.Name // a model priced twice
+    assert base.refusal((try fault_of({ mut b => b.instances[0].instance = "" }))) == BookFault.Name
+    assert base.refusal((try fault_of({ mut b => b.keys = seq.range(0, fragment.core.price.limits.PRICES_MAX + 1).map({ i => KeyPrice { key: "k$i", micros: 1, per: 1 } }) }))) == BookFault.TooMany
+    assert (try fault_of({ mut b => b.keys.push(KeyPrice { key: "k", micros: 1, per: 1 }) })).is_ok()
+}
+
+test "money for people" {
+    assert dollars(20 * fragment.core.price.limits.USD) == "$20.00"
+    assert dollars(40_000) == "$0.04"
+    assert dollars(41_234) == "$0.041234"
+    assert dollars(-2 * fragment.core.price.limits.USD) == "-$2.00"
+    assert dollars(i64.MIN) == "-$9223372036854.775808"
+}

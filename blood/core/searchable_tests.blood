@@ -1,0 +1,112 @@
+namespace fragment.core.searchable
+
+priv fn up(move sections: Vec<fragment.proto.search.Section>) -> fragment.proto.search.Upsert {
+    fragment.proto.search.Upsert { source: "sessions/a.json", revision: "r1", replaces: .None, title: .Some("Trip"), at: .None, fields: sorted.Map.new<str, str>(), sections, fence: .None }
+}
+
+priv fn section(id: str, text: str) -> fragment.proto.search.Section {
+    fragment.proto.search.Section { id: id.clone(), text: text.clone(), heading: .None, context: [], at: .None, location: .None }
+}
+
+test "scopes are one life of one fragment" {
+    assert fragment.core.searchable.scope("ABCdef01", 1730000000000) == "fabcdef01-1730000000000-members"
+    assert fragment.core.searchable.scope("ab", 1) != fragment.core.searchable.scope("ab", 2) // a fragment made again is another index
+}
+
+priv fn refused(u: fragment.proto.search.Upsert) -> str {
+    base.refusal((try check(u))).says
+}
+
+test "upserts are checked whole" {
+    assert (try check(up([section("t0", "hello")]))).is_ok()
+    assert refused(up([section("t0", "x"), section("t0", "y")])).contains("twice")
+    assert refused(up([section("t0", " ")])).contains("no text")
+    assert refused(up([section("t0", std.text.repeat("é", 8001))])).contains("8001 characters")
+    assert (try check(up([section("t0", std.text.repeat("é", 8000))]))).is_ok() // characters, not bytes
+    let backwards = section("t0", "x")
+    backwards.location = .Some(fragment.proto.search.Location { from: 5, to: 2 })
+    assert refused(up([backwards])).contains("back to")
+    let u = up([section("t0", "x")])
+    u.fields.insert("Kind", "chat")
+    assert refused(u).contains("a-z")
+    let u = up([])
+    u.source = ""
+    assert refused(u).contains("source is named")
+}
+
+/// `w.trim_end_matches('.')`.
+priv fn without_stops(w: str) -> str {
+    let n = w.len()
+    while n > 0 && std.bytes.of_str(w)[n - 1] == 0x2E { n -= 1 }
+    w[..n].clone()
+}
+
+priv fn words_in(s: str) -> str {
+    std.text.join(base.words(s).map({ w => without_stops(w) }), " ")
+}
+
+test "chunks fit the window and keep every word" {
+    let text = "${base.trimmed(std.text.repeat("alpha ", 80))}\n\n${base.trimmed(std.text.repeat("beta ", 300))}. ${base.trimmed(std.text.repeat("gamma ", 50))}"
+    let pieces = chunks(text, 512)
+    assert pieces.all({ p => tokens(p) <= 512 && !p.is_empty() })
+    assert words_in(std.text.join(pieces, " ")) == words_in(text) // nothing is left out
+    assert pieces[0] == base.trimmed(std.text.repeat("alpha ", 80)) // a paragraph first
+    let word = std.text.repeat("x", 2000)
+    let hard = chunks(word, 512)
+    assert std.text.join(hard, "") == word // a word longer than a window is cut at characters
+    let wide = std.text.repeat("é", 400)
+    assert chunks(wide, 99).all({ c => tokens(c) <= 99 && base.every_char(c, { ch => ch == 0xE9 }) }) // é is read as up to 3 tokens
+}
+
+test "a chunk is named by what its model reads" {
+    let s = section("t0", std.text.repeat("word ", 400))
+    s.heading = .Some("Monday")
+    s.context = ["telegram"]
+    let cs = chunked(up([s, section("t1", "short")]), 512, .None)
+    assert cs.len() >= 2 && cs.all({ c => fragment.core.embed.tokens_max(c.input) <= 512 })
+    assert cs[0].input.starts_with("Trip\ntelegram > Monday\n\nword")
+    assert base.must(seq.last(cs), "a chunk").section == 1
+    let again = chunked(up([section("t1", "short")]), 512, .None)
+    assert again[0].hash == base.must(seq.last(cs), "a chunk").hash // the same input is the same hash, wherever it was
+}
+
+/// Goal: a slot's document prefix (nomic-embed-text's
+/// `search_document: `) begins every chunk's input, so its vector is
+/// the model's for a document and its hash names it; the prefix's
+/// tokens come out of the window, so every input still fits.
+test "a document prefix begins every chunk and fits its window" {
+    let slot = fragment.core.embed.Slot { max_input_tokens: fragment.core.embed.MAX_INPUT_TOKENS_MIN, ..fragment.core.embed.Slot.default() }
+    let texts: Vec<fragment.proto.search.Section> = [section("t0", std.text.repeat("word ", 400)), section("t1", "short")]
+    let plain = chunked(up(texts.clone()), slot.max_input_tokens, .None)
+    let prefixed = chunked(up(texts.clone()), slot.max_input_tokens, .Some("search_document: "))
+    for c in prefixed {
+        assert c.input.starts_with("search_document: ") // {:?}
+        assert (try fragment.core.embed.bound(js.obj([("input", shape.of(c.input))]), slot)).is_ok() // {:?}
+    }
+    assert prefixed.len() > plain.len() // the prefix's tokens leave less room a chunk
+    let (a, b) = (base.must(seq.last(plain), "a chunk"), base.must(seq.last(prefixed), "a chunk"))
+    assert a.text == b.text
+    assert a.hash != b.hash // the hash names the prefix too: a vector of one is not reused for the other
+}
+
+priv fn words_by_space(s: str) -> str {
+    std.text.join(base.words(s), " ")
+}
+
+/// The route refused BGE-M3's 773 tokens of 1,400 bytes of numbers, and
+/// chunks of 1,536 bytes were made for it: each chunk is now one the
+/// route takes, whatever its script.
+test "every chunk is one the embeddings route takes" {
+    let slot = fragment.core.embed.Slot.default()
+    let numbers = section("t0", std.text.repeat("1,2,3,4,5,6,7,8,9,0\n", 400))
+    numbers.heading = .Some("Таблица")
+    let texts: Vec<fragment.proto.search.Section> = [numbers, section("t1", std.text.repeat("ﷺ ", 500)), section("t2", std.text.repeat("검색 색인은 쓰기마다 갱신됩니다. ", 150)), section("t3", std.text.repeat("word ", 1500))]
+    let cs = chunked(up(texts.clone()), slot.max_input_tokens, .None)
+    for c in cs {
+        assert (try fragment.core.embed.bound(js.obj([("input", shape.of(c.input))]), slot)).is_ok() // {:?}
+    }
+    for i in 0..texts.len() { let t = texts[i];
+        let joined: Vec<str> = cs.filter({ c => c.section == i }).map({ c => c.text.clone() })
+        assert words_by_space(std.text.join(joined, " ")) == words_by_space(t.text) // nothing of section {i} is left out
+    }
+}

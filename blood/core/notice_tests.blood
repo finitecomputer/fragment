@@ -1,0 +1,228 @@
+namespace fragment.core.notice
+
+test "dollars sizes and spans" {
+    assert usd(20_000_000) == "$20"
+    assert usd(5_030_000) == "$5.03"
+    assert usd(1_000_000_000) == "$1,000"
+    assert usd(1_000_400_000) == "$1,000.40"
+    assert usd(1_234_567_890_000) == "$1,234,567.89"
+    assert usd(4_999) == "$0.00" // less than half a cent
+    assert usd(-2_500_000) == "-$2.50"
+    assert size(3_240_662_016) == "3.2 GB"
+    assert size(420_000_000) == "420 MB"
+    assert size(10) == "1 MB"
+    assert span(0) == "1 minute"
+    assert span(119_999) == "1 minute"
+    assert span(12 * 60_000 + 59_000) == "12 minutes"
+    assert span(119 * 60_000) == "119 minutes"
+    assert span(3 * 3_600_000) == "3 hours"
+    assert span(3 * 86_400_000) == "3 days"
+    assert span(-5) == "1 minute" // a clock behind says the least
+    assert provider_name("elevenlabs") == "ElevenLabs"
+    assert provider_name("google-places") == "Google Places"
+    assert provider_name("perplexity") == "Perplexity"
+}
+
+test "changelog target accepts fragment or https url" {
+    assert ChangelogTarget.parse("changelog--k3x9") == .Some(ChangelogTarget.Fragment("changelog--k3x9"))
+    assert base.must(ChangelogTarget.parse("changelog--k3x9"), "it is there").resolve({ n => "https://$n.finite.place" }) == "https://changelog--k3x9.finite.place"
+    let ext = base.must(ChangelogTarget.parse("https://changelog--k3x9.finite.place/"), "it is there")
+    assert ext == ChangelogTarget.Url("https://changelog--k3x9.finite.place")
+    assert ChangelogTarget.parse("https://A.COM") == .Some(ChangelogTarget.Url("https://a.com"))
+    for bad in [
+        "",
+        "http://changelog.example.com",
+        "javascript:alert(1)",
+        "https://user:pass@a.com",
+        "https://a.com?x=1",
+        "https://a.com#top",
+        "not a fragment",
+        "https://localhost",
+        "https://*.example.com",
+        "https://a.b,default-src",
+        "https://a.b:9999999",
+    ] {
+        assert !changelog_target_ok(bad) // should reject {bad:?}
+    }
+}
+
+test "announcement validation audience and acks" {
+    let ok = validate_announcement(fragment.proto.notice.AnnouncementCreate {
+        title: "  What's new  ",
+        text: .Some("  Big update  "),
+        audience: fragment.proto.notice.AnnouncementAudience.Seats,
+        level: fragment.proto.notice.NoticeLevel.Info,
+        quiet: true,
+        action_label: .Some("What's new"),
+        action_open: .Some("changelog#2026-12-04"),
+        expires_at: .None,
+    })?
+    assert ok.title == "What's new"
+    assert ok.text == .Some("Big update")
+    assert (try validate_announcement(fragment.proto.notice.AnnouncementCreate { title: " ", ..ok.clone() })).is_err()
+    assert (try validate_announcement(fragment.proto.notice.AnnouncementCreate { action_open: .Some("javascript:alert(1)"), ..ok.clone() })).is_err()
+    assert (try validate_announcement(fragment.proto.notice.AnnouncementCreate { action_label: .None, ..ok.clone() })).is_err()
+
+    // Max-length access-request notice ID (`asked:<63>:<63>` = 133 bytes) is accepted.
+    let max_asked = "asked:${std.text.repeat("a", 63)}:${std.text.repeat("b", 63)}"
+    assert max_asked.len() == 133
+    assert valid_notice_id(max_asked)
+    assert !valid_notice_id(std.text.repeat("x", NOTICE_ID_MAX_BYTES + 1))
+
+    // Recipient classification matches `/api/seat` across active, ledger-seated, lapsed, and guest.
+    assert AnnouncementRecipient.classify(.Some(true), true) == AnnouncementRecipient.ActiveSeat
+    assert AnnouncementRecipient.classify(.None, false) == AnnouncementRecipient.ActiveSeat
+    assert AnnouncementRecipient.classify(.Some(false), false) == AnnouncementRecipient.LapsedSeat
+    assert AnnouncementRecipient.classify(.None, true) == AnnouncementRecipient.Guest
+    assert AnnouncementRecipient.LapsedSeat.matches(fragment.proto.notice.AnnouncementAudience.All)
+    assert !AnnouncementRecipient.LapsedSeat.matches(fragment.proto.notice.AnnouncementAudience.Seats)
+    assert !AnnouncementRecipient.LapsedSeat.matches(fragment.proto.notice.AnnouncementAudience.Guests)
+
+    // Relative platform paths resolve to absolute URLs for wire contract / iOS compatibility.
+    assert resolve_action_open("/settings#settings-connections", "https://finite.chat/", .None) == .Some("https://finite.chat/settings#settings-connections")
+
+    let ann = fragment.proto.notice.Announcement {
+        id: "a1",
+        kind: "announcement",
+        audience: fragment.proto.notice.AnnouncementAudience.Seats,
+        level: fragment.proto.notice.NoticeLevel.Info,
+        quiet: true,
+        title: ok.title,
+        text: ok.text,
+        action_label: ok.action_label,
+        action_open: ok.action_open,
+        created_at: 1_000,
+        created_by: "npub1op",
+        expires_at: .None,
+        retracted_at: .None,
+    }
+    let n = announcement_to_notice(ann, "https://finite.chat", .Some("https://changelog--k3x9.finite.place"))
+    assert n.id == "announce:a1"
+    assert n.quiet && n.dismissible && !n.read
+    assert n.actions[0].open == .Some("https://changelog--k3x9.finite.place#2026-12-04")
+    assert announcement_to_notice(ann, "https://finite.chat", .None).actions.is_empty() // no changelog configured drops changelog action
+
+    let keep = fragment.proto.notice.Notice {
+        id: "update:abc",
+        kind: "update",
+        level: fragment.proto.notice.NoticeLevel.Info,
+        title: "Update",
+        text: .None,
+        detail: .None,
+        until: .None,
+        actions: [fragment.proto.notice.NoticeAction.open("Billing", "/settings#settings-billing")],
+        must_answer: false,
+        image: .None,
+        field: .None,
+        agent: .None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: .None,
+    }
+    let owner1 = shape.bytes(fragment.proto.notice.NoticeList { notices: [keep], changelog: .None })
+    let owner2 = shape.bytes(fragment.proto.notice.NoticeList { notices: [n], changelog: .None })
+    let acks = [
+        NoticeAck { id: "update:abc", read_at: .Some(50), dismissed_at: .Some(60) },
+        NoticeAck { id: "announce:a1", read_at: .Some(50), dismissed_at: .Some(60) },
+        NoticeAck { id: "credit", read_at: .Some(40), dismissed_at: .None },
+        NoticeAck { id: "announce:expired", read_at: .Some(40), dismissed_at: .Some(45) },
+        NoticeAck { id: "credit_low:2026-12", read_at: .Some(40), dismissed_at: .Some(45) },
+    ]
+    let done = base.must(finalize([owner1.clone(), owner2.clone()], acks, "https://finite.chat", .Some("https://changelog--k3x9.finite.place"), FreshSince.default()), "it is there")
+    assert done.list.notices.len() == 1 // dismissible announcement removed; non-dismissible update kept
+    assert done.list.notices[0].read // update marked read
+    assert done.list.notices[0].actions[0].open == .Some("https://finite.chat/settings#settings-billing")
+    assert done.list.changelog == .Some("https://changelog--k3x9.finite.place")
+    // Only resolved read-only acks (`credit`) are marked stale, with exact observed `read_at`.
+    assert done.stale_acks == [StaleAck { id: "credit", read_at: 40 }]
+
+    // FreshSince watermark durably suppresses older read_at on escalated/recurred credit or spending.
+    let credit_notice = fragment.proto.notice.Notice { id: "credit", kind: "credit", level: fragment.proto.notice.NoticeLevel.Warn, title: "Read-only", text: .None, detail: .None, until: .None, actions: [], must_answer: false, image: .None, field: .None, agent: .None, quiet: false, read: false, dismissible: false, at: .None }
+    let owner_credit = shape.bytes(fragment.proto.notice.NoticeList { notices: [credit_notice], changelog: .None })
+    let fresh_unread = base.must(finalize([owner_credit.clone()], [NoticeAck { id: "credit", read_at: .Some(40), dismissed_at: .None }], "https://finite.chat", .None, FreshSince { credit_at: .Some(100), spending_at: .None }), "it is there")
+    assert !fresh_unread.list.notices[0].read // older read_at < credit_at arrives unread
+    let fresh_read = base.must(finalize([owner_credit.clone()], [NoticeAck { id: "credit", read_at: .Some(100), dismissed_at: .None }], "https://finite.chat", .None, FreshSince { credit_at: .Some(100), spending_at: .None }), "it is there")
+    assert fresh_read.list.notices[0].read // newer read_at >= credit_at is read
+
+    // A quiet notice not dismissed reaches every client, which keeps it
+    // out of a banner itself (an inbox's alone: `Notice::quiet`).
+    let told = base.must(finalize([owner1.clone(), owner2.clone()], [], "https://finite.chat", .None, FreshSince.default()), "it is there")
+    assert told.list.notices.map({ n => (n.id.clone(), n.quiet) }) == [("update:abc", false), ("announce:a1", true)]
+    assert finalize([owner1.clone(), shape.bytes(js.obj([("error", js.text("deploying"))]))], [], "https://finite.chat", .None, FreshSince.default()).is_none()
+}
+
+priv fn ann(audience: fragment.proto.notice.AnnouncementAudience) -> fragment.proto.notice.Announcement {
+    fragment.proto.notice.Announcement {
+        id: "ann_0011223344556677",
+        kind: "announcement",
+        audience,
+        level: fragment.proto.notice.NoticeLevel.Info,
+        quiet: true,
+        title: "Planned maintenance",
+        text: .None,
+        action_label: .None,
+        action_open: .None,
+        created_at: 10,
+        created_by: "npub1operator",
+        expires_at: .None,
+        retracted_at: .None,
+    }
+}
+
+// the inbox read as the route reads it for this recipient (the
+// announcement where its audience takes them), then the acks it
+// names stale forgotten, as `PrincipalCell::forget_notice_acks` does
+priv fn inbox(a: fragment.proto.notice.Announcement, recipient: AnnouncementRecipient, mut acks: Vec<NoticeAck>) -> Option<bool> {
+    let shown: Vec<fragment.proto.notice.Notice> = if recipient.matches(a.audience) { [announcement_to_notice(a, "https://finite.chat", .None)] } else { [] }
+    let owner = shape.bytes(fragment.proto.notice.NoticeList { notices: shown, changelog: .None })
+    let done = finalize([owner], acks, "https://finite.chat", .None, FreshSince.default())?
+    acks.retain({ k => !done.stale_acks.any({ s => s.id == k.id && k.read_at == Option.Some(s.read_at) }) })
+    if done.list.notices.len() > 0 { .Some(done.list.notices[0].read) } else { .None }
+}
+
+/// Goal: a person who read an operator's announcement still has it read
+/// when it reaches them again after a spell outside its audience (a
+/// seats-only one while their seat lapsed; a guests-only one while they
+/// held a seat), their inbox read in between: while it is left out for
+/// them its read ack is not forgotten as stale (FIN-1113).
+test "an announcement stays read across a spell outside its audience" {
+
+    let spells = [
+        (fragment.proto.notice.AnnouncementAudience.Seats, AnnouncementRecipient.ActiveSeat, AnnouncementRecipient.LapsedSeat),
+        (fragment.proto.notice.AnnouncementAudience.Guests, AnnouncementRecipient.Guest, AnnouncementRecipient.ActiveSeat),
+    ]
+    for (audience, inside, outside) in spells {
+        let a = ann(audience)
+        let acks = []
+        assert inbox(a, inside, mut acks) == .Some(false) // {audience:?}: unread at first
+        acks.push(NoticeAck { id: announcement_to_notice(a, "https://finite.chat", .None).id, read_at: .Some(20), dismissed_at: .None })
+        assert inbox(a, inside, mut acks) == .Some(true) // {audience:?}: read
+        assert inbox(a, outside, mut acks) == .None // {audience:?}: left out while outside its audience
+        assert inbox(a, inside, mut acks) == .Some(true) // {audience:?}: still read once back in it
+    }
+}
+
+/// Not in the Rust: its words for 4,000 numbers of every size, by the
+/// digest it printed of them all; and what it reads of a changelog target.
+test "words are the rusts" {
+    let all = ""
+    let n: i64 = 1
+    for i in 0..4000i64 {
+        n = n.wrapping_mul(6364136223846793005).wrapping_add(i.wrapping_mul(1442695040888963407))
+        let m = n >> (i % 60)
+        all.push("${usd(m)} ${size(m.unsigned_abs() >> 4)} ${span(m)} ${fragment.core.export.rfc3339(m >> 12)}\n")
+    }
+    assert std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(all))) == "9723dfd2f529f42fe617562bb61825060bf0d8d3598268591ccc9ae266dd3f31"
+}
+
+test "changelog targets are read as the rust reads them" {
+    for (s, want) in [
+        ("https://a.com?", ""), ("https://a.com#", ""), ("https://a.com/x/", "https://a.com/x/"), ("https://:@a.com/", "https://a.com"),
+        ("https://a.com:443/r", "https://a.com/r"), ("https://a.com:8443/r", "https://a.com:8443/r"), ("https://é.com", ""), ("https://a..com", "https://a..com"),
+        ("https://a.com/..//b", "https://a.com//b"), ("https://A.com/%zz", "https://a.com/%zz"), (" https://a.com ", "https://a.com"), ("\u{a0}changelog--k3x9//", "F:changelog--k3x9"),
+    ] {
+        let got = match ChangelogTarget.parse(s) { .Some(.Url(u)) => u, .Some(.Fragment(f)) => "F:$f", .None => "" }
+        assert got == want
+    }
+}

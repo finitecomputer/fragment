@@ -1,0 +1,517 @@
+/// The manager: one task owns every core, so no two things ever drive one.
+/// Here its loop, and what its owner's page and the platform ask of it.
+namespace fragment.bridge.simplex.run
+
+/// The manager's own state.
+struct Manager {
+    cfg: Config,
+    api: fragment.bridge.api.Api,
+    quiet: std.sync.Shared<std.sync.Atomic<bool>>,
+    hold: str,
+    tx: chan.Queue<Msg>,
+    /// What it starts off its loop (`Job`), done while `run` runs.
+    jobs: task.Jobs<Job>,
+    /// One an agent, by its fragment's name.
+    slots: Vec<Slot>,
+    computer: Option<fragment.bridge.api.Computer>,
+    held: bool,
+    pulse: chan.Watch<bool>,
+    pulse_until: Option<u64>,
+    /// The agents whose link is bound, each with its SimpleX chat once
+    /// found: the bridge's engine honors only their relayed records, and
+    /// what each says in that chat goes to its owner's app.
+    relaying: chan.Watch<sorted.Map<str, Option<str>>>,
+    /// The cores' way out (`socks`), on loopback: its port, once bound.
+    socks: Option<u16>,
+    /// Its listener, until `run` serves it.
+    listener: Option<net.Listener>,
+    /// What the platform's XFTP relay carries, as its view last said.
+    offer: chan.Watch<Option<fragment.bridge.api.RelayOffer>>,
+    stop: chan.Watch<bool>,
+}
+
+/// What wakes the manager's loop.
+priv enum Turn {
+    Stops,
+    Told { m: Msg },
+    Ticks,
+}
+
+/// Where `f`'s slot is; it stays there while no agent comes or leaves.
+fn Manager.slot(me: Manager, f: str) -> Option<u64> {
+    for i in 0..me.slots.len() {
+        if me.slots[i].agent.fragment == f {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Its link's file written, or why not said.
+fn Manager.stored(me: Manager, i: u64) needs { bridge.All } {
+    if (try store(me.slots[i].dir, me.slots[i].saved)) is .Err(e) {
+        fragment.bridge.log.event("simplex.store_failed", js.obj([("agent", js.text(me.slots[i].agent.fragment)), ("error", js.text("$e"))]))
+    }
+}
+
+/// Lets it go, its cores running on (`run` stops them).
+pub fn Manager.free(move me: Manager) needs { bridge.All } {
+    let Manager { api, quiet, tx, jobs, slots, pulse, relaying, listener, offer, stop, .. } = move me
+    Vec.drain_with(move slots, { move s => s.free() })
+    jobs.free_with({ move j => j.free() })
+    tx.free_with({ move m => m.free() })
+    match move listener {
+        .Some(l) => l.close(),
+        .None => {}
+    }
+    std.sync.Shared.release_atomic(move quiet)
+    api.free()
+    pulse.free()
+    relaying.free()
+    offer.free()
+    stop.free()
+}
+
+pub fn Manager.run(move me: Manager) needs { bridge.All } {
+    fragment.bridge.log.event("simplex.started", js.obj([("bin", js.text(me.cfg.bin)), ("dir", js.text(me.cfg.dir)), ("servers", js.yes(me.cfg.smp.is_some()))]))
+    let w = Works { h: Handle { tx: me.tx.share(), api: me.api.share(), dir: me.cfg.dir.clone() }, pulse: me.pulse.share(), offer: me.offer.share(), stop: me.stop.share() }
+    let jobs = me.jobs.share()
+    // held for a moment at a link's change, at the pace the bridge's own pings by default
+    jobs.go(Job.Keeps)
+    match move std.mem.replace(mut me.listener, .None) {
+        .Some(l) => jobs.go(Job.Socks { listener: move l }),
+        .None => {}
+    }
+    scope {
+        let work = fork { jobs.run({ move j => did(w, move j) }) }
+        me.turns()
+        // nobody reads what comes from here on: each ask is answered so
+        me.tx.close()
+        while move me.tx.try_recv() is .Ok(m) {
+            m.free()
+        }
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move work)
+    }
+    jobs.free_with({ move j => j.free() })
+    w.free()
+    me.free()
+}
+
+priv fn Manager.turns(mut me: Manager) needs { bridge.All } {
+    let tick = clock.Ticker.new(os.ms(TICK_MS)).delayed()
+    // bounded by the bridge's life: one message or tick per pass, ended by `stop`
+    loop {
+        match move me.next(mut tick) {
+            .Stops => {
+                me.stop_all()
+                return
+            }
+            .Told { m } => me.on(move m),
+            .Ticks => me.tick(),
+        }
+    }
+}
+
+priv fn Manager.next(me: Manager, mut tick: clock.Ticker) -> Turn needs { bridge.All } {
+    let turn = task.select<Turn>({ mut w => {
+        if me.stop.is(true, w) {
+            return .Some(.Stops)
+        }
+        match move me.tx.poll(w) {
+            .Some(.Some(m)) => .Some(.Told { m: move m }),
+            .Some(.None) => .Some(.Stops),
+            .None => if tick.poll(mut w) { .Some(.Ticks) } else { .None },
+        }
+    } })
+    match move turn {
+        .Some(t) => move t,
+        .None => .Stops,
+    }
+}
+
+fn Manager.on(mut me: Manager, move m: Msg) needs { bridge.All } {
+    match move m {
+        .Computer { computer, agents } => me.computer(computer, agents),
+        .View { agent, session, reply } => {
+            let _ = reply.send(me.view(agent, session))
+        }
+        .Ticket { agent, act, ticket, reply } => {
+            let _ = reply.send(try me.taken(agent, ticket, act))
+        }
+        .Staged { agent, stage, reply } => {
+            me.set_aside(agent, stage)
+            match me.slot(agent) {
+                .Some(i) if me.slots[i].staging => me.slots[i].waiting.push_linear(move reply),
+                _ => {
+                    let _ = reply.send(())
+                }
+            }
+        }
+        .SetAside { agent, stage, result } => me.set_aside_ended(agent, stage, result),
+        .Adopts { agent, ticket, reply } => me.jobs.go(Job.Adopts { agent, ticket, reply: move reply }),
+        .Adopt { agent, nonce, reply } => {
+            let _ = reply.send(try me.adopt_read(agent, nonce))
+        }
+        .Adopted { agent, nonce, key, title, reply } => {
+            if title is .Some(title) && me.slot(agent) is .Some(i) {
+                me.slots[i].name = .Some(display_name(title, me.slots[i].agent.name))
+            }
+            let _ = reply.send(try me.adopted(agent, nonce, key))
+        }
+        .AdoptFailed { agent, nonce } => {
+            if me.slot(agent) is .Some(i) && me.slots[i].adopting is .Some((n, _)) && n == nonce {
+                me.slots[i].adopting = .None
+                me.slots[i].note = .Some("The platform did not take that: start again from your Settings.")
+            }
+        }
+        .Want { agent, key, session, reply } => {
+            let _ = reply.send(try me.want(agent, key, session))
+        }
+        .Unlink { agent, ticket, reply } => {
+            let _ = reply.send(try me.unlink(agent, ticket))
+        }
+        .Titled { agent, title } => me.titled(agent, title),
+        .Up { agent, epoch } => me.up(agent, epoch),
+        .Frame { agent, epoch, text } => me.frame(agent, epoch, text),
+        .Exited { agent, epoch, why } => me.exited(agent, epoch, why),
+        .Lost { agent, epoch } => me.lost(agent, epoch),
+        .Reply { agent, text, files } => {
+            if !base.trim(text).is_empty() {
+                me.apply(agent, fragment.bridge.simplex.link.Input.Reply(text))
+            }
+            for o in files {
+                me.send_file(agent, o)
+            }
+        }
+        .Delivered { agent, item, ok, seq } => {
+            if seq is .Some(seq) && ok && item > 0 {
+                me.apply(agent, fragment.bridge.simplex.link.Input.Posted { seq, item })
+            }
+            me.delivered(agent, item, ok)
+        }
+        .Working { agent, seqs } => {
+            if me.slot(agent) is .Some(i) {
+                me.slots[i].working = seqs
+                me.react(agent)
+            }
+        }
+        .ChatTaken { agent, chat } => {
+            if me.slot(agent) is .Some(i) && me.slots[i].saved.chat == .Some(chat.clone()) {
+                fragment.bridge.log.event("simplex.chat_taken", js.obj([("agent", js.text(agent)), ("chat", js.text(chat))]))
+                me.slots[i].saved.chat = .None
+                me.slots[i].drop_poster()
+            }
+            me.publish_relaying()
+        }
+        .Handover { agent, ticket, reply } => {
+            let _ = reply.send(try me.handover(agent, ticket))
+        }
+        .Packed { agent, failed, reply } => {
+            me.packed(agent, failed)
+            let _ = reply.send(())
+        }
+        .Back { agent, ticket, reply } => {
+            let _ = reply.send(try me.back(agent, ticket))
+        }
+        .Placed { agent, back, behind, reply } => {
+            let _ = reply.send(try me.placed(agent, back, behind))
+        }
+    }
+}
+
+/// A link's or an adoption's ticket taken, and what its page is told then.
+priv fn Manager.taken(mut me: Manager, agent: str, ticket: fragment.bridge.simplex.door.Ticket, act: str) -> View needs { bridge.All } fails { Refused } {
+    me.take(agent, ticket, act)?
+    base.must(me.view(agent, .None), "its slot")
+}
+
+priv fn Manager.unlink(mut me: Manager, agent: str, ticket: fragment.bridge.simplex.door.Ticket) -> View needs { bridge.All } fails { Refused } {
+    me.take(agent, ticket, "unlink")?
+    let i = base.must(me.slot(agent), "its slot")
+    me.slots[i].broken = .None
+    me.slots[i].note = .None
+    me.apply(agent, fragment.bridge.simplex.link.Input.Unlink)
+    base.must(me.view(agent, .None), "its slot")
+}
+
+/// Whether `f`'s link was handed over to its door: its own file says
+/// so, or the platform's record does (a save of this computer's from
+/// before the move, restored, holds no mark of it).
+fn Manager.moved(me: Manager, f: str) -> bool {
+    (me.slot(f) is .Some(i) && me.slots[i].saved.moved.is_some()) || (me.computer is .Some(c) && seq.has(c.simplex_moved, f))
+}
+
+/// A handover's ticket for `agent`: its link marked moved (written
+/// first, so no start after this one runs its core), its core stopped,
+/// and what its pack reads. The same ticket again (its answer lost) is
+/// answered again, from the same stopped files. Refused, nothing
+/// changes: a link not bound, or one whose agent works in its chat, or
+/// whose messages or files are on their way (each would be lost or
+/// sent twice across the move): its owner's messages wait at their
+/// servers meanwhile.
+fn Manager.handover(mut me: Manager, agent: str, t: fragment.bridge.simplex.door.Ticket) -> Handing needs { bridge.All } fails { Refused } {
+    let marked: Option<str> = match me.slot(agent) {
+        .Some(i) => match me.slots[i].saved.moved {
+            .Some(m) => .Some(m.nonce.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    match marked {
+        .Some(nonce) if nonce == t.nonce => {
+            let computer = me.named() ?? fail Refused.new(503, "this computer is starting: try again in a moment")
+            let i = base.must(me.slot(agent), "moved: its slot")
+            let key = me.slots[i].agent.key.clone() ?? fail Refused.new(403, "this platform does not sign links yet")
+            // its time was checked as it was taken: the same ticket, its
+            // answer lost, is answered again whenever it is asked
+            fragment.bridge.simplex.door.check(t, "handover", agent, computer, key, t.exp) catch { why => fail Refused.new(403, why.says) }
+            if me.slots[i].handing {
+                fail Refused.new(503, "it is being handed over: ask again in a moment").coded("busy")
+            }
+        }
+        .Some(_) => fail Refused.new(409, "it was handed over already, by another ticket").coded("moved"),
+        .None => me.mark_moved(agent, t)?,
+    }
+    let i = base.must(me.slot(agent), "its slot")
+    let s = me.slots[i]
+    let adopt: Option<Adoption> = match s.saved.moved {
+        .Some(m) => m.staged.clone(),
+        .None => .None,
+    }
+    let (dir, contact, state) = match adopt {
+        .Some(a) => (paths.join(s.dir, fragment.bridge.simplex.stage.STAGED_DIR), a.owner, js.obj([("link", js.of(fragment.bridge.simplex.link.Link.default())), ("adopt", js.of(a))])),
+        .None => (s.dir.clone(), match s.saved.link.phase {
+            .Linked { contact, .. } => contact,
+            // a mark a release before this one left with nothing to pack:
+            // its way back unmarks it
+            // the platform's mark kept (`moved`), so its way back reaches here
+            _ => fail Refused.new(409, "it is marked moved, with no link to hand over: its way back first").coded("moved"),
+        }, js.obj([("link", js.of(s.saved.link))])),
+    }
+    me.slots[i].handing = true
+    fragment.bridge.log.event("simplex.handing_over", js.obj([("agent", js.text(agent)), ("again", js.yes(marked.is_some())), ("staged", js.yes(adopt.is_some()))]))
+    Handing { dir, state: js.bytes_of(state), contact, chat: me.slots[i].saved.chat.clone(), staged: adopt.is_some(), agent: agent.clone(), delivered: me.slots[i].saved.link.delivered }
+}
+
+/// This computer's id, once it was read.
+priv fn Manager.named(me: Manager) -> Option<str> {
+    match me.computer {
+        .Some(c) => .Some(c.computer.clone()),
+        .None => .None,
+    }
+}
+
+/// A handover's ticket taken: its link marked moved, and its core stopped.
+priv fn Manager.mark_moved(mut me: Manager, agent: str, t: fragment.bridge.simplex.door.Ticket) needs { bridge.All } fails { Refused } {
+    me.take(agent, t, "handover")?
+    let i = base.must(me.slot(agent), "taken: its slot")
+    // a bound link, or its owner's staged chat with their old agent
+    // (finite.computer's move set it aside: `stage`), never kept
+    // here: its door keeps it only at their word
+    let staged = (me.slots[i].saved.link.phase is .Off) && me.slots[i].saved.link.cleanup.is_none() && me.slots[i].saved.link.leftovers.is_empty() && me.slots[i].staged.is_some()
+    if !(me.slots[i].saved.link.phase is .Linked { .. }) && !staged {
+        fail Refused.new(409, "it is not linked to a SimpleX app, nor holds a staged chat").coded("not_linked")
+    }
+    if me.slots[i].busy() is .Some(why) {
+        fail Refused.new(409, "$why: hand it over in a moment").coded("busy")
+    }
+    // a staged chat is read first (no core of its own runs), so its
+    // mark holds that read from its first write: a restart at any
+    // point finds it marked with what it packs, or not at all
+    let read: Option<Adoption> = if staged { .Some(me.read_staged(agent)?) } else { .None }
+    me.slots[i].saved.moved = .Some(Moved { nonce: t.nonce.clone(), at: fragment.bridge.log.now_ms().to_i64(), staged: read })
+    if (try store(me.slots[i].dir, me.slots[i].saved)) is .Err(e) {
+        me.slots[i].saved.moved = .None
+        fail Refused.new(500, "SimpleX could not mark it moved: $e")
+    }
+    me.stop_core(agent)
+    me.publish_relaying()
+}
+
+/// A staged chat's read, as its adoption's (`maintenance_read`), its
+/// core alone on it, bounded: what its mark keeps, so the same ticket
+/// again packs the same. One that does not read changes nothing.
+fn Manager.read_staged(mut me: Manager, agent: str) -> Adoption needs { bridge.All } fails { Refused } {
+    let i = base.must(me.slot(agent), "its slot")
+    let owner = match me.slots[i].staged {
+        .Some(st) => st.owner,
+        .None => 0,
+    }
+    match (try me.read_in_maintenance(i, owner)) {
+        .Ok(a) => a,
+        .Err(.Invalid(why)) => fail Refused.new(422, "its staged chat does not read: $why").coded("corrupt"),
+        .Err(.Failed(why)) => fail Refused.new(502, "its staged chat could not be read just now: $why"),
+    }
+}
+
+/// `maintenance_read` of slot `i`'s staged identity, within `MAINT_MS_MAX`,
+/// the bridge not quiet meanwhile.
+fn Manager.read_in_maintenance(mut me: Manager, i: u64, owner: i64) -> Adoption needs { bridge.All } fails { Read } {
+    let (dir, name) = (me.slots[i].dir.clone(), display_name(.None, me.slots[i].agent.name))
+    me.set_quiet(false)
+    let read = read_within(me.cfg, dir, name, owner)
+    kill_cores_of(fragment.bridge.simplex.stage.core_prefix(dir))
+    me.set_quiet(me.running() == 0)
+    read?
+}
+
+priv fn read_within(cfg: Config, dir: str, name: str, owner: i64) -> Result<Adoption, Read> needs { bridge.All } {
+    let read = try { with_timeout(std.time.nanos(os.ms(MAINT_MS_MAX))) { try maintenance_read(cfg, dir, name, owner) } }
+    match read {
+        .Ok(r) => r,
+        .Err(_) => .Err(Read.Failed("no answer in $MAINT_MS_MAX ms")),
+    }
+}
+
+fn Manager.set_quiet(me: Manager, quiet: bool) {
+    std.sync.Shared.with(me.quiet, { q => q.store(quiet, .SeqCst) })
+}
+
+/// A handover's pack ended. One that failed gave nothing: moved no
+/// more, its core starts again (unless the platform says it moved).
+fn Manager.packed(mut me: Manager, agent: str, failed: bool) needs { bridge.All } {
+    let i = me.slot(agent) ?? return
+    me.slots[i].handing = false
+    if failed {
+        me.slots[i].saved.moved = .None
+        me.stored(i)
+    }
+    fragment.bridge.log.event("simplex.handed_over", js.obj([("agent", js.text(agent)), ("failed", js.yes(failed))]))
+    me.publish_relaying()
+}
+
+/// A way back's ticket for `agent`, a link handed over: what places
+/// its door's newest save, and its door's key (none for a staged chat
+/// never kept here), which the platform takes back with this ticket
+/// before anything is placed.
+fn Manager.back(mut me: Manager, agent: str, t: fragment.bridge.simplex.door.Ticket) -> (str, Option<fragment.bridge.simplex.door.Key>) needs { bridge.All } fails { Refused } {
+    let i = me.slot(agent) ?? fail Refused.new(404, "no agent $agent runs on this computer")
+    if !me.moved(agent) {
+        fail Refused.new(409, "it was not handed over").coded("not_moved")
+    }
+    if me.slots[i].handing {
+        fail Refused.new(503, "it is being handed over: ask again in a moment").coded("busy")
+    }
+    let key = me.slots[i].door.clone()
+    me.take(agent, t, "back")?
+    me.slots[i].handing = true
+    (me.slots[i].dir.clone(), key)
+}
+
+/// A way back's end: its door's save placed (the link it holds), or
+/// none to place: the link is moved no more, and its core starts again
+/// once the platform says so too; `behind` (its door ended before its
+/// last save held its newest effects), it syncs first. Failed, nothing.
+fn Manager.placed(mut me: Manager, agent: str, back: Back, behind: bool) -> View needs { bridge.All } fails { Refused } {
+    let i = me.slot(agent) ?? fail Refused.new(404, "no agent $agent runs on this computer")
+    me.slots[i].handing = false
+    let brought: Option<(fragment.bridge.simplex.link.Link, Vec<str>)> = match back {
+        .Placed { link, unsent } => {
+            // a staged chat its door kept is that door's save's now, with
+            // the key its way back made
+            if std.mem.replace(mut me.slots[i].staged, .None).is_some() {
+                fragment.bridge.simplex.stage.forget(me.slots[i].dir)
+            }
+            if me.slots[i].door.is_none() {
+                me.slots[i].door = fragment.bridge.simplex.door.Key.load(me.slots[i].dir)
+            }
+            .Some((link.clone(), unsent.clone()))
+        }
+        .Untouched => .Some((me.slots[i].saved.link.clone(), [])),
+        .Failed => .None,
+    }
+    if brought is .Some((link, unsent)) {
+        me.slots[i].saved.link = link.clone()
+        // behind its door's newest effects: as a rollback's start leaves
+        // a bound link (`Input::Started`), its first act a forced sync
+        if behind && (link.phase is .Linked { .. }) {
+            me.slots[i].saved.link.syncing = true
+            me.slots[i].saved.link.forced = true
+        }
+        me.slots[i].saved.moved = .None
+        // what its door took and had not sent goes on from here, in
+        // order, once its core is up (`up`); placed again (a way back
+        // whose answer was lost, asked again before its core started),
+        // the same, never twice
+        me.slots[i].saved.carried = unsent.clone()
+        if (try store(me.slots[i].dir, me.slots[i].saved)) is .Err(e) {
+            fragment.bridge.log.event("simplex.store_failed", js.obj([("agent", js.text(agent)), ("error", js.text("$e"))]))
+            fail Refused.new(500, "SimpleX placed its door's save, and could not write its link: $e")
+        }
+        fragment.bridge.log.event("simplex.back", js.obj([("agent", js.text(agent)), ("behind", js.yes(behind)), ("carried", js.of(unsent.len()))]))
+    }
+    me.publish_relaying()
+    base.must(me.view(agent, .None), "its slot")
+}
+
+fn Manager.view(me: Manager, agent: str, session: Option<str>) -> Option<View> {
+    let i = me.slot(agent)?
+    .Some(me.slots[i].view(me.always_on(), session))
+}
+
+fn Manager.always_on(me: Manager) -> bool {
+    me.computer is .Some(c) && c.always_on
+}
+
+/// A ticket for `act` on `agent`, checked (`door::check`: this
+/// computer's, that agent's, signed by its key, in its time), and taken
+/// once: kept in its link's file until it would have run out. A link's
+/// is refused while one is bound.
+fn Manager.take(mut me: Manager, agent: str, t: fragment.bridge.simplex.door.Ticket, act: str) needs { bridge.All } fails { Refused } {
+    let computer = me.named() ?? fail Refused.new(503, "this computer is starting: try again in a moment")
+    let moved = me.moved(agent)
+    let i = me.slot(agent) ?? fail Refused.new(404, "no agent $agent runs on this computer")
+    let key = me.slots[i].agent.key.clone() ?? fail Refused.new(403, "this platform does not sign links yet")
+    let now = fragment.bridge.log.now_ms().to_i64()
+    fragment.bridge.simplex.door.check(t, act, agent, computer, key, now) catch { why => fail Refused.new(403, why.says) }
+    // its door holds its link: only the way back acts on it here
+    if moved && (act == "link" || act == "unlink" || act == "adopt") {
+        fail Refused.new(409, "its SimpleX chat moved: Settings opens it").coded("moved")
+    }
+    me.slots[i].saved.used.retain({ _, exp => exp >= now })
+    me.slots[i].may(act, t.nonce, me.always_on())?
+    // bounded, and never by forgetting a ticket that still holds
+    if me.slots[i].saved.used.len() >= USED_MAX {
+        fail Refused.new(503, "too many links were started in the last ten minutes: wait a little, then start again")
+    }
+    // taken once it is written, before anything it starts
+    let _ = me.slots[i].saved.used.insert(t.nonce.clone(), t.exp)
+    if (try store(me.slots[i].dir, me.slots[i].saved)) is .Err(e) {
+        let _ = me.slots[i].saved.used.remove(t.nonce)
+        fragment.bridge.log.event("simplex.store_failed", js.obj([("agent", js.text(agent)), ("error", js.text("$e"))]))
+        fail Refused.new(500, "SimpleX could not keep that ticket as used: $e")
+    }
+    // a link's registration is this ticket's alone from here (`want`), an
+    // adoption's likewise (`adopted`); an unlink calls either off
+    me.slots[i].linking = if act == "link" { .Some(t.nonce.clone()) } else { .None }
+    me.slots[i].adopting = if act == "adopt" { .Some((t.nonce.clone(), .None)) } else { .None }
+    fragment.bridge.log.event("simplex.ticket", js.obj([("agent", js.text(agent)), ("act", js.text(act))]))
+}
+
+/// Its owner's link, its door's key registered: the key kept, then an
+/// invitation shown to `session`'s page (the same one while one is
+/// shown already).
+fn Manager.want(mut me: Manager, agent: str, key: fragment.bridge.simplex.door.Key, session: str) -> View needs { bridge.All } fails { Refused } {
+    let i = me.slot(agent) ?? fail Refused.new(404, "no agent $agent runs on this computer")
+    if me.slots[i].saved.link.phase is .Linked { .. } {
+        fail Refused.new(409, "it is linked already: unlink it first")
+    }
+    // a link started since, or an unlink, made this one stale: its key
+    // is not the one the platform holds now
+    if me.slots[i].linking != .Some(session.clone()) {
+        fail Refused.new(409, "another link or an unlink was started meanwhile: start again from your Settings")
+    }
+    me.slots[i].linking = .None
+    if (try key.store(me.slots[i].dir)) is .Err(e) {
+        fragment.bridge.log.event("simplex.door_unkept", js.obj([("agent", js.text(agent)), ("error", js.text("$e"))]))
+        fail Refused.new(500, "SimpleX could not keep its key: $e")
+    }
+    me.slots[i].door = .Some(key.clone())
+    me.slots[i].session = .Some(session.clone())
+    // asked by its owner: a core that stopped too often is tried again
+    me.slots[i].tried_again()
+    me.apply(agent, fragment.bridge.simplex.link.Input.Want)
+    me.tick()
+    base.must(me.view(agent, .Some(session.clone())), "its slot")
+}

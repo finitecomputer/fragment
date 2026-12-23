@@ -1,0 +1,19 @@
+/// What of a job's paid step is reckoned without the runtime:
+/// `blood test cell -k "ai:"`.
+namespace fragment.cell.ai
+
+test "ai: a model's refusal passes for want of capacity, else is for good" {
+    for status in [429u16, 500, 503, 599] {
+        assert model_failure(status, std.bytes.of_str("busy")) is .Retry(why) && why == "the model answered $status: busy"
+    }
+    for status in [400u16, 401, 404, 600] {
+        assert model_failure(status, std.bytes.of_str("no")) is .Permanent(why) && why == "the model answered $status: no"
+    }
+    let long = std.text.join(seq.repeat("é", 700), "")
+    assert model_failure(500, std.bytes.of_str(long)) is .Retry(why) && seq.chars(why).len() == "the model answered 500: ".len() + 500
+}
+
+test "ai: a decision kept with an error fails its step" {
+    assert (try decision_result(js.parse(r#"{"error":"no such option"}"#)?)) is .Err(.Permanent(why)) && why == "no such option"
+    assert decision_result(js.parse(r#"{"choice":"a","error":null}"#)?)? == js.parse(r#"{"choice":"a","error":null}"#)?
+}

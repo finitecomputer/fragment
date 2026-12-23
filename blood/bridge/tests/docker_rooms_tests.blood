@@ -1,0 +1,533 @@
+/// The Docker tests (`docker_tests` says what they are): its rooms, its attachments, and an agent's own self.
+namespace fragment.bridge.tests.docker
+
+/// Real Hermes, its actual plugin loader/middleware/resize helper, and
+/// attachments plus desktop captures through the bridge. Capability
+/// revocation restores the separate describer without a restart.
+@tag("docker")
+test "native images are bounded and unknown models keep the describer" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let fallback_chat = fake.chat("text-only", ["juniper"])
+            let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [])
+            within(fake,chat,c,120_000,"the bridge follows both image chats",{ w => w.follows()>=3 })
+            let _ = asked(fake, chat, c, "hello", { w, t => ended_turn(w, chat, t) })
+            sees_images(fake, [fragment.bridge.tests.support.model.CHEAP_ID.clone(), fragment.bridge.tests.support.model.FALLBACK_ID.clone()])
+            let t = clock.now()
+            while !juniper_config(c).contains("supports_vision: true") {
+                if clock.now() - t >= os.secs(40) {
+                    lost(c, "capabilities reached the profile: ${juniper_config(c)}")
+                }
+                let _ = task.sleep(os.ms(250))
+            }
+            let checked = hermes_python(c, ["HERMES_HOME=/data/hermes/profiles/juniper--k3x9"], r#"
+import base64, copy, io, json
+from pathlib import Path
+from PIL import Image
+from hermes_cli.plugins import discover_plugins, has_middleware
+discover_plugins()
+assert has_middleware('llm_request')
+from agent import image_routing
+from tools.vision_tools import _native_tool_result_images
+from hermes_cli.middleware import apply_llm_request_middleware
+cfg = {'auxiliary': {'vision': {'provider': 'custom', 'model': 'vision'}},
+       'providers': {'custom': {'models': {'sees': {'supports_vision': True}, 'blind': {'supports_vision': False}}}}}
+assert image_routing.decide_image_input_mode('custom', 'sees', cfg) == 'native'
+assert _native_tool_result_images('custom', 'sees', cfg)
+assert image_routing.decide_image_input_mode('custom', 'blind', cfg) == 'text'
+assert not _native_tool_result_images('custom', 'blind', cfg)
+assert cfg['auxiliary']['vision']['model'] == 'vision', 'backend remains configured'
+from agent.models_dev import _models_dev_id
+assert _models_dev_id('custom', config={'providers': {'custom': {'catalog_provider': 'openrouter'}}}) == 'openrouter'
+im = Image.effect_noise((2400, 1800), 100).convert('RGB')
+buf = io.BytesIO()
+im.save(buf, format='PNG')
+original = buf.getvalue()
+url = 'data:image/png;base64,' + base64.b64encode(original).decode()
+request = {'messages': [{'role': 'user' if i % 2 else 'tool', 'content': [{'type': 'image_url', 'image_url': {'url': url}}]} for i in range(7)]}
+before = copy.deepcopy(request)
+result = apply_llm_request_middleware(request).payload
+assert request == before, 'canonical input is untouched'
+parts = [p for m in result['messages'] for p in m['content']]
+images = [p for p in parts if p.get('type') == 'image_url']
+assert len(images) == 4
+assert all(len(p['image_url']['url']) <= 256*1024 for p in images)
+for part in images:
+    resized = Image.open(io.BytesIO(base64.b64decode(part['image_url']['url'].split(',',1)[1])))
+    assert max(resized.size) <= 1568
+    factor = 2400 / resized.width
+    assert any(f'multiply any coordinates you report by {factor:.2f}' in p.get('text','') for p in parts), 'resized pixels retain their coordinate mapping'
+assert all(m['content'][0]['type'] == 'text' for m in result['messages'][:3]), 'oldest images retire first'
+assert apply_llm_request_middleware(request).payload == result, 'retry starts from the same history'
+class NoCopy:
+    def __deepcopy__(self, memo):
+        raise TypeError('SDK shallow-copy fallback')
+request['test_handle'] = NoCopy()
+shallow = apply_llm_request_middleware(request).payload
+assert request['messages'] == before['messages'], 'shallow-copy fallback also preserves canonical history'
+assert sum(p.get('type') == 'image_url' for m in shallow['messages'] for p in m['content']) == 4
+request.pop('test_handle')
+transparent = Image.new('RGBA', (2400,1800), (0,0,0,0))
+transparent.paste((0,0,0,255), (100,100,1400,900))
+buf = io.BytesIO()
+transparent.save(buf, format='PNG')
+alpha_url = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode()
+alpha_request = {'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':alpha_url}}]}]}
+alpha_parts = apply_llm_request_middleware(alpha_request).payload['messages'][0]['content']
+alpha_image = next(p for p in alpha_parts if p.get('type') == 'image_url')['image_url']['url']
+alpha_pixels = Image.open(io.BytesIO(base64.b64decode(alpha_image.split(',',1)[1])))
+assert alpha_pixels.mode == 'RGBA' and alpha_pixels.getchannel('A').getextrema() == (0,255), 'transparent PNG pixels remain distinguishable'
+bad = {'messages': [{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,YmFk'}}]}]}
+assert apply_llm_request_middleware(bad).payload['messages'][0]['content'][0]['type'] == 'text'
+print(json.dumps({'images':len(images),'largest':max(len(p['image_url']['url']) for p in images),'original':len(original)}))
+"#)
+            assert js.at(checked, "images") == js.of(4u64)
+            assert base.must(js.at(checked, "largest").as_u64(), "it is there") <= 256 * 1024
+            let before = model.calls().len()
+            let sha = put_blob(fake, chat, "image/png", fragment.bridge.tests.support.model.IMAGE)
+            let attachments = seq.map(seq.range(0, 6), { i => js.obj([
+                ("name", js.of("picture$i.png")),
+                ("type", js.text("image/png")),
+                ("size", js.of(fragment.bridge.tests.support.model.IMAGE.len())),
+                ("sha256", js.of(sha)),
+            ])
+            })
+            let said = fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([("text", js.text("inspect these attachments")), ("attachments", js.list(attachments))]))
+            let turn = turn_of("juniper--k3x9", chat, said)
+            within(fake, chat, c, 90_000, "the native attachment reply", { w => ended_turn(w, chat, turn) })
+            let _ = asked(fake, chat, c, "look at your screen", { w, t => ended_turn(w, chat, t) })
+            let calls = model.calls()[before..].to_vec()
+            assert !calls.any({ c => c.model == "vision" }) // native models never ask the describer
+            assert calls.any({ c => images_of(c.body, "user") > 0 }) // the actual main model sees the attachments
+            assert calls.any({ c => images_of(c.body, "tool") > 0 }) // the actual main model sees its screenshot
+            assert calls.all({ c => images_of(c.body, "user") + images_of(c.body, "tool") <= 4 })
+            sees_images(fake, [])
+            let t = clock.now()
+            while !juniper_config(c).contains("supports_vision: false") {
+                assert (clock.now() - t)<os.secs(40) // native capability revoked
+                let _ = task.sleep(os.ms(250))
+            }
+            let before = model.calls().len()
+            // A fresh chat forces a fresh capture: Hermes deliberately deduplicates
+            // an unchanged screen within a session, including its auxiliary call.
+            let _ = asked(fake, fallback_chat, c, "look at your screen", { w, t => ended_turn(w, fallback_chat, t) })
+            let after = model.calls()[before..].to_vec()
+            if !after.any({ c => c.model == "vision" }) {
+                let diagnostic = seq.map(after, { c => "${c.model}: ${images_of(c.body, "user")} of the user's images, ${images_of(c.body, "tool")} of its tools'" })
+                lost(c, "a text-only model uses its configured describer: ${base.quoted_all(diagnostic)}; the model saw ${model_saw(model, before)}; config: ${juniper_config(c)}; log: ${last_lines(c.logs(), 80)}")
+            }
+            assert times_in(c.logs(), "\"boot.init\"") == 1
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// juniper's profile's config, as Hermes reads it.
+fn juniper_config(c: Container) -> str needs { bridge.All } {
+    c.exec_out(["cat", "/data/hermes/profiles/juniper--k3x9/config.yaml"])
+}
+
+/// How many images the messages of `role` in a request carry.
+priv fn images_of(body: std.json.Value, role: str) -> u64 {
+    let n = 0u64
+    for m in js.items(js.at(body, "messages")) {
+        if js.word(m, "role") == role {
+            n += seq.keep(js.items(js.at(m, "content")), { p => js.word(p, "type") == "image_url" }).len()
+        }
+    }
+    n
+}
+
+/// A person's PNG and PDF reach real Hermes together. The model must be
+/// told usable paths even with native vision, copy the original bytes into
+/// its app through its terminal, and send both back as chat attachments.
+@tag("docker")
+test "chat attachments have tool usable paths with native images" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            sees_images(fake, [fragment.bridge.tests.support.model.CHEAP_ID.clone(), fragment.bridge.tests.support.model.FALLBACK_ID.clone()])
+            let chat = fake.chat("talk", ["juniper"])
+            let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [])
+            within(fake, chat, c, 120_000, "the bridge follows the attachment chat", { w => w.follows() >= 2 })
+            let pdf = base.sure((try std.enc.hex_decode_vec(EMBED_CHAT_PREVIEW_PDF)), "the preview's bytes")
+            let refs: Vec<std.json.Value> = []
+            for (name, mime, bytes) in [("logo.png", "image/png", fragment.bridge.tests.support.model.IMAGE.to_vec()), ("guide.pdf", "application/pdf", pdf)] {
+                let sha = put_blob(fake, chat, mime, bytes)
+                refs.push(js.obj([("name", js.of(name)), ("type", js.of(mime)), ("size", js.of(bytes.len())), ("sha256", js.of(sha))]))
+            }
+            let said = fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([("text", js.text("put this image into my app, with the PDF beside it")), ("attachments", js.list(refs.clone()))]))
+            let turn = turn_of("juniper--k3x9", chat, said)
+            within(fake, chat, c, 90_000, "the attachment copy turn ends", { w => ended_turn(w, chat, turn) })
+            let calls = model.calls()
+            let inbound = base.must(heard_in(calls, "put this image into my app"), "the person's turn reached the model")
+            let text = content_text(inbound)
+            os.warn("attachment turn text: $text")
+            assert text.contains("put this image into my app, with the PDF beside it\n[paul sent a file: 'logo.png'") // the caption precedes the file notes in the new message: {text}
+            assert !text.contains("[New message]") // attachments create no channel-context wrapper: {text}
+            assert js.items(js.at(inbound, "content")).any({ p => js.word(p, "type") == "image_url" }) // the image reaches the native model
+            for a in refs {
+                let path = "/tmp/bridge-media/${js.word(a, "sha256")}"
+                let hash = c.exec_out(["sha256sum", path.clone()])
+                assert hash.starts_with(js.word(a, "sha256")) // the bridge already downloaded the original: {hash}
+            }
+            let copied = c.exec_out(["sha256sum", "/data/work/juniper--k3x9/app/public/logo.png", "/data/work/juniper--k3x9/app/public/guide.pdf"])
+            os.warn("copied originals: $copied")
+            for a in refs {
+                assert copied.contains(js.word(a, "sha256")) // the terminal copied the original bytes: {copied}
+            }
+            {
+                let w = fake.seen()
+                let sent = seq.flat_map(replies_of(w, chat, turn), { r => js.items(js.at(r, "attachments")) })
+                assert sent.len() == 2 // both files arrive in chat once: {sent:?}
+                for a in refs {
+                    assert sent.any({ s => s == a })
+                }
+            }
+            assert !calls.any({ call => call.model == "vision" }) // file paths do not turn off native vision
+            for a in refs {
+                let path = "/tmp/bridge-media/${js.word(a, "sha256")}"
+                assert text.lines().any({ line => line.contains(path) && line.contains(js.word(a, "name")) && line.contains(js.word(a, "type")) }) // a consistent note must map the original name and MIME to its local path: {text}
+            }
+            // A file without words is a new message containing its file note.
+            let before = model.calls().len()
+            let said = fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([("text", js.text("")), ("attachments", js.list([refs[1].clone()]))]))
+            let turn = turn_of("juniper--k3x9", chat, said)
+            within(fake, chat, c, 90_000, "the file-only turn ends", { w => ended_turn(w, chat, turn) })
+            let calls = model.calls()
+            let (text, _) = base.must(asked_with(calls[before..], "[paul sent a file: 'guide.pdf'"), "the file-only message reached the model")
+            let path = "/tmp/bridge-media/${js.word(refs[1], "sha256")}"
+            assert text.contains("[paul sent a file: 'guide.pdf' (application/pdf). It is on your computer at: $path]") // the file note is the new message: {text}
+            assert !text.contains("put this image into my app") // the file-only message is its own request: {text}
+            assert !text.contains("[New message]") // the file note creates no empty new-message section: {text}
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (FIN-405): a 64 MiB file, past Hermes' own 25 MiB, reaches real
+/// Hermes by its path alone. The bridge streams it to disk (its peak memory
+/// stays well under the file's size), Hermes is handed no media to read
+/// whole, and the agent's terminal reads the original bytes at the path.
+@tag("docker")
+test "a large attachment reaches hermes by its path" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [])
+            within(fake, chat, c, 120_000, "the bridge follows the chat", { w => w.follows() >= 2 })
+            let size = 64u64 * 1024 * 1024
+            let sha = put_blob(fake, chat, "video/mp4", fragment.bridge.tests.support.big(size))
+            let path = "/tmp/bridge-media/$sha"
+            let before = model.calls().len()
+            let said = fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([
+                ("text", js.of("run: sha256sum $path")),
+                ("attachments", js.list([js.obj([("name", js.text("film.mp4")), ("type", js.text("video/mp4")), ("size", js.of(size)), ("sha256", js.of(sha))])])),
+            ]))
+            let turn = turn_of("juniper--k3x9", chat, said)
+            within(fake, chat, c, 180_000, "the large file's turn ends", { w => ended_turn(w, chat, turn) })
+            {
+                let w = fake.seen()
+                let said: Vec<str> = seq.filter_map(replies_of(w, chat, turn), { r => js.at(r, "text").as_str() })
+                assert said.any({ t => t.contains("$sha  $path") }) // the agent's terminal read the original at its path: {said:?}
+            }
+            let calls = model.calls()[before..].to_vec()
+            let inbound = base.must(heard_in(calls, "run: sha256sum"), "the turn reached the model")
+            assert content_text(inbound).contains("[paul sent a file: 'film.mp4' (video/mp4). It is on your computer at: $path]") // {inbound}
+            assert js.items(js.at(inbound, "content")).all({ p => js.word(p, "type") == "text" }) // nothing but words reach the model: {inbound}
+            let peak = c.exec_out(["sh", "-c", "grep VmHWM /proc/$(pgrep -o -x fragment-bridge)/status"])
+            let its = base.words(peak)
+            assert its.len() > 1 // the bridge's peak memory: {peak:?}
+            let kib = base.must(nums.read_u64(its[1]), "the bridge's peak memory")
+            os.warn("the bridge's peak memory: $kib KiB, for a ${size / 1024} KiB file")
+            assert kib * 1024 < size / 2 // streamed, never whole in memory: {kib} KiB
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (FIN-508, a session per room): real Hermes keeps a conversation
+/// per room of an agent's door. What the door heard in one room is never
+/// in another room's conversation, and the same room's next message is in
+/// its own, with what was said there before. Method: a word said in one
+/// room, then each room asked; the model's requests say what each
+/// conversation held.
+@tag("docker")
+test "real hermes keeps a conversation per room" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let door = fake.connector("slack", "juniper", .Some("slack"))
+            // announced on the agent's `tasks`, as the platform does a chat it joins
+            // (the image lists its chats again only every 5 minutes)
+            fake.with({ mut w => let _ = w.append("juniper--k3x9", "tasks", "npub1paul", js.obj([("kind", js.text("joined")), ("fragment", js.of(door))])) })
+            within(fake, chat, c, 120_000, "the bridge follows the door's chat", { w => w.follows() >= 3 })
+            for (room, text) in [("C0123", "remember the word persimmon"), ("D0789", "which word did I ask you to remember"), ("C0123", "say that word again")] {
+                let body = js.obj([
+                    ("text", js.of(text)),
+                    ("to", js.list([js.text("npub1juniper")])),
+                    ("heard", js.obj([("via", js.text("slack")), ("from", js.text("U0456")), ("name", js.text("Maple"))])),
+                    ("room", js.obj([("id", js.of(room)), ("name", js.of("#${std.text.lower(room)}"))])),
+                ])
+                let t = turn_of("juniper--k3x9", door, fake.say_as_door(door, "npub1slack", body))
+                within(fake, door, c, 180_000, text, { w => ended_turn(w, door, t) })
+            }
+            let calls = model.calls()
+            let other = conversation(calls, "which word did I ask you to remember")
+            assert !other.contains("persimmon") // another room's conversation holds nothing of the first's: {other}
+            assert other.contains("Maple · Slack · #d0789") && other.contains("You are in Slack #d0789") // said by its speaker, told where: {other}
+            let same = conversation(calls, "say that word again")
+            assert same.contains("remember the word persimmon") // the same room's conversation holds what was said there: {same}
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Every message of the model's request that answered `asked`.
+priv fn conversation(calls: [fragment.bridge.tests.support.model.Call], asked: str) -> str needs { bridge.All } {
+    for c in calls {
+        if !c.path.ends_with("/chat/completions") {
+            continue
+        }
+        let messages = js.items(js.at(c.body, "messages"))
+        let theirs = seq.last(seq.keep(messages, { m => js.word(m, "role") == "user" }))
+        if theirs is .Some(m) && content_text(m).contains(asked) {
+            return std.text.join(seq.map(seq.keep(messages, { m => js.word(m, "role") != "system" }), { m => content_text(m) }), "\n")
+        }
+    }
+    fragment.bridge.tests.support.broken("a request answered ${base.quoted(asked)}")
+}
+
+/// A container of our Hermes image whose repos are synced every 2 s.
+priv fn synced(fake: fragment.bridge.tests.support.fake.Fake, model: fragment.bridge.tests.support.model.Model) -> Container needs { bridge.All } {
+    Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [("HERMES_BOOT_SYNC_MS", "2000")])
+}
+
+/// Whose `path` is in `c`.
+priv fn owner_of(c: Container, path: str) -> str needs { bridge.All } {
+    base.trimmed(c.exec_out(["stat", "-c", "%U", path.clone()]))
+}
+
+/// Goal (M17, FIN-542): nothing of a Claude agent's self is the computer's
+/// alone. Its `SOUL.md` reaches its working folder, which its `AGENTS.md`
+/// imports, and what it writes of itself (Claude Code's auto memory, its
+/// own `CLAUDE.md`) is committed to its agent fragment, the memory as
+/// `memories/claude/`. Restart on a new computer, `/data` empty: before
+/// the bridge runs its first turn, all of it is back, the agent's own (the
+/// user Claude Code runs as). No model call, and no Claude Code: the boot
+/// syncs the folders Claude Code keeps them in.
+@tag("docker")
+test "a claude agents self outlasts its computer" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", [])
+            fake.add_agent_with("rowan", r#"{"tier":"cheap","runtime":"claude"}"#)
+            put_quietly(fake, "rowan--k3x9", "SOUL.md", b"You are Rowan, a builder.\n")
+            let (its, memory) = ("/data/work/rowan--k3x9", "/data/hermes/.claude/projects/-data-work-rowan--k3x9/memory")
+
+            let c = synced(fake, model)
+            ready_with(c, r#""rowan--k3x9":"claude""#, 120_000, "the ready file never named rowan")
+            assert c.exec_out(["cat", "$its/SOUL.md"]) == "You are Rowan, a builder.\n" // its soul in its folder before its first turn
+            assert !c.exec(["test", "-d", "/data/hermes/profiles/rowan--k3x9"]) // no Hermes profile
+            // Claude Code writes a memory, and the agent its own notes, as the agents' user
+            let wrote = "mkdir -p $memory && printf -- '- [Tomatoes](tomatoes.md)\\n' > $memory/MEMORY.md && printf 'Paul likes tomatoes.\\n' > $memory/tomatoes.md && printf '@AGENTS.md\\nMy own notes.\\n' > $its/CLAUDE.md"
+            assert c.exec(["/command/s6-setuidgid", "hermes", "sh", "-c", wrote.clone()])
+            let t = clock.now()
+            while !is_committed(fake, "rowan--k3x9", "memories/claude/tomatoes.md") || !is_committed(fake, "rowan--k3x9", "CLAUDE.md") {
+                if clock.now() - t >= os.secs(60) {
+                    lost(c, "never committed: ${last_lines(c.logs(), 80)}")
+                }
+                let _ = task.sleep(os.ms(500))
+            }
+            assert committed(fake.seen(), "rowan--k3x9", "memories/claude/MEMORY.md") == "- [Tomatoes](tomatoes.md)\n"
+            assert committed(fake.seen(), "rowan--k3x9", "CLAUDE.md") == "@AGENTS.md\nMy own notes.\n"
+            assert !is_committed(fake, "rowan--k3x9", "memories/MEMORY.md") // its own folder, not Hermes' index
+            c.drop()
+
+            // a new computer, its /data empty
+            let c = synced(fake, model)
+            ready_with(c, r#""rowan--k3x9":"claude""#, 120_000, "the ready file never named rowan again")
+            assert c.exec_out(["cat", "$memory/MEMORY.md"]) == "- [Tomatoes](tomatoes.md)\n" // its memory back before its first turn
+            assert c.exec_out(["cat", "$memory/tomatoes.md"]) == "Paul likes tomatoes.\n"
+            assert c.exec_out(["cat", "$its/CLAUDE.md"]) == "@AGENTS.md\nMy own notes.\n"
+            assert c.exec_out(["cat", "$its/SOUL.md"]) == "You are Rowan, a builder.\n"
+            for p in ["$memory/MEMORY.md", memory.clone(), "/data/hermes/.claude", "$its/CLAUDE.md", its.clone()] {
+                assert owner_of(c, p) == "hermes" // the agents' own, as Claude Code runs: {p}
+            }
+            // another Claude agent assigned while it runs: its soul is in its
+            // folder by the time the ready file names it
+            fake.add_agent_with("hazel", r#"{"tier":"cheap","runtime":"claude"}"#)
+            put_quietly(fake, "hazel--k3x9", "SOUL.md", b"You are Hazel.\n")
+            ready_with(c, r#""hazel--k3x9":"claude""#, 60_000, "the ready file never named hazel")
+            assert c.exec_out(["cat", "/data/work/hazel--k3x9/SOUL.md"]) == "You are Hazel.\n" // its soul before the bridge runs it
+            assert files_kept(fake, "rowan--k3x9") == ["CLAUDE.md", "SOUL.md", "agent.json", "memories/claude/MEMORY.md", "memories/claude/tomatoes.md"] // main whole: nothing deleted by the empty disk
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (FIN-1224): a Codex agent on our Hermes image, as a Claude agent
+/// is (`a_working_folder_agents_self_outlasts_its_computer`).
+@tag("docker")
+test "a codex agents self outlasts its computer" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        a_working_folder_agents_self_outlasts_its_computer("codex", fragment.bridge.runtime.codex.INSTALL_ASK.clone())
+    }
+}
+
+/// Goal (FIN-1225): an Antigravity agent on our Hermes image, as a Codex
+/// agent is (`a_working_folder_agents_self_outlasts_its_computer`).
+@tag("docker")
+test "an antigravity agents self outlasts its computer" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        a_working_folder_agents_self_outlasts_its_computer("antigravity", fragment.bridge.runtime.antigravity.INSTALL_ASK.clone())
+    }
+}
+
+/// An agent on `runtime`, a CLI that reads `AGENTS.md` in its working
+/// folder (Codex, Antigravity), on our Hermes image, as a Claude agent is:
+/// its `SOUL.md` reaches its working folder before its first turn, and the
+/// notes it writes there (`NOTES.md`) are committed to its agent fragment.
+/// Its first turn runs the person's CLI, which isn't installed here: it
+/// asks on a card to install it, in its words (`install_ask`). Restart on a
+/// new computer, `/data` empty: its soul and notes are back before the
+/// bridge runs it, the agents' own. No model call, and no CLI.
+fn a_working_folder_agents_self_outlasts_its_computer(runtime: str, install_ask: str) needs { bridge.All } {
+    let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+    let ground = fragment.bridge.tests.support.Stage.new()
+    let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+    scope {
+        let running = fork { ground.run() }
+        let serving = fork { model.run() }
+        let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", [])
+        let chat = fake.chat("garden", ["ash"])
+        fake.add_agent_with("ash", "{\"runtime\":\"$runtime\"}")
+        put_quietly(fake, "ash--k3x9", "SOUL.md", b"You are Ash, a gardener.\n")
+        let work = "/data/work/ash--k3x9"
+        let named = "\"ash--k3x9\":\"$runtime\""
+
+        let c = synced(fake, model)
+        ready_with(c, named, 120_000, "the ready file never named ash")
+        holds(c, c.exec_out(["cat", "$work/SOUL.md"]) == "You are Ash, a gardener.\n", "its soul in its folder before its first turn")
+        holds(c, !c.exec(["test", "-d", "/data/hermes/profiles/ash--k3x9"]), "no Hermes profile")
+        // its first turn: the person's CLI, not installed, asked for on a card
+        let asked = says(fake, chat, "plan my beds")
+        let turn = turn_of("ash--k3x9", chat, asked)
+        let t = clock.now()
+        while !asks_install(fake.seen(), chat, turn) {
+            holds(c, clock.now() - t < os.secs(120), "ash's $runtime turn never came")
+            let _ = task.sleep(os.ms(200))
+        }
+        let card = seq.keep(work_of(fake.seen(), chat, "turn.prompt", turn), { p => js.word(p, "prompt") == "install" })
+        holds(c, js.word(card[0], "text") == install_ask, "its card asks to install its CLI: ${listed(card)}")
+        // the agent writes its own notes, as the agents' user
+        holds(c, c.exec(["/command/s6-setuidgid", "hermes", "sh", "-c", "printf 'Beds face south.\\n' > $work/NOTES.md"]), "its notes written")
+        let t = clock.now()
+        while !is_committed(fake, "ash--k3x9", "NOTES.md") {
+            holds(c, clock.now() - t < os.secs(60), "never committed")
+            let _ = task.sleep(os.ms(500))
+        }
+        holds(c, committed(fake.seen(), "ash--k3x9", "NOTES.md") == "Beds face south.\n", "its notes committed as it wrote them")
+        holds(c, !is_committed(fake, "ash--k3x9", "AGENTS.md"), "what the computer writes stays the computer's")
+        c.drop()
+
+        // a new computer, its /data empty
+        let c = synced(fake, model)
+        ready_with(c, named, 120_000, "the ready file never named ash again")
+        holds(c, c.exec_out(["cat", "$work/NOTES.md"]) == "Beds face south.\n", "its notes back before its first turn")
+        holds(c, c.exec_out(["cat", "$work/SOUL.md"]) == "You are Ash, a gardener.\n", "its soul back")
+        for p in ["$work/NOTES.md", work.clone()] {
+            holds(c, owner_of(c, p) == "hermes", "the agents' own, as its CLI runs: $p")
+        }
+        let kept = files_kept(fake, "ash--k3x9")
+        holds(c, kept == ["NOTES.md", "SOUL.md", "agent.json"], "main whole: nothing deleted by the empty disk: ${base.quoted_all(kept)}")
+        c.drop()
+        fake.free()
+        model.stop()
+        std.tasks.Task.join_ok(move serving)
+        ground.end()
+        std.tasks.Task.join_ok(move running)
+    }
+    model.free()
+    ground.free()
+}
+
+/// `turn`'s first Claude turn (Claude Code's install card, none being
+/// installed here): by then `label`'s soul is in its folder.
+fn claude_turn_after_its_soul(fake: fragment.bridge.tests.support.fake.Fake, c: Container, chat: str, turn: str, label: str) needs { bridge.All } {
+    let t = clock.now()
+    while !asks_install(fake.seen(), chat, turn) {
+        holds(c, clock.now() - t < os.secs(120), "$label's Claude turn never came")
+        let _ = task.sleep(os.ms(100))
+    }
+    holds(c, c.exec(["test", "-f", "/data/work/$label--k3x9/SOUL.md"]), "a Claude turn of $label's ran before its files were restored")
+}

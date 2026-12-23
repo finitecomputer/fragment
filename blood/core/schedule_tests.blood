@@ -1,0 +1,260 @@
+namespace fragment.core.schedule
+
+priv const MINUTE: i64 = 60_000
+// 2026-09-23 12:34:56 UTC
+priv const NOW: i64 = 1_790_166_896_000
+
+priv fn add(cron: str, move record: std.json.Value) -> fragment.proto.AddSchedule {
+    fragment.proto.AddSchedule { cron: cron.clone(), channel: "tasks", record, when: .None }
+}
+
+priv fn channel(post: Option<fragment.proto.Role>, from: Option<fragment.proto.IdentityKind>) -> fragment.proto.ChannelDecl {
+    fragment.proto.ChannelDecl { read: fragment.proto.Role.Viewer, post, signed_in: false, from, listed: .None, newest: [] }
+}
+
+/// An object with a key before the reserved one, or after it.
+priv fn named(before: str) -> std.json.Value {
+    js.obj([(before.clone(), shape.of(1i64)), (fragment.proto.RESERVED_KEY.clone(), shape.of(2i64))])
+}
+
+priv fn refused(a: fragment.proto.AddSchedule) -> Refusal {
+    base.refusal((try check(a)))
+}
+
+/// A record serde_json will not keep as raw JSON, kept as canonical
+/// JSON (an object whose least key is `fragment_proto::RESERVED_KEY`),
+/// is refused at its add, 400; with a key before it, it is kept.
+test "a record serde json will not keep is refused" {
+
+    let refused = base.refusal((try check(add("0 * * * *", named("b")))))
+    assert (refused is .Unkept(_)) && refused.code() == fragment.proto.ErrorCode.InvalidRequest // {refused}
+    assert "$refused".contains(fragment.proto.RESERVED_KEY) // {refused}
+    assert (try check(add("0 * * * *", named("!")))).is_ok()
+}
+
+/// Valid: an hourly, a weekday and a quarter-hourly schedule, kept with
+/// its cron's fields one space apart and its record as canonical JSON
+/// (its keys in order: the same record however it was written); the
+/// bounds' own values pass.
+test "valid" {
+    let c = check(add(" 0  *  * * * ", js.obj([("text", js.text("check the shelf")), ("kind", js.text("routine"))])))?
+    assert (c.expr, c.channel, c.body) == ("0 * * * *", "tasks", r#"{"kind":"routine","text":"check the shelf"}"#)
+    assert (try check(add("30 9 * * mon-fri", js.obj([("kind", js.text("tick"))])))).is_ok()
+    assert (try check(add("*/15 * * * *", js.text("ping")))).is_ok() // every 15 minutes is the bound's own; any JSON is a record
+    let pad = fragment.proto.limits.RECORD_SCHEDULE_BODY_MAX_BYTES - r#"{"t":""}"#.len()
+    assert (try check(add("0 * * * *", js.obj([("t", shape.of(std.text.repeat("w", pad)))])))).is_ok() // the record's bound is its own
+    let editor = channel(.Some(fragment.proto.Role.Editor), .None)
+    assert (try admit_channel("tasks", .Some(editor.clone()), false, fragment.proto.Role.Editor)).is_ok()
+    assert (try admit_channel("tasks", .Some(editor), false, fragment.proto.Role.Owner)).is_ok()
+}
+
+/// Invalid: each bound refused, with its typed refusal and the code the
+/// platform answers it with.
+test "invalid" {
+
+    assert (refused(add("0 * * *", js.obj([]))) is .Cron(_))
+    assert (refused(add("0 9 * * 0", js.obj([]))) is .Cron(_)) // weekday 0 is the parser's refusal
+    assert refused(add("*/5 * * * *", js.obj([]))) == Refusal.TooOften(5)
+    assert refused(add("* * * * *", js.obj([]))) == Refusal.TooOften(1)
+    assert refused(add("0,10 * * * *", js.obj([]))) == Refusal.TooOften(10)
+    assert refused(add("*/25 * * * *", js.obj([]))) == Refusal.TooOften(10) // across the hour
+    let pad = fragment.proto.limits.RECORD_SCHEDULE_BODY_MAX_BYTES - r#"{"t":""}"#.len() + 1
+    assert refused(add("0 * * * *", js.obj([("t", shape.of(std.text.repeat("w", pad)))]))) == Refusal.RecordTooLarge(fragment.proto.limits.RECORD_SCHEDULE_BODY_MAX_BYTES + 1)
+    let editor = channel(.Some(fragment.proto.Role.Editor), .None)
+    assert base.refusal((try admit_channel("events", .None, true, fragment.proto.Role.Owner))) == Refusal.TakesNoPosts("events")
+    assert base.refusal((try admit_channel("nope", .None, false, fragment.proto.Role.Owner))) == Refusal.NoChannel("nope")
+    assert base.refusal((try admit_channel("log", .Some(channel(.None, .None)), false, fragment.proto.Role.Owner))) == Refusal.TakesNoPosts("log")
+    assert base.refusal((try admit_channel("work", .Some(channel(.Some(fragment.proto.Role.Editor), .Some(fragment.proto.IdentityKind.Agent))), false, fragment.proto.Role.Owner))) == Refusal.FromMembers("work")
+    assert base.refusal((try admit_channel("tasks", .Some(editor), false, fragment.proto.Role.Viewer))) == Refusal.BelowPostRole { channel: "tasks", post: fragment.proto.Role.Editor }
+    assert Refusal.RecordTooLarge(5000).code() == fragment.proto.ErrorCode.TooLarge
+    assert (Refusal.BelowPostRole { channel: "tasks", post: fragment.proto.Role.Editor }).code() == fragment.proto.ErrorCode.Forbidden
+    for r in [Refusal.Cron("x"), Refusal.TooOften(5), Refusal.NoChannel("x"), Refusal.TakesNoPosts("x"), Refusal.FromMembers("x")] {
+        assert r.code() == fragment.proto.ErrorCode.InvalidRequest // {r}
+    }
+    assert "${Refusal.TooOften(5)}".contains("fires 5 minutes apart at its closest; a scheduled record fires at most every 15 minutes")
+}
+
+/// Invalid: a scheduled record relays no one. `relayed` at all (as
+/// `door::relays` reads it: well-formed, malformed or null, at the top
+/// level only) is refused at its add, 403 as a post's would be, and a
+/// stored one (kept before this refusal) is refused at its fire; a record
+/// that only mentions it deeper, an ordinary one and an agent's routine
+/// pass both.
+test "a scheduled record relays no one" {
+    let door = js.obj([("via", js.text("simplex")), ("for", js.text("npub1owner")), ("agent", js.text("maple"))])
+    let relaying: Vec<std.json.Value> = [
+        js.obj([("text", js.text("hi")), ("to", js.list([js.text("npub1agent")])), ("relayed", shape.of(door))]),
+        js.obj([
+            ("text", js.text("hi")),
+            ("relayed", js.obj([
+                ("via", js.text("simplex")),
+                ("for", js.text("npub1owner")),
+                ("agent", js.text("maple")),
+                ("at", shape.of(1i64)),
+                ("sig", shape.of(std.text.repeat("ab", 64))),
+            ])),
+        ]),
+        js.obj([("text", js.text("hi")), ("relayed", js.text("the owner"))]),
+        js.obj([("text", js.text("hi")), ("relayed", .Null)]),
+        js.obj([("relayed", js.obj([]))]),
+    ]
+    for record in relaying {
+        assert fragment.core.door.relays(record) // {record}
+        assert base.refusal((try check(add("0 * * * *", record.clone())))) == Refusal.Relays // {record}
+        assert base.refusal((try fires(record))) == Refusal.Relays // stored: {record}
+    }
+    assert Refusal.Relays.code() == fragment.proto.ErrorCode.Forbidden
+    assert "${Refusal.Relays}".contains("relays no one") // {}
+    // nor answers a question (permit.rs `may_answer`): refused at its
+    // add, and a stored one at its fire, which moves on, never failing
+    // the pass; an `answers` naming no seq is its record's own field
+    for record in [js.obj([
+        ("kind", js.text("prompt_response")),
+        ("option", js.text("yes")),
+        ("answers", js.obj([("channel", js.text("work")), ("seq", shape.of(1i64))])),
+    ]), js.obj([("answers", js.obj([("seq", js.text("1"))]))])] {
+        assert base.refusal((try check(add("0 * * * *", record.clone())))) == Refusal.Answers // {record}
+        assert base.refusal((try fires(record))) == Refusal.Answers // stored: {record}
+    }
+    assert Refusal.Answers.code() == fragment.proto.ErrorCode.Forbidden && (try fires(js.obj([("answers", js.list([js.text("a")]))]))).is_ok()
+    let passing: Vec<std.json.Value> = [
+        js.obj([("kind", js.text("routine")), ("text", js.text("check the shelf")), ("chat", js.text("none"))]),
+        js.obj([("source", js.text("schedule")), ("payload", js.text("water the plants"))]),
+        js.obj([("text", js.text("hi")), ("payload", js.obj([("relayed", shape.of(door))]))]),
+        js.text("relayed"),
+        js.list([js.text("relayed")]),
+    ]
+    for record in passing {
+        assert !fragment.core.door.relays(record) // {record}
+        assert (try check(add("0 * * * *", record.clone()))).is_ok() // {record}
+        assert (try fires(record)).is_ok() // {record}
+    }
+}
+
+/// Replay: a fire's key names its schedule and the minute it was due, so
+/// the same fire appends under the same key (and appends once), and no
+/// two fires share one.
+test "a fire appends once" {
+    let due = NOW / MINUTE * MINUTE
+    assert fire_key(3, due) == fire_key(3, due)
+    assert fire_key(3, due) != fire_key(3, due + 60 * MINUTE)
+    assert fire_key(3, due) != fire_key(4, due)
+    assert id_of_fire_key(fire_key(7, due)) == .Some(7)
+    assert id_of_fire_key("post:abc:1") == .None
+    assert id_of_fire_key("schedule:0:1") == .None
+    assert id_of_fire_key("schedule:7:bad") == .None
+}
+
+/// Goal: a manual fire ("Garden now", `fragment schedule fire`) names its
+/// schedule as a tick's fire does, so its agent is told which routine
+/// it runs (`#<id>`) and can edit it in place. Invalid: a manual key
+/// whose time or nonce is not one.
+test "a manual fire names its schedule" {
+    assert id_of_fire_key(manual_fire_key(7, NOW, 0xabc)) == .Some(7)
+    assert id_of_fire_key(manual_fire_key(7, 0, u64.MAX)) == .Some(7)
+    assert manual_fire_key(7, NOW, 1) != fire_key(7, NOW / MINUTE * MINUTE)
+    assert id_of_fire_key("schedule:7:manual") == .None
+    assert id_of_fire_key("schedule:7:manual:x:00000abc") == .None
+    assert id_of_fire_key("schedule:7:manual:1:") == .None
+    assert id_of_fire_key("schedule:7:manual:1:nothex!!") == .None
+    assert id_of_fire_key("schedule:0:manual:1:00000abc") == .None
+}
+
+test "said in words" {
+    for (expr, words) in [
+        ("*/15 * * * *", "every 15 minutes"),
+        ("*/30 * * * *", "every 30 minutes"),
+        ("0 * * * *", "every hour at :00"),
+        ("5 * * * *", "every hour at :05"),
+        ("0 */6 * * *", "every 6 hours at :00 (from midnight UTC)"),
+        ("0 9 * * *", "every day at 09:00 UTC"),
+        ("30 9 * * mon-fri", "every Monday to Friday at 09:30 UTC"),
+        ("0 18 * * 1,7", "every Sunday and Saturday at 18:00 UTC"),
+        ("0 8 * * mon,wed,fri", "every Monday, Wednesday and Friday at 08:00 UTC"),
+        ("0 7 1 * *", "on day 1 of every month at 07:00 UTC"),
+        ("0 0 1 jan *", "every year on January 1 at 00:00 UTC"),
+        ("0 0 25 12 *", "every year on December 25 at 00:00 UTC"),
+        ("*/25 * * * *", "at the times `*/25 * * * *` names (UTC)"),
+        ("0 9,17 * * *", "at the times `0 9,17 * * *` names (UTC)"),
+        ("0 9 * * */2", "at the times `0 9 * * */2` names (UTC)"),
+    ] {
+        assert said(expr) == words // {expr}
+    }
+}
+
+/// A schedule's record is shown as its channel's records are: to a
+/// role that may read the channel, and to no one less (a viewer sees
+/// no record of an editors' or an owner's channel). One whose channel
+/// is no longer declared, to its owner alone.
+test "a schedule shows as its channel reads" {
+    let roles = [fragment.proto.Role.Public, fragment.proto.Role.Viewer, fragment.proto.Role.Editor, fragment.proto.Role.Owner]
+    for read in roles {
+        for role in roles {
+            assert shown(role, .Some(read)) == role >= read // {role:?} on a channel {read:?} reads
+        }
+    }
+    assert !shown(fragment.proto.Role.Viewer, .Some(fragment.proto.Role.Editor)) // a viewer sees no schedule of an editors' channel
+    assert !shown(fragment.proto.Role.Editor, .Some(fragment.proto.Role.Owner)) // an editor sees no schedule of an owner's channel
+    assert shown(fragment.proto.Role.Viewer, .Some(fragment.proto.Role.Viewer)) // a viewer sees one of a viewers' channel
+    assert shown(fragment.proto.Role.Owner, .None) && !shown(fragment.proto.Role.Editor, .None) && !shown(fragment.proto.Role.Viewer, .None) // a channel no longer declared: its owner alone
+}
+
+test "when guard validation and matching" {
+    let valid_when = fragment.proto.ScheduleWhen {
+        fragment: .Some("eng-brain--k3x9"),
+        op: "gardener_check",
+        input: .Some(js.obj([("agent", js.text("juniper--m4p2"))])),
+        field: "due",
+    }
+    let checked = check(fragment.proto.AddSchedule { cron: "0 9 * * *", channel: "tasks", record: js.obj([("kind", js.text("routine")), ("text", js.text("garden"))]), when: .Some(valid_when.clone()) })?
+    assert checked.when == .Some(valid_when)
+    assert (checked.when_json is .Some(j) && j.contains("\"gardener_check\""))
+
+    // Empty input `{}` normalizes to `None` so replays match.
+    let c_empty = check(fragment.proto.AddSchedule {
+        cron: "0 9 * * *",
+        channel: "tasks",
+        record: js.obj([("kind", js.text("routine")), ("text", js.text("garden"))]),
+        when: .Some(fragment.proto.ScheduleWhen { fragment: .None, op: "pending_captures", input: .Some(js.obj([])), field: "pending" }),
+    })?
+    let c_none = check(fragment.proto.AddSchedule {
+        cron: "0 9 * * *",
+        channel: "tasks",
+        record: js.obj([("kind", js.text("routine")), ("text", js.text("garden"))]),
+        when: .Some(fragment.proto.ScheduleWhen { fragment: .None, op: "pending_captures", input: .None, field: "pending" }),
+    })?
+    assert c_empty.when_json == c_none.when_json
+
+    // Invalid guards are refused.
+    for bad in [
+        fragment.proto.ScheduleWhen { fragment: .Some("not-a-name"), op: "check", input: .None, field: "due" },
+        fragment.proto.ScheduleWhen { fragment: .None, op: "BadOp", input: .None, field: "due" },
+        fragment.proto.ScheduleWhen { fragment: .None, op: "check", input: .None, field: "" },
+        fragment.proto.ScheduleWhen { fragment: .None, op: "check", input: .None, field: "a..b" },
+        fragment.proto.ScheduleWhen { fragment: .None, op: "check", input: .None, field: "a.b.c.d.e.f.g.h.i" },
+        fragment.proto.ScheduleWhen { fragment: .None, op: "check", input: .Some(js.list([shape.of(1i64), shape.of(2i64)])), field: "due" },
+    ] {
+        let err = base.refusal((try check(fragment.proto.AddSchedule { cron: "0 9 * * *", channel: "tasks", record: js.obj([]), when: .Some(bad.clone()) })))
+        assert (err is .When(_)) // expected When refusal, got {err:?}
+        assert err.code() == fragment.proto.ErrorCode.InvalidRequest
+    }
+    let big_input = fragment.proto.ScheduleWhen { fragment: .None, op: "check", input: .Some(js.obj([("pad", shape.of(std.text.repeat("x", fragment.proto.limits.SCHEDULE_WHEN_INPUT_MAX_BYTES)))])), field: "due" }
+    let too_big = base.refusal((try check(fragment.proto.AddSchedule { cron: "0 9 * * *", channel: "tasks", record: js.obj([]), when: .Some(big_input) })))
+    assert (too_big is .WhenInputTooLarge(_))
+    assert too_big.code() == fragment.proto.ErrorCode.TooLarge
+
+    // Truthiness evaluation (`when_matches`).
+    assert when_matches(js.obj([("pending", shape.of(3i64))]), "pending")
+    assert !when_matches(js.obj([("pending", shape.of(0i64))]), "pending")
+    assert !when_matches(js.obj([("pending", shape.of(-1i64))]), "pending")
+    assert when_matches(js.obj([("due", js.yes(true))]), "due")
+    assert !when_matches(js.obj([("due", js.yes(false))]), "due")
+    assert !when_matches(js.obj([("due", .Null)]), "due")
+    assert !when_matches(js.obj([]), "due")
+    assert when_matches(js.obj([("counts", js.obj([("pending", shape.of(1i64))]))]), "counts.pending")
+    assert !when_matches(js.obj([("counts", js.obj([("pending", shape.of(0i64))]))]), "counts.pending")
+    assert when_matches(js.obj([("items", js.list([js.text("a")]))]), "items")
+    assert !when_matches(js.obj([("items", js.list([]))]), "items")
+    assert when_matches(js.obj([("msg", js.text("hi"))]), "msg")
+    assert !when_matches(js.obj([("msg", js.text(""))]), "msg")
+}

@@ -1,0 +1,300 @@
+namespace fragment.cli.home.files
+
+priv const NAME: str = "old-files--k3x9"
+
+priv fn layout() -> fragment.cli.home.layout.Layout {
+    fragment.cli.home.layout.Layout { work: .Some("work"), ..fragment.cli.home.layout.Layout.hermes() }
+}
+
+priv fn text(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+/// What `r` was refused with, whole; nothing when it was not.
+priv fn said<T>(r: Result<T, fcli.Error>) -> str {
+    if r is .Err(e) { e.whole() } else { "" }
+}
+
+/// `left-behind.md` as the fragment holds it.
+priv fn listing(mock: fragment.fakes.codestorage.CodeStorage) -> str {
+    let bytes = base.must(mock.file_at(NAME, "main", LEFT_BEHIND), "what was left")
+    base.sure((try base.utf8(bytes)), "text")
+}
+
+/// 5 MiB counting to `modulus`, over and over.
+priv fn counting(modulus: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(5 * 1024 * 1024)
+    for i in 0..5 * 1024 * 1024u64 {
+        out.push((i % modulus).to_u8())
+    }
+    out
+}
+
+/// Goal: the plan's files land under `files/`, with a files page and
+/// `left-behind.md`; the same again sends nothing; an import cut off
+/// goes on where it stopped. Method: a zip into an empty fragment of
+/// the code.storage fake; again; then a fragment holding some already.
+test "the files land once and a cut import goes on" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        let zip = paths.join(t.v0, "home.zip")
+        fragment.cli.home.source.zip_of(zip, [("work/notes/a.md", text("# a")), ("work/photos/b.png", text("png")), ("work/app/node_modules/x/i.js", text("x")), ("work/w.gguf", text("weights")), ("SOUL.md", text("me"))])
+        let src = fragment.cli.home.open(zip, layout())?
+        defer { src.free() }
+        mock.seed_repo(NAME, [])
+        let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+        let b = bring(c, src, layout(), NAME, .None)?
+        assert (b.files, b.already, b.left) == (2, 0, 2)
+        assert mock.file_at(NAME, "main", "files/notes/a.md") == .Some(text("# a"))
+        assert mock.file_at(NAME, "main", "files/photos/b.png") == .Some(text("png"))
+        assert mock.file_at(NAME, "main", MANIFEST) == .Some(text(MANIFEST_BYTES)) // an empty fragment's page is the files view
+        let left = listing(mock)
+        assert left.contains("`app/node_modules/`") && left.contains("`w.gguf`") // {left}
+        assert mock.paths(NAME, "main").all({ p => !p.contains("SOUL") }) // the home is no work
+        assert mock.refresh_count() >= 1
+
+        let head = mock.branch(NAME, "main")
+        let again = bring(c, src, layout(), NAME, .None)?
+        assert (again.files, again.already) == (0, 2)
+        assert mock.branch(NAME, "main") == head // nothing sent, and the same left-behind.md: no commit lands
+
+        let other = "old-files--b2c3"
+        mock.seed_repo(other, [("fragment.json", text("{\"meta\":{\"title\":\"Mine\"}}")), ("files/notes/a.md", text("# a"))])
+        let cut = bring(c, src, layout(), other, .None)?
+        assert (cut.files, cut.already) == (1, 1) // what is there already is not sent again
+        assert mock.file_at(other, "main", MANIFEST) == .Some(text("{\"meta\":{\"title\":\"Mine\"}}")) // a manifest of its own is kept
+    }) }
+}
+
+/// Goal (2026-11-18: a move's import must never bring its stage through
+/// its computer): from a move's stage, a file kept as a blob is copied
+/// on the platform, stage to blobs, never read here; a small one is
+/// read, as git keeps it; each lands whole. Again, nothing is copied or
+/// read twice. Method: a stage in the code.storage fake, whose copy
+/// route stores a range in a fragment's blobs, counting what its zip
+/// answered and what it copied.
+test "a stages large files are copied on the platform never read here" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        let video = counting(249)
+        let zip = paths.join(t.v0, "stage.zip")
+        fragment.fakes.old_home.zip(zip, [("work/notes/a.md", text("# a")), ("work/videos/trip.mp4", video.clone())])?
+        mock.keep_blobs()
+        mock.seed_repo(NAME, [])
+        mock.seed_stage("old1.p1.1", files.read(zip)?)
+        let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+        let src = fragment.cli.home.open_from(.Some(c.clone()), "stage:old1.p1.1", layout())?
+        defer { src.free() }
+        let b = bring(c, src, layout(), NAME, .None)?
+        assert (b.files, b.already) == (2, 0)
+        let held = base.must(mock.file_at(NAME, "main", "files/videos/trip.mp4"), "the video")
+        let pointer = base.must(fragment.core.blob.parse(held), "the video is a blob's pointer")
+        assert pointer.sha256 == fragment.core.blob.sha256_hex(video) && pointer.size == video.len()
+        assert mock.blob(NAME, pointer.sha256) == .Some(video.clone()) // its bytes in the fragment's blobs
+        assert mock.file_at(NAME, "main", "files/notes/a.md") == .Some(text("# a"))
+        let (copies, copied) = mock.stage_copies()
+        let (_, read) = mock.stage_reads()
+        assert (copies, copied) == (1, video.len()) // the video copied on the platform, once
+        assert read < video.len() // and never read here: {read} bytes read
+        let again = bring(c, src, layout(), NAME, .None)?
+        assert (again.files, again.already, mock.stage_copies().0) == (0, 2, 1) // again: nothing copied twice
+    }) }
+}
+
+/// Goal (Codex on #1388): a stage's file whose bytes are not those its
+/// zip's CRC-32 names (damaged, its directory whole) is never taken for
+/// the old file: a copy on the platform answers its CRC-32, checked as
+/// reading the file checks it, and nothing is committed for it.
+test "a damaged file in a stage is never taken for the old one" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        let video = counting(247)
+        let zip = paths.join(t.v0, "stage.zip")
+        fragment.fakes.old_home.zip(zip, [("work/videos/trip.mp4", video)])?
+        let bytes = files.read(zip)?
+        let whole = fragment.cli.home.source.Source.open(zip)?
+        defer { whole.free() }
+        let start = base.must(whole.span("work/videos/trip.mp4")?, "it is stored as it is").0
+        bytes[start + 100] = bytes[start + 100] ^ 1
+        mock.keep_blobs()
+        mock.seed_repo(NAME, [])
+        mock.seed_stage("old1.p1.1", bytes)
+        let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+        let src = fragment.cli.home.open_from(.Some(c.clone()), "stage:old1.p1.1", layout())?
+        defer { src.free() }
+        let e = said((try bring(c, src, layout(), NAME, .None)))
+        assert e.contains("is not the old file it names") // {e}
+        assert mock.file_at(NAME, "main", "files/videos/trip.mp4").is_none() // nothing committed for it
+    }) }
+}
+
+/// Goal: a file of 1 MiB or more counts as there already only when a
+/// pointer at its path names its size. Invalid: another file's pointer,
+/// a placeholder the size of one.
+test "a pointer must name the file" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let mib = 1024 * 1024u64
+        let two = text(fragment.core.blob.pointer(std.text.repeat("a", 64), 2 * mib))
+        let three = text(fragment.core.blob.pointer(std.text.repeat("a", 64), 3 * mib))
+        mock.seed_repo(NAME, [("files/two.jpg", two), ("files/three.jpg", three), ("files/stub.jpg", text("x")), ("files/small.md", text("abc"))])
+        let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+        let held = fragment.cli.codestorage.Held.new(NAME, fragment.cli.codestorage.Wants.Write)
+        let storage = held.get(c)?
+        let head = storage.branch_head(fragment.cli.codestorage.MAIN)?
+        let listed = storage.list_files(base.must(head.clone(), "a head"))?
+        let there: Map<str, u64> = Map.new<str, u64>()
+        for e in listed.entries {
+            there.insert("${e.path}", e.size)
+        }
+        assert held_already(c, mut held, there, head, picked("files/three.jpg", 3 * mib))? // its pointer names its size
+        assert !held_already(c, mut held, there, head, picked("files/two.jpg", 3 * mib))? // a pointer to a 2 MiB file is not a 3 MiB one's
+        assert !held_already(c, mut held, there, head, picked("files/stub.jpg", 3 * mib))? // a placeholder is no pointer
+        assert held_already(c, mut held, there, head, picked("files/small.md", 3))? && !held_already(c, mut held, there, head, picked("files/new.md", 3))?
+    }) }
+}
+
+priv fn picked(to: str, bytes: u64) -> fragment.cli.home.plan.Picked {
+    fragment.cli.home.plan.Picked { from: "", to: to.clone(), bytes, kind: fragment.cli.home.rules.Kind.Photo }
+}
+
+/// Goal: a manifest another writer made while an import ran is kept.
+/// Method: the import's first commit loses its head to a writer of
+/// `fragment.json` (the fake's competitor).
+test "another writers manifest is kept" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        let zip = paths.join(t.v0, "home.zip")
+        fragment.cli.home.source.zip_of(zip, [("work/notes/a.md", text("# a"))])
+        let src = fragment.cli.home.open(zip, layout())?
+        defer { src.free() }
+        mock.seed_repo(NAME, [("notes.md", text("theirs"))])
+        let theirs = text("{\"meta\":{\"title\":\"Theirs\"}}")
+        mock.sabotage_commit_packs_with(1, [("$MANIFEST", .Some(theirs.clone()))])
+        let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+        let b = bring(c, src, layout(), NAME, .None)?
+        assert b.files == 1
+        assert mock.file_at(NAME, "main", MANIFEST) == .Some(theirs) // the other writer's manifest, not the files page's
+        assert mock.file_at(NAME, "main", "files/notes/a.md") == .Some(text("# a"))
+    }) }
+}
+
+/// Goal: a fragment with no main yet, which another writer gives one
+/// (their own manifest in it) while the import runs, keeps theirs.
+test "a manifest made on a new main is kept" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        let zip = paths.join(t.v0, "home.zip")
+        fragment.cli.home.source.zip_of(zip, [("work/notes/a.md", text("# a"))])
+        let src = fragment.cli.home.open(zip, layout())?
+        defer { src.free() }
+        mock.seed_repo(NAME, [])
+        mock.delete_branch(NAME, "main")
+        let theirs = text("{\"meta\":{\"title\":\"Theirs\"}}")
+        mock.land_before_next_commit([("$MANIFEST", .Some(theirs.clone()))])
+        let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+        assert bring(c, src, layout(), NAME, .None)?.files == 1
+        assert mock.file_at(NAME, "main", MANIFEST) == .Some(theirs) // theirs, not the files page's
+        assert mock.file_at(NAME, "main", "files/notes/a.md") == .Some(text("# a"))
+    }) }
+}
+
+/// Goal: a zip a person made holding one file that may hold a secret
+/// (an `.npmrc` in a project) imports everything else, and its
+/// `left-behind.md` names that file, and why; the file goes nowhere.
+test "a zip with one secret imports the rest" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        let zip = paths.join(t.v0, "home.zip")
+        fragment.cli.home.source.zip_of(zip, [("work/notes/a.md", text("# a")), ("work/proj/.npmrc", text("//registry.npmjs.org/:_authToken=x")), ("work/proj/main.py", text("print(1)"))])
+        let src = fragment.cli.home.open(zip, layout())?
+        defer { src.free() }
+        mock.seed_repo(NAME, [])
+        let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+        let b = bring(c, src, layout(), NAME, .None)?
+        assert (b.files, b.left) == (2, 1)
+        assert mock.file_at(NAME, "main", "files/notes/a.md") == .Some(text("# a"))
+        assert mock.file_at(NAME, "main", "files/proj/main.py") == .Some(text("print(1)"))
+        assert mock.paths(NAME, "main").all({ p => !p.contains(".npmrc") }) // the secret went nowhere
+        let left = listing(mock)
+        assert left.contains("may hold a password or key") && left.contains("`proj/.npmrc`") // {left}
+    }) }
+}
+
+/// Goal: a file past the caller's upload limit, as the platform
+/// advertises it, stays behind, listed with why, and the rest land; run
+/// again, nothing is sent and it is still listed; under a larger limit
+/// it is brought. Invalid before: planned against a blob's most, its
+/// upload was refused (413) and stopped the whole import, every run.
+test "a file past the upload limit stays behind and the rest land" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        let zip = paths.join(t.v0, "home.zip")
+        // small, so each goes in git (the fake keeps no blobs): the rule is
+        // the plan's, whatever the file's size
+        let (clip, photo) = (seq.repeat(118u8, 3_000), seq.repeat(112u8, 2_000))
+        fragment.cli.home.source.zip_of(zip, [("work/notes/a.md", text("# a")), ("work/videos/clip.mp4", clip), ("work/photos/p.png", photo)])
+        let src = fragment.cli.home.open(zip, layout())?
+        defer { src.free() }
+        mock.seed_repo(NAME, [])
+        mock.advertise_upload_max(.Some(2_000))
+        let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+        let b = bring(c, src, layout(), NAME, .None)?
+        assert (b.files, b.left) == (2, 1)
+        assert mock.file_at(NAME, "main", "files/videos/clip.mp4").is_none()
+        assert mock.file_at(NAME, "main", "files/photos/p.png").is_some() && mock.file_at(NAME, "main", "files/notes/a.md").is_some()
+        let left = listing(mock)
+        assert left.contains("## Larger than one upload here may be (2.0 KB) (1 files, 3.0 KB)\n\n- `videos/clip.mp4` (3.0 KB)") // {left}
+
+        let head = mock.branch(NAME, "main")
+        let again = bring(c, src, layout(), NAME, .None)?
+        assert (again.files, again.already, again.left) == (0, 2, 1) // a rerun stops at nothing
+        assert mock.branch(NAME, "main") == head
+
+        mock.advertise_upload_max(.Some(4_000))
+        let more = bring(c, src, layout(), NAME, .None)?
+        assert (more.files, more.already, more.left) == (1, 2, 0) // a larger limit brings it
+        assert mock.file_at(NAME, "main", "files/videos/clip.mp4").map({ move b => b.len() }) == .Some(3_000)
+    }) }
+}
+
+/// A fragment its caller only views is refused before anything is sent.
+test "a fragment only viewed is refused" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        let zip = paths.join(t.v0, "home.zip")
+        fragment.cli.home.source.zip_of(zip, [("work/a.md", text("a"))])
+        let src = fragment.cli.home.open(zip, layout())?
+        defer { src.free() }
+        mock.seed_repo(NAME, [])
+        mock.view_only(NAME, true)
+        let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+        let e = said((try bring(c, src, layout(), NAME, .None)))
+        assert e.contains("editor") // {e:#}
+        assert mock.paths(NAME, "main").is_empty()
+    }) }
+}
+
+test "what stayed behind listed by reason" {
+    let plan = fragment.cli.home.plan.Plan {
+        root: .Some("work"),
+        picked: [],
+        left: [
+            fragment.cli.home.plan.Left { path: "app/node_modules/", files: 1200, bytes: 300_000_000, why: fragment.cli.home.plan.Why.Dependencies, kind: .None },
+            fragment.cli.home.plan.Left { path: "videos/trip.mov", files: 1, bytes: 3_200_000_000, why: fragment.cli.home.plan.Why.OverCap, kind: .Some(fragment.cli.home.rules.Kind.Video) },
+            fragment.cli.home.plan.Left { path: "odd`name.txt", files: 1, bytes: 10, why: fragment.cli.home.plan.Why.OverCap, kind: .Some(fragment.cli.home.rules.Kind.Document) },
+        ],
+        upload_max_bytes: .Some(100_000_000),
+    }
+    let text = left_behind(plan, plan.counted(10, 10), .None)
+    assert text.contains("Left behind: 1202 files (3.5 GB)") // {text}
+    assert text.contains("## Dependencies or a cache, made again by the tools that made them (1200 files, 300.0 MB)\n\n- `app/node_modules/` (1200 files, 300.0 MB)") // {text}
+    assert text.contains("- `videos/trip.mov` (3.2 GB)\n- `` odd`name.txt `` (10 bytes)") // {text}
+}

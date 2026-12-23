@@ -1,0 +1,204 @@
+/// Each answer is what rusqlite 0.41.1 with its bundled SQLite 3.54.1 said
+/// to the same calls on 2026-12-23 (a recorder of the same shape).
+namespace rusqlite
+
+fn said<T: Show>(r: Result<T, Error>) -> str {
+    match r {
+        .Ok(x) => "ok|$x",
+        .Err(e) => refused(e),
+    }
+}
+
+/// Its kind, its code and its words.
+fn refused(e: Error) -> str {
+    if e.is_sqlite() { "${std.text.show(e.code()).replace("ErrorCode.", "")} ${e.extended_code}|$e" } else { "-|$e" }
+}
+
+priv fn rows_of(db: Connection) -> i64 needs { Raw } fails { Error } { db.row("SELECT count(*) FROM t", [])?.int(0) }
+
+priv fn table() -> Connection needs { Raw } fails { Error } {
+    let db = Connection.open_in_memory()?
+    db.execute_batch("CREATE TABLE t (n INTEGER PRIMARY KEY, s TEXT NOT NULL, r REAL, b BLOB); CREATE TABLE k (n INTEGER REFERENCES t(n)); -- done")?
+    db
+}
+
+test "the library is the one rusqlite bundles" {
+    provide { Raw } {
+        // the fix of RUSTSEC-2026-0459 came with 3.54.0
+        assert version_number() == 3_054_001 && version() == "3.54.1"
+    }
+}
+
+test "a mistake has the crate's words and code" {
+    provide { Raw } {
+        let db = table()?
+        defer db.close()?
+        assert db.execute("INSERT INTO t VALUES (?1, ?2, ?3, ?4)", [sql.of(7i64), sql.of("x"), sql.of(1.0f64), sql.blob([1, 0, 2])])? == 1
+        let kinds = db.row("SELECT typeof(r), typeof(b), length(b) FROM t", [])?
+        assert (kinds.text(0), kinds.text(1), kinds.int(2)) == ("real", "blob", 3)
+        let cases: Vec<(str, str)> = [
+            ("INSERT INTO t VALUES (7, 'y', 0, NULL)", "ConstraintViolation 1555|UNIQUE constraint failed: t.n"),
+            ("INSERT INTO t VALUES (8, NULL, 0, NULL)", "ConstraintViolation 1299|NOT NULL constraint failed: t.s"),
+            ("INSERT INTO k VALUES (99)", "ConstraintViolation 787|FOREIGN KEY constraint failed"),
+            ("SELECT * FROM nowhere", "Unknown 1|no such table: nowhere"),
+            ("SELEC 1", "Unknown 1|near \"SELEC\": syntax error in SELEC 1 at offset 0"),
+            ("SELECT 1 FRM t", "Unknown 1|near \"t\": syntax error in SELECT 1 FRM t at offset 13"),
+            ("SELECT 1", "-|Execute returned results - did you mean to call query?"),
+            ("DELETE FROM k; DELETE FROM k", "-|Multiple statements provided"),
+            ("DELETE FROM k; -- and no more", "ok|0"),
+            ("INSERT INTO k VALUES (?1)", "-|Wrong number of parameters passed to query. Got 0, needed 1"),
+            ("", "ApiMisuse 21|bad parameter or other API misuse"),
+            ("COMMIT", "Unknown 1|cannot commit - no transaction is active"),
+        ]
+        for (q, says) in cases {
+            assert said((try db.execute(q, []))) == says
+        }
+        assert said((try db.execute("INSERT INTO k VALUES (?1)", [sql.of(1i64), sql.of(2i64)]))) == "-|Wrong number of parameters passed to query. Got 2, needed 1"
+        assert said((try db.pragma_update("a;b", .Integer(1)))) == "ApiMisuse 21|Invalid pragma \"a;b\""
+        // a batch stops where it fails, and what went before stays
+        assert said((try db.execute_batch("CREATE TABLE one (x); CREATE TABLE one (x); CREATE TABLE two (x)"))) == "Unknown 1|table one already exists in  CREATE TABLE one (x); CREATE TABLE two (x) at offset 14"
+        assert db.row("SELECT count(*) FROM sqlite_master WHERE name IN ('one', 'two')", [])?.int(0) == 1
+        assert said((try db.execute_batch("CREATE TRIGGER no BEFORE DELETE ON t BEGIN SELECT RAISE(ABORT, 'kept: no deleting'); END; DELETE FROM t"))) == "ConstraintViolation 1811|kept: no deleting"
+    }
+}
+
+priv fn read<T: FromSql + Show>(db: Connection, q: str, i: u64) -> str needs { Raw } {
+    said((try one<T>(db, q, i)))
+}
+
+priv fn one<T: FromSql>(db: Connection, q: str, i: u64) -> T needs { Raw } fails { Error } {
+    db.row(q, [])?.get<T>(i)?
+}
+
+test "a column is read as its type or refused" {
+    provide { Raw } {
+        let db = table()?
+        defer db.close()?
+        assert read<i64>(db, "SELECT n FROM t WHERE n = 0", 0) == "-|Query returned no rows"
+        assert read<i64>(db, "SELECT 'a' AS a", 0) == "-|Invalid column type Text at index: 0, name: a"
+        assert read<str>(db, "SELECT 5", 0) == "-|Invalid column type Integer at index: 0, name: 5"
+        assert one<f64>(db, "SELECT 5", 0)? == 5.0
+        assert read<i64>(db, "SELECT 5.5", 0) == "-|Invalid column type Real at index: 0, name: 5.5"
+        assert read<i64>(db, "SELECT 5", 3) == "-|Invalid column index: 3"
+        assert read<str>(db, "SELECT 1, CAST(x'6162ff' AS TEXT)", 1) == "-|invalid utf-8 sequence of 1 bytes from index 2 at index 1"
+        assert read<str>(db, "SELECT CAST(x'61e282' AS TEXT)", 0) == "-|incomplete utf-8 byte sequence from index 1 at index 0"
+        assert read<i64>(db, "SELECT abs(-9223372036854775808)", 0) == "Unknown 1|integer overflow"
+        let none: Option<i64> = one<Option<i64>>(db, "SELECT NULL", 0)?
+        assert none.is_none()
+        assert one<bool>(db, "SELECT 2", 0)?
+        // its values keep what is there, a bad text with U+FFFD
+        let r = db.row("SELECT NULL, -9223372036854775808, 0.1, 'a' || char(0) || '€', x'', x'00ff', CAST(x'6162ff' AS TEXT)", [])?
+        assert r.values == [.Null, .Integer(std.i64.MIN), .Real(0.1), .Text("a\0€"), .Blob([]), .Blob([0, 0xFF]), .Text("ab\u{FFFD}")]
+    }
+}
+
+test "every value comes back as it was bound" {
+    provide { Raw } {
+        let db = table()?
+        defer db.close()?
+        let long = "é".repeat(400_000)
+        let values: Vec<Value> = [.Null, .Integer(std.i64.MIN), .Integer(std.i64.MAX), .Real(-0.0), .Real(1e300), .Text(""), .Text("a\0b"), .Text(long), .Blob([]), .Blob([0, 1, 0xFF])]
+        for v in values {
+            assert db.row("SELECT ?1", [v.clone()])?.values == [v.clone()]
+        }
+        assert [sql.of(true), sql.of(1.0f64), sql.of(-3i64), sql.of(Option<str>.None), sql.of(Option<i64>.Some(4))] == [.Integer(1), .Real(1.0), .Integer(-3), .Null, .Integer(4)]
+    }
+}
+
+test "a statement runs again, row by row" {
+    provide { Raw } {
+        let db = table()?
+        defer db.close()?
+        let add = db.prepare("INSERT INTO t (n, s) VALUES (?, ?)")?
+        for n in 0..100i64 {
+            assert add.execute([sql.of(n), sql.of("row $n")])? == 1
+        }
+        add.finalize()
+        assert db.last_insert_rowid() == 99
+        assert db.execute("UPDATE t SET s = 'low' WHERE n < 10", [])? == 10
+        assert db.changes() == 10 && db.total_changes() == 110
+        let s = db.prepare("SELECT n, s FROM t WHERE n >= ?1 ORDER BY n")?
+        assert s.column_names() == ["n", "s"]
+        s.query([sql.of(98i64)])?
+        assert s.next()? is .Some(r) && r.names == ["n", "s"] && r.int(0) == 98 && r.text(1) == "row 98"
+        assert s.next()? is .Some(r) && r.int(0) == 99
+        assert s.next()?.is_none()
+        // left halfway, it begins anew
+        s.query([sql.of(5i64)])?
+        assert s.next()?.is_some()
+        assert s.rows([sql.of(97i64)])?.len() == 3
+        s.finalize()
+        let seen = 0i64
+        db.each("SELECT n FROM t ORDER BY n", [], { r => {
+            seen += 1
+            r.int(0) < 41
+        } })?
+        assert seen == 42
+        assert db.first("SELECT n FROM t WHERE n = 1000", [])?.is_none()
+        // the plan the retention tests count
+        assert db.vm_steps("SELECT n FROM t WHERE n = 5", [])? < 20
+        assert db.vm_steps("SELECT n FROM t WHERE s = 'low'", [])? > 200
+    }
+}
+
+test "a transaction is kept or undone whole" {
+    provide { Raw } {
+        let db = table()?
+        defer db.close()?
+        let kept: Result<i64, str> = db.transaction({ db => {
+            let _ = try db.execute("INSERT INTO t (n, s) VALUES (1, 'a')", [])
+            .Ok(if db.is_autocommit() { 0 } else { 5 })
+        } })?
+        assert kept == .Ok(5) && rows_of(db)? == 1 && db.is_autocommit()
+        let undone: Result<i64, str> = db.transaction({ db => {
+            let _ = try db.execute("DELETE FROM t", [])
+            .Err("no")
+        } })?
+        assert undone == .Err("no") && rows_of(db)? == 1 && db.is_autocommit()
+        // a commit that fails undoes it
+        db.execute_batch("CREATE TABLE late (n REFERENCES t(n) DEFERRABLE INITIALLY DEFERRED)")?
+        let late = try db.transaction<i64, str>({ db => {
+            let _ = try db.execute("INSERT INTO late VALUES (44)", [])
+            .Ok(1)
+        } })
+        assert late is .Err(e) && e.says == "FOREIGN KEY constraint failed" && db.is_autocommit()
+    }
+}
+
+test "what a connection may do is refused by name" {
+    provide { Raw } {
+        let db = table()?
+        defer db.close()?
+        db.allow(Allowed { pragmas: ["table_info", "data_version"], transactions: false, savepoints: false, attach: false, temp: false })?
+        for q in ["PRAGMA user_version = 2", "BEGIN", "SAVEPOINT a", "ATTACH ':memory:' AS b", "CREATE TEMP TABLE x (y)", "DROP TABLE temp.x; PRAGMA user_version"] {
+            let e = (try db.execute_batch(q))
+            assert e is .Err(e) && (e.code() is .AuthorizationForStatementDenied && e.extended_code == 23 && e.says == "not authorized" || q.starts_with("DROP") && e.says.starts_with("no such table"))
+        }
+        assert db.rows("PRAGMA TABLE_INFO(k)", [])?.len() == 1
+        db.allow(Allowed { pragmas: [], transactions: true, savepoints: false, attach: false, temp: false })?
+        db.execute_batch("BEGIN; COMMIT")?
+        assert (try db.rows("PRAGMA table_info(k)", [])).is_err()
+    }
+}
+
+test "one used after its end is refused" {
+    provide { Raw } {
+        let before = open_now()
+        let db = table()?
+        let s = db.prepare("SELECT 1")?
+        assert open_now() == before + 1
+        assert said((try db.close())) == "DatabaseBusy 5|unable to close due to unfinalized statements or unfinished backups"
+        s.finalize()
+        assert said((try s.query([]))) == "ApiMisuse 21|bad parameter or other API misuse"
+        s.finalize()
+        let again = Connection { held: db.held }
+        db.close()?
+        assert open_now() == before
+        // another connection in its place is not taken for it
+        let other = Connection.open_in_memory()?
+        assert said((try again.execute("SELECT 1", []))) == "ApiMisuse 21|bad parameter or other API misuse"
+        assert said((try again.close())) == "ApiMisuse 21|bad parameter or other API misuse"
+        assert again.changes() == 0
+        other.close()?
+    }
+}

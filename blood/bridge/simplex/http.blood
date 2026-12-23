@@ -1,0 +1,296 @@
+/// An agent's SimpleX on the computer's screen port (6080; docs/bridge.md,
+/// "SimpleX"), reached as every port is: through the platform, by its
+/// owner alone (docs/computers.md, Ports).
+///
+/// - `GET /simplex/?agent=<fragment>`: its link page (`page.html`, in the
+///   bridge, so every image serves the same one), which the shell opens in
+///   a pane through a port ticket;
+/// - `GET /simplex/state?agent=…[&s=<session>]`: what its link is
+///   (`run::View`), its invitation only to the page that asked for it;
+/// - `GET /simplex/qr.svg?agent=…&s=<session>`: that invitation, while it
+///   is one, as a QR code (its short link when the server made one, which
+///   SimpleX's apps open, else the full one), to that page alone;
+/// - `POST /simplex/link?agent=…` with a link's ticket (the body): its
+///   owner links it (a one-time invitation, shown to the page whose
+///   ticket's nonce is its session);
+/// - `POST /simplex/unlink?agent=…` with an unlink's ticket;
+/// - `POST /simplex/adopt?agent=…` with an adoption's ticket: its owner
+///   keeps their SimpleX chat with their old agent (FIN-463, `stage`),
+///   staged from its move, its contact the same in their app;
+/// - `POST /simplex/handover?agent=…` with a handover's ticket, the
+///   platform's alone (D4): its link handed to its connector's door, the
+///   answer that door's first save (`x-door-sha256`, `x-door-length`,
+///   `x-simplex-chat`, and `x-simplex-staged` for its owner's staged chat
+///   with their old agent, never kept here);
+/// - `POST /simplex/back?agent=…`, the way back, its ticket in
+///   `x-door-ticket` and its door's newest save the body (`x-door-behind`),
+///   named by its SHA-256 (`x-door-sha256`), checked before it is placed.
+///
+/// The tickets come from the owner's Settings alone, signed by the
+/// platform (`door`): the agent's tools, which reach this port too, can
+/// neither link it nor see an invitation. An image that names no core
+/// answers its page, which says SimpleX is not on this computer, and 404
+/// to the rest; an agent the bridge does not run is 404; a bridge not yet
+/// past its restore gate is 503; a link or an unlink without a ticket, or
+/// with one that is not good, 403 (409 a link while linked).
+namespace fragment.bridge.simplex.http
+
+/// A ticket's body is at most this.
+priv const TICKET_MAX_BYTES: u64 = 2_048
+/// A handover's answer: its save's SHA-256 (hex), its length (the
+/// platform's own header for it: a stream's length may be dropped on its
+/// way), and its SimpleX chat. A way back's save carries its SHA-256 too,
+/// its door's, checked before it is placed.
+const SHA_HEADER: str = "x-door-sha256"
+priv const LENGTH_HEADER: str = "x-door-length"
+priv const CHAT_HEADER: str = "x-simplex-chat"
+/// Its owner's staged chat with their old agent (`1`), never kept here.
+priv const STAGED_HEADER: str = "x-simplex-staged"
+/// The way back's ticket (its body is its door's save), and whether that
+/// save is behind its door's newest effects (`1`).
+priv const TICKET_HEADER: str = "x-door-ticket"
+priv const BEHIND_HEADER: str = "x-door-behind"
+
+/// The screen's way to SimpleX: whether the image names a core, and the
+/// manager once the bridge has started it (past the restore gate).
+pub struct Simplex {
+    pub configured: bool,
+    /// Given once (`give`), to every clone of it at once.
+    handle: std.sync.Shared<std.sync.Mutex<Option<fragment.bridge.simplex.run.Handle>>>,
+}
+
+pub fn Simplex.new(configured: bool) -> Simplex {
+    Simplex { configured, handle: std.sync.Shared.new(std.sync.Mutex.new<Option<fragment.bridge.simplex.run.Handle>>(.None)) }
+}
+
+/// `clone()`: one for each holder, freed by each.
+pub fn Simplex.share(me: Simplex) -> Simplex {
+    Simplex { configured: me.configured, handle: me.handle.share() }
+}
+
+pub fn Simplex.free(move me: Simplex) needs { bridge.All } {
+    let Simplex { handle, .. } = move me
+    std.sync.Shared.release_with(move handle, { move m => {
+        match move std.sync.Mutex.into_inner(move m) {
+            .Some(h) => h.free(),
+            .None => {}
+        }
+    } })
+}
+
+/// The manager, started: whoever asks from here on reaches it.
+pub fn Simplex.give(me: Simplex, move h: fragment.bridge.simplex.run.Handle) needs { bridge.All } {
+    let slot: Option<fragment.bridge.simplex.run.Handle> = .Some(move h)
+    std.sync.Shared.with_mutex(me.handle, { mut at => std.mem.swap(mut at, mut slot) })
+    match move slot {
+        .Some(old) => old.free(),
+        .None => {}
+    }
+}
+
+/// The manager's handle, once it was given.
+priv fn Simplex.get(me: Simplex) -> Option<fragment.bridge.simplex.run.Handle> {
+    std.sync.Shared.with_mutex(me.handle, { at => match at {
+        .Some(h) => .Some(h.share()),
+        .None => .None,
+    } })
+}
+
+/// Whether `path` is SimpleX's.
+pub fn ours(path: str) -> bool {
+    path == "/simplex" || path.starts_with("/simplex/")
+}
+
+/// `?s=`: the page's session (its link ticket's nonce), when it names one.
+fn session_of(query: Option<str>) -> Option<str> {
+    for (k, v) in pairs(query) {
+        if k == "s" && v.len() == 32 && std.bytes.of_str(v).all({ b => std.text.is_ascii_hexdigit(b) }) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Its `k=v` pairs, as they are written.
+priv fn pairs(query: Option<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for kv in (query ?? "").split("&") {
+        if base.split_once(kv, "=") is .Some((k, v)) {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    out
+}
+
+/// `?agent=` alone, an agent fragment's name.
+pub fn agent_of(query: Option<str>) -> str fails { base.Oops } {
+    let found = seq.keep(pairs(query), { x => x.0 == "agent" })
+    if found.is_empty() {
+        fail base.oops("?agent= names no one")
+    }
+    if found.len() > 1 {
+        fail base.oops("?agent= is named twice")
+    }
+    if !fragment.bridge.screen.agent_name_ok(found[0].1) {
+        fail base.oops("?agent= names an agent fragment (<label>--<suffix>)")
+    }
+    found[0].1.clone()
+}
+
+/// The link page.
+const PAGE: str = EMBED_PAGE_HTML
+
+/// `text` as a QR code, an SVG of black modules on white with its quiet
+/// zone, at least 240 px.
+pub fn qr_svg(text: str) -> Option<str> {
+    let code = (try fragment.formats.qr.encode(std.bytes.of_str(text), .M)).ok()?
+    .Some(code.svg(240))
+}
+
+/// Each answer named by its SHA-256 (`x-door-sha256`), which the
+/// platform's Computer object checks before it uses it (FIN-775: Codex's
+/// round on f434be3bb): a refusal's code decides whether a way back is
+/// asked again, or a mark let go. A save's names its own already.
+pub fn handle(mut call: http.Call, simplex: Simplex) -> http.Response needs { bridge.All } {
+    named(answered(mut call, simplex))
+}
+
+fn named(move r: http.Response) -> http.Response {
+    if r.headers.has(SHA_HEADER) {
+        return r
+    }
+    let sha = fragment.bridge.simplex.run.sha256_hex(r.body)
+    r.header(SHA_HEADER, sha)
+}
+
+priv fn answered(mut call: http.Call, simplex: Simplex) -> http.Response needs { bridge.All } {
+    if call.request.method == "GET" && call.request.path() == "/simplex/" {
+        return fragment.bridge.net.respond(200, "text/html; charset=utf-8", PAGE)
+    }
+    if !simplex.configured {
+        return fragment.bridge.net.refusal(404, "not_found", "SimpleX is not on this computer")
+    }
+    match move simplex.get() {
+        .Some(h) => {
+            let said = asked(mut call, h)
+            h.free()
+            said
+        }
+        .None => fragment.bridge.net.refusal(503, "starting", "this computer is starting: try again in a moment"),
+    }
+}
+
+/// What the manager answers.
+priv fn asked(mut call: http.Call, h: fragment.bridge.simplex.run.Handle) -> http.Response needs { bridge.All } {
+    let agent = agent_of(call.request.query()) catch { why => return fragment.bridge.net.refusal(400, "invalid", why.says) }
+    let session = session_of(call.request.query())
+    let method = call.request.method.clone()
+    let path = call.request.path()
+    if method == "GET" && path == "/simplex/qr.svg" {
+        let link: Option<str> = match h.view(agent, session) {
+            .Some(v) => base.either(v.short, v.link),
+            .None => .None,
+        }
+        let svg: Option<str> = match link {
+            .Some(l) => qr_svg(l),
+            .None => .None,
+        }
+        return match svg {
+            .Some(s) => fragment.bridge.net.respond(200, "image/svg+xml", s),
+            .None => fragment.bridge.net.refusal(404, "not_found", "no invitation to show"),
+        }
+    }
+    if method == "POST" && path == "/simplex/handover" {
+        return match (try handed_over(mut call, h, agent)) {
+            .Ok(r) => r,
+            .Err(r) => refused(r),
+        }
+    }
+    if method == "POST" && path == "/simplex/back" {
+        return match (try came_back(mut call, h, agent)) {
+            .Ok(v) => fragment.bridge.net.json_answer(200, js.of(v)),
+            .Err(r) => refused(r),
+        }
+    }
+    if !(method == "GET" && path == "/simplex/state") && !(method == "POST" && (path == "/simplex/link" || path == "/simplex/unlink" || path == "/simplex/adopt")) {
+        return fragment.bridge.net.refusal(404, "not_found", "GET /simplex/, /simplex/state or /simplex/qr.svg; POST /simplex/link, /simplex/unlink or /simplex/adopt")
+    }
+    match (try viewed(mut call, h, agent, session, path)) {
+        .Ok(v) => fragment.bridge.net.json_answer(200, js.of(v)),
+        .Err(r) => refused(r),
+    }
+}
+
+/// A link, an unlink or an adoption, or what its link is: as it is then.
+priv fn viewed(mut call: http.Call, h: fragment.bridge.simplex.run.Handle, agent: str, session: Option<str>, path: str) -> fragment.bridge.simplex.run.View needs { bridge.All } fails { fragment.bridge.simplex.run.Refused } {
+    if path == "/simplex/state" {
+        return h.view(agent, session) ?? fail fragment.bridge.simplex.run.Refused { status: 404, why: "no agent $agent runs on this computer", code: .None }
+    }
+    let t = ticket_of(mut call) catch { why => fail fragment.bridge.simplex.run.Refused { status: 403, why: why.says, code: .None } }
+    match path {
+        "/simplex/link" => h.link(agent, t)?,
+        "/simplex/adopt" => h.adopt(agent, t)?,
+        _ => h.unlink(agent, t)?,
+    }
+}
+
+/// A handover: its door's first save.
+priv fn handed_over(mut call: http.Call, h: fragment.bridge.simplex.run.Handle, agent: str) -> http.Response needs { bridge.All } fails { fragment.bridge.simplex.run.Refused } {
+    let t = ticket_of(mut call) catch { why => fail fragment.bridge.simplex.run.Refused { status: 403, why: why.says, code: .None } }
+    let p = h.handover(agent, t)?
+    let r = http.response(200).header("content-type", "application/octet-stream").header(SHA_HEADER, p.sha256).header(LENGTH_HEADER, "${p.bytes.len()}")
+    if p.chat is .Some(chat) {
+        r = r.header(CHAT_HEADER, chat)
+    }
+    if p.staged {
+        r = r.header(STAGED_HEADER, "1")
+    }
+    r.with(p.bytes)
+}
+
+/// The way back, its door's newest save the body.
+priv fn came_back(mut call: http.Call, h: fragment.bridge.simplex.run.Handle, agent: str) -> fragment.bridge.simplex.run.View needs { bridge.All } fails { fragment.bridge.simplex.run.Refused } {
+    let ticket: Option<fragment.bridge.simplex.door.Ticket> = match call.request.header(TICKET_HEADER) {
+        .Some(v) => (try std.json.decode<fragment.bridge.simplex.door.Ticket>(v)).ok(),
+        .None => .None,
+    }
+    let behind = call.request.header(BEHIND_HEADER) == .Some("1")
+    let t = ticket ?? fail fragment.bridge.simplex.run.Refused { status: 403, why: "the way back carries its ticket", code: .None }
+    let sha: Option<str> = match call.request.header(SHA_HEADER) {
+        .Some(v) => if std.bytes.of_str(v).all({ b => (b >= 32 && b < 127) || b == 9 }) { .Some(v) } else { .None },
+        .None => .None,
+    }
+    let packed = call.body(fragment.bridge.simplex.run.BACK_MAX_BYTES) catch { _ => fail fragment.bridge.simplex.run.Refused { status: 413, why: "the way back's save is past a save's bound", code: .Some("too_large") } }
+    // the save its door handed back, as its door hashed it: a copy
+    // damaged on its way (seen once on Cloudflare), or one that names
+    // no SHA-256, takes nothing here, its ticket not taken
+    if fragment.bridge.simplex.run.damaged(packed, sha) is .Some(refusal) {
+        fail refusal
+    }
+    h.back(agent, t, packed, behind)?
+}
+
+/// A refusal as the platform reads one: its code, else its status's.
+priv fn refused(r: fragment.bridge.simplex.run.Refused) -> http.Response {
+    let code = r.code.clone() ?? match r.status {
+        403 => "forbidden",
+        404 => "not_found",
+        409 => "conflict",
+        422 => "invalid",
+        503 => "starting",
+        _ => "failed",
+    }
+    fragment.bridge.net.refusal(r.status, code, r.why)
+}
+
+/// A link's or an unlink's ticket: the request's body, as the owner's
+/// Settings handed it to the page.
+priv fn ticket_of(mut call: http.Call) -> fragment.bridge.simplex.door.Ticket needs { bridge.All } fails { base.Oops } {
+    let bytes = call.body(TICKET_MAX_BYTES) catch { _ => fail no_ticket() }
+    std.json.decode_bytes<fragment.bridge.simplex.door.Ticket>(bytes) catch { _ => fail no_ticket() }
+}
+
+priv fn no_ticket() -> base.Oops {
+    base.oops("a link or an unlink starts from your Settings, which hand this page a ticket")
+}
+

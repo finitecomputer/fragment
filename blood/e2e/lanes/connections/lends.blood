@@ -1,0 +1,485 @@
+/// Connected-account lends through a person's Vault (FIN-1101 / FIN-1277):
+///
+/// - Single-account (`e2e-oauth`) and multi-account (`e2e-several`) connected
+///   accounts lent as Vault entries (`PUT /api/vault/{name}` with `connection`),
+///   with no token stored: a lend is a grant from that account to a named app.
+/// - Shared `swap::AppPlan` placement (authorized host, local secret
+///   precedence) and response redaction.
+/// - `permit::may_use` (#1908): owner, owner's agent and shared members run
+///   the app's operations; a link-visible app is refused; deleting and
+///   recreating an app revokes access until renewed (`renew`).
+/// - The account's own life decides the rest, as for agents: a reconnect of
+///   the same account (wider or narrower scopes too) keeps every lend
+///   working, a disconnect stops it until the account is connected again
+///   (one of several connected again is a new account, lent nothing), and a
+///   sibling account's lend carries on.
+/// - Real CLI `fragment vault set --connection ...`, `vault list`, `vault rm`.
+namespace fragment.e2e.lanes.connections.lends
+
+priv const JOBS_APP: [u8; 6742] = EMBED_JOBS_MJS
+priv const JOBS_JSON: [u8; 1714] = EMBED_JOBS_JSON
+
+priv fn make_members_only(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, app: str) needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(keys, "PUT", "/api/f/$app/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    if !(r.status == 200) { fail base.oops("$app members only: $r") }
+
+}
+
+priv fn connect_several(api: fragment.e2e.api.Api, session: str, account: str, grant: Option<str>, move body: std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let r = fragment.e2e.lanes.connections.shell_with(api, session, "POST", "/api/connections/${fragment.e2e.SEVERAL}/authorize", .Some(body))?
+    if !(r.status == 200) { fail base.oops("authorize ${fragment.e2e.SEVERAL}: $r") }
+    let cookie = r.cookies().find({ c => c.starts_with("fragment_connection=") }) ?? fail base.oops("connection cookie")
+    let to = base.url(js.at(r.body, "url").as_str() ?? fail base.oops("authorize URL"))?
+    e2e.and_query(mut to, "account", account)?
+    if grant is .Some(g) {
+        e2e.and_query(mut to, "grant", g)?
+    }
+    let consent = api.external(to.href())?
+    if !(consent.status == 302) { fail base.oops("fake consent ${fragment.e2e.SEVERAL}: $consent") }
+    let done = fragment.e2e.lanes.connections.back(api, consent.header("location"), .Some(session.clone()), .Some(cookie))?
+    if !(done.status == 200) { fail base.oops("finish ${fragment.e2e.SEVERAL} ($account): $done") }
+
+}
+
+priv fn spell(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, app: str, id: str, url: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.op(keys, app, "spell", id, js.obj([("url", js.of(url))]))?
+    if !(r.status == 200) { fail base.oops("start spell $id on $app: $r") }
+    fragment.e2e.lanes.jobs.settle(api, keys, app, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], os.secs(40))
+}
+
+priv fn vault_entry(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> Option<std.json.Value> needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(keys, "GET", "/api/vault", .None)?
+    if !(r.status == 200) { fail base.oops("GET /api/vault: $r") }
+    js.array(js.at(r.body, "secrets")).and_then({ move l => l.find({ s => js.at(s, "name") == js.of(name) }) })
+}
+
+priv fn login_cli_as(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, home: str, session: str) needs { e2e.All } fails { base.Oops } {
+    let pending = s.cli_json(api, home, ["login", "--no-wait", "--json"])?
+    if js.at(pending, "pending") == js.yes(true) {
+        let code = js.at(pending, "code").as_str() ?? fail base.oops("pending login code")
+        let typed = api.type_code(session, code)?
+        if !(typed.status == 200) { fail base.oops("type code: $typed") }
+        let added = api.add_code(session, code)?
+        if !(added.status == 200) { fail base.oops("add code: $added") }
+    }
+    let finish = s.cli(api, home, ["login", "--no-browser"])?
+    if !(finish.status.success()) { fail base.oops("finish cli login: ${std.text.from_utf8_lossy(finish.stderr)}") }
+
+}
+
+pub fn lends(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let ada_email = "lends-ada@e2e.test"
+    let ada_session = api.sign_in(ada_email)?
+    let ada = e2e.key()
+    api.approve(ada_session, ada)?
+    let ada_id = api.identity(ada)?
+
+    let bob = api.person()?
+    let bob_id = api.identity(bob)?
+    let (ada_agent, _) = api.own_agent(ada)?
+
+    // Connect Ada to single-account `e2e-oauth` (read) and two accounts on multi-account `e2e-several`.
+    let (url, cookie, _) = fragment.e2e.lanes.connections.granting_at(api, ada_session, fragment.e2e.lanes.connections.PROVIDER, "ada-cal", .None, "read")?
+    let r = fragment.e2e.lanes.connections.back(api, url, .Some(ada_session.clone()), .Some(cookie))?
+    if !(r.status == 200) { fail base.oops("connect ${fragment.e2e.lanes.connections.PROVIDER}: $r") }
+    connect_several(api, ada_session, "work-cal", .Some("mail.read openid"), js.obj([("access", js.text("write"))]))?
+    connect_several(api, ada_session, "home-cal", .None, js.obj([("access", js.text("write")), ("add", js.yes(true))]))?
+
+    let several_row = fragment.e2e.lanes.connections.row(api, ada_session, fragment.e2e.SEVERAL)?
+    let accounts = (js.items(js.at(several_row, "accounts")))
+    let work_id = "${(accounts.find({ a => js.at(a, "account") == js.text("work-cal@oauth.test") }).and_then({ move a => js.at(a, "id").as_str() }) ?? fail base.oops("work account id"))}"
+    let home_id = "${(accounts.find({ a => js.at(a, "account") == js.text("home-cal@oauth.test") }).and_then({ move a => js.at(a, "id").as_str() }) ?? fail base.oops("home account id"))}"
+
+    // Create Ada's members-only app running the jobs fixture.
+    let (cal, _) = fragment.e2e.lanes.jobs.jobs_fragment(s, api, ada, "cal-lend", { _ =>  })?
+    make_members_only(api, ada, cal)?
+
+    // Before lending, the app's job fails saying it needs API_KEY.
+    let before = spell(api, ada, cal, "cl-before", "https://oauth.test/v1/me")?
+    s.ok(
+        "before lending a connected account through Vault, the app's fetch fails saying it needs API_KEY",
+        js.at(before, "status") == js.text("held") && (js.at(before, "error").as_str() is .Some(e) && e.contains("This app needs API_KEY")),
+        before,
+    )
+
+    // Invalid Vault connection shapes refused before storing anything.
+    let bad_multi = api.signed(ada, "PUT", "/api/vault/bad-multi", .Some(js.obj([
+        ("connection", js.obj([("provider", js.of(fragment.e2e.SEVERAL))])),
+        ("apps", js.list([js.obj([("app", js.of(cal)), ("key", js.text("API_KEY"))])])),
+    ])))?
+    let bad_single = api.signed(ada, "PUT", "/api/vault/bad-single", .Some(js.obj([
+        ("connection", js.obj([("provider", js.of(fragment.e2e.lanes.connections.PROVIDER)), ("account", js.of(work_id))])),
+        ("apps", js.list([js.obj([("app", js.of(cal)), ("key", js.text("API_KEY"))])])),
+    ])))?
+    let bad_value = api.signed(ada, "PUT", "/api/vault/bad-val", .Some(js.obj([
+        ("value", js.text("tok")),
+        ("connection", js.obj([("provider", js.of(fragment.e2e.lanes.connections.PROVIDER))])),
+        ("apps", js.list([js.obj([("app", js.of(cal)), ("key", js.text("API_KEY"))])])),
+    ])))?
+    let bad_agent = api.signed(ada_agent, "PUT", "/api/vault/bad-agent", .Some(js.obj([
+        ("connection", js.obj([("provider", js.of(fragment.e2e.lanes.connections.PROVIDER))])),
+        ("apps", js.list([js.obj([("app", js.of(cal)), ("key", js.text("API_KEY"))])])),
+    ])))?
+    s.ok(
+        "Vault refuses omitted multi-account id, extra single-account id, pasted value alongside connection, and agent writes",
+        bad_multi.status == 400 && bad_single.status == 400 && bad_value.status == 400 && bad_agent.status == 403,
+        "$bad_multi; $bad_single; $bad_value; $bad_agent",
+    )
+
+    // Valid grant: single-account provider -> app via Vault (`PUT /api/vault/oauth-cal`).
+    let grant = api.signed(
+        ada,
+        "PUT",
+        "/api/vault/oauth-cal",
+        .Some(js.obj([
+            ("connection", js.obj([("provider", js.of(fragment.e2e.lanes.connections.PROVIDER))])),
+            ("apps", js.list([js.obj([("app", js.of(cal)), ("key", js.text("API_KEY"))])])),
+            ("held", js.text("none")),
+        ])),
+    )?
+    let listed = vault_entry(api, ada, "oauth-cal")?
+    s.ok(
+        "owner lends a connected account through Vault; PUT and GET return the connection it names, with no token",
+        grant.status == 200
+            && js.at(js.at(grant.body, "connection"), "provider") == js.of(fragment.e2e.lanes.connections.PROVIDER)
+            && js.at(grant.body, "connection").get_view("account").is_none()
+            && !grant.text.contains("pipes_")
+            && (listed is .Some(e) && js.at(js.at(e, "connection"), "provider") == js.of(fragment.e2e.lanes.connections.PROVIDER) && js.at(e, "hosts") == js.list([]) && js.at(e, "agents") == js.list([])),
+        "$grant; ${e2e.debug(listed)}",
+    )
+
+    // Live job.fetch: single custody vend, authorized host, echoed token redacted back to {{API_KEY}}.
+    let vends_before = s.workos()?.tokens(fragment.e2e.lanes.connections.PROVIDER).len()
+    let seen_before = s.upstream()?.seen().len()
+    let ran = spell(api, ada, cal, "cl-valid", "https://oauth.test/v1/me")?
+    let vends_after = s.workos()?.tokens(fragment.e2e.lanes.connections.PROVIDER).len()
+    let minted_oauth = (seq.last(s.workos()?.tokens(fragment.e2e.lanes.connections.PROVIDER)) ?? "")
+    let last_seen = (seq.last(s.upstream()?.seen()) ?? std.json.Value.Null)
+    let out_text = (js.at(js.at(ran, "output"), "text").as_str() ?? "")
+    s.ok(
+        "job.fetch vends once, sends the token to its catalog host, and redacts echoed tokens back to {{API_KEY}}",
+        js.at(ran, "status") == js.text("succeeded")
+            && vends_after == vends_before + 1
+            && s.upstream()?.seen().len() == seen_before + 1
+            && !minted_oauth.is_empty()
+            && js.at(last_seen, "host") == js.text("oauth.test")
+            && js.at(js.at(last_seen, "auth"), "authorization") == js.text("Bearer $minted_oauth")
+            && !out_text.contains(minted_oauth)
+            && out_text.contains("{{API_KEY}}"),
+        "${std.json.encode(ran)}; vends $vends_before->$vends_after; seen ${e2e.debug(last_seen)}",
+    )
+
+    // A lend is a grant from the connected account to the app: connecting
+    // the same account again (a person's Reconnect) leaves it working, as it
+    // leaves their agents working.
+    let (again_url, again_cookie, _) = fragment.e2e.lanes.connections.granting_at(api, ada_session, fragment.e2e.lanes.connections.PROVIDER, "ada-cal", .None, "read")?
+    let again = fragment.e2e.lanes.connections.back(api, again_url, .Some(ada_session.clone()), .Some(again_cookie))?
+    if !(again.status == 200) { fail base.oops("reconnect ${fragment.e2e.lanes.connections.PROVIDER}: $again") }
+    let reconnected = spell(api, ada, cal, "cl-reconnected", "https://oauth.test/v1/me")?
+    s.ok("reconnect the same account; the lent app still reads", js.at(reconnected, "status") == js.text("succeeded"), reconnected)
+
+    // Unauthorized host and query/path placement refused without hitting upstream.
+    let seen_pre = s.upstream()?.seen().len()
+    let wrong_host = spell(api, ada, cal, "cl-wrong-host", "https://other.test/v1/me")?
+    let wrong_query = api.op(ada, cal, "fetch_raw", "cl-wrong-query", js.obj([("url", js.text("https://oauth.test/v1/me?token={{API_KEY}}")), ("headers", js.obj([]))]))?
+    let wrong_query_done = if wrong_query.status == 200 {
+        fragment.e2e.lanes.jobs.settle(api, ada, cal, fragment.e2e.lanes.jobs.started(wrong_query), ["succeeded", "held"], os.secs(20))
+    } else {
+        wrong_query.body.clone()
+    }
+    s.ok(
+        "wrong host is refused by shared placement planner without sending any upstream request",
+        js.at(wrong_host, "status") == js.text("held") && s.upstream()?.seen().len() == seen_pre,
+        "${std.json.encode(wrong_host)}; ${std.json.encode(wrong_query_done)}",
+    )
+
+    // Local app secret precedence: a local secret toward another host does NOT fall through to Vault connection.
+    let set_local = api.signed(ada, "PUT", "/api/f/$cal/secrets/API_KEY", .Some(js.obj([("value", js.text("local-only")), ("hosts", js.list([js.text("other.test")]))])))?
+    if !(set_local.status == 200) { fail base.oops("set local secret: $set_local") }
+    let shadowed = spell(api, ada, cal, "cl-shadowed", "https://oauth.test/v1/me")?
+    let rm_local = api.signed(ada, "DELETE", "/api/f/$cal/secrets/API_KEY", .None)?
+    if !(rm_local.status == 200) { fail base.oops("rm local secret: $rm_local") }
+    s.ok(
+        "local app secret takes precedence and refuses unauthorized host without falling through to Vault connection",
+        js.at(shadowed, "status") == js.text("held"),
+        shadowed,
+    )
+
+    // FIN-1277 (#1908) sharing rules: shared member and owner's agent may run the app; link visibility refuses.
+    let add_bob = api.share(cal, bob_id, "editor")?
+    if !(add_bob.status == 200) { fail base.oops("add bob: $add_bob") }
+    let bob_ran = spell(api, bob, cal, "cl-bob-shared", "https://oauth.test/v1/me")?
+    let agent_start = api.signed(ada_agent, "POST", "/api/f/$cal/ops/spell?for=$ada_id", .Some(js.obj([("id", js.text("cl-ada-agent")), ("input", js.obj([("url", js.text("https://oauth.test/v1/me"))]))])))?
+    if !(agent_start.status == 200) { fail base.oops("agent start spell: $agent_start") }
+    let agent_ran = fragment.e2e.lanes.jobs.settle(api, ada, cal, fragment.e2e.lanes.jobs.started(agent_start), ["succeeded", "held"], os.secs(40))
+    s.ok(
+        "shared member and owner's agent can run a members-only app's lent connection operation (#1908)",
+        js.at(bob_ran, "status") == js.text("succeeded") && js.at(agent_ran, "status") == js.text("succeeded"),
+        "bob: ${std.json.encode(bob_ran)}; agent: ${std.json.encode(agent_ran)}",
+    )
+
+    let to_link = api.signed(ada, "PUT", "/api/f/$cal/visibility", .Some(js.obj([("visibility", js.text("link"))])))?
+    if !(to_link.status == 200) { fail base.oops("link vis: $to_link") }
+    let linked_run = spell(api, ada, cal, "cl-linked", "https://oauth.test/v1/me")?
+    make_members_only(api, ada, cal)?
+    s.ok(
+        "an app opened by link is refused lent connected-account access by permit::may_use",
+        js.at(linked_run, "status") == js.text("held") && (js.at(linked_run, "error").as_str() is .Some(e) && e.contains("members only")),
+        linked_run,
+    )
+
+    // A disconnect stops the lend at once; connecting the account again is
+    // all it takes to work again, as for an agent: nothing to approve twice.
+    let off = fragment.e2e.lanes.connections.shell_with(api, ada_session, "DELETE", "/api/connections/${fragment.e2e.lanes.connections.PROVIDER}", .None)?
+    if !(off.status == 200) { fail base.oops("disconnect ${fragment.e2e.lanes.connections.PROVIDER}: $off") }
+    let run_off = spell(api, ada, cal, "cl-after-off", "https://oauth.test/v1/me")?
+    let (url2, cookie2, _) = fragment.e2e.lanes.connections.granting_at(api, ada_session, fragment.e2e.lanes.connections.PROVIDER, "ada-cal", .None, "read")?
+    let reconnected = fragment.e2e.lanes.connections.back(api, url2, .Some(ada_session.clone()), .Some(cookie2))?
+    if !(reconnected.status == 200) { fail base.oops("reconnect ${fragment.e2e.lanes.connections.PROVIDER}: $reconnected") }
+    let run_reconn = spell(api, ada, cal, "cl-after-reconn", "https://oauth.test/v1/me")?
+    s.ok(
+        "a disconnect stops the lent app's fetch, and connecting the account again makes it work with no other step",
+        js.at(run_off, "status") == js.text("held") && (js.at(run_off, "error").as_str() is .Some(e) && e.contains("connect")) && js.at(run_reconn, "status") == js.text("succeeded"),
+        "off: ${std.json.encode(run_off)}; reconnected: ${std.json.encode(run_reconn)}",
+    )
+
+    // Multi-account lifecycle: lend `work_id` (read) to `work_app` and `home_id` (write) to `home_app`.
+    let (work_app, _) = fragment.e2e.lanes.jobs.jobs_fragment(s, api, ada, "work-cal", { _ =>  })?
+    let (home_app, _) = fragment.e2e.lanes.jobs.jobs_fragment(s, api, ada, "home-cal", { _ =>  })?
+    make_members_only(api, ada, work_app)?
+    make_members_only(api, ada, home_app)?
+    let gw = api.signed(ada, "PUT", "/api/vault/several-work", .Some(js.obj([
+        ("connection", js.obj([("provider", js.of(fragment.e2e.SEVERAL)), ("account", js.of(work_id))])),
+        ("apps", js.list([js.obj([("app", js.of(work_app)), ("key", js.text("API_KEY"))])])),
+        ("held", js.text("none")),
+    ])))?
+    let gh = api.signed(ada, "PUT", "/api/vault/several-home", .Some(js.obj([
+        ("connection", js.obj([("provider", js.of(fragment.e2e.SEVERAL)), ("account", js.of(home_id))])),
+        ("apps", js.list([js.obj([("app", js.of(home_app)), ("key", js.text("API_KEY"))])])),
+        ("held", js.text("none")),
+    ])))?
+    if !(gw.status == 200 && gh.status == 200) { fail base.oops("multi grants: $gw; $gh") }
+
+    let url_several = "https://${fragment.e2e.SEVERAL_HOST}/v1/me"
+    let w_ok = spell(api, ada, work_app, "cl-work-1", url_several)?
+    let h_ok = spell(api, ada, home_app, "cl-home-1", url_several)?
+    s.ok(
+        "multi-account lends target their exact chosen accounts independently",
+        js.at(w_ok, "status") == js.text("succeeded") && js.at(h_ok, "status") == js.text("succeeded"),
+        "work: ${std.json.encode(w_ok)}; home: ${std.json.encode(h_ok)}",
+    )
+
+    // Reconnecting the same account of several, with wider scopes and then
+    // narrower ones, keeps its lend working.
+    connect_several(api, ada_session, "work-cal", .None, js.obj([("access", js.text("write")), ("account", js.of(work_id))]))?
+    let work_wider = spell(api, ada, work_app, "cl-work-wider", url_several)?
+    connect_several(api, ada_session, "work-cal", .Some("mail.read openid"), js.obj([("access", js.text("write")), ("account", js.of(work_id))]))?
+    let work_narrower = spell(api, ada, work_app, "cl-work-narrower", url_several)?
+    s.ok(
+        "reconnect the same account of several, wider or narrower; its lent app still reads",
+        js.at(work_wider, "status") == js.text("succeeded") && js.at(work_narrower, "status") == js.text("succeeded"),
+        "wider: ${std.json.encode(work_wider)}; narrower: ${std.json.encode(work_narrower)}",
+    )
+
+    // Disconnecting `work_id` stops `several-work` while `several-home` carries on.
+    let off_work = fragment.e2e.lanes.connections.shell_with(api, ada_session, "DELETE", "/api/connections/${fragment.e2e.SEVERAL}?account=$work_id", .None)?
+    if !(off_work.status == 200) { fail base.oops("disconnect work: $off_work") }
+    let w_after = spell(api, ada, work_app, "cl-work-off", url_several)?
+    let h_still = spell(api, ada, home_app, "cl-home-still", url_several)?
+    s.ok(
+        "disconnecting one account of several stops only its lend while a sibling account's carries on",
+        js.at(w_after, "status") == js.text("held") && js.at(h_still, "status") == js.text("succeeded"),
+        "work: ${std.json.encode(w_after)}; home: ${std.json.encode(h_still)}",
+    )
+    // A disconnect of one of several is that account's end, as for its
+    // nickname and default: connecting it again adds a new account (a new
+    // id), lent to nothing until lent again.
+    connect_several(api, ada_session, "work-cal", .Some("mail.read openid"), js.obj([("access", js.text("write")), ("add", js.yes(true))]))?
+    let again_row = fragment.e2e.lanes.connections.row(api, ada_session, fragment.e2e.SEVERAL)?
+    let work_again = "${(js.array(js.at(again_row, "accounts")).and_then({ move a => a.find({ a => js.at(a, "account") == js.text("work-cal@oauth.test") }) }).and_then({ move a => js.at(a, "id").as_str() }) ?? "")}"
+    let w_again = spell(api, ada, work_app, "cl-work-again", url_several)?
+    s.ok(
+        "an account of several disconnected and connected again is a new account: the old lend, naming the old one, stays held",
+        !work_again.is_empty() && work_again != work_id && js.at(w_again, "status") == js.text("held"),
+        "new id ${e2e.debug(work_again)} (was $work_id); work: ${std.json.encode(w_again)}",
+    )
+
+    // CLI end-to-end: `fragment vault set --connection ...`, `fragment vault list`, `fragment vault rm`.
+    let cli_home = s.dir("conn-lends-cli")?
+    login_cli_as(s, api, cli_home, ada_session)?
+    let (cli_app, _) = fragment.e2e.lanes.jobs.jobs_fragment(s, api, ada, "cli-lend", { _ =>  })?
+    make_members_only(api, ada, cli_app)?
+    let cli_set = s.cli_json(
+        api,
+        cli_home,
+        ["vault", "set", "cli-several", "--connection", fragment.e2e.SEVERAL, "--account", home_id.clone(), "--app", "$cli_app=API_KEY", "--json"],
+    )?
+    let cli_list_out = s.cli(api, cli_home, ["vault", "list"])?
+    let cli_list_text = std.text.from_utf8_lossy(cli_list_out.stdout)
+    let cli_ran = spell(api, ada, cli_app, "cl-cli-fetch", url_several)?
+    let cli_rm = s.cli_json(api, cli_home, ["vault", "rm", "cli-several", "--json"])?
+    s.ok(
+        "CLI `fragment vault set --connection`, `vault list`, and `vault rm` work end-to-end without reading stdin",
+        js.at(js.at(cli_set, "connection"), "provider") == js.of(fragment.e2e.SEVERAL)
+            && js.at(js.at(cli_set, "connection"), "account") == js.of(home_id)
+            && cli_list_out.status.success()
+            && cli_list_text.contains("connection:${fragment.e2e.SEVERAL}/$home_id")
+            && js.at(cli_ran, "status") == js.text("succeeded")
+            && js.at(cli_rm, "removed") == js.yes(true),
+        "set: ${std.json.encode(cli_set)}; list: $cli_list_text; fetch: ${std.json.encode(cli_ran)}; rm: ${std.json.encode(cli_rm)}",
+    )
+
+    // An account's label changing at the provider changes nothing of its lend.
+    s.workos()?.label(ada_email, fragment.e2e.lanes.connections.PROVIDER, "renamed-ada@oauth.test")
+    let o_run_renamed = spell(api, ada, cal, "cl-oauth-renamed", "https://oauth.test/v1/me")?
+    s.ok("a connected account renamed at its provider keeps its lend working", js.at(o_run_renamed, "status") == js.text("succeeded"), o_run_renamed)
+
+    // Deleting and recreating an app under the same name (new life) revokes access until explicitly renewed (`renew`).
+    let (life_app, first_life) = fragment.e2e.lanes.jobs.jobs_fragment(s, api, ada, "life-lend", { _ =>  })?
+    make_members_only(api, ada, life_app)?
+    let life_grant = api.signed(
+        ada,
+        "PUT",
+        "/api/vault/life-oauth",
+        .Some(js.obj([
+            ("connection", js.obj([("provider", js.of(fragment.e2e.lanes.connections.PROVIDER))])),
+            ("apps", js.list([js.obj([("app", js.of(life_app)), ("key", js.text("API_KEY"))])])),
+            ("held", js.text("none")),
+        ])),
+    )?
+    if !(life_grant.status == 200) { fail base.oops("life grant: $life_grant") }
+    let del_app = api.signed(ada, "DELETE", "/api/f/$life_app", .None)?
+    let remade = s.create(api, ada, life_app)?
+    fragment.e2e.lanes.app.ship(s, remade, JOBS_APP, JOBS_JSON)?
+    make_members_only(api, ada, life_app)?
+    let remade_run = spell(api, ada, life_app, "cl-remade", "https://oauth.test/v1/me")?
+    let life_rev = vault_entry(api, ada, "life-oauth")?.and_then({ move e => js.at(e, "revision").as_str().map({ move x => "$x" }) }) ?? fail base.oops("life rev")
+    let renewed = api.signed(
+        ada,
+        "PUT",
+        "/api/vault/life-oauth",
+        .Some(js.obj([
+            ("connection", js.obj([("provider", js.of(fragment.e2e.lanes.connections.PROVIDER))])),
+            ("apps", js.list([js.obj([("app", js.of(life_app)), ("key", js.text("API_KEY"))])])),
+            ("held", js.of(life_rev)),
+            ("renew", js.list([js.of(life_app)])),
+        ])),
+    )?
+    let renewed_run = spell(api, ada, life_app, "cl-renewed", "https://oauth.test/v1/me")?
+    s.ok(
+        "deleting and recreating an app under the same name (new life) revokes lent connection access until renewed",
+        del_app.status == 200
+            && js.at(remade, "npub") != js.at(first_life, "npub")
+            && js.at(remade_run, "status") == js.text("held")
+            && renewed.status == 200
+            && js.at(renewed_run, "status") == js.text("succeeded"),
+        "del=${del_app.status}; remade=${std.json.encode(remade_run)}; renewed=$renewed; run=${std.json.encode(renewed_run)}",
+    )
+
+    // Real browser check of Settings -> Secrets: connected account cards, one whose account is gone, and the Lend dialog.
+    if s.browser()? is .Some(b) {
+        defer b.end()
+        let wait = os.secs(30)
+        b.set_cookie(api.base, "fragment_session", ada_session)?
+        let page = b.open("${api.base}/settings")?
+        let ready = b.until(page, "!!document.querySelector('#settings-secrets [data-secret=\"several-home\"]')", wait)
+        if ready {
+            let cards = b.eval(
+                page,
+                "(() => ({ oauth: document.querySelector('#settings-secrets [data-secret=\"oauth-cal\"]')?.textContent ?? '', home: document.querySelector('#settings-secrets [data-secret=\"several-home\"]')?.textContent ?? '', work: document.querySelector('#settings-secrets [data-secret=\"several-work\"]')?.textContent ?? '', hasAddConn: !!document.querySelector('#settings-secrets [data-action=\"add-connection\"]') }))()",
+            )?
+            // Open Lend connected account dialog: no app preselected, submit disabled until chosen, fits 390px and 1280px.
+            b.viewport(page, 1280, 900, false)?
+            b.color_scheme(page, "light")?
+            b.eval(page, "document.querySelector('#settings-secrets [data-action=\"add-connection\"]')?.click()")?
+            let dialog_open = b.until(page, "document.querySelector('#settings-secrets dialog[data-add-connection=\"1\"]')?.open === true", wait)
+            let _ = (try b.eval(page, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"))
+            let dialog_check_js = "(() => { const d = document.querySelector('#settings-secrets dialog[data-add-connection=\"1\"]'); if (!d) return null; const f = d.querySelector('.secret-add-form'); const app = d.querySelector('[data-field=\"app\"]'); const btn = d.querySelector('button[type=\"submit\"]'); return { app: app?.value ?? null, disabled: btn?.disabled ?? null, formSw: f?.scrollWidth, formCw: f?.clientWidth, fits: !!f && f.scrollWidth <= f.clientWidth && d.getBoundingClientRect().right <= innerWidth + 1 }; })()"
+            let dialog_desktop = b.eval(page, dialog_check_js)?
+            if os.env("FRAGMENT_FIN1101_SHOTS") is .Some(dir) {
+                let dir = dir
+                files.create_dir_all(dir) catch { e => fail base.oops("$e") }
+                for (name, w, h, mobile, scheme) in [
+                    ("vault-lend-dialog-1280-light.png", 1280u32, 900u32, false, "light"),
+                    ("vault-lend-dialog-1280-dark.png", 1280u32, 900u32, false, "dark"),
+                    ("vault-lend-dialog-390-light.png", 390u32, 844u32, true, "light"),
+                    ("vault-lend-dialog-390-dark.png", 390u32, 844u32, true, "dark"),
+                ] {
+                    b.viewport(page, w, h, mobile)?
+                    b.color_scheme(page, scheme)?
+                    let _ = (try b.eval(page, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"))
+                    b.screenshot(page, paths.join(dir, name))?
+                }
+                b.viewport(page, 1280, 900, false)?
+                b.color_scheme(page, "light")?
+            }
+            b.viewport(page, 390, 844, true)?
+            let _ = (try b.eval(page, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"))
+            let dialog_mobile = b.eval(page, dialog_check_js)?
+            b.viewport(page, 1280, 900, false)?
+            b.eval(page, "document.querySelector('#settings-secrets dialog[data-add-connection=\"1\"]')?.close()")?
+            // Also open the `several-work` sheet, whose account was disconnected: it says so, and that its lend ends with it.
+            b.eval(page, "document.querySelector('#settings-secrets [data-secret=\"several-work\"] [data-action=\"open\"]')?.click()")?
+            let gone_open = b.until(page, "document.querySelector('#settings-secrets [data-secret-sheet=\"several-work\"]')?.open === true", wait)
+            let gone_sheet = b.eval(
+                page,
+                "(() => { const d = document.querySelector('#settings-secrets [data-secret-sheet=\"several-work\"]'); return d ? { hasApprove: !!d.querySelector('[data-action=\"approve-connection\"]'), hasRemove: !!d.querySelector('[data-action=\"remove-secret\"]'), text: d.textContent } : null; })()",
+            )?
+            if os.env("FRAGMENT_FIN1101_SHOTS") is .Some(dir) {
+                let dir = dir
+                files.create_dir_all(dir) catch { e => fail base.oops("$e") }
+                for (name, w, h, mobile) in [("vault-sheet-not-connected-1280-light.png", 1280u32, 900u32, false), ("vault-sheet-not-connected-390-light.png", 390u32, 844u32, true)] {
+                    b.viewport(page, w, h, mobile)?
+                    b.color_scheme(page, "light")?
+                    let _ = (try b.eval(page, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"))
+                    b.screenshot(page, paths.join(dir, name))?
+                }
+                b.viewport(page, 1280, 900, false)?
+            }
+            s.ok(
+                "Settings -> Secrets renders connected account cards, one whose account is gone, and Lend connected account dialog with no preselected app at desktop and mobile widths",
+                dialog_open
+                    && gone_open
+                    && js.at(cards, "hasAddConn") == js.yes(true)
+                    && (js.at(cards, "oauth").as_str() is .Some(t) && t.contains("renamed-ada@oauth.test") && !t.contains("undefined"))
+                    && (js.at(cards, "home").as_str() is .Some(t) && t.contains("home-cal@oauth.test") && !t.contains("undefined"))
+                    && (js.at(cards, "work").as_str() is .Some(t) && t.contains("Account disconnected") && !t.contains("undefined"))
+                    && js.at(gone_sheet, "hasApprove") == js.yes(false)
+                    && js.at(gone_sheet, "hasRemove") == js.yes(true)
+                    && (js.at(gone_sheet, "text").as_str() is .Some(t) && t.contains("adds it as a new account"))
+                    && js.at(dialog_desktop, "app") == js.text("")
+                    && js.at(dialog_desktop, "disabled") == js.yes(true)
+                    && js.at(dialog_desktop, "fits") == js.yes(true)
+                    && js.at(dialog_mobile, "fits") == js.yes(true),
+                js.obj([
+                    ("cards", js.of(cards)),
+                    ("desktop", js.of(dialog_desktop)),
+                    ("mobile", js.of(dialog_mobile)),
+                    ("gone", js.of(gone_sheet)),
+                ]),
+            )
+        } else {
+            s.ok("Settings -> Secrets shows connected account cards in real browser", false, "card never rendered")
+        }
+        b.close(page)?
+    }
+
+    // Cleanup remaining Vault entries cleanly.
+    let rm = api.signed(ada, "DELETE", "/api/vault/oauth-cal", .None)?
+    let after_rm = spell(api, ada, cal, "cl-after-rm", "https://oauth.test/v1/me")?
+    s.ok(
+        "removing the Vault connection entry stops app access immediately",
+        rm.status == 200 && js.at(rm.body, "removed") == js.yes(true) && js.at(after_rm, "status") == js.text("held"),
+        "$rm; ${std.json.encode(after_rm)}",
+    )
+
+    // No minted Pipes token ever appears in node logs.
+    let logs = fragment.e2e.lanes.vault.logs(s)
+    let all_tokens: Vec<str> = seq.joined(s.workos()?.tokens(fragment.e2e.lanes.connections.PROVIDER), s.workos()?.tokens(fragment.e2e.SEVERAL))
+    s.ok(
+        "no minted connected-account token appears in any node log",
+        !logs.is_empty() && !all_tokens.is_empty() && all_tokens.all({ t => !logs.contains(t) }),
+        "${all_tokens.len()} tokens checked against ${logs.len()} bytes of logs",
+    )
+
+}

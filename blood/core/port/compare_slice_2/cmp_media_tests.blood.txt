@@ -1,0 +1,54 @@
+namespace fragment.core.media
+
+priv fn jpeg_case(a: Vec<str>) -> str {
+    let b = fragment.core.cmp.bytes(a[0])
+    let size = match jpeg_size(b) { .None => "null", .Some(wh) => "[${wh.0},${wh.1}]" }
+    "$size ${jpeg_whole(b)}"
+}
+
+priv fn mp4_case(a: Vec<str>) -> str {
+    let b = fragment.core.cmp.bytes(a[0])
+    let made = match (try video_of(b.clone())) { .Ok(v) => "O ${v.length_ms}", .Err(e) => "E ${e.message()}" }
+    "${fragment.core.cmp.s(mp4_duration_ms(b))} $made"
+}
+
+priv fn made_case(a: Vec<str>) -> str {
+    let b = std.bytes.of_str(a[0])
+    let img = match (try image_of(b)) { .Ok(i) => "O ${i.width} ${i.height} ${i.bytes.len()}", .Err(e) => "E ${e.message()}" }
+    let vid = match (try video_url(b)) { .Ok(u) => "O $u", .Err(e) => "E ${e.message()}" }
+    "$img\n$vid"
+}
+
+priv fn charged(u: fragment.core.price.usage.Usage) -> str {
+    match (try fragment.core.cmp.book().price(u)) { .Ok(p) => "${p.list} ${p.charge}", .Err(_) => "E" }
+}
+
+priv fn image_case(a: Vec<str>) -> str {
+    let step = fragment.core.steps.Step.from_parts("ai.image", fragment.core.cmp.json(a[0])) catch { e => return "refused: ${e.says}" }
+    let w = std.num.parse_u16(a[1]) ?? 0
+    let h = std.num.parse_u16(a[2]) ?? 0
+    match step {
+        .AiImage(i) => match (try image_call(i)) {
+            .Err(e) => "E ${e.message()}",
+            .Ok(c) => "O ${c.input.encode()} ${c.steps} ${tiles(w, h)} ${fragment.core.cmp.s(c.usage(w, h))} ${charged(c.usage(w, h))}",
+        },
+        _ => "another step",
+    }
+}
+
+priv fn video_case(a: Vec<str>) -> str {
+    let step = fragment.core.steps.Step.from_parts("ai.video", fragment.core.cmp.json(a[0])) catch { e => return "refused: ${e.says}" }
+    match step {
+        .AiVideo(i) => match (try video_call(i)) {
+            .Err(e) => "E ${e.message()}",
+            .Ok(c) => "O ${c.input.encode()} ${c.seconds} ${c.resolution.input()} ${c.resolution.priced_as()} ${fragment.core.cmp.s(c.usage())} ${charged(c.usage())}",
+        },
+        _ => "another step",
+    }
+}
+
+test "cmp jpeg" { provide { os.Host } { assert fragment.core.cmp.differ("jpeg", { a => jpeg_case(a) })? == "" } }
+test "cmp mp4" { provide { os.Host } { assert fragment.core.cmp.differ("mp4", { a => mp4_case(a) })? == "" } }
+test "cmp made" { provide { os.Host } { assert fragment.core.cmp.differ("made", { a => made_case(a) })? == "" } }
+test "cmp image" { provide { os.Host } { assert fragment.core.cmp.differ("image", { a => image_case(a) })? == "" } }
+test "cmp video" { provide { os.Host } { assert fragment.core.cmp.differ("video", { a => video_case(a) })? == "" } }

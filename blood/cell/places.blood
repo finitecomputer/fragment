@@ -1,0 +1,325 @@
+/// A person's places (FIN-1266; docs/api.md, "Places";
+/// `fragment_core::places`): the router's side. Which places are a
+/// person's is the deployment's list (`orgs::private_home`); the
+/// registry keeps each place's key and its one-use tickets
+/// (`registry/places.rs`). A place's key acts here as its person, as the
+/// CLI's does: what it may do is decided where every caller's is
+/// (`fragment_core::permit`), by whom it is.
+namespace fragment.cell.places
+
+/// A pairing's body, and a live list's ticket's: a ticket, or nothing.
+priv const BODY_MAX_BYTES: u64 = 256
+
+/// The places a person's own view names (`me.places`): each private home
+/// the deployment lists for them, once by its origin (a door may be
+/// listed under two of their keys), with the key it acts here with once
+/// paired (its newest, while live). None listed, none.
+pub fn places_of(cfg: fragment.cell.config.Config, view: fragment.proto.IdentityView) -> Vec<fragment.proto.PlaceView> {
+    let places: Vec<fragment.proto.PlaceView> = []
+    for home in fragment.cell.orgs.private_homes(cfg, view) {
+        let origin = home.origin()
+        if places.any({ p => p.origin == origin }) {
+            continue
+        }
+        let key = seq.reversed(view.keys).find({ k => k.revoked_at.is_none() && k.place == .Some(origin.clone()) }).map({ move k => k.npub.clone() })
+        places.push(fragment.proto.PlaceView { origin, key })
+    }
+    places
+}
+
+/// `GET /places/pair?for=&key=&state=`: a place of the signed-in
+/// person's pairs its key, with no page between. Their place's page sent
+/// the browser here; a one-use ticket for that key goes back to that
+/// place's own page alone (`places::paired_url`), which the place redeems
+/// signed by the key (`pair`). Signed out, they sign in first and come
+/// back. A place that is not theirs is told so, and is sent nothing.
+pub fn pair_page(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let asked = (fragment.cell.auth.query(url, "for"), fragment.cell.auth.query(url, "key").and_then({ move x => fragment.core.npub.parse(x) }), fragment.cell.auth.query(url, "state"))
+    let (.Some(origin), .Some(key), .Some(state)) = asked else {
+        return refused(400, "This link pairs a place of yours: it names the place, its key and its state.")?
+    }
+    if !fragment.core.places.state_ok(state) {
+        return refused(400, "This link's state is not one a place makes.")?
+    }
+    let back = fragment.cell.path_and_query(url)
+    let .Some(token) = fragment.cell.auth.platform_session_token(req, url)? else { return fragment.cell.auth.to_login(cfg.platform(), back)? }
+    let view = match (try fragment.cell.ask_registry<fragment.proto.IdentityView, fragment.cell.registry.calls.View>(env, fragment.cell.registry.calls.View { identity: .None, by: fragment.cell.registry.calls.By.Session(token.clone()) })) {
+        .Ok(view) => view,
+        .Err(e) if e.code == fragment.proto.ErrorCode.Unauthenticated => return fragment.cell.auth.to_login(cfg.platform(), back)?,
+        .Err(e) => fail e,
+    }
+    // the ticket goes to a place of theirs the deployment lists, or nowhere
+    if !places_of(cfg, view).any({ p => p.origin == origin }) {
+        return refused(403, "This place is not one of yours here, so nothing was sent to it.")?
+    }
+    let begun = match (try fragment.cell.ask_registry<fragment.cell.registry.places.PairBegun, fragment.cell.registry.places.PairBegin>(env, fragment.cell.registry.places.PairBegin { token, origin: origin.clone(), key })) {
+        .Ok(begun) => begun,
+        // a key someone holds, or revoked (409); no room for another key of theirs (400)
+        .Err(e) if e.code == fragment.proto.ErrorCode.Conflict || e.code == fragment.proto.ErrorCode.Forbidden || e.code == fragment.proto.ErrorCode.InvalidRequest => return refused(e.code.status(), fragment.cell.auth.esc(e.message()))?,
+        .Err(e) => fail e,
+    }
+    let resp = fragment.cell.auth.redirect(fragment.core.places.paired_url(origin, begun.ticket, state), [])?
+    // the ticket rides in the URL's fragment, which no `Referer` carries;
+    // this page names none either
+    resp.headers_mut().set("referrer-policy", "no-referrer") catch { e => fail e.cell() }
+    fragment.cell.auth.unframed(resp.headers()) catch { e => fail e.cell() }
+    resp
+}
+
+/// Why a pairing went nowhere, as a page: its link is a browser's.
+priv fn refused(status: u16, why: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.auth.page(status, "Not paired", "<p>$why</p>")?
+}
+
+/// `POST /api/places/pair` `{ticket}`: a place redeems its pairing's
+/// ticket, signed by the key it names (`PlacePaired`). A key added is
+/// mailed to its person, as every key added to them is.
+pub fn pair(req: worker.Request, env: worker.Env, ctx: worker.Context, url: std.url.Url) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if fragment.cell.names_for(req, url)? {
+        fail fragment.cell.error.CellError.invalid(fragment.cell.FOR_HONORED)
+    }
+    let body = fragment.cell.read_body(req, BODY_MAX_BYTES)?
+    let key = fragment.cell.authenticate(req, url, fragment.nip98.Payload.of(body))?
+    let asked: fragment.proto.PairPlace = shape.decode_bytes<fragment.proto.PairPlace>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+    if !fragment.core.places.ticket_ok(asked.ticket) {
+        fail fragment.cell.error.CellError.invalid("a ticket is what this deployment sent the place: 64 lower-case hex")
+    }
+    let paired = fragment.cell.ask_registry<fragment.cell.registry.places.PlacePairing, fragment.cell.registry.places.PairPlace>(env, fragment.cell.registry.places.PairPlace { key: key.clone(), ticket: asked.ticket })?
+    if paired.added {
+        fragment.cell.auth.mail_key_added(ctx, env, paired.email, key, fragment.core.mail.KeyHow.Place(paired.origin.clone()))
+    }
+    fragment.cell.json_response.json_answer(fragment.proto.PlacePaired { identity: paired.identity, origin: paired.origin })?
+}
+
+/// `POST /api/fragments/watch/ticket`: a place's key asks for a ticket
+/// that opens its person's live list from its page
+/// (`GET /api/fragments/watch?ticket=`), which a browser's socket cannot
+/// sign. A key that is no place's is 403: it signs the socket itself.
+pub fn watch_ticket(req: worker.Request, env: worker.Env, url: std.url.Url) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if fragment.cell.names_for(req, url)? {
+        fail fragment.cell.error.CellError.invalid(fragment.cell.FOR_HONORED)
+    }
+    let body = fragment.cell.read_body(req, BODY_MAX_BYTES)?
+    let key = fragment.cell.authenticate(req, url, fragment.nip98.Payload.of(body))?
+    fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.WatchTicket, fragment.cell.registry.places.WatchTicketMint>(env, fragment.cell.registry.places.WatchTicketMint { key })?)?
+}
+
+/// What the API says across origins to `req` on the platform's host
+/// (`places::cors`): a listed place's page reads a signed call's answer,
+/// and nothing a cookie made.
+pub fn cors_of(req: worker.Request, cfg: fragment.cell.config.Config, path: str) -> fragment.core.places.Cors needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let h = req.headers()
+    let origin = h.get("origin") catch { e => fail e.cell() }
+    let signed = h.has("authorization") catch { e => fail e.cell() }
+    let preflight = h.has("access-control-request-method") catch { e => fail e.cell() }
+    fragment.core.places.cors(path, req.method().as_str(), origin, signed, preflight, cfg.private_homes)
+}
+
+/// A preflight's answer: what a place's page may send, and nothing done.
+pub fn preflight(origin: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let h = worker.Headers.new()
+    h.set("access-control-allow-origin", origin) catch { e => fail e.cell() }
+    h.set("access-control-allow-methods", fragment.core.places.ALLOW_METHODS) catch { e => fail e.cell() }
+    h.set("access-control-allow-headers", fragment.core.places.ALLOW_HEADERS) catch { e => fail e.cell() }
+    h.set("access-control-max-age", "${fragment.core.places.PREFLIGHT_MAX_AGE_S}") catch { e => fail e.cell() }
+    h.set("vary", "origin") catch { e => fail e.cell() }
+    (worker.Response.empty() catch { e => fail e.cell() }).with_status(204).with_headers(h)
+}
+
+/// A signed call's answer, readable at the place that asked (`origin`).
+pub fn readable_at(move resp: worker.Response, origin: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let h = resp.headers().copied()
+    h.set("access-control-allow-origin", origin) catch { e => fail e.cell() }
+    h.set("access-control-expose-headers", fragment.core.places.EXPOSE_HEADERS) catch { e => fail e.cell() }
+    h.append("vary", "origin") catch { e => fail e.cell() }
+    resp.with_headers(h).clone()
+}
+
+// ---- a private home's side: the key it keeps for its owner at its
+// platform (`HomeOf`), which its shell signs that platform's calls with.
+
+/// What the home's platform answers it, read at most: a ticket's pairing,
+/// or a frame's link.
+priv const PLATFORM_ANSWER_MAX_BYTES: u64 = 8 * 1024
+
+/// The home this cell is, for the session `token`'s person when they are
+/// its owner (`permit::home_owner`, by their email). No home, 404; a
+/// session not live, 401; anyone else the home lets in, 403.
+priv fn home_for_owner(env: worker.Env, cfg: fragment.cell.config.Config, move token: str) -> fragment.core.places.HomeOf needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let home = (cfg.home_of ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "this is no private home: it keeps no key for another place"))
+    let live = fragment.cell.ask_registry<fragment.cell.registry.calls.LiveSession, fragment.cell.registry.calls.Session>(env, fragment.cell.registry.calls.Session { token, fragment: .None, frame: false })?
+    if !fragment.core.permit.home_owner(.Some(home.email.clone()), live.email) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "this home's key for its platform is its owner's alone")
+    }
+    home.clone()
+}
+
+/// `GET`, `POST` and `DELETE /api/places/key` (docs/api.md, "Places"): at
+/// a private home, the key it keeps for its owner at its platform, to the
+/// owner's shell alone (its session on this origin: a signature, an
+/// agent's or the CLI's, is refused). `GET` answers it, made the first
+/// time. `POST {ticket}` redeems the ticket the platform sent this page,
+/// signed by the key, and keeps that the key is paired. `DELETE ?key=<npub>`
+/// forgets that key, as one the platform revoked, and answers the next.
+pub fn key(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(token) = fragment.cell.shell_session(cfg, req, url)? else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "sign in to your home on its own page: its key is its owner's shell's")
+    }
+    let home = home_for_owner(env, cfg, token)?
+    let method = req.method()
+    let forget = match method {
+        .Delete => {
+            let named = (forms.of_url(url).find({ pair => let (k, _) = pair; k == "key" }).map({ move pair => let (_, v) = pair; v.clone() }) ?? "")
+            Option.Some((fragment.core.npub.parse(named) ?? fail fragment.cell.error.CellError.invalid("name the key the platform revoked: ?key=<npub>")))
+        }
+        _ => Option<str>.None,
+    }
+    let ticket = match method {
+        .Post => {
+            let body = fragment.cell.read_body(req, BODY_MAX_BYTES)?
+            let pair: fragment.proto.PairPlace = shape.decode_bytes<fragment.proto.PairPlace>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            if !fragment.core.places.ticket_ok(pair.ticket) {
+                fail fragment.cell.error.CellError.invalid("a pairing's ticket is 64 hex, as the platform sent it")
+            }
+            Option.Some(pair.ticket)
+        }
+        .Get | .Delete => Option<str>.None,
+        _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "GET, POST or DELETE a home's key"),
+    }
+    let held = fragment.cell.ask_registry<fragment.cell.registry.places.HeldKey, fragment.cell.registry.places.PlaceKeyOf>(env, fragment.cell.registry.places.PlaceKeyOf { place: home.platform.clone(), forget })?
+    if ticket is .Some(ticket) {
+        let body = shape.bytes(fragment.proto.PairPlace { ticket })
+        let (status, answer) = ask_platform(home, held.secret, worker.Method.Post, fragment.core.places.PAIR_API_PATH, .Some(body))?
+        if status != 200 {
+            fail refused_there(status, answer)
+        }
+        held.paired = fragment.cell.ask_registry<fragment.cell.registry.places.KeptPaired, fragment.cell.registry.places.PlaceKeyPaired>(env, fragment.cell.registry.places.PlaceKeyPaired { place: home.platform.clone(), pubkey: held.pubkey.clone() })?.kept
+    }
+    fragment.cell.json_response.json_answer(fragment.proto.PlaceKey {
+        platform: home.platform.clone(),
+        fragments: home.fragments.clone(),
+        email: home.email.clone(),
+        key: fragment.core.npub.encode(held.pubkey),
+        paired: held.paired,
+    })?
+}
+
+/// A call to sign, at most: its method, its URL and its body's hash.
+priv const SIGN_MAX_BYTES: u64 = 4 * 1024
+
+/// `POST /api/places/sign` (docs/api.md, "Places"): at a private home, one
+/// call of its owner's shell to the home's platform, signed by the home's
+/// key, which never leaves the home. Only a call there (a URL on the
+/// platform's origin, under `/api/`, written as a URL writes itself), by a
+/// method its API takes, with its body's SHA-256 when it sends one; and
+/// only while the key is paired (409: the shell pairs it first).
+pub fn sign(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(token) = fragment.cell.shell_session(cfg, req, url)? else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "sign in to your home on its own page: its key signs its owner's shell's calls alone")
+    }
+    let home = home_for_owner(env, cfg, token)?
+    let body = fragment.cell.read_body(req, SIGN_MAX_BYTES)?
+    let ask: fragment.proto.PlaceSign = shape.decode_bytes<fragment.proto.PlaceSign>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+    if !fragment.core.places.sign_ok(home.platform, ask.method, ask.url, ask.payload) {
+        fail fragment.cell.error.CellError.invalid("a home signs a call to its own platform's API alone: GET, POST, PUT or DELETE, its URL in full, and its body's SHA-256 in 64 hex")
+    }
+    let held = fragment.cell.ask_registry<fragment.cell.registry.places.HeldKey, fragment.cell.registry.places.PlaceKeyOf>(env, fragment.cell.registry.places.PlaceKeyOf { place: home.platform.clone(), forget: .None })?
+    if !held.paired {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "this home's key is not paired with its platform yet: pair it first")
+    }
+    let keys = (fragment.nip98.Keys.from_secret_hex(held.secret) ?? fail fragment.cell.error.CellError.host("a home's key is no nostr key"))
+    fragment.cell.json_response.json_answer(fragment.proto.PlaceSigned { authorization: keys.header_for_payload(ask.method, ask.url, ask.payload, fragment.cell.js.now_ms() / 1000) })?
+}
+
+/// The home's platform asked `method path`, signed by the home's key
+/// (`secret`), with `body` as JSON: its status and answer, read whole (at
+/// most `PLATFORM_ANSWER_MAX_BYTES`; a longer one, none). Never followed
+/// anywhere it redirects, and nothing of it logged.
+priv fn ask_platform(home: fragment.core.places.HomeOf, secret: str, method: worker.Method, path: str, body: Option<[u8]>) -> (u16, Vec<u8>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let keys = (fragment.nip98.Keys.from_secret_hex(secret) ?? fail fragment.cell.error.CellError.host("a home's key is no nostr key"))
+    let url = "${home.platform}$path"
+    let headers = worker.Headers.new()
+    headers.set("accept", "application/json") catch { e => fail e.cell() }
+    headers.set("authorization", keys.header(method.as_str(), url, (body ?? []), fragment.cell.js.now_ms() / 1000)) catch { e => fail e.cell() }
+    if body.is_some() {
+        headers.set("content-type", "application/json") catch { e => fail e.cell() }
+    }
+    let init = worker.RequestInit.new()
+    init.with_method(method)
+    init.with_headers(headers)
+    init.with_redirect(worker.RequestRedirect.Manual)
+    if body is .Some(body) {
+        init.with_body(.Some(worker.JsValue.from_bytes(body)))
+    }
+    let a = fragment.cell.cs.fetch_all(worker.Request.new_with_init(url, init) catch { e => fail e.cell() }, fragment.cell.keys.VENDOR_TIMEOUT, PLATFORM_ANSWER_MAX_BYTES) catch { _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "your platform did not answer your home: try again") }
+    (a.status, if a.cut { [] } else { a.body })
+}
+
+/// The platform's refusal, said by the home: what it said when it said
+/// it in its own words (a key it revoked is 409 there and here), and
+/// 502 for an answer that is no refusal of its.
+priv fn refused_there(status: u16, answer: [u8]) -> fragment.cell.error.CellError {
+    let said = (try shape.decode_bytes<Said>(answer)).map({ move s => base.first_chars(s.message, 200) })
+    match (status, said) {
+        (409, .Ok(why)) => fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, why),
+        (n, .Ok(why)) if n >= 400 && n <= 499 => fragment.cell.error.CellError.new(fragment.proto.ErrorCode.InvalidRequest, why),
+        _ => fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "your platform answered your home $status: try again"),
+    }
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Said {
+    priv message: str,
+}
+
+/// What a frame of the home's page gets for one of its platform's
+/// fragments (`frame_at`).
+pub enum MintedThere {
+    /// The fragment's one-use sign-in, on its origin there.
+    To(str),
+    /// The fragment asks the person first: a page no frame shows.
+    Consent,
+    /// The home's key is not paired, or the platform refused it.
+    SignedOut,
+}
+
+/// `GET /auth/frame?at=<platform>&name=&return=` at a private home: a
+/// frame of its shell's page signed in to its platform's fragment `name`
+/// at `back`, for the owner (`token`, their session here) by the home's
+/// key: `POST /api/f/{name}/session` there, with this home's page as the
+/// embedder, so its answers show in this page's frames alone. `at` is the
+/// home's platform, or none is minted.
+pub fn frame_at(env: worker.Env, cfg: fragment.cell.config.Config, move token: str, at: str, name: str, back: str) -> MintedThere needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let home = home_for_owner(env, cfg, token)?
+    if home.platform != at {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "a home frames its own platform's pages alone")
+    }
+    let held = fragment.cell.ask_registry<fragment.cell.registry.places.HeldKey, fragment.cell.registry.places.PlaceKeyOf>(env, fragment.cell.registry.places.PlaceKeyOf { place: home.platform.clone(), forget: .None })?
+    if !held.paired {
+        return MintedThere.SignedOut
+    }
+    let body = shape.bytes(js.obj([("returnTo", shape.of(back)), ("embedder", shape.of(cfg.platform()))]))
+    let (status, answer) = ask_platform(home, held.secret, worker.Method.Post, "/api/f/$name/session", .Some(body))?
+    match (status, (try shape.decode_bytes<Minted>(answer))) {
+        (200, .Ok(Minted { consent_required: true, .. })) => MintedThere.Consent,
+        (200, .Ok(Minted { url: .Some(to), .. })) if signin_of(home, name, to) => MintedThere.To(to),
+        (200, _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "your platform answered your home a frame's link that is none"),
+        (401 | 403, _) => MintedThere.SignedOut,
+        (status, _) => fail refused_there(status, answer),
+    }
+}
+
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+priv struct Minted {
+    priv consent_required: bool,
+    priv url: Option<str>,
+}
+
+/// Whether `to` is `name`'s sign-in on its own origin at the home's
+/// platform, as its fragments' origin names it: the one place a frame of
+/// the home's page goes for it.
+priv fn signin_of(home: fragment.core.places.HomeOf, name: str, to: str) -> bool {
+    to.starts_with("${home.fragments.replace(fragment.core.places.NAME_MARK, name)}/__signin?token=")
+}

@@ -1,0 +1,145 @@
+/// `cargo xtask dev` under a supervisor, as a self-hosted box runs it (a
+/// systemd unit with `Restart=on-failure`, `KillMode=control-group` and
+/// `KillSignal=SIGINT`): it exits non-zero when its node ends with no stop
+/// asked, whatever the node's own status, saying which process ended and
+/// the end of its log; and 0 on a stop asked for: Ctrl-C to its process
+/// group (a terminal's, or the unit's stop), or SIGTERM to it alone.
+///
+/// The node is a stand-in `celld dev`: it says it is ready on the port it
+/// is given, then ends as each case asks. Invalid: it fences (exit 3, as a
+/// node whose lease could not be renewed) or exits 0 by itself. Valid: it
+/// runs until a Ctrl-C to the group stops it, or xtask is sent SIGTERM.
+///
+/// It builds the cell and runs dev's fakes on dev's ports (8790 and up, so
+/// no other dev stack may run), so it runs only by name:
+/// `FRAGMENT_XTASK_WHOLE_TESTS=1 blood test xtask --tag whole -k supervision`.
+namespace fragment.xtask.tests.dev_supervision
+
+/// How long a run may take to say it is ready: its first build of the cell.
+priv const READY_WAIT_S: u64 = 15 * 60
+/// How long a run may take to end once its node has, or a stop is asked.
+priv const END_WAIT_S: u64 = 120
+
+/// The stand-in node: ready on `--port`, then `FAKE_CELLD_END`: `fence`
+/// exits 3 after a moment, `clean` exits 0, `run` runs until SIGINT, on
+/// which it stops cleanly, as `celld dev` does.
+priv const STAND_IN: str = r#"#!/bin/sh
+port=
+while [ $# -gt 0 ]; do [ "$1" = --port ] && port=$2; shift; done
+trap 'echo "stand-in celld: stopped on SIGINT"; exit 0' INT
+echo "ready  http://127.0.0.1:$port"
+case "$FAKE_CELLD_END" in
+  fence) sleep 3; echo "SELF-FENCE: node lease not renewed within TTL"; exit 3 ;;
+  clean) sleep 3; echo "stand-in celld: exiting by itself"; exit 0 ;;
+  run) while :; do sleep 1; done ;;
+  *) echo "no FAKE_CELLD_END"; exit 2 ;;
+esac
+"#
+
+/// How a case asks its run to stop, once the run is ready.
+@derive(Copy, Eq, Show)
+priv enum Stop {
+    /// Nothing: the node ends by itself.
+    None,
+    /// SIGINT to the run's whole process group: a terminal's Ctrl-C, or
+    /// the unit's stop.
+    CtrlC,
+    /// SIGTERM to xtask alone.
+    Term,
+}
+
+/// The run's exit, within `wait` seconds, polled every 100 ms.
+priv fn exit_within(run: child.Child, wait: u64) -> Option<proc.Status> needs { task.All } {
+    let t0 = os.Instant.now()
+    // bounded: `wait`
+    while t0.elapsed() < os.secs(wait) {
+        if run.try_wait() is .Some(status) {
+            return .Some(status)
+        }
+        os.sleep_ms(100)
+    }
+    .None
+}
+
+/// `xtask dev --runtime celld` on the stand-in ending as `end`, stopped as
+/// `stop` asks once ready: its exit and everything it printed.
+priv fn run(celld: str, out_dir: str, end: str, stop: Stop) -> (proc.Status, str) needs { task.All } {
+    let out_path = paths.join(out_dir, "$end-$stop.log")
+    // `sh` opens its output file; `exec` leaves the run itself in its place
+    let cmd = proc.Command.new("/bin/sh").args(["-c", "exec \"$$0\" dev --runtime celld > \"$$1\" 2>&1 < /dev/null", fragment.xtask.tests.program(), out_path.clone()])
+        .current_dir(fragment.devstack.repo_root())
+        .env("CELLD_BIN", celld)
+        .env("FAKE_CELLD_END", end)
+        // its secrets from the node's file: no OpenBao to start
+        .env("FRAGMENT_SECRETS_BACKEND", "vars")
+        .env_remove("CELLD_CONTAINER_ENGINE")
+        .env_remove("FRAGMENT_MODELS_FILE")
+        .env_remove("WORKOS_CLIENT_ID_FILE")
+        .env_remove("WORKOS_API_KEY_FILE")
+    // a group of its own, as a terminal's job or a unit's cgroup
+    let run = base.sure((try child.start(cmd, child.How { group: true })), "start xtask dev")
+    let t0 = os.Instant.now()
+    let early: Option<proc.Status> = .None
+    // bounded: READY_WAIT_S
+    while !printed(out_path).contains("fragment dev: ") && early.is_none() && t0.elapsed() < os.secs(READY_WAIT_S) {
+        early = run.try_wait()
+        os.sleep_ms(200)
+    }
+    if early is .Some(status) {
+        run.free()
+        base.broken<()>("xtask dev ended ($status) before it was ready:\n${printed(out_path)}")
+        return (status, "")
+    }
+    match stop {
+        .None => {}
+        .CtrlC => run.signal_group(child.INT),
+        .Term => run.signal(child.TERM),
+    }
+    let ended = exit_within(run, END_WAIT_S)
+    if ended.is_none() { run.signal_group(child.KILL) }
+    run.free()
+    let text = printed(out_path)
+    let status = base.must(ended, "xtask dev did not end within $END_WAIT_S s, or was not ready within $READY_WAIT_S s ($end, $stop):\n$text")
+    os.line("== $end, $stop: $status\n$text")
+    (status, text)
+}
+
+priv fn printed(path: str) -> str needs { task.All } {
+    (try sh.read_text(path)).ok() ?? ""
+}
+
+@tag("whole")
+@timeout(ms: 3600000)
+test "dev fails when its node ends by itself and not on a stop asked for" {
+    provide { task.Host } {
+        fragment.xtask.tests.asked()
+        let dir = paths.join(fragment.devstack.repo_root(), "target/tmp/dev-supervision-${os.pid()}")
+        base.sure((try sh.create_dir_all(dir)), "the stand-in's directory")
+        let celld = paths.join(dir, "celld")
+        fragment.xtask.tests.executable(celld, STAND_IN)
+
+        // invalid: the node fences, as a node whose lease was not renewed
+        let (status, text) = run(celld, dir, "fence", .None)
+        assert !status.success() // a fenced node fails the run, so a supervisor restarts it: {status}
+        assert text.contains("the node (celld dev) exited by itself (exit status: 3)") // it says which process ended, and how
+        assert text.contains("SELF-FENCE") // and the end of its log says why
+
+        // invalid: the node exits 0, with no stop asked
+        let (status, text) = run(celld, dir, "clean", .None)
+        assert !status.success() // a node that ends by itself fails the run, whatever its status: {status}
+        assert text.contains("the node (celld dev) exited by itself (exit status: 0)") // it says which process ended
+
+        // valid: Ctrl-C to the group stops the node, and the run ends cleanly
+        let (status, text) = run(celld, dir, "run", .CtrlC)
+        assert status.success() // a Ctrl-C is a stop asked for: {status}
+        let log = base.must(seq.find_map(text.lines(), { l => (try base.trim(l).strip_prefix("node log:")).ok() }), "the run names its node's log")
+        let node = base.sure((try sh.read_text(base.trim(log))), "the node's log")
+        assert node.contains("stand-in celld: stopped on SIGINT") // the node itself stopped on it:\n{node}
+
+        // valid: SIGTERM to xtask alone ends the run cleanly too
+        let (status, _) = run(celld, dir, "run", .Term)
+        assert status.success() // SIGTERM is a stop asked for: {status}
+
+        base.sure((try sh.remove_dir_all(dir)), "remove the stand-in")
+    }
+}

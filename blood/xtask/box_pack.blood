@@ -1,0 +1,385 @@
+/// `cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> --door-image <ref@sha256:…> [--cli <version>] [--out <dir>] [--version <id>]`: a
+/// self-hosted box's release (crates/box, release.rs), made from this
+/// checkout: the directory `<out>/<version>/` and its tarball,
+/// `<out>/fragment-box-<version>-linux-<arch>.tar.gz`, with its SHA-256
+/// beside it (`.sha256`, as `sha256sum -c` reads it). A box unpacks the
+/// tarball and runs it with no cargo, Node or checkout of its own.
+///
+/// It holds:
+/// - `bin/fragment-box`, built here (`--release`);
+/// - `bin/celld`, the one `--celld` names: a celld built from
+///   github.com/finitecomputer/celld's default branch (`selfhost`) for
+///   this machine's architecture, whose `--version` it records, and which
+///   must open a box's own services beside public-only egress
+///   (`CELLD_EGRESS_SERVICES`), keep its computers across restarts
+///   (`CELLD_KEEP_CONTAINERS`: `selfhost` 7effe7121 on), and hold each
+///   awake computer through a restart of the placer in front of its
+///   engines (finitecomputer/celld#58 on);
+/// - `bin/esbuild`, the one devstack's celld bundles with here
+///   (`devstack::celld::esbuild`), and `bin/openbao`, the pinned one;
+/// - `cell/`: the release's build of the cell (`cargo xtask build`, its
+///   Wasm held to the budget), staged as the e2e stages it
+///   (`devstack::stage_project`), with the npm packages its entry imports
+///   and its computers' images left to the box (it names its own);
+/// - `deploy/providers/`: the connection rows a box's config may name
+///   (`connections`; devstack::rows), as this checkout tested them;
+/// - `release.json`: its manifest (version, commit, architecture, schema,
+///   celld, the agents' computer image and the SimpleX doors' image and
+///   their ids, the CLI release its people install, and every file's
+///   SHA-256).
+///
+/// That CLI release is `--cli`, else the one finite.chat names as it is
+/// packed (`x-fragment-cli`: production's, which CI published and
+/// verified): the box's platform names it in turn, so its own `/cli/`
+/// install sends each machine to that exact release, and a box never asks
+/// finite.chat.
+///
+/// The agents' image is not built here, nor on the box: `--computer-image`
+/// names it, as CI built and published it for every architecture, by its
+/// registry reference pinned to the digest of its multi-architecture index.
+/// `--door-image` names the SimpleX doors' image the same way (images.yml's
+/// `publish (door)`, its `door-image.json`). The box's engine pulls each
+/// once, at its first start, and builds its root disk on its own host when
+/// the release names the image's id (`Manifest::trusted_images`, which
+/// `fragment-box activate` writes for the engine). That id, the config digest of the image for this
+/// architecture, is read from the registry here, each document by its
+/// digest and checked against it (`registry`): never copied by hand, and
+/// another whenever the pinned image is.
+///
+/// The version is the commit's (12 hex digits), `-dirty` after it when
+/// the tree has changes, then 8 hex digits of what the release holds (its
+/// files' SHA-256s, and the images it names), unless `--version` names one:
+/// two packs of one commit with another celld, or another image, are two
+/// releases, never one directory unpacked over the other on a box.
+///
+/// Pack on the box's own distribution (Debian 13 for a Mac's Lima box) or
+/// one with an older glibc, on its architecture: the binaries it builds
+/// and copies link the glibc of the machine they were built on, and a box
+/// with an older one refuses to run them ("GLIBC_2.x not found").
+namespace fragment.xtask.box_pack
+
+/// What `box pack` is asked for.
+struct Args {
+    celld: str,
+    computer_image: str,
+    door_image: str,
+    /// The CLI release its people install: `--cli`, else finite.chat's.
+    cli: Option<str>,
+    out: str,
+    version: Option<str>,
+}
+
+priv const USAGE: str = "usage: cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> --door-image <ref@sha256:…> [--cli <version>] [--out <dir>] [--version <id>]"
+
+fn args(given: [str]) -> Args needs { os.All } fails { base.Oops } {
+    if given.len() == 0 || given[0] != "pack" { fail base.oops(USAGE) }
+    let celld: Option<str> = .None
+    let image: Option<str> = .None
+    let door: Option<str> = .None
+    let cli: Option<str> = .None
+    let out: Option<str> = .None
+    let version: Option<str> = .None
+    let it = sh.words(given[1..])
+    while it.next() is .Some(a) {
+        if !(a is "--celld" | "--computer-image" | "--door-image" | "--cli" | "--out" | "--version") { fail base.oops(USAGE) }
+        let value = it.next() ?? fail base.oops(USAGE)
+        match a {
+            "--celld" => { celld = .Some(value) }
+            "--computer-image" => { image = .Some(value) }
+            "--door-image" => { door = .Some(value) }
+            "--cli" => { cli = .Some(value) }
+            "--out" => { out = .Some(value) }
+            _ => { version = .Some(value) }
+        }
+    }
+    let computer_image = image ?? fail base.oops(USAGE)
+    if !fragment.box.config.pinned_reference(computer_image) { fail base.oops("--computer-image is a registry reference pinned by its digest (`<name>@sha256:<64 hex>`), or an image the box's engine holds (`celld-image:<64 hex>`), not ${base.quoted(computer_image)}: a box builds no image") }
+    // every release runs SimpleX doors (FIN-1289): one packed without would
+    // take that way in away from a box that upgraded to it
+    let door_image = door ?? fail base.oops(USAGE)
+    if !fragment.box.config.pinned_reference(door_image) { fail base.oops("--door-image is a registry reference pinned by its digest (`<name>@sha256:<64 hex>`: images.yml's door-image.json), or an image the box's engine holds (`celld-image:<64 hex>`), not ${base.quoted(door_image)}: a box builds no image") }
+    if cli is .Some(v) && fragment.core.release.cli_version(v).is_none() { fail base.oops("--cli is a published CLI release, major.minor.patch, not ${base.quoted(v)}") }
+    Args { celld: celld ?? fail base.oops(USAGE), computer_image, door_image, cli, out: out ?? paths.join(fragment.devstack.repo_root(), "target/box"), version }
+}
+
+pub fn run(argv: [str]) needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let a = args(argv)?
+    let root = fragment.devstack.repo_root()
+    if !std.os.linux() { fail base.oops("a box's release is Linux's: pack it on the Linux machine of its architecture") }
+    let arch = system.arch()
+    let commit = git(root, ["rev-parse", "HEAD"])?
+    let dirty = !git(root, ["status", "--porcelain", "--untracked-files=no"])?.is_empty()
+    if a.version is .Some(v) && !fragment.box.release.valid_version(v) {
+        fail base.oops("--version is a release id that starts with a letter or digit: 1 to ${fragment.core.release.ID_MAX_BYTES} of letters, digits, `.`, `_` and `-`, not ${base.quoted(v)}")
+    }
+    let said = celld_version(a.celld)?
+    // before any build: a pack while finite.chat names none stops here
+    let cli = a.cli.clone() ?? fragment.xtask.cli_release.shipped() catch { e => fail base.within(e, "the CLI release the box's people install: name one with --cli <version>") }
+    // the box runs it with public-only egress and its own services opened
+    // (fragment_box::stack::egress_settings), keeping its computers across
+    // restarts (`KEEP_VAR`), in its share of the machine's memory
+    // (`MEMORY_VAR`, FIN-1237): a celld from before any is refused here,
+    // not at the box's first start
+    let sample = [
+        (fragment.box.stack.PUBLIC_ONLY_VAR, "1"),
+        (fragment.box.stack.SERVICES_VAR, "127.0.0.1:8792"),
+        (fragment.box.stack.KEEP_VAR, "1"),
+        (fragment.box.stack.MEMORY_VAR, "${fragment.box.stack.NODE_MIN_MIB}"),
+    ]
+    fragment.box.stack.takes_box_settings(a.celld, sample)?
+    // the release's cell, its Wasm held to the budget, and the box's binary
+    fragment.xtask.build.cell()?
+    fragment.xtask.run(fragment.devstack.outside_cargo("cargo").args(["build", "--release", "--locked", "-p", "fragment-box", "--manifest-path", paths.join(root, "Cargo.toml")]))?
+    // staged under a name of this run's, then named for what it holds
+    sh.create_dir_all(a.out)?
+    let staged = paths.join(a.out, ".staging-${fragment.devstack.random_hex(6)}")
+    fill(root, staged, a.celld)?
+    let schema = fragment.xtask.deploy.schema_id(fragment.devstack.read_config(paths.join(root, "cell"))?)?
+    let held = sorted.Map.new<str, str>()
+    fragment.box.release.walk(staged, staged, mut held)?
+    let images = [a.computer_image.clone(), a.door_image.clone()]
+    let version = a.version.clone() ?? "${commit[0..12]}${if dirty { "-dirty" } else { "" }}-${contents_key(held, images, cli)[0..8]}"
+    let trusted = trusted_images(a.computer_image, arch)?
+    trusted.append_cloned(trusted_images(a.door_image, arch)?)
+    let manifest = fragment.box.release.Manifest { version: version.clone(), commit, arch: arch.clone(), schema, celld: said, computer_image: .Some(a.computer_image.clone()), door_image: .Some(a.door_image.clone()), trusted_images: trusted, cli: .Some(cli.clone()), files: held }
+    sh.write_text(paths.join(staged, fragment.box.release.MANIFEST), sh.pretty(manifest))?
+    // named for its version: a pack of the same contents again replaces
+    // its own copy here, under --out, and nothing else
+    let dir = paths.join(a.out, version)
+    if files.exists(dir) {
+        sh.remove_dir_all(dir) catch { e => fail base.within(e, "clear $dir") }
+    }
+    sh.rename(staged, dir) catch { e => fail base.within(e, "move $staged to $dir") }
+    // read back as a box reads it
+    fragment.box.release.Release.at(dir)?.verify()?
+    let name = "fragment-box-$version-linux-$arch.tar.gz"
+    let tarball = paths.join(a.out, name)
+    let sum = write_tarball(dir, version, tarball)?
+    sh.write_text(paths.join(a.out, "$name.sha256"), "$sum  $name\n")?
+    os.line("box release $version ($arch, schema ${manifest.schema}, ${manifest.celld}): ${manifest.files.len()} files; computers on ${a.computer_image}")
+    os.line("  doors:     ${a.door_image}")
+    os.line("  cli:       $cli")
+    os.line("  trusted:   ${if manifest.trusted_images.is_empty() { "none (the engine holds the images)" } else { std.text.join(manifest.trusted_images, ", ") }}")
+    os.line("  directory: $dir")
+    os.line("  cell:      ${paths.join(dir, "cell")}")
+    os.line("  tarball:   $tarball (sha256 $sum)")
+}
+
+/// The release's files, but for its manifest: its programs, its cell and
+/// its connection rows.
+priv fn fill(root: str, dir: str, celld: str) needs { task.All } fails { base.Oops } {
+    sh.create_dir_all(paths.join(dir, "bin"))?
+    install(paths.join(root, "target/release/fragment-box"), paths.join(dir, "bin/fragment-box"))?
+    install(celld, paths.join(dir, "bin/celld"))?
+    install(fragment.devstack.celld.esbuild()?, paths.join(dir, "bin/esbuild"))?
+    let openbao = fragment.devstack.openbao.locate(paths.join(root, fragment.devstack.TOOLS_DIR)) catch { e => fail base.oops("OpenBao: $e") }
+    install(openbao, paths.join(dir, "bin/openbao"))?
+    let _ = stage_cell(root, paths.join(dir, "cell"))?
+    // the connection rows a box's config may name (FIN-883), as this
+    // checkout tested them: a row ships with the release that reads it
+    copy_rows(paths.join(root, fragment.devstack.rows.DIR), paths.join(dir, fragment.devstack.rows.DIR))?
+}
+
+/// What the release names its engine's trust in (`Manifest::trusted_images`):
+/// for a registry reference, the id of its image for this architecture,
+/// read from the registry (`registry::image_id`); for an image the engine
+/// holds already (`celld-image:`), none, its root disk built when it was
+/// loaded.
+fn trusted_images(image: str, arch: str) -> Vec<str> needs { task.All } fails { base.Oops } {
+    if image.starts_with("celld-image:") {
+        return []
+    }
+    let platform = match arch {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => fail base.oops("no image platform for $other"),
+    }
+    let pinned = fragment.xtask.box_pack.registry.Pinned.parse(image)?
+    let id = fragment.xtask.box_pack.registry.image_id(pinned, "https://${pinned.registry}", platform) catch { e => fail base.within(e, "the id of $image for linux/$platform") }
+    [id]
+}
+
+/// The SHA-256 of a release's files as its manifest lists them (each path
+/// and its SHA-256, in order): what it holds, in hex.
+fn contents_key(held: sorted.Map<str, str>, images: [str], cli: str) -> str {
+    let text = ""
+    // the images (the agents', the doors') and CLI release it names, which
+    // no file holds: one commit packed again with another is another
+    // release, never one unpacked over it
+    for image in images {
+        text.push("$image\n")
+    }
+    text.push("$cli\n")
+    for (path, sum) in held.pairs() {
+        text.push("$path\0$sum\n")
+    }
+    fragment.core.blob.sha256_hex(std.bytes.of_str(text))
+}
+
+/// `git <args>` in the repo, its output trimmed.
+priv fn git(root: str, args: [str]) -> str needs { task.All } fails { base.Oops } {
+    let out = sh.output(proc.Command.new("git").args(args).current_dir(root)) catch { e => fail base.within(e, "run git") }
+    if !out.status.success() { fail base.oops("git ${std.text.join(args.to_vec(), " ")} failed: ${base.trim(sh.text(out.stderr))}") }
+    base.trim(base.utf8(out.stdout)?)
+}
+
+/// What a celld says of itself: `celld <version> (V8 <version>)`.
+priv fn celld_version(celld: str) -> str needs { task.All } fails { base.Oops } {
+    let out = sh.output(proc.Command.new(celld).arg("--version")) catch { e => fail base.within(e, "run $celld --version") }
+    let said = base.trim(sh.text(out.stdout))
+    if !(out.status.success() && said.starts_with("celld ")) { fail base.oops("$celld is no celld: --version said ${base.quoted(said)}") }
+    said
+}
+
+/// `from`, copied to `to`, executable.
+priv fn install(from: str, to: str) needs { task.All } fails { base.Oops } {
+    let _ = sh.copy(from, to) catch { e => fail base.within(e, "copy $from to $to") }
+    sh.set_mode(to, 0o755)?
+}
+
+/// The cell, staged at `to` as the e2e stages it (its release build, its
+/// configs less `build`, its shim), less what the box names itself: the
+/// computers' images and the SimpleX doors' (the release's pinned ones,
+/// `Manifest::computer_image` and `door_image`), each container class kept
+/// with none, which the box fills (fragment_box::stack::plan), or drops. Beside it, the npm
+/// packages its entry imports (`npm_closure`), which celld's esbuild finds
+/// above the entry.
+priv fn stage_cell(root: str, to: str) -> str needs { task.All } fails { base.Oops } {
+    let cell = fragment.devstack.stage_project(to)?
+    let path = paths.join(cell, "wrangler.jsonc")
+    let config = sh.parse(sh.read_text(path)?)?
+    let containers = js.array(js.at(config, "containers")) ?? fail base.oops("the cell's config names its containers")
+    for class in [fragment.devstack.COMPUTER_CLASS, fragment.devstack.DOOR_CLASS] {
+        let i = containers.find_index({ c => js.word(c, "class_name") == class }) ?? fail base.oops("the cell's config has the $class class")
+        js.put(mut containers[i], "images", js.obj([]))
+    }
+    js.put(mut config, "containers", js.list(containers))
+    sh.write_text(path, sh.pretty(config))?
+    for (package, dir) in npm_closure(root)?.pairs() {
+        copy_dir(dir, paths.join(paths.join(cell, "node_modules"), package))?
+    }
+    cell
+}
+
+/// What the package in `dir` depends on.
+priv fn deps(dir: str) -> Vec<str> needs { task.All } fails { base.Oops } {
+    let path = paths.join(dir, "package.json")
+    let v = sh.parse(sh.read_text(path) catch { e => fail base.within(e, "read $path") })?
+    match js.object(js.at(v, "dependencies")) { .Some(d) => d.keys(), .None => [] }
+}
+
+/// The npm packages the cell's entry imports, and theirs, each by its name
+/// and the directory it is installed in: package.json's `dependencies`
+/// (its devDependencies build, and stay out), and each of theirs, found as
+/// Node finds them (`resolve`). The release holds them flat, under their
+/// names, so one name in two places is refused.
+fn npm_closure(at: str) -> sorted.Map<str, str> needs { task.All } fails { base.Oops } {
+    let root = sh.canonicalize(at) catch { e => fail base.within(e, "resolve $at") }
+    let found = sorted.Map.new<str, str>()
+    let next: Vec<(str, str)> = []
+    for p in deps(root)? { next.push((p.clone(), root.clone())) }
+    // bounded: each package is taken once, and node_modules is finite
+    while next.try_pop() is .Some((p, from)) {
+        if p.contains("..") || p.starts_with("/") { fail base.oops("an npm package's name: ${base.quoted(p)}") }
+        let dir = resolve(root, from, p)?
+        if found.get(p) is .Some(had) {
+            if had == dir { continue }
+            fail base.oops("$p is installed twice, at $had and $dir, and a release holds one")
+        }
+        for d in deps(dir)? { next.push((d.clone(), dir.clone())) }
+        let _ = found.insert(p, dir)
+    }
+    found
+}
+
+/// Where `package` is installed for the package in `from`, as Node finds
+/// it: the nearest `node_modules/<package>` in `from` or above it, by its
+/// real path, within `root`. npm's flat node_modules has it at the top;
+/// pnpm's has a package's dependencies beside it, in node_modules/.pnpm,
+/// and only package.json's own at the top.
+priv fn resolve(root: str, from: str, package: str) -> str needs { task.All } fails { base.Oops } {
+    // bounded: `from`'s ancestors, up to the root
+    let at: Option<str> = .Some(from.clone())
+    while at is .Some(here) && paths.starts_with(here, root) {
+        let candidate = paths.join(paths.join(here, "node_modules"), package)
+        if files.is_file(paths.join(candidate, "package.json")) {
+            let dir = sh.canonicalize(candidate) catch { e => fail base.within(e, "resolve $candidate") }
+            if !paths.starts_with(dir, root) { fail base.oops("$candidate leads out of $root, to $dir") }
+            return dir
+        }
+        at = paths.parent(here)
+    }
+    fail base.oops("no $package for $from in node_modules (the pinned pnpm installs it: cargo xtask check)")
+}
+
+/// A directory copied whole; a link in it is refused (a release holds
+/// files and directories alone: release.rs `walk`).
+fn copy_dir(from: str, to: str) needs { task.All } fails { base.Oops } {
+    sh.create_dir_all(to)?
+    for entry in sh.read_dir(from) catch { e => fail base.within(e, "read $from") } {
+        let target = paths.join(to, entry.name)
+        match entry.kind {
+            .Dir => copy_dir(entry.path, target)?,
+            .File => { let _ = sh.copy(entry.path, target)? }
+            _ => fail base.oops("${entry.path} is neither a file nor a directory"),
+        }
+    }
+}
+
+/// The connection rows (`<name>.jsonc`) of `from`, copied to `to`: the
+/// rows alone, never the directory's notes.
+priv fn copy_rows(from: str, to: str) needs { task.All } fails { base.Oops } {
+    sh.create_dir_all(to)?
+    for entry in sh.read_dir(from) catch { e => fail base.within(e, "read $from") } {
+        if entry.kind is .File && entry.name.ends_with(".jsonc") {
+            let _ = sh.copy(entry.path, paths.join(to, entry.name))?
+        }
+    }
+}
+
+/// `dir`, as `<version>/…`, into a gzipped tarball at `to`: its SHA-256.
+/// (Rust streams it; here the archive is made in memory, and its entries are
+/// in the order of their names.)
+fn write_tarball(dir: str, version: str, to: str) -> str needs { task.All } fails { base.Oops } {
+    let tar = fragment.formats.tar.Builder.new()
+    append_dir(mut tar, dir, version)?
+    let packed = fragment.formats.flate.gz_encode((move tar).finish(), fragment.formats.flate.DEFAULT)
+    let f = files.create(to) catch { e => fail base.within(base.oops("$e"), "create $to") }
+    let done = try written(f, packed)
+    f.close()
+    if done is .Err(e) { fail base.oops("$e") }
+    fragment.core.blob.sha256_hex(packed)
+}
+
+priv fn written(f: files.File, bytes: [u8]) needs { os.All } fails { os.Error } {
+    f.write_all(bytes)?
+    f.sync_all()?
+}
+
+/// The directory at `dir` and all below it, under the name `at`: each entry
+/// with its owner, its time and its whole mode, its kind's bits too.
+priv fn append_dir(mut tar: fragment.formats.tar.Builder, dir: str, at: str) needs { task.All } fails { base.Oops } {
+    append(mut tar, dir, at, [])?
+    let entries = sh.read_dir(dir)?
+    entries.sort_by({ a, b => a.name.cmp(b.name) })
+    for entry in entries {
+        let name = "$at/${entry.name}"
+        match entry.kind {
+            .Dir => append_dir(mut tar, entry.path, name)?,
+            .File => append(mut tar, entry.path, name, sh.read(entry.path)?)?,
+            _ => fail base.oops("${entry.path} is neither a file nor a directory"),
+        }
+    }
+}
+
+priv fn append(mut tar: fragment.formats.tar.Builder, path: str, at: str, data: [u8]) needs { task.All } fails { base.Oops } {
+    let meta = sh.symlink_metadata(path)?
+    let header = fragment.formats.tar.Header.new_gnu()
+    header.set_entry_type(if meta.is_dir() { .Directory } else { .Regular })
+    header.set_mode(meta.mode | (if meta.is_dir() { 0o040000 } else { 0o100000 }))
+    header.set_uid(meta.uid.to_u64())
+    header.set_gid(meta.gid.to_u64())
+    header.set_mtime((meta.modified / 1_000_000_000).to_u64())
+    header.set_size(data.len())
+    tar.append_data(mut header, at, data) catch { e => fail base.oops(e.says) }
+}

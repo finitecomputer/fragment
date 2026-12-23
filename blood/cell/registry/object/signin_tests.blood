@@ -1,0 +1,36 @@
+/// An email as the registry keeps it, and a token's hash: pure of the
+/// storage (the Rust had no unit test of them).
+namespace fragment.cell.registry.object.signin
+
+test "slice 4: an email is trimmed, lower case, and has an at sign inside" {
+    assert email_of(" Ada@Example.COM\n") == .Some("ada@example.com")
+    // Rust's trim knows Unicode's spaces, and its lower case ASCII's letters
+    assert email_of("\u{a0}\u{3000}Ada@example.com\u{b}") == .Some("ada@example.com")
+    assert email_of("ÅDA@example.com") == .Some("Åda@example.com")
+    assert email_of("@example.com") == .None
+    assert email_of("ada@") == .None
+    assert email_of("ada") == .None
+    assert email_of("") == .None
+    assert email_of("a@b") == .Some("a@b")
+}
+
+test "slice 4: an email is held to its most, in bytes" {
+    let most = "${"a".repeat(EMAIL_MAX - 5)}@x.co"
+    assert most.len() == EMAIL_MAX
+    assert email_of(most) == .Some(most.clone())
+    assert email_of("a$most") == .None
+}
+
+test "slice 4: a token is kept as its hash" {
+    // printf token | shasum -a 256
+    assert sha("token") == "3c469e9d6c5875d37a43f353d4f88e61fcf812c66eee3457465a40b0da4153e0"
+}
+
+test "slice 4: an access token's claims, padded or not" {
+    // {"sid":"session_1","auth_time":17}
+    assert claims_of("e30.eyJzaWQiOiJzZXNzaW9uXzEiLCJhdXRoX3RpbWUiOjE3fQ.x").and_then({ move c => c.sid.clone() }) == .Some("session_1")
+    assert claims_of("e30.eyJzaWQiOiJzZXNzaW9uXzEiLCJhdXRoX3RpbWUiOjE3fQ==.x").and_then({ move c => c.auth_time }) == .Some(17)
+    assert claims_of("e30.e30.x").map({ move c => c.sid.is_none() && c.auth_time.is_none() }) == .Some(true)
+    assert claims_of("e30").is_none()
+    assert claims_of("e30.!!.x").is_none()
+}

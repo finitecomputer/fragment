@@ -1,0 +1,452 @@
+/// What the codecs read and write of the wire's types, read from Blood's
+/// own proto (blood/proto) rather than inferred from samples. The Rust's
+/// (xtask/src/wire/source.rs) reads crates/proto with `syn` and holds it to
+/// the serde attributes schemars reads too; the schema itself is schemars'.
+/// Blood has neither: here the one reading of the source is both the guard
+/// and what the schema is made from (schemas.blood).
+///
+/// What it guards against: an honest mistake. A breaking change written in
+/// ordinary Blood must never pass; a deliberate evasion is out of its scope,
+/// and code review catches the rest.
+///
+/// The principle: it accepts only forms it knows, line by line, and refuses
+/// everything else a route reaches. It is no parser of Blood: proto's files
+/// are as `blood fmt` writes them, an item a line at the margin, its fields
+/// four spaces in, and a type written another way is one it does not find,
+/// which refuses the shape that names it. What it knows:
+///
+/// - a type: `struct` of named fields; `enum` of bare variants; one tagged
+///   by `tag`, its variants bare, of fields, or of one type;
+/// - on a type: `@derive(…)`, `@std.Json(…)` with `rename_all`, `tag`,
+///   `deny_unknown_fields`; on a field `rename`, `default`, `omit_empty`,
+///   `raw`; `@std.Default(default)` on a variant;
+/// - a codec written by hand (`impl std.Json for X`), of the lines
+///   base/fields.blood's own example has (codec.blood): each field written
+///   by `o.field` or `o.field_if`, on a condition that omits what its reader
+///   fills in, and read by `f.need`, `f.or`, `f.value` and their like;
+/// - field types: the wire's own, `str`, `bool`, `u16`, `u32`, `u64`, `i64`,
+///   `f64`, `Option`, `Vec`, `sorted.Map` of `str` keys, `std.json.Value`.
+///
+/// A doc comment is the schema's description, so `Open (`x-fragment-open`,
+/// docs/wire)` in one says the type is open, and is held to `OPEN`.
+namespace fragment.xtask.wire.source
+
+/// The codecs that say more than a field at a time, each with the proto test
+/// that holds it to its schema, frame by frame or name by name. A new one
+/// fails generation until it is listed, its test named; an entry the source
+/// no longer has fails too.
+pub const HAND_WRITTEN: [(str, str); 7] = [
+    ("Subscribe: read and written as SubscribeFrame", "a subscribe names exactly one cursor as its decoder reads it"),
+    ("Answer: read and written as AnswerFrame", "a result is a result or a refusal as its decoder reads it"),
+    // equal where their results are equal JSON
+    ("Answer: compared by hand", "a result is a result or a refusal as its decoder reads it"),
+    ("ErrorBody.reason: reason_or_none", "refusal reasons serialize and are add only"),
+    ("Reason: read and written by its name", "refusal reasons serialize and are add only"),
+    // raw JSON text, checked as it is read
+    ("ChannelRecord.body: raw", "the fragment sends these frames"),
+    // read through a `Value`, so its body's text is the sorted JSON's
+    ("LiveOut.Record: read through a value", "the fragment sends these frames"),
+]
+
+/// The types marked open (`x-fragment-open`), whose new values the lock
+/// lets pass for their readers read past one they do not know, and where
+/// each reader does: a claim of the clients, not of the codec, so each is
+/// listed. A new one fails generation until it is.
+pub const OPEN: [(str, str); 8] = [
+    ("Author", "read as `Other` (a lock fact); the bridge reads it as text, and only `code` takes a word away"),
+    ("CommandKind", "left in the mailbox by the mover, done by no one, until the move's deadline holds it (docs/migrations.md)"),
+    ("ErrorCode", "read by its HTTP status (the CLI's `Resp::refusal`)"),
+    ("FragmentKind", "read as `Other` (a lock fact)"),
+    ("LiveOut", "skipped (the CLI's `channel --follow`, cell/client.mjs, the iOS app)"),
+    ("ListWatchFrame", "ignored (the shell's list, the iOS app)"),
+    ("MoveState", "taken as a state the reader does not act on (the mover)"),
+    ("NoticeLevel", "drawn as `info` (the shell's band, cell/shell/computer.js `noticeRow`)"),
+]
+
+/// The names a field's type is read by: none may be a type of proto's.
+const STANDARD: [str; 11] = ["str", "bool", "u16", "u32", "u64", "i64", "f64", "Option", "Vec", "std", "sorted"]
+
+/// The functions a codec may name, each its body exactly: what each omits or
+/// fills in is what its body says, so an edit fails.
+pub const PINNED: [(str, str); 3] = [
+    ("fragment.proto.default_true", "true"),
+    ("fragment.proto.is_true", "b"),
+    ("fragment.proto.reason_or_none", "Reason.parse(named?)"),
+]
+
+/// What `@std.Json(…)` says of a type, a field or a variant.
+@derive(Eq)
+pub struct Said {
+    pub rename_all: Option<str>,
+    pub rename: Option<str>,
+    pub tag: Option<str>,
+    pub closed: bool,
+    pub omits: bool,
+    pub defaulted: bool,
+    pub raw: bool,
+}
+
+pub fn Said.nothing() -> Said {
+    Said { rename_all: .None, rename: .None, tag: .None, closed: false, omits: false, defaulted: false, raw: false }
+}
+
+pub struct Field {
+    pub name: str,
+    pub typed: str,
+    pub docs: Vec<str>,
+    pub said: Said,
+}
+
+/// What a variant holds.
+pub enum Held {
+    Nothing,
+    Fields { fields: Vec<Field> },
+    /// One value, unnamed, of this type.
+    One { typed: str },
+}
+
+pub struct Variant {
+    pub name: str,
+    pub docs: Vec<str>,
+    pub held: Held,
+    /// The enum's default (`@std.Default(default)`).
+    pub chosen: bool,
+}
+
+/// A type as its lines say it.
+pub struct Def {
+    /// Its name in full: `fragment.proto.live.LiveOut`.
+    pub path: str,
+    pub space: str,
+    pub name: str,
+    /// The file and line it starts at.
+    pub at: str,
+    pub docs: Vec<str>,
+    pub derives: Vec<str>,
+    pub said: Said,
+    pub fields: Vec<Field>,
+    pub variants: Vec<Variant>,
+    pub is_enum: bool,
+    /// The lines this reader does not know, which refuse the type if a
+    /// route reaches it.
+    pub unread: Vec<str>,
+}
+
+/// proto's source: its types, its codecs written by hand and its functions,
+/// the last two as their bodies' lines.
+pub struct Source {
+    pub defs: sorted.Map<str, Def>,
+    pub codecs: sorted.Map<str, Vec<str>>,
+    pub fns: sorted.Map<str, Vec<str>>,
+    /// The types with an `Eq` written by hand.
+    pub compared: sorted.Set<str>,
+}
+
+pub fn read(files: [(str, str)]) -> Source fails { base.Oops } {
+    let src = Source { defs: sorted.Map.new(), codecs: sorted.Map.new(), fns: sorted.Map.new(), compared: sorted.Set.new() }
+    for (name, text) in files { src.file(name, text)? }
+    src
+}
+
+/// What stands above an item: its doc comment and its attributes.
+priv struct Above {
+    priv docs: Vec<str>,
+    priv attrs: Vec<str>,
+}
+
+priv fn Above.new() -> Above {
+    Above { docs: [], attrs: [] }
+}
+
+/// Takes a line that is a comment or an attribute: whether it is one.
+priv fn Above.take(mut me: Above, line: str) -> bool {
+    if line.starts_with("///") {
+        me.docs.push(base.trimmed(line[3..line.len()]))
+    } else if line.starts_with("@shape.Serde(") {
+        // The same again, for the reader and writer the cell is built with
+        // (base/shape.blood): base/tools/serde holds those to serde itself.
+    } else if line.starts_with("@") {
+        me.attrs.push(line.clone())
+    } else if !line.starts_with("//") {
+        return false
+    }
+    true
+}
+
+priv fn Source.file(mut me: Source, name: str, text: str) fails { base.Oops } {
+    let lines = text.lines()
+    let space = ""
+    let above = Above.new()
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        let at = "$name:${i + 1}"
+        i += 1
+        if line.is_empty() {
+            above = Above.new()
+            continue
+        }
+        if (try line.strip_prefix("namespace ")).ok() is .Some(named) {
+            space = named
+            continue
+        }
+        // a constant's own lines, which hold no item
+        if line.starts_with(" ") || above.take(line) { continue }
+        let over = std.mem.replace(mut above, Above.new())
+        // raw text of several lines: to the line that closes it, no item within
+        if base.split_once(line, "r#\"") is .Some((_, rest)) && !rest.contains("\"#") {
+            while i < lines.len() && !lines[i].contains("\"#") { i += 1 }
+            i += 1
+            continue
+        }
+        if space.is_empty() { fail base.oops("$at: no namespace") }
+        // an item's body: to the line that closes it at the margin
+        let body: Vec<str> = []
+        let opened = line.ends_with("{")
+        while opened && i < lines.len() && lines[i] != "}" {
+            body.push(lines[i].clone())
+            i += 1
+        }
+        me.item(space, line, body, over, at)?
+    }
+}
+
+priv fn Source.item(mut me: Source, space: str, line: str, move body: Vec<str>, over: Above, at: str) fails { base.Oops } {
+    let item = shown(line)
+    if (try item.strip_prefix("impl std.Json for ")).ok() is .Some(rest) {
+        let path = "$space.${ident(rest)}"
+        if me.codecs.insert(path.clone(), body).is_some() { fail base.oops("$at: $path has two codecs") }
+        return
+    }
+    for start in ["impl Eq for ", "impl std.Eq for "] {
+        if item.starts_with(start) { let _ = me.compared.insert("$space.${ident(base.cut_start(item, start))}") }
+    }
+    if (try item.strip_prefix("fn ")).ok() is .Some(rest) {
+        let end = (try rest.find("(")).ok() ?? rest.len()
+        let path = "$space.${rest[0..end]}"
+        let _ = me.fns.insert(path, body)
+        return
+    }
+    let is_enum = item.starts_with("enum ")
+    if !is_enum && !item.starts_with("struct ") { return }
+    let name = ident(item[if is_enum { 5 } else { 7 }..item.len()])
+    let def = Def { path: "$space.$name", space: space.clone(), name, at: at.clone(), docs: over.docs.clone(), derives: [], said: Said.nothing(), fields: [], variants: [], is_enum, unread: [] }
+    for a in over.attrs { def.attribute(a) }
+    let lines = if line.ends_with("{") { body } else { inside(item) }
+    if is_enum { def.read_variants(lines) } else { def.fields = fields_in(lines, mut def.unread) }
+    let path = def.path.clone()
+    if seq.has(STANDARD, def.name) { fail base.oops("$at: $path is named as a type of the language's, which a field of the wire's would then name") }
+    if me.defs.insert(path.clone(), def).is_some() { fail base.oops("$at: $path is two types") }
+}
+
+/// A line without the word that says who may see it.
+fn shown(line: str) -> str {
+    base.cut_start(base.cut_start(line, "pub "), "priv ")
+}
+
+/// The name a text starts with.
+fn ident(s: str) -> str {
+    let n = 0u64
+    let bytes = std.bytes.of_str(s)
+    while n < bytes.len() && (std.text.is_ascii_alnum(bytes[n]) || bytes[n] == '_') { n += 1 }
+    s[0..n].clone()
+}
+
+/// What stands between an item's braces, on its one line: a piece each.
+priv fn inside(item: str) -> Vec<str> {
+    match (base.split_once(item, "{"), item.ends_with("}")) {
+        (.Some((_, rest)), true) => pieces(rest[0..rest.len() - 1]),
+        _ => [],
+    }
+}
+
+/// A list's parts, at its own commas.
+fn pieces(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth = 0i64
+    let from = 0u64
+    let bytes = std.bytes.of_str(s)
+    let quoted = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '"' { quoted = !quoted }
+        if quoted { continue }
+        if b == '(' || b == '[' || b == '{' || b == '<' { depth += 1 }
+        if b == ')' || b == ']' || b == '}' || b == '>' { depth -= 1 }
+        if b == ',' && depth == 0 {
+            out.push(base.trimmed(s[from..i]))
+            from = i + 1
+        }
+    }
+    out.push(base.trimmed(s[from..s.len()]))
+    seq.keep(out, { p => !p.is_empty() })
+}
+
+priv fn Def.attribute(mut me: Def, line: str) {
+    if (try line.strip_prefix("@derive(")).ok() is .Some(rest) && rest.ends_with(")") {
+        for d in pieces(rest[0..rest.len() - 1]) { me.derives.push(d.clone()) }
+        return
+    }
+    if !line.starts_with("@std.Json(") {
+        me.unread.push(line.clone())
+        return
+    }
+    let said = me.said.clone()
+    if !said.read(line, ["rename_all", "tag", "deny_unknown_fields"]) { me.unread.push(line.clone()) }
+    me.said = said
+}
+
+/// Reads an `@std.Json(…)` whose words are all among `known`: whether it is.
+priv fn Said.read(mut me: Said, line: str, known: [str]) -> bool {
+    let .Ok(rest) = try line.strip_prefix("@std.Json(") else { return false }
+    if !rest.ends_with(")") { return false }
+    for piece in pieces(rest[0..rest.len() - 1]) {
+        let .Some((k, v)) = base.split_once(piece, ": ") else { return false }
+        if !seq.has(known, k) { return false }
+        let text: Option<str> = if v.len() > 2 && v.starts_with("\"") && v.ends_with("\"") { .Some(v[1..v.len() - 1].clone()) } else { .None }
+        match (k, text, v == "true") {
+            ("rename_all", .Some(t), _) => me.rename_all = .Some(t),
+            ("rename", .Some(t), _) => me.rename = .Some(t),
+            ("tag", .Some(t), _) => me.tag = .Some(t),
+            ("deny_unknown_fields", _, true) => me.closed = true,
+            ("omit_empty", _, true) => me.omits = true,
+            ("default", _, true) => me.defaulted = true,
+            ("raw", _, true) => me.raw = true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// A body's fields, each with what stands above it; a line it does not know
+/// goes to `unread`.
+priv fn fields_in(lines: [str], mut unread: Vec<str>) -> Vec<Field> {
+    let out: Vec<Field> = []
+    let above = Above.new()
+    for line in lines {
+        let line = base.trimmed(line)
+        if line.is_empty() || above.take(line) { continue }
+        let over = std.mem.replace(mut above, Above.new())
+        for piece in pieces(line) {
+            let piece = shown(piece)
+            let said = Said.nothing()
+            for a in over.attrs {
+                if !said.read(a, ["rename", "default", "omit_empty", "raw"]) { unread.push(a.clone()) }
+            }
+            match base.split_once(piece, ": ") {
+                .Some((name, typed)) if ident(name) == name && !typed.contains("=") => out.push(Field { name, typed, docs: over.docs.clone(), said }),
+                _ => unread.push(piece.clone()),
+            }
+        }
+    }
+    out
+}
+
+priv fn Def.read_variants(mut me: Def, lines: [str]) {
+    let above = Above.new()
+    let i = 0u64
+    while i < lines.len() {
+        let line = base.trimmed(lines[i])
+        i += 1
+        if line.is_empty() || above.take(line) { continue }
+        let over = std.mem.replace(mut above, Above.new())
+        let chosen = seq.has(over.attrs, "@std.Default(default)")
+        for a in over.attrs { if a != "@std.Default(default)" { me.unread.push(a.clone()) } }
+        if line.ends_with(" {") {
+            let body: Vec<str> = []
+            while i < lines.len() && !(base.trimmed(lines[i]) is "}" | "},") {
+                body.push(lines[i].clone())
+                i += 1
+            }
+            i += 1
+            let held = Held.Fields { fields: fields_in(body, mut me.unread) }
+            me.variants.push(Variant { name: ident(line), docs: over.docs, held, chosen })
+            continue
+        }
+        for piece in pieces(line) {
+            let name = ident(piece)
+            let rest = base.trimmed(piece[name.len()..piece.len()])
+            let held: Option<Held> = if rest.is_empty() { .Some(Held.Nothing) }
+                else if rest.starts_with("(") && rest.ends_with(")") && pieces(rest[1..rest.len() - 1]).len() == 1 { .Some(Held.One { typed: rest[1..rest.len() - 1].clone() }) }
+                else if rest.starts_with("{") && rest.ends_with("}") { .Some(Held.Fields { fields: fields_in(pieces(rest[1..rest.len() - 1]), mut me.unread) }) }
+                else { .None }
+            match move held {
+                .Some(held) if !name.is_empty() => me.variants.push(Variant { name, docs: over.docs.clone(), held, chosen }),
+                _ => me.unread.push(piece.clone()),
+            }
+        }
+    }
+}
+
+/// The type a name means where it is written: the wire's own, looked for in
+/// the namespace it stands in, then in those around it.
+pub fn Source.find(me: Source, space: str, name: str) -> Option<str> {
+    if me.defs.contains(name) { return .Some(name.clone()) }
+    around(space, name, { p => me.defs.contains(p) })
+}
+
+/// The path of `name` in `space`, or in the nearest namespace around it
+/// that has one.
+fn around(space: str, name: str, there: (str) -> bool) -> Option<str> {
+    let at = space.clone()
+    loop {
+        if there("$at.$name") { return .Some("$at.$name") }
+        at = base.rsplit_once(at, ".")?.0
+    }
+}
+
+/// A function's one line, where its body is one.
+fn Source.body_of(me: Source, path: str) -> Option<str> {
+    let lines = seq.keep(seq.map(me.fns.get(path)?, { l => base.trimmed(l) }), { l => !l.is_empty() && !l.starts_with("//") })
+    if lines.len() == 1 { .Some(lines[0].clone()) } else { .None }
+}
+
+/// A name a line of the lock may hold: letters, digits, `_` and `-` alone.
+pub fn wire_name_ok(s: str) -> bool {
+    !s.is_empty() && std.bytes.of_str(s).all({ b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' })
+}
+
+/// A name by a `rename_all` rule, for the rules the wire uses.
+pub fn renamed(name: str, rule: Option<str>, variant: bool) -> Option<str> {
+    let .Some(rule) = rule else { return .Some(name.clone()) }
+    match (rule, variant) {
+        ("snake_case", false) => .Some(name.clone()),
+        ("snake_case", true) => .Some(snake(name)),
+        ("camelCase", false) => .Some(camel(name)),
+        ("camelCase", true) if !name.is_empty() => {
+            let head = std.text.ascii_lower_str(name[0..1].clone())
+            .Some("$head${name[1..name.len()]}")
+        },
+        ("lowercase", true) => .Some(std.text.ascii_lower_str(name)),
+        _ => .None,
+    }
+}
+
+/// An identifier's letters, which are ASCII.
+priv fn letters(name: str) -> Vec<str> {
+    seq.map(seq.chars(name), { c => seq.text([c]) })
+}
+
+priv fn snake(name: str) -> str {
+    let out = ""
+    for c in letters(name) {
+        if c != std.text.ascii_lower_str(c) {
+            if !out.is_empty() { out.push("_") }
+            out.push(std.text.ascii_lower_str(c))
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+
+priv fn camel(name: str) -> str {
+    let out = ""
+    let up = false
+    for c in letters(name) {
+        if c == "_" { up = true; continue }
+        out.push(if up { std.text.ascii_upper_str(c) } else { c.clone() })
+        up = false
+    }
+    out
+}

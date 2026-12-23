@@ -1,0 +1,15 @@
+namespace fragment.core.price.instance
+
+/// The book's names start the size they price; named types pass as
+/// they are; a size Containers refuses is refused here first.
+test "instance sizes" {
+    assert (try instance_size(fragment.core.price.defaults.INSTANCE)) == .Ok(InstanceSize.Custom { vcpu: 2, memory_mib: 6144, disk_mb: 20_000 }) // Containers' most disk, whatever the memory
+    assert shape.of(instance_size("2vcpu-6gib")?) == js.obj([("vcpu", shape.of(2i64)), ("memoryMib", shape.of(6144i64)), ("diskMb", shape.of(20000i64))])
+    assert (try instance_size("1vcpu-3gib")) == .Ok(InstanceSize.Custom { vcpu: 1, memory_mib: 3072, disk_mb: 20_000 })
+    assert (try instance_size("standard-3")) == .Ok(InstanceSize.Named("standard-3"))
+    assert shape.of(instance_size("standard-3")?) == js.text("standard-3")
+    assert (try instance_size("4vcpu-12gib")) == .Ok(InstanceSize.Custom { vcpu: 4, memory_mib: 12_288, disk_mb: 20_000 })
+    for bad in ["", "huge", "2vcpu-4gib", "5vcpu-15gib", "0vcpu-3gib", "1vcpu-13gib", "2vcpu-6", "vcpu-6gib", "-1vcpu-6gib"] {
+        assert (try instance_size(bad)).is_err() // {bad:?}
+    }
+}

@@ -1,0 +1,449 @@
+/// The Docker tests (`docker_tests` says what they are): a computer on a disk.
+namespace fragment.bridge.tests.docker
+
+/// SIGTERM, as a disk's sleep sends it once drained (cell `stop_disk`),
+/// then its exit waited for at most `bound`: how long it took and its
+/// code, or `None` while it still runs (`docker wait` would wait for ever
+/// on the container `a_disk_computer_that_browsed_exits_at_its_signal`
+/// pins).
+fn stopped_within(c: Container, bound: u64) -> Option<(u64, i64)> needs { bridge.All } {
+    let t = clock.now()
+    failed(dockered(["kill", "--signal", "TERM", c.id.clone()]), "docker kill")
+    // bounded by `bound`
+    while (clock.now() - t) < bound {
+        let said = base.trimmed(std.text.from_utf8_lossy(dockered(["inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", c.id.clone()]).stdout))
+        if said.starts_with("false ") {
+            return .Some((clock.now() - t, nums.read_i64(base.cut_start(said, "false ")) ?? -1))
+        }
+        let _ = task.sleep(os.ms(200))
+    }
+    .None
+}
+
+/// Each process `c` still runs, by its host pid: its state and what it
+/// waits in.
+fn still_running(c: Container) -> str needs { bridge.All } {
+    std.text.from_utf8_lossy(dockered(["top", c.id.clone(), "-eo", "pid,stat,wchan:32,args"]).stdout)
+}
+
+/// A container that cannot exit for a process stuck writing to its frozen
+/// `/data` (what the lane below pins): that file system thawed from inside
+/// its mount namespace, so the write fails, the process ends, and the
+/// container can go (otherwise not even `docker rm -f` removes it).
+fn thaw_data(c: Container) needs { bridge.All } {
+    let lines = std.text.from_utf8_lossy(dockered(["top", c.id.clone(), "-eo", "pid"]).stdout).lines()
+    if lines.len() < 2 {
+        return
+    }
+    let pid = base.trimmed(lines[1])
+    let thawed = dockered(["run", "--rm", "--privileged", "--pid=host", "--entrypoint", "nsenter", hermes_tag(), "-t", pid.clone(), "-m", "fsfreeze", "-u", "/data"])
+    os.warn("disk: thawed /data of ${c.id[..12]} by its process $pid: ${base.trimmed(std.text.from_utf8_lossy(thawed.stderr))}")
+}
+
+/// A computer of the Hermes image on a disk, its route `forwarder`'s.
+priv fn on_disk(fake: fragment.bridge.tests.support.fake.Fake, model: fragment.bridge.tests.support.model.Model, forwarder: fragment.bridge.tests.support.fpac.Forwarder) -> Container needs { bridge.All } {
+    let route = "fpac.fragment.internal:${forwarder.ip}"
+    Container.run_with(Runtime.Hosted, hermes_tag(), fake.addr.port(), model.addr.port(), [("FRAGMENT_DISK", "fpac")], ["--privileged", "--add-host", route])
+}
+
+/// Goal (FIN-1175; preview, 2026-12-08: a computer on a disk whose agent
+/// had opened a page in its browser never exited at its sleep's signal,
+/// and every Restart or sleep then waited out the unsaved bound, 30
+/// minutes): a disk's guest whose agent browsed exits promptly at its
+/// signal, its disk unmounted (not frozen), its life's head clean, and its
+/// next life mounts what it shipped with nothing to replay. Before, Hermes'
+/// browser (started in a session of its own, its profile on `/data`)
+/// outlived the boot's stop of the gateway: FPAC's unmount found `/data`
+/// busy and froze it, the browser's write at s6's SIGTERM then waited
+/// uninterruptibly, and the container's init could not exit. Method: the
+/// real image and FPAC's daemon, privileged (FUSE, a loop device), on a
+/// folder standing in for the platform's route (`support::fpac`); the
+/// owner's ask as on preview, the agent's `browser_exec`; held, then
+/// signalled, as a disk's sleep does.
+@tag("docker")
+test "a disk computer that browsed exits at its signal" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        if fragment.bridge.tests.support.platform() != "linux/amd64" {
+            os.warn("disk: skipped on ${fragment.bridge.tests.support.platform()}: the image's FPAC has no arm64 build (images/hermes/Dockerfile)")
+            return
+        }
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let chat = fake.chat("disk", ["juniper"])
+            let remote = fragment.bridge.tests.support.fpac.Remote.start(ground, paths.join(fragment.bridge.tests.support.target_tmp(), "fpac-remote"))
+            let forwarder = fragment.bridge.tests.support.fpac.Forwarder.start(docker(), hermes_tag(), remote)
+
+            let c = on_disk(fake, model, forwarder)
+            within(fake, chat, c, 180_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+            assert c.exec_out(["cat", "/proc/mounts"]).lines().any({ l => l.contains(" /data ext4 ") }) // /data is its disk: {}
+            let browsed = tool_said(fake, chat, c, "browse: https://example.com")
+            assert js.object(desktop_browser(c, "juniper--k3x9")).is_some() // its browser runs: {browsed}
+            // the last write before its stop, which its next life reads back exactly
+            let written = "written ${clock.wall_ms()} ms before its stop"
+            assert c.exec(["sh", "-c", "printf %s '$written' > /data/hermes/last-write"])
+            assert hold(c).is_some() // held, as its sleep holds it first; the container said: {}
+            let stop = stopped_within(c, os.secs(60))
+            if stop.is_none() {
+                let stuck = still_running(c)
+                thaw_data(c)
+                lost(c, "no exit within 60 s of its signal; still running:\n$stuck\nthe container said:\n${c.logs()}")
+            }
+            let (took, code) = stop ?? (0, -1)
+            let flushed = the_event(c, events_since(c.logs(), 0), "boot.disk_flushed")
+            os.warn("disk: exited $code ${base.tenths(took.to_f64() / 1000000000.0)} s after its signal; ${std.json.encode(flushed)}")
+            assert code == 0 // {}
+            assert took < os.secs(30) // promptly: {took:?}
+            assert js.at(flushed, "flushed") == js.yes(true) && js.at(flushed, "unmounted") == js.yes(true) && js.at(flushed, "left") == js.list([]) // unmounted, nothing left: {flushed}
+            assert (js.at(flushed, "termed").as_u64() ?? 0) > 0 // its browser, among others, ended before its daemon's signal: {flushed}
+            let head = base.must(remote.head(), "its life posted a head")
+            assert head.starts_with("1 ") && head.ends_with(" clean") // its life's head, clean: {head}
+            c.drop()
+            fake.until(30_000, "its sockets closed", { w => w.notices_open == 0 })
+
+            // its next life mounts what that one shipped, nothing to replay
+            remote.life(2)
+            let c = on_disk(fake, model, forwarder)
+            within(fake, chat, c, 180_000, "Hermes' bridge to follow its chat again", { w => w.follows() >= 2 })
+            let opened = base.sure((try js.parse(base.trimmed(c.exec_out(["sh", "-c", "grep '\"fpac\":\"opened\"' /run/fpac/log"])))), "its daemon's open")
+            assert js.at(opened, "new") == js.yes(false) && js.at(opened, "replayed") == js.of(0u64) // the disk as its last life left it, clean: {opened}
+            assert c.exec_out(["cat", "/data/hermes/last-write"]) == written // its last write before its stop, shipped
+            assert c.exec(["test", "-d", "/data/hermes/profiles/juniper--k3x9/bot-desktop/browser-profile/Default"]) // its browser's profile came back on its disk
+            c.drop()
+            forwarder.drop()
+            remote.free()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// A move's run (`move_on_its_disk`): each step's line, how long it took,
+/// and the room its container's disk had before it and at its least.
+struct MoveRun {
+    priv free: u64,
+    priv copy: std.json.Value,
+    priv copy_ms: u64,
+    priv copy_least: u64,
+    priv check: std.json.Value,
+    priv check_ms: u64,
+    priv check_least: u64,
+    /// Its copy's daemon's word at its open (its unshipped budget).
+    priv opened: std.json.Value,
+}
+
+/// A container of the Hermes image that runs nothing of its own, its
+/// disk's route carried by `forwarder`: privileged, as FPAC needs (FUSE, a
+/// loop device), so it can also mount a disk of its own (`move_on_its_disk`).
+fn mover(forwarder: fragment.bridge.tests.support.fpac.Forwarder) -> Container needs { bridge.All } {
+    let route = "fpac.fragment.internal:${forwarder.ip}"
+    let out = dockered(["run", "-d", fragment.bridge.tests.support.marked(), "--platform", fragment.bridge.tests.support.platform(), "--privileged", "--add-host", route, "--entrypoint", "sleep", hermes_tag(), "infinity"])
+    failed(out, "docker run")
+    Container { id: base.trimmed(std.text.from_utf8_lossy(out.stdout)) }
+}
+
+/// A move as the platform runs it at a sleep (docs/computers.md, "A move
+/// onto a disk"): `computer-move copy`, then, once it copied, `check` as
+/// the life after it, each as root, `remote` its disk's route. The
+/// container's disk is an ext4 of `disk` bytes, a loop device under
+/// `/data`, the move's caches (`/var/lib/fpac-move`) and its state
+/// (`/run/fpac-move`), holding a `/data` of `data` bytes that do not
+/// compress and, with `free`, a file beside it that leaves that much free
+/// (what its image takes): a restored `/data` on a computer's 20 GB disk,
+/// made smaller. Its disk's room is read every 200 ms as each step runs.
+fn move_on_its_disk(c: Container, remote: fragment.bridge.tests.support.fpac.Remote, disk: u64, data: u64, free: Option<u64>) -> MoveRun needs { bridge.All } {
+    let made = "set -e; truncate -s $disk /c.img; mkfs.ext4 -q -F -m 0 /c.img; mkdir -p /c; mount -o loop /c.img /c; mkdir -p /c/data /c/caches /c/run /data /var/lib/fpac-move /run/fpac-move /run/computer; mount --bind /c/data /data; mount --bind /c/caches /var/lib/fpac-move; mount --bind /c/run /run/fpac-move; : > /run/computer/held; mkdir -p /data/hermes /data/work/agent/repo /data/work/big; printf 'model: x\\n' > /data/hermes/config.yaml; for n in $(seq 1 200); do printf 'file %s\\n' $$n > /data/work/agent/repo/f$$n.txt; done; left=$data; i=0; while [ $$left -gt 0 ]; do n=$$left; [ $$n -gt 268435456 ] && n=268435456; head -c $$n /dev/urandom > /data/work/big/$$i; left=$((left - n)); i=$((i + 1)); done; sync"
+    let (code, said) = c.exec_code(["sh", "-c", made.clone()])
+    if code != 0 {
+        lost(c, "its disk and its /data: $said")
+    }
+    if free is .Some(free) {
+        let there = room_left(c)
+        if there < free {
+            lost(c, "a disk of $disk bytes holds $data with $free free")
+        }
+        if !c.exec(["fallocate", "-l", "${there - free}", "/c/image"]) {
+            lost(c, "the image's share")
+        }
+    }
+    let free = room_left(c)
+    if !c.exec(["sh", "-c", "(while :; do df -B1 --output=avail /c | tail -1 >> /run/move-free; sleep 0.2; done) > /dev/null 2>&1 &"]) {
+        lost(c, "its room read as it runs")
+    }
+    let (copy, copy_ms, copy_least) = move_step(c, "copy", free)
+    let opened = c.exec_out(["sh", "-c", "grep '\"fpac\":\"opened\"' /run/fpac-move/copy-log || true"])
+    let opened: std.json.Value = js.parse(base.trimmed(opened)) catch { _ => .Null }
+    let copied = js.word(copy, "move") == "copied"
+    if copied {
+        remote.life(2)
+    }
+    let (check, check_ms, check_least) = if copied { move_step(c, "check", free) } else { (std.json.Value.Null, 0u64, free) }
+    MoveRun { free, copy, copy_ms, copy_least, check, check_ms, check_least, opened }
+}
+
+/// The room left on the container's own disk, in bytes.
+priv fn room_left(c: Container) -> u64 needs { bridge.All } {
+    base.must(nums.read_u64(base.trimmed(c.exec_out(["sh", "-c", "df -B1 --output=avail /c | tail -1"]))), "df's room")
+}
+
+/// One step of a move: its line, how long it took (ms), and the least room
+/// its disk had as it ran (`free` where none was read).
+priv fn move_step(c: Container, name: str, free: u64) -> (std.json.Value, u64, u64) needs { bridge.All } {
+    if !c.exec(["sh", "-c", ": > /run/move-free"]) {
+        lost(c, "its room's record begun again")
+    }
+    let t0 = clock.now()
+    let out = c.exec_out(["/usr/local/bin/computer-move", name.clone(), "--ms", "3600000"])
+    let took = (clock.now() - t0) / os.ms(1)
+    let line = seq.last(seq.keep(out.lines(), { l => l.starts_with("{") })) ?? ""
+    let said = match move (try js.parse(line)) {
+        .Ok(v) => v,
+        .Err(e) => fragment.bridge.tests.support.broken<std.json.Value>("its $name's line: $e: $out"),
+    }
+    let rooms = seq.filter_map(c.exec_out(["cat", "/run/move-free"]).lines(), { l => nums.read_u64(base.trimmed(l)) })
+    (said, took, seq.least(rooms) ?? free)
+}
+
+/// `g` gigabytes in bytes, `g` a number in words.
+priv fn gigabytes(g: str) -> Option<u64> {
+    (try nums.read_u64(base.trimmed(g))?.checked_mul(1_000_000_000)).ok()
+}
+
+/// Goal (FIN-1204; the audit of FIN-1203, 2026-12-09): a computer whose
+/// restored `/data` was past about 10 GB moves onto a disk. Its move's
+/// copy mounted the new disk with FPAC's own unshipped budget (4 GiB), so
+/// it asked its container's disk for 6.75 GiB free, which such a computer
+/// never had: it waited at every sleep, no try spent, and restored its
+/// whole save at every wake for good. With one cut's budget
+/// (`--unshipped-max`, FPAC v0.1.4) it asks 3 GiB, its writes waiting for
+/// shipping past it. Method: the real image, FPAC and `computer-move`,
+/// privileged (FUSE, a loop device), on a container's disk made smaller
+/// with the room a 12.9 GB `/data` leaves under Hermes' image (4.5 GiB of
+/// 17.4 GB), its route the folder standing in for the bucket. Valid: it
+/// copies, its daemon's budget one cut, and its check reads every file
+/// back. `FRAGMENT_MOVE_BENCH=1,10,15` (GB of `/data`) measures instead,
+/// on a disk with room for either budget and the bucket's link at 50 MB/s
+/// out and 64 MB/s in, as a container's is: each move's time, and the
+/// most room it took.
+@tag("docker")
+test "a data past ten gb moves onto a disk" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        if fragment.bridge.tests.support.platform() != "linux/amd64" {
+            os.warn("move: skipped on ${fragment.bridge.tests.support.platform()}: the image's FPAC has no arm64 build (images/hermes/Dockerfile)")
+            return
+        }
+        let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+        let gib = 1u64 << 30
+        let bench: Vec<u64> = seq.filter_map((os.env("FRAGMENT_MOVE_BENCH") ?? "").split(","), { g => gigabytes(g) })
+        // (its disk, its /data, the room left beside them)
+        let runs: Vec<(u64, u64, Option<u64>)> = []
+        if bench.is_empty() {
+            runs.push((7 * gib, gib, .Some(9 * gib / 2)))
+        }
+        for data in bench {
+            runs.push((data + 12 * gib, data, .None))
+        }
+        let ground = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { ground.run() }
+            for (disk, data, room) in runs {
+                moved(ground, disk, data, room)
+            }
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        ground.free()
+    }
+}
+
+/// One run of it: a `/data` of `data` bytes on a disk of `disk`, `room`
+/// left beside it.
+priv fn moved(ground: fragment.bridge.tests.support.Stage, disk: u64, data: u64, room: Option<u64>) needs { bridge.All } {
+    let root = paths.join(fragment.bridge.tests.support.target_tmp(), "fpac-move-remote")
+    let remote = fragment.bridge.tests.support.fpac.Remote.start(ground, root)
+    if room.is_none() {
+        remote.pace(50_000_000, 64_000_000)
+    }
+    let forwarder = fragment.bridge.tests.support.fpac.Forwarder.start(docker(), hermes_tag(), remote)
+    let c = mover(forwarder)
+    let m = move_on_its_disk(c, remote, disk, data, room)
+    let line = std.json.encode(js.obj([
+        ("data", js.of(data)),
+        ("free", js.of(m.free)),
+        ("unshippedMax", js.at(m.opened, "unshipped_max_bytes")),
+        ("copy", js.obj([
+            ("said", js.at(m.copy, "move")),
+            ("ms", js.of(m.copy_ms)),
+            ("copyMs", js.at(m.copy, "copyMs")),
+            ("flushMs", js.at(m.copy, "flushMs")),
+            ("took", js.of(m.free.saturating_sub(m.copy_least))),
+            ("why", js.at(m.copy, "why")),
+        ])),
+        ("check", js.obj([
+            ("said", js.at(m.check, "move")),
+            ("ms", js.of(m.check_ms)),
+            ("took", js.of(m.free.saturating_sub(m.check_least))),
+        ])),
+    ]))
+    os.warn("move: $line")
+    if js.word(m.copy, "move") != "copied" {
+        lost(c, "it copies: $line")
+    }
+    if js.word(m.check, "move") != "checked" {
+        lost(c, "its check reads it all back: $line")
+    }
+    if (js.at(m.copy, "bytes").as_u64() ?? 0) < data {
+        lost(c, "every byte of its /data: ${std.json.encode(m.copy)}")
+    }
+    if room.is_some() {
+        if js.at(m.opened, "unshipped_max_bytes").as_u64() != .Some(256u64 << 20) {
+            lost(c, "its daemon's budget, one cut: ${std.json.encode(m.opened)}")
+        }
+        if m.copy_least <= 1u64 << 30 {
+            lost(c, "it never filled the room it found: $line")
+        }
+    }
+    c.drop()
+    forwarder.drop()
+    remote.free()
+    let _ = (try files.remove_dir_all(root))
+}
+
+/// Starts distro Chromium in `c` as the hermes user with Hermes' home,
+/// headless, no profile named, by `how` (`chromium`, from `PATH`; or the
+/// browser itself, past Debian's launcher), waits for its three databases
+/// under `under` and kills it, as a tool's timeout does.
+fn headless_killed(c: Container, how: str, under: str) needs { bridge.All } {
+    let script = "export HOME=/data/hermes; $how --headless --no-sandbox --disable-dev-shm-usage --remote-debugging-port=0 about:blank >/dev/null 2>&1 & pid=$!; i=0; until [ \"$(find $under -name '*.db' 2>/dev/null | wc -l)\" -ge 3 ] || [ $$i -ge 300 ]; do sleep 0.1; i=$((i+1)); done; kill -KILL $$pid; sleep 1; find $under -name '*.db' | wc -l"
+    let made = c.exec_out(["/command/s6-setuidgid", "hermes", "sh", "-c", script.clone()])
+    if (nums.read_u64(base.trimmed(made)) ?? 0) < 3 {
+        lost(c, "$how made its three databases under $under: ${base.quoted(made)}")
+    }
+}
+
+/// Where a browser with no profile named keeps its own, in `/data`.
+const LEAKED: str = "/data/hermes/.config/chromium-headless /data/hermes/.cache/chromium-headless /data/hermes/profiles/juniper--k3x9/cache/browser/chromium"
+
+/// Each such profile there, a line each.
+priv fn throwaways(c: Container) -> str needs { bridge.All } {
+    c.exec_out(["sh", "-c", "find $LEAKED -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort"])
+}
+
+/// Goal (a teammate's computer, 2026-12-08: from 04:50 every hold failed,
+/// "more than 128 databases", each save then unheld, its agents stalled
+/// 20 s at each): throwaway browser profiles never fail a hold, never ride
+/// in a save, and never outlive a start. Distro Chromium started headless
+/// with no profile named keeps one (`scoped_dir*`, three SQLite databases)
+/// in its caller's `~/.config/chromium-headless`, removed only on a clean
+/// exit; Hermes' launcher keeps its own of each life. That computer's
+/// holds found 33 and 9 of them, 104 of the 128 databases a hold copies at
+/// most. Method: /data as that computer had it, leaked profiles made by
+/// the browser itself and copied past the bound; the hold answers (an
+/// image before this failed here, as that computer did), copying none of
+/// them, and the save leaves them out; `chromium` from `PATH`, killed,
+/// leaves nothing more in Hermes' home (the image's hook); a wake from a
+/// save that still has them (an older image's) passes its check and its
+/// start removes them.
+@tag("docker")
+test "throwaway browser profiles never fail a hold" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let chat = fake.chat("throwaway", ["juniper"])
+            let c = Container.run_on(Runtime.Hosted, hermes_tag(), fake.addr.port(), model.addr.port(), [])
+            within(fake, chat, c, 180_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+
+
+            // as an image before this left them: the browser itself, past the
+            // launcher, killed; copies of it past the hold's bound, and one in
+            // Hermes' own throwaway profiles
+            headless_killed(c, "/usr/lib/chromium/chromium", "/data/hermes/.config/chromium-headless")
+            let copies = "cd /data/hermes/.config/chromium-headless && src=$(ls -d scoped_dir* | head -1) && for i in $(seq 0 44); do cp -a \"$$src\" scoped_dirleak$$i; done && mkdir -p -m 700 /data/hermes/profiles/juniper--k3x9/cache/browser/chromium && cp -a \"$$src\" /data/hermes/profiles/juniper--k3x9/cache/browser/chromium/0a1b2c3d4e5f6a7b-41-90210-n0123456789ab"
+            assert c.exec(["/command/s6-setuidgid", "hermes", "sh", "-c", copies.clone()]) // the leaked profiles copied
+            let before = throwaways(c).lines()
+            let dbs = base.must(nums.read_u64(base.trimmed(c.exec_out(["sh", "-c", "find $LEAKED -name '*.db' | wc -l"]))), "it is there")
+            assert dbs > 128 // past the hold's bound with them: {dbs} databases in {} profiles
+
+            let answer = hold(c)
+            if answer.is_none() {
+                lost(c, "no answer to the hold: ${base.quoted(c.exec_out(["cat", "/run/computer/unheld"]))}; ${told(fake, chat, c)}")
+            }
+            let left_out = answer ?? []
+            let held = base.must(held_event(c), "a held event")
+            let manifest = base.sure((try js.parse(c.exec_out(["cat", "/data/held-copies/manifest.json"]))), "the manifest")
+            let copied = seq.filter_map(js.items(js.at(manifest, "copies")), { c => js.at(c, "path").as_str() })
+            os.warn("throwaway: ${before.len()} profiles, $dbs databases in them; held ${std.json.encode(held)}")
+            assert !copied.is_empty() && copied.all({ p => !p.contains("chromium-headless") && !p.contains("/cache/browser/chromium/") }) // none of them copied: {copied:?}
+            for pattern in ["/hermes/.config/chromium-headless/scoped_dir*/", "/hermes/.cache/chromium-headless/scoped_dir*/", "/hermes/profiles/*/cache/browser/chromium/*/"] {
+                assert seq.has(left_out, pattern) // the save leaves out {pattern}: {left_out:?}
+            }
+            let dir = paths.join(fragment.bridge.tests.support.target_tmp(), "throwaway")
+            let _ = (try files.remove_dir_all(dir))
+            base.sure((try files.create_dir_all(dir)), "made")
+            let held_save = paths.join(dir, "held.tar")
+            // tar's --exclude never matches a pattern ending in `/` (gitignore's
+            // "a directory"): these name directories alone, so without it
+            let whole = seq.map(left_out, { l => base.cut_end(l, "/") })
+            let _ = save_data(c, whole, held_save)
+            let listed = std.text.from_utf8_lossy(base.sure((try proc.Command.new("tar").args(["-tf", held_save.clone()]).output()), "tar runs").stdout)
+            // Hermes' databases ride as the hold's copies, the live files left out
+            assert listed.lines().any({ l => l == "./held-copies/manifest.json" }) && !listed.lines().any({ l => l.contains("chromium-headless/scoped_dir") || l.contains("cache/browser/chromium/0a1b") }) // the save has the hold's copies and none of them
+            // the save as an image before this took it: them in it, hot
+            let older = seq.keep(left_out, { l => !l.contains("chromium-headless") && !l.contains("cache/browser/chromium") })
+            let save = paths.join(dir, "older.tar")
+            let _ = save_data(c, older, save)
+            unhold(c)
+
+            // `chromium` as an agent's script names it, killed: its profile in /tmp
+            headless_killed(c, "chromium", "/tmp/fragment-chromium-*/")
+            assert throwaways(c).lines() == before // nothing more in Hermes' home
+            let tmp = c.exec_out(["sh", "-c", "find /tmp/fragment-chromium-*/config/chromium-headless -maxdepth 1 -name 'scoped_dir*' | wc -l"])
+            assert base.trimmed(tmp) == "1" // its throwaway profile went to /tmp
+            failed(dockered(["kill", "--signal", "KILL", c.id.clone()]), "docker kill")
+            c.drop()
+            fake.until(30_000, "its sockets closed", { w => w.follows() == 0 })
+
+            // the next life, woken from that save: its check passes, its start
+            // removes them before anything runs, and Hermes follows its chat
+            let c = Container.run_on(Runtime.Hosted, hermes_tag(), fake.addr.port(), model.addr.port(), [("RESTORE_PENDING", "1")])
+            c.restore(save)
+            assert throwaways(c).lines() == before // the save carries them
+            let (code, said) = c.exec_code(["/usr/local/bin/computer-check"])
+            assert code == 0 // the save checks: {said}
+            assert c.exec(["touch", "/run/computer/restored"])
+            within(fake, chat, c, 180_000, "Hermes' bridge to follow its chat again", { w => w.follows() >= 2 })
+            assert base.trimmed(throwaways(c)) == "" // the start removed them
+            let removed = seq.keep(events_since(c.logs(), 0), { e => js.word(e, "event").starts_with("boot.throwaway") })
+            assert removed.len() == 1 // {removed:?}
+            assert js.word(removed[0], "event") == "boot.throwaway_removed" && js.at(removed[0], "profiles").as_u64() == .Some(before.len()) // {removed:?}
+            os.warn("throwaway: the start removed ${before.len()} profiles in ${std.json.encode(js.at(removed[0], "ms"))} ms")
+            assert hold(c).is_some() // and the next hold answers
+            unhold(c)
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}

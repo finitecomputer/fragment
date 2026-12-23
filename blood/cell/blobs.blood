@@ -1,0 +1,301 @@
+/// Blobs (docs/MODEL.md: a file of 1 MiB or more is a pointer in git;
+/// phase 2 slice E). The bytes live in the deployment's R2 bucket
+/// (`BLOBS`) under `<fragment npub>/<sha256>`.
+///
+/// An editor's client uploads the bytes (`PUT blobs/<sha>`: the cell hashes
+/// them on the way in and keeps them only if they are what they claim),
+/// then commits the pointer. The cell tracks the pointers at each pin, so
+/// serving a pointer's path streams its bytes, and a blob no pointer at
+/// `main` or `live` has named for a grace period is deleted: only the
+/// latest versions' bytes are kept. A channel record that names one
+/// (`attachments[].sha256`) keeps it too, while the record is kept.
+///
+/// A page reads one of its fragment's blobs by hash at `__blob/<sha>` (a
+/// step's screenshot, a chat's attachment), typed as its upload declared,
+/// and an editor's page uploads one there (`PUT`, as the API's). The
+/// fragment's preview card is one of its blobs too (card.rs), kept while
+/// it is the card.
+namespace fragment.cell.blobs
+
+/// A pointer file's size: 126 bytes plus the digits of the size it names.
+priv const POINTER_MIN_BYTES: u64 = 126
+/// How often the collection runs at most (it runs with the poll backstop).
+priv const GC_EVERY_MS: i64 = 24 * 3600 * 1000
+/// How long a blob nothing names is kept: a rollback within it still has
+/// its bytes, and an upload waits within it for its commit. A week on every
+/// fleet, a test's too (it ages blobs instead: `age_blobs`): a test fleet's
+/// 4 s once took a move's file between its upload and its commit.
+priv const GRACE_MS: i64 = 7 * 24 * 3600 * 1000
+/// `__blob` answers the same bytes for a hash forever.
+priv const IMMUTABLE: str = "private, max-age=31536000, immutable"
+
+priv fn check_sha(sha: str) fails { fragment.cell.error.CellError } {
+    if !fragment.core.blob.valid_sha(sha) {
+        fail fragment.cell.error.CellError.invalid("a blob is named by its SHA-256, 64 lowercase hex characters")
+    }
+}
+
+/// Whether a file of this size could be a pointer (only those are read to find out).
+pub fn maybe_pointer(size: u64) -> bool {
+    (size >= POINTER_MIN_BYTES && size <= fragment.core.blob.POINTER_MAX_BYTES)
+}
+
+/// An object's bytes as an answer: whole (200), or the range asked (206,
+/// `content-range`), streamed; `etag` its SHA-256, when it is named by it
+/// (a blob; the move's stage zip, migrations.rs, is not).
+pub fn ranged(b: fragment.cell.js.BlobBody, mime: str, etag: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let h = worker.Headers.new()
+    h.set("content-type", mime) catch { e => fail e.cell() }
+    if etag is .Some(sha) {
+        h.set("etag", "\"$sha\"") catch { e => fail e.cell() }
+    }
+    h.set("accept-ranges", "bytes") catch { e => fail e.cell() }
+    let status = match b.range {
+        .Some((offset, length)) => {
+            h.set("content-range", "bytes $offset-${offset + std.num.max(length, 1) - 1}/${b.size}") catch { e => fail e.cell() }
+            h.set("content-length", "$length") catch { e => fail e.cell() }
+            206
+        }
+        .None => {
+            h.set("content-length", "${b.size}") catch { e => fail e.cell() }
+            200
+        }
+    }
+    (worker.Response.from_body(worker.ResponseBody.Stream(b.body)) catch { e => fail e.cell() }).with_status(status).with_headers(h)
+}
+
+pub fn fragment.cell.fragment.FragmentCell.blob_key(me: fragment.cell.fragment.FragmentCell, sha: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    "${me.must(fragment.cell.fragment.MetaKey.Npub)?}/$sha"
+}
+
+/// A blob seen now; its type the latest upload's that declared one.
+pub fn fragment.cell.fragment.FragmentCell.record_blob(me: fragment.cell.fragment.FragmentCell, sha: str, size: u64, mime: Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())
+    me.exec(
+        "INSERT INTO blobs (sha, size, uploaded_at, seen_at, mime) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (sha) DO UPDATE SET seen_at = excluded.seen_at, mime = coalesce(excluded.mime, blobs.mime)",
+        [sha.bound(), .Integer(size.to_i64()), now.clone(), now, mime.bound()],
+    )?
+}
+
+/// `PUT /api/f/<name>/blobs/<sha256>`, or `PUT __blob/<sha256>` from
+/// the fragment's own page (editor): the body, streamed in and hashed
+/// on the way; bytes that are not what they claim are deleted. Its
+/// `content-type` is what `__blob` serves it as, when that is passive
+/// media.
+pub fn fragment.cell.fragment.FragmentCell.put_blob(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, sha: str, req: worker.Request) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let answer = (try me.store_blob(caller, sha, req))
+    // bytes this answer did not need are read all the same (js::drain)
+    fragment.cell.js.drain(req)?
+    answer?
+}
+
+priv fn fragment.cell.fragment.FragmentCell.store_blob(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, sha: str, req: worker.Request) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // its facts first: a fragment never made is not found (404)
+    fragment.cell.fragment.decide(me.facts()?.visibility, me.standing(caller, false)?, fragment.core.permit.Action.Upload)?
+    me.writable()?
+
+    check_sha(sha)?
+    let mime = (req.headers().get("content-type") catch { e => fail e.cell() }).and_then({ move x => fragment.core.blob.served_type(x) })
+    let key = me.blob_key(sha)?
+    let (size, stored) = match fragment.cell.js.blob_head(me.env, key)? {
+        .Some(size) => (size, false),
+        .None => {
+            let body = (req.body() ?? fail fragment.cell.error.CellError.invalid("a blob upload carries the bytes as its body"))
+            // the router checked the length it declares (`blob_length`)
+            let size = ((req.headers().get("content-length") catch { e => fail e.cell() }).and_then({ move l => nums.read_u64(l) }).filter({ n => n <= fragment.proto.limits.BLOB_MAX_BYTES }) ?? fail fragment.cell.error.CellError.invalid("a blob upload declares its content-length"))
+            // refused by the store itself, nothing kept: a copy another
+            // upload stored meanwhile stays (Codex's round on efcea7232)
+            let digest = fragment.cell.js.blob_put(me.env, key, body, size, sha)?
+            if digest != sha {
+                fail fragment.cell.error.CellError.invalid("the bytes hash to $digest, not $sha")
+            }
+            (size, true)
+        }
+    }
+    me.record_blob(sha, size, mime)?
+    fragment.cell.json_response.json_response(js.obj([("ok", js.yes(true)), ("sha", shape.of(sha)), ("size", shape.of(size)), ("stored", shape.of(stored))]))?
+}
+
+/// `GET|HEAD __blob/<sha256>` on the fragment's origin (viewers and up:
+/// serve.rs): one of this fragment's blobs, as the type its upload
+/// declared, the same bytes forever. Another fragment's hash is not
+/// found here: this fragment's blobs are under its own npub.
+pub fn fragment.cell.fragment.FragmentCell.serve_blob(me: fragment.cell.fragment.FragmentCell, req: worker.Request, sha: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.blob.valid_sha(sha) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "a blob is named by its SHA-256, 64 lowercase hex characters")
+    }
+    let etag = "\"$sha\""
+    if fragment.cell.serve.not_modified(req, etag, IMMUTABLE)? is .Some(resp) {
+        return resp
+    }
+    let rows = me.rows("SELECT mime FROM blobs WHERE sha = ?", [sha.bound()])?
+    let mime = seq.first(rows).and_then({ move r => js.at(r, "mime").as_str() }) ?? "application/octet-stream"
+    let resp = if req.method() == worker.Method.Head {
+        let size = (fragment.cell.js.blob_head(me.env, me.blob_key(sha)?)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no blob $sha"))
+        let h = worker.Headers.new()
+        h.set("content-type", mime) catch { e => fail e.cell() }
+        h.set("content-length", "$size") catch { e => fail e.cell() }
+        h.set("etag", etag) catch { e => fail e.cell() }
+        (worker.Response.empty() catch { e => fail e.cell() }).with_headers(h)
+    } else {
+        me.stream_blob(sha, mime, (req.headers().get("range") catch { e => fail e.cell() }))?
+    }
+    resp.headers_mut().set("cache-control", IMMUTABLE) catch { e => fail e.cell() }
+    resp.headers_mut().set("x-content-type-options", "nosniff") catch { e => fail e.cell() }
+    resp
+}
+
+/// Stores bytes the platform made (generated media) as a blob.
+pub fn fragment.cell.fragment.FragmentCell.put_blob_bytes(me: fragment.cell.fragment.FragmentCell, sha: str, move bytes: Vec<u8>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.put_blob_typed(sha, bytes, .None)?
+}
+
+/// Stores bytes the platform made as a blob served as `mime` (a card's
+/// JPEG: card.rs), which must be passive media.
+pub fn fragment.cell.fragment.FragmentCell.put_blob_typed(me: fragment.cell.fragment.FragmentCell, sha: str, move bytes: Vec<u8>, mime: Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert mime.is_none() || mime.clone().and_then({ move m => fragment.core.blob.served_type(m) }) == mime // a blob is typed as passive media, not {mime:?}
+    let key = me.blob_key(sha)?
+    let size = bytes.len()
+    if fragment.cell.js.blob_head(me.env, key)?.is_none() {
+        fragment.cell.js.blob_put_bytes(me.env, fragment.cell.js.BLOBS, key, bytes)?
+    }
+    me.record_blob(sha, size, mime)?
+}
+
+/// `GET|HEAD /api/f/<name>/blobs/<sha256>` (viewer)
+pub fn fragment.cell.fragment.FragmentCell.get_blob(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, sha: str, head: bool, range: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Viewer)?
+    check_sha(sha)?
+    if head {
+        let size = (fragment.cell.js.blob_head(me.env, me.blob_key(sha)?)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no blob $sha"))
+        let h = worker.Headers.new()
+        h.set("content-length", "$size") catch { e => fail e.cell() }
+        return (worker.Response.empty() catch { e => fail e.cell() }).with_headers(h)
+    }
+    me.stream_blob(sha, "application/octet-stream", range)?
+}
+
+/// A blob as a response: its bytes (or the asked range), immutable.
+pub fn fragment.cell.fragment.FragmentCell.stream_blob(me: fragment.cell.fragment.FragmentCell, sha: str, mime: str, range: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let found = fragment.cell.js.blob_get(me.env, fragment.cell.js.BLOBS, me.blob_key(sha)?, range)?
+    let b = (found ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "the bytes of blob $sha are gone"))
+    ranged(b, mime, .Some(sha.clone()))?
+}
+
+/// The blob a file at a pin points to: (sha, size).
+pub fn fragment.cell.fragment.FragmentCell.pointer(me: fragment.cell.fragment.FragmentCell, which: str, path: str) -> Option<(str, u64)> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT sha, size FROM pointers WHERE ref = ? AND path = ?", [which.bound(), path.bound()])?
+    seq.first(rows).map({ move r => (js.at(r, "sha").as_str() ?? "", js.at(r, "size").as_u64() ?? 0) })
+}
+
+/// Every pointer at a pin: path → the size of the bytes it names.
+pub fn fragment.cell.fragment.FragmentCell.pointer_sizes(me: fragment.cell.fragment.FragmentCell, which: str) -> sorted.Map<str, u64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    sorted.Map.of(me.pointers_at(which)?.pairs().map({ pair => (pair.0.clone(), pair.1.1) }))
+}
+
+/// Every pointer at a pin: path → (the SHA-256 of the bytes it names, their size).
+pub fn fragment.cell.fragment.FragmentCell.pointers_at(me: fragment.cell.fragment.FragmentCell, which: str) -> sorted.Map<str, (str, u64)> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT path, sha, size FROM pointers WHERE ref = ?", [which.bound()])?
+    sorted.Map.of(seq.filter_map(rows, { r => pointer_row(r) }))
+}
+
+/// A `pointers` row whole, or none.
+priv fn pointer_row(r: std.json.Value) -> Option<(str, (str, u64))> {
+    .Some((js.at(r, "path").as_str()?, (js.at(r, "sha").as_str()?, js.at(r, "size").as_u64()?)))
+}
+
+/// Before a pin moves: each changed path's pointer at `sha`, read and
+/// nothing written (none: deleted, too small or large to be one, or not
+/// one). `sizes` is the new tree's size by path; a changed path absent
+/// from it was deleted. `refresh_pin` publishes them with the tree and
+/// the pin, all or none (FIN-407): written path by path across these
+/// reads, a reader saw one path's new bytes under the old tree, its
+/// pin and its validator, and a crash between two reads kept that.
+pub fn fragment.cell.fragment.FragmentCell.read_pointers(me: fragment.cell.fragment.FragmentCell, sha: str, changed: [str], sizes: Map<str, u64>) -> Vec<(str, Option<fragment.core.blob.Pointer>)> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let repo = me.must(fragment.cell.fragment.MetaKey.Repo)?
+    let cs = me.cs()?
+    let read = Vec<(str, Option<fragment.core.blob.Pointer>)>.with_capacity(changed.len())
+    for path in changed {
+        let pointer = match sizes.get_view(path) {
+            .Some(size) if maybe_pointer(size) => cs.read(repo, sha, path, fragment.core.blob.POINTER_MAX_BYTES)?.and_then({ move bytes => fragment.core.blob.parse(bytes) }),
+            _ => Option<fragment.core.blob.Pointer>.None,
+        }
+        read.push((path.clone(), pointer))
+    }
+    read
+}
+
+/// From the alarm: deletes blobs no pointer at `main` or `live`, nor
+/// any kept record, has named for the grace period (uploads never
+/// committed or posted included).
+pub fn fragment.cell.fragment.FragmentCell.collect_blobs(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    let due: i64 = (me.meta(fragment.cell.fragment.MetaKey.BlobsGcAt)?.and_then({ move s => nums.read_i64(s) }) ?? 0)
+    if due > now {
+        return
+    }
+    let now_v = worker.SqlStorageValue.Integer(now)
+    me.exec("UPDATE blobs SET seen_at = ? WHERE sha IN (SELECT sha FROM pointers)", [now_v.clone()])?
+    // a record that names a blob (`attachments[].sha256`: a chat's files)
+    // keeps it while the channel keeps the record
+    me.exec(
+        "UPDATE blobs SET seen_at = ? WHERE sha IN (
+           SELECT json_extract(a.value, '$.sha256') FROM records r, json_each(r.body, '$.attachments') a
+           WHERE json_valid(r.body) AND json_type(r.body, '$.attachments') = 'array' AND a.type = 'object')",
+        [now_v.clone()],
+    )?
+    // the preview card (a shot or an upload) and the icon are named by the fragment itself (card.rs, icon.rs)
+    let (card, icon) = (me.cards()?.card.map({ move c => c.blob }), me.meta(fragment.cell.fragment.MetaKey.Icon)?)
+    for named in seq.joined(seq.some(card), seq.some(icon)) {
+        me.exec("UPDATE blobs SET seen_at = ? WHERE sha = ?", [now_v.clone(), named.bound()])?
+    }
+    let count = me.drop_blobs("SELECT sha FROM blobs WHERE seen_at < ? LIMIT 1000", now - GRACE_MS)?
+    if count > 0 {
+        me.event("blobs.collected", "$count blob(s) no branch has named for the grace period", js.obj([("count", shape.of(count))]))
+    }
+    me.set_meta(fragment.cell.fragment.MetaKey.BlobsGcAt, "${(now + GC_EVERY_MS)}")?
+}
+
+/// Test fleets (`age-blobs`, ops.rs): every blob as though last seen a
+/// grace period before it was, and the collection due at the next poll
+/// pass, so a test sees what it keeps and deletes without waiting a
+/// week. How many.
+pub fn fragment.cell.fragment.FragmentCell.age_blobs(me: fragment.cell.fragment.FragmentCell) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let aged = me.rows("UPDATE blobs SET seen_at = seen_at - ? RETURNING sha", [.Integer(GRACE_MS)])?.len()
+    me.del_meta(fragment.cell.fragment.MetaKey.BlobsGcAt)?
+    aged
+}
+
+/// Deletes the blobs `query` selects (it takes one parameter: the time
+/// they were last seen before), bytes first, then rows; how many.
+priv fn fragment.cell.fragment.FragmentCell.drop_blobs(me: fragment.cell.fragment.FragmentCell, query: str, before: i64) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let stale: Vec<str> = seq.filter_map(me.rows(query, [.Integer(before)])?, { r => js.at(r, "sha").as_str().map({ move x => x.clone() }) })
+    if !stale.is_empty() {
+        let keys = Vec<str>.with_capacity(stale.len())
+        for sha in stale {
+            keys.push(me.blob_key(sha)?)
+        }
+        fragment.cell.js.blob_delete(me.env, fragment.cell.js.BLOBS, keys)?
+        for sha in stale {
+            me.exec("DELETE FROM blobs WHERE sha = ?", [sha.bound()])?
+        }
+    }
+    stale.len()
+}
+
+/// A deleted fragment's blobs go after it (ended.rs): those under
+/// `prefix` (its key's), at most `pages` pages of them a call. Whether
+/// none is left.
+pub fn fragment.cell.fragment.FragmentCell.delete_blobs_under(me: fragment.cell.fragment.FragmentCell, prefix: str, pages: u64) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (_, more) = fragment.cell.js.blob_delete_under(me.env, fragment.cell.js.BLOBS, prefix, pages)?
+    !more
+}
+
+/// Serves a file at a pin that is a pointer: its bytes, typed by the path.
+pub fn fragment.cell.fragment.FragmentCell.serve_pointer(me: fragment.cell.fragment.FragmentCell, which: str, path: str, range: Option<str>) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.pointer(which, path)? {
+        .Some((sha, _)) => .Some(me.stream_blob(sha, fragment.core.site.mime_for_path(path), range)?),
+        .None => .None,
+    }
+}

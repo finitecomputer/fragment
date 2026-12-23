@@ -1,0 +1,561 @@
+/// An owner's SimpleX conversation with their old finite.computer agent,
+/// carried to its new agent (FIN-463; docs/migrations.md, "SimpleX in a
+/// stage"). The old agent's mover puts its SimpleX identity in the stage's
+/// zip, as two plain SQLite files and its owner's contact:
+///
+/// - `.finite-stage/simplex/chat.db` (the old core's `identity_chat.db`),
+/// - `.finite-stage/simplex/agent.db` (its `identity_agent.db`),
+/// - `.finite-stage/simplex/owner.json`: `{"contact": <its id>}`.
+///
+/// The agent never imports them (its import skill skips `.finite-stage/`);
+/// the bridge does, as root, with the agent's own key (the platform answers
+/// a stage's bytes to its bound agent alone, while it imports):
+///
+/// - **Set aside** before the move's routine reaches the agent (`of_routine`;
+///   driver.rs `feed` holds it until this ends), so its import, and the
+///   `done` that makes the stage's routes refuse, come after:
+///   read by ranges (`take_aside`), checked (each file whole by its CRC, a
+///   SQLite database, within `DB_BYTES_MAX`), and kept in the agent's
+///   SimpleX directory (`staged/`, root's, 0700) with nothing run. The
+///   stage's id is written first (`pending`), so a bridge started again
+///   finishes it.
+/// - **Adopted** only at its owner's word, from their Settings (a ticket
+///   the platform signed: `run.rs`, `Handle::adopt`): placed as the core's
+///   databases (`place`), read once in maintenance mode, then the link is
+///   bound to the owner (`link::Input::Adopt`), and the staged copy goes.
+///
+/// The old core (v7.0.2) and ours (v7.0.3) are the same database version
+/// (`SimpleX Chat v7.0.0.12`, the same migrations: the 2026-11-10 spike),
+/// so the files are opened as they are.
+namespace fragment.bridge.simplex.stage
+
+/// The stage's SimpleX files, by their path in its zip.
+pub const CHAT: str = ".finite-stage/simplex/chat.db"
+pub const AGENT: str = ".finite-stage/simplex/agent.db"
+pub const OWNER: str = ".finite-stage/simplex/owner.json"
+priv const PREFIX: str = ".finite-stage/simplex/"
+/// Where the agent's SimpleX directory keeps a staged identity.
+pub const STAGED_DIR: str = "staged"
+/// One database, at most, as it is staged (uncompressed).
+pub const DB_BYTES_MAX: u64 = 256 * 1024 * 1024
+/// `owner.json`, at most.
+priv const OWNER_BYTES_MAX: u64 = 1_024
+/// The zip's central directory, at most, as it is read for these entries
+/// (a home of many files has a large one).
+priv const DIRECTORY_BYTES_MAX: u64 = 64 * 1024 * 1024
+/// One range read, at most.
+priv const READ_BYTES: u64 = 4 * 1024 * 1024
+/// The zip's end, as read to find its directory: the end record, its
+/// comment (at most 64 KiB), and zip64's locator and record.
+priv const TAIL_BYTES: u64 = 22 + 65_535 + 20 + 56
+/// The SQLite header every database starts with.
+priv const SQLITE: [u8; 16] = b"SQLite format 3\0"
+
+/// Why a stage gave no identity to keep.
+@derive(Eq)
+pub enum Refusal {
+    /// The stage is not this agent's to read now (its import ended, or it
+    /// never was): nothing more to try.
+    Gone(str),
+    /// It holds no SimpleX identity.
+    Absent,
+    /// It holds one that is not whole, or not as the contract says.
+    Invalid(str),
+    /// The platform did not answer: try again.
+    Transient(str),
+}
+
+impl Show for Refusal {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Gone(why) => out.push("the stage is not readable: $why"),
+            .Absent => out.push("the stage holds no SimpleX identity"),
+            .Invalid(why) => out.push("the stage's SimpleX identity is not whole: $why"),
+            .Transient(why) => out.push("the stage did not answer: $why"),
+        }
+    }
+}
+
+fn invalid(why: str) -> Refusal {
+    Refusal.Invalid(why.clone())
+}
+
+/// A stage's id (`fragment_proto::migrations::parse_stage`'s grammar):
+/// `<old>.<p1|p2>.<attempt>`, the old id of letters, digits, `_` and `-`.
+pub fn stage_ok(stage: str) -> bool {
+    let (rest, attempt) = base.rsplit_once(stage, ".") ?? return false
+    let (old, phase) = base.rsplit_once(rest, ".") ?? return false
+    let attempt_ok = nums.read_u32(attempt) is .Some(a) && a >= 1 && attempt == "$a"
+    let old_ok = !old.is_empty() && old.len() <= 64 && std.bytes.of_str(old).all({ b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' })
+    attempt_ok && (phase == "p1" || phase == "p2") && old_ok
+}
+
+/// The stage the move's routine names (`fragment_core::migrations::
+/// routine_text` or `repair_routine_text`: "… layout finite-computer,
+/// stage <id>." alone or followed by further sentences), if `text` is one.
+pub fn of_routine(text: str) -> Option<str> {
+    let lead = "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage "
+    if !text.starts_with(lead) {
+        return .None
+    }
+    let rest = base.cut_start(text, lead)
+    let stage = match base.split_once(rest, ". ") {
+        .Some((s, _)) => s,
+        .None => {
+            if !rest.ends_with(".") {
+                return .None
+            }
+            base.cut_end(rest, ".")
+        }
+    }
+    if stage_ok(stage) { .Some(stage) } else { .None }
+}
+
+/// A staged identity, whole: its stage, and its owner's contact.
+@derive(Eq, std.Json)
+pub struct Staged {
+    pub stage: str,
+    pub owner: i64,
+}
+
+priv fn staged(dir: str) -> str {
+    paths.join(dir, STAGED_DIR)
+}
+
+/// The identity `dir` (an agent's SimpleX directory) keeps aside, whole:
+/// its ready mark is written last.
+pub fn ready(dir: str) -> Option<Staged> needs { bridge.All } {
+    let s = staged(dir)
+    let text = (try files.read_to_string(paths.join(s, "ready.json"))).ok()?
+    let r: Staged = (try js.decode<Staged>(text)).ok()?
+    if r.owner > 0 && stage_ok(r.stage) && files.is_file(paths.join(s, "sx_chat.db")) && files.is_file(paths.join(s, "sx_agent.db")) { .Some(r) } else { .None }
+}
+
+/// The stage a set-aside began on and did not finish (a bridge stopped
+/// mid-read), so it is read again.
+pub fn pending(dir: str) -> Option<str> needs { bridge.All } {
+    if ready(dir).is_some() {
+        return .None
+    }
+    let stage = base.trim((try files.read_to_string(paths.join(staged(dir), "stage"))).ok()?)
+    if stage_ok(stage) { .Some(stage) } else { .None }
+}
+
+/// Writes `stage` as the set-aside under way, before it is read: its
+/// folder made, root's alone (0700).
+pub fn begin(dir: str, stage: str) needs { bridge.All } fails { os.Error } {
+    assert stage_ok(stage) // a stage's id is checked before it is kept
+    let s = staged(dir)
+    let _ = try files.remove_dir_all(s)
+    files.create_dir_all(s)?
+    files.set_mode(dir, 0o700)?
+    files.set_mode(s, 0o700)?
+    write_whole(paths.join(s, "stage"), std.bytes.of_str(stage))?
+}
+
+/// An adoption's intent, written whole before anything of it is placed
+/// (`run.rs`, `adopted`): what its maintenance read found. While it is
+/// there, the adoption is finished (the databases placed, the link bound and
+/// written) at every start before anything else, so a crash or a failed
+/// write anywhere in between is finished, never half done.
+pub fn commit<T: std.Json>(dir: str, intent: T) needs { bridge.All } fails { os.Error } {
+    write_whole(paths.join(staged(dir), "commit.json"), js.bytes_of(intent))?
+}
+
+/// The adoption's intent `commit` wrote, while its staged copy is there.
+pub fn committed<T: std.Json>(dir: str) -> Option<T> needs { bridge.All } {
+    let _ = ready(dir)?
+    let text = (try files.read(paths.join(staged(dir), "commit.json"))).ok()?
+    (try js.decode_bytes<T>(text)).ok()
+}
+
+/// The staged identity let go (adopted, refused, or a link made instead).
+pub fn forget(dir: str) needs { bridge.All } {
+    let _ = try files.remove_dir_all(staged(dir))
+}
+
+/// Where a staged identity's databases are, as a core's `-d` names them
+/// (`<it>_chat.db`, `<it>_agent.db`): the maintenance read runs on them
+/// there, before anything is placed.
+pub fn core_prefix(dir: str) -> str {
+    paths.join(staged(dir), "sx")
+}
+
+/// The staged identity placed as `dir`'s core's databases (`sx_chat.db`,
+/// `sx_agent.db`: `core_args`' `-d <dir>/sx`), each copied whole and
+/// renamed into place, replacing any there; the staged copy stays until
+/// the adoption is done. A database's journals of a core before are let go.
+pub fn place(dir: str) needs { bridge.All } fails { os.Error } {
+    let s = staged(dir)
+    for name in ["sx_chat.db", "sx_agent.db"] {
+        for side in ["-wal", "-shm", "-journal"] {
+            let _ = try files.remove_file(paths.join(dir, "$name$side"))
+        }
+        let tmp = paths.join(dir, "$name.adopting")
+        let _ = files.copy(paths.join(s, name), tmp)?
+        let f = files.open(tmp)?
+        let synced = try f.sync_all()
+        f.close()
+        synced?
+        files.rename(tmp, paths.join(dir, name))?
+    }
+}
+
+fn write_whole(path: str, bytes: [u8]) needs { bridge.All } fails { os.Error } {
+    let tmp = paths.with_extension(path, "tmp")
+    let f = files.create(tmp)?
+    let written = try write_synced(f, bytes)
+    f.close()
+    written?
+    files.rename(tmp, path)?
+}
+
+priv fn write_synced(f: files.File, bytes: [u8]) needs { bridge.All } fails { os.Error } {
+    f.write_all(bytes)?
+    f.sync_all()?
+}
+
+/// The stage's zip, read by ranges as `agent`.
+priv struct Zip {
+    agent: str,
+    stage: str,
+    len: u64,
+}
+
+priv fn refusal(e: fragment.bridge.api.ApiError) -> Refusal {
+    match e.status() {
+        .Some(403 | 404 | 409 | 410) => Refusal.Gone("$e"),
+        _ => Refusal.Transient("$e"),
+    }
+}
+
+priv fn Zip.read(me: Zip, api: fragment.bridge.api.Api, from: u64, len: u64) -> Vec<u8> needs { bridge.All } fails { Refusal } {
+    assert len > 0 && len <= READ_BYTES // a range read is bounded
+    if from > me.len || len > me.len - from {
+        fail invalid("an entry past the zip's end")
+    }
+    let (bytes, _) = api.stage_range(me.agent, me.stage, from, from + len - 1) catch { e => fail refusal(e) }
+    if bytes.len() != len {
+        fail Refusal.Transient("${bytes.len()} bytes of a range of $len")
+    }
+    bytes
+}
+
+priv fn u16_at(b: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_le(b, at)
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(b, at)
+}
+
+priv fn u64_at(b: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(b, at)
+}
+
+/// Where a zip's central directory is, and how large.
+@derive(Copy, Eq)
+pub struct Directory {
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// The end record's place in `tail` (the zip's last bytes), and the
+/// directory it names; `Err(at)` when it is zip64's, whose record is at
+/// `at` (from the zip's start), to be read (`zip64_directory`).
+pub fn end_of(tail: [u8]) -> Result<Directory, u64> fails { Refusal } {
+    // the last one there is; bounded by `tail`
+    let n = if tail.len() > 21 { tail.len() - 21 } else { 0 }
+    while n > 0 && u32_at(tail, n - 1) != 0x0605_4b50 {
+        n -= 1
+    }
+    if n == 0 {
+        fail invalid("no zip end record")
+    }
+    let at = n - 1
+    let (size, offset) = (u32_at(tail, at + 12), u32_at(tail, at + 16))
+    if size != 0xFFFF_FFFF && offset != 0xFFFF_FFFF && !(at >= 20 && u32_at(tail, at - 20) == 0x0706_4b50) {
+        return .Ok(Directory { offset: offset.to_u64(), size: size.to_u64() })
+    }
+    if at < 20 || u32_at(tail, at - 20) != 0x0706_4b50 {
+        fail invalid("a zip64 end with no locator")
+    }
+    .Err(u64_at(tail, at - 20 + 8))
+}
+
+/// Zip64's end record (56 bytes): the directory it names.
+pub fn zip64_directory(record: [u8]) -> Directory fails { Refusal } {
+    if record.len() < 56 || u32_at(record, 0) != 0x0606_4b50 {
+        fail invalid("no zip64 end record where its locator says")
+    }
+    Directory { size: u64_at(record, 40), offset: u64_at(record, 48) }
+}
+
+/// One file of the zip, as its central directory says it.
+@derive(Eq)
+pub struct Entry {
+    pub name: str,
+    pub method: u16,
+    pub crc: u32,
+    pub packed: u64,
+    pub size: u64,
+    /// Its local header, from the zip's start.
+    pub at: u64,
+    pub encrypted: bool,
+}
+
+/// The whole entries at `buf`'s start (a central directory's bytes), and
+/// how many bytes they took; one cut off at its end waits for the next read.
+pub fn entries(buf: [u8]) -> (Vec<Entry>, u64) fails { Refusal } {
+    let out: Vec<Entry> = []
+    let i = 0u64
+    // bounded by `buf`: each entry takes at least 46 bytes
+    while i + 46 <= buf.len() {
+        if u32_at(buf, i) != 0x0201_4b50 {
+            fail invalid("a central directory entry of another kind")
+        }
+        let (name_len, extra_len, comment_len) = (u16_at(buf, i + 28).to_u64(), u16_at(buf, i + 30).to_u64(), u16_at(buf, i + 32).to_u64())
+        let end = i + 46 + name_len + extra_len + comment_len
+        if end > buf.len() {
+            break
+        }
+        let name = std.text.from_utf8_lossy(buf[i + 46..i + 46 + name_len])
+        let (size, packed, at) = (u32_at(buf, i + 24).to_u64(), u32_at(buf, i + 20).to_u64(), u32_at(buf, i + 42).to_u64())
+        // zip64's extra field: the values the record could not hold, in order
+        let (x, past) = (i + 46 + name_len, i + 46 + name_len + extra_len)
+        while past - x >= 4 {
+            let (id, len) = (u16_at(buf, x), u16_at(buf, x + 2).to_u64())
+            if x + 4 + len > past {
+                fail invalid("an extra field past its entry")
+            }
+            if id == 0x0001 {
+                let v = (x + 4, x + 4 + len / 8 * 8)
+                size = wide(buf, size, mut v)?
+                packed = wide(buf, packed, mut v)?
+                at = wide(buf, at, mut v)?
+            }
+            x += 4 + len
+        }
+        out.push(Entry { name, method: u16_at(buf, i + 10), crc: u32_at(buf, i + 16), packed, size, at, encrypted: u16_at(buf, i + 8) & 1 == 1 })
+        i = end
+    }
+    (out, i)
+}
+
+/// `v`, or when the record could not hold it the next of zip64's values.
+priv fn wide(buf: [u8], v: u64, mut left: (u64, u64)) -> u64 fails { Refusal } {
+    if v != 0xFFFF_FFFF {
+        return v
+    }
+    if left.0 >= left.1 {
+        fail invalid("a zip64 field short of its values")
+    }
+    left.0 += 8
+    u64_at(buf, left.0 - 8)
+}
+
+/// The stage's three SimpleX entries, as its directory lists them: none
+/// when it has none; refused when it has some but not all three, or
+/// anything else of SimpleX's (a journal: the contract stages none).
+pub fn simplex_entries(all: Vec<Entry>) -> Option<Vec<Entry>> fails { Refusal } {
+    let mine = seq.keep(all, { e => e.name.starts_with(PREFIX) && !e.name.ends_with("/") })
+    if mine.is_empty() {
+        return .None
+    }
+    if seq.find(mine, { e => e.name != CHAT && e.name != AGENT && e.name != OWNER }) is .Some(other) {
+        fail invalid("an entry the contract does not name: ${other.name}")
+    }
+    if mine.len() != 3 {
+        fail invalid("not exactly the three files the contract names")
+    }
+    let three: Vec<Entry> = []
+    for name in [CHAT, AGENT, OWNER] {
+        three.push(seq.find(mine, { e => e.name == name }) ?? fail invalid("a file the contract names is missing"))
+    }
+    for e in three {
+        if e.encrypted || (e.method != 0 && e.method != 8) {
+            fail invalid("${e.name} is encrypted or compressed some other way")
+        }
+    }
+    if three[0].size > DB_BYTES_MAX || three[1].size > DB_BYTES_MAX || three[2].size > OWNER_BYTES_MAX {
+        fail invalid("a file larger than a staged identity's")
+    }
+    .Some(three)
+}
+
+/// Reads `owner.json`: the owner's contact.
+pub fn owner_of(bytes: [u8]) -> i64 fails { Refusal } {
+    let v = js.parse_bytes(bytes) catch { e => fail invalid("owner.json: ${js.says(e)}") }
+    if js.object(v) is .Some(o) && o.len() == 1 && js.at(v, "contact").as_i64() is .Some(contact) && contact > 0 {
+        return contact
+    }
+    fail invalid("owner.json is {\"contact\": <its id>}, nothing else")
+}
+
+/// What an entry's bytes go through to its file: never past its size.
+priv struct Bounded {
+    out: files.File,
+    n: u64,
+    max: u64,
+}
+
+priv fn Bounded.write(mut me: Bounded, buf: [u8]) needs { bridge.All } fails { os.Error } {
+    if me.n + buf.len() > me.max {
+        fail os.other("more bytes than its entry says")
+    }
+    me.out.write_all(buf)?
+    me.n += buf.len()
+}
+
+/// One entry, whole, to `to` (renamed into place only once its size and
+/// CRC are its directory's); its first 16 bytes for the caller's check.
+priv fn extract(api: fragment.bridge.api.Api, zip: Zip, e: Entry, to: str) -> Vec<u8> needs { bridge.All } fails { Refusal } {
+    let head = zip.read(api, e.at, 30)?
+    if u32_at(head, 0) != 0x0403_4b50 {
+        fail invalid("${e.name}: no local header where its directory says")
+    }
+    let start = e.at + 30 + u16_at(head, 26).to_u64() + u16_at(head, 28).to_u64()
+    if e.packed > 0xFFFF_FFFF_FFFF_FFFF - start {
+        fail invalid("an entry past the zip's end")
+    }
+    let tmp = paths.with_extension(to, "part")
+    let file = files.create(tmp) catch { err => fail Refusal.Transient("$tmp: $err") }
+    let bounded = Bounded { out: move file, n: 0, max: e.size }
+    let wrote = try unpack(api, zip, e, start, mut bounded)
+    let Bounded { out, .. } = move bounded
+    out.close()
+    wrote?
+    let size = match (try files.metadata(tmp)) {
+        .Ok(m) => m.len,
+        .Err(_) => 0,
+    }
+    let (crc, first) = file_crc(tmp) catch { err => fail Refusal.Transient("$err") }
+    if size != e.size || crc != e.crc {
+        let _ = try files.remove_file(tmp)
+        fail invalid("${e.name}: not whole (its size or CRC)")
+    }
+    files.rename(tmp, to) catch { err => fail Refusal.Transient("$err") }
+    first
+}
+
+/// Its bytes, from `start` in the zip, unpacked if they are packed.
+priv fn unpack(api: fragment.bridge.api.Api, zip: Zip, e: Entry, start: u64, mut to: Bounded) needs { bridge.All } fails { Refusal } {
+    let past = "more bytes than its entry says"
+    let inflate = fragment.formats.flate.Inflate.new(e.size)
+    let out: Vec<u8> = []
+    let from = start
+    let end = start + e.packed
+    // bounded by the entry's packed size, a read at a time
+    while from < end {
+        let n = std.num.min(end - from, READ_BYTES)
+        let bytes = zip.read(api, from, n)?
+        if e.method == 8 {
+            let at = 0u64
+            while at < bytes.len() {
+                let next = std.num.min(at + (1 << 16), bytes.len())
+                inflate.write(bytes[at..next], mut out) catch { err => fail invalid("${e.name}: ${if err.is_too_large() { past } else { err.says }}") }
+                to.write(out) catch { err => fail invalid("${e.name}: $err") }
+                out.clear()
+                at = next
+            }
+        } else {
+            to.write(bytes) catch { err => fail invalid("${e.name}: $err") }
+        }
+        from += n
+    }
+    if e.method == 8 {
+        // a stream cut short is told by its size, below
+        match (try inflate.finish(mut out)) {
+            .Err(err) if err.is_too_large() => fail invalid("${e.name}: $past"),
+            _ => {}
+        }
+        to.write(out) catch { err => fail invalid("${e.name}: $err") }
+    }
+}
+
+/// A file's CRC-32 and its first 16 bytes.
+priv fn file_crc(path: str) -> (u32, Vec<u8>) needs { bridge.All } fails { os.Error } {
+    let f = files.open(path)?
+    let read = try crc_of(f)
+    f.close()
+    read?
+}
+
+priv fn crc_of(f: files.File) -> (u32, Vec<u8>) needs { bridge.All } fails { os.Error } {
+    let crc = 0u32
+    let head: Vec<u8> = []
+    let buf = Vec.zeroed_u8(1 << 16)
+    // bounded by the file, which `Bounded` held to its entry's size
+    loop {
+        let n = f.read(mut buf)?
+        if n == 0 {
+            break
+        }
+        if head.len() < 16 {
+            head.push_bytes(buf[..std.num.min(n, 16 - head.len())])
+        }
+        crc = std.hash.crc32_from(crc, buf[..n])
+    }
+    (crc, head)
+}
+
+/// The stage's SimpleX identity, set aside in `dir`'s `staged/` (begun by
+/// `begin`): its directory read for the three entries, each read whole and
+/// checked, its ready mark written last.
+pub fn take_aside(api: fragment.bridge.api.Api, agent: str, stage: str, dir: str) -> Staged needs { bridge.All } fails { Refusal } {
+    let (_, len) = api.stage_range(agent, stage, 0, 0) catch { e => fail refusal(e) }
+    let zip = Zip { agent: agent.clone(), stage: stage.clone(), len }
+    let tail: Vec<u8> = []
+    let at = len - std.num.min(TAIL_BYTES, len)
+    // bounded: the tail is a few reads at most
+    while at < len {
+        let n = std.num.min(len - at, READ_BYTES)
+        tail.push_bytes(zip.read(api, at, n)?)
+        at += n
+    }
+    let dir_at = match end_of(tail)? {
+        .Ok(d) => d,
+        .Err(record) => zip64_directory(zip.read(api, record, 56)?)?,
+    }
+    if dir_at.size > DIRECTORY_BYTES_MAX {
+        fail invalid("a central directory larger than is read")
+    }
+    if dir_at.size > 0xFFFF_FFFF_FFFF_FFFF - dir_at.offset {
+        fail invalid("a directory past the zip's end")
+    }
+    let all: Vec<Entry> = []
+    let buf: Vec<u8> = []
+    let from = dir_at.offset
+    let end = dir_at.offset + dir_at.size
+    // bounded by DIRECTORY_BYTES_MAX, a read at a time
+    while from < end {
+        let n = std.num.min(end - from, READ_BYTES)
+        buf.push_bytes(zip.read(api, from, n)?)
+        from += n
+        let (found, used) = entries(buf)?
+        for e in found {
+            if e.name.starts_with(PREFIX) {
+                all.push(e.clone())
+            }
+        }
+        buf = buf[used..].to_vec()
+    }
+    if !buf.is_empty() {
+        fail invalid("a central directory cut short")
+    }
+    let three = (simplex_entries(all)? ?? fail Refusal.Absent)
+    let s = staged(dir)
+    let owner_file = paths.join(s, "owner.json")
+    let _ = extract(api, zip, three[2], owner_file)?
+    let owner = owner_of(files.read(owner_file) catch { e => fail Refusal.Transient("$e") })?
+    for (i, name) in [(0u64, "sx_chat.db"), (1u64, "sx_agent.db")] {
+        let head = extract(api, zip, three[i], paths.join(s, name))?
+        if head[..] != SQLITE[..] {
+            fail invalid("${three[i].name} is no plain SQLite database")
+        }
+    }
+    let kept = Staged { stage: stage.clone(), owner }
+    write_whole(paths.join(s, "ready.json"), js.bytes_of(kept)) catch { e => fail Refusal.Transient("$e") }
+    kept
+}
+

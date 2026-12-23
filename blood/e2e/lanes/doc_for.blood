@@ -1,0 +1,103 @@
+/// `for` names only the agent's own owner (permit::may_act_for), shown on
+/// a doc's notes, whose rule ("only a note's author or the page's owner",
+/// applib/notes.mjs `mayChange`) trusts `call.principal`. A, a signed-in
+/// reader, leaves a thread on a public doc; B, a stranger to both, has an
+/// agent of their own. Invalid: B's agent naming A resolves, writes or
+/// deletes nothing of A's (403), on a public doc and on a members doc they
+/// both edit. Controls: B, and B's agent as itself, are refused by the
+/// app's own rule (422), and a person naming `for` is 403.
+namespace fragment.e2e.lanes.doc_for
+
+priv fn notes(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    ((try api.op(keys, name, "notes", "q", js.obj([]))).ok().and_then({ move r => js.array(js.at(js.at(r.body, "result"), "notes")) }) ?? std.Default.default())
+}
+
+priv fn ids(notes: [std.json.Value]) -> Vec<i64> {
+    seq.filter_map(notes, { n => js.at(n, "id").as_i64() })
+}
+
+priv fn id_of(r: fragment.e2e.api.Reply) -> i64 {
+    (js.at(js.at(r.body, "result"), "id").as_i64() ?? -1)
+}
+
+/// `keys` signs op `op` on `name`, for `asker`.
+priv fn op_for(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, asker: str, name: str, op: str, id: str, move input: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "POST", "/api/f/$name/ops/$op?for=$asker", .Some(js.obj([("id", js.of(id)), ("input", js.of(input))])))?
+}
+
+pub fn doc_for(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("doc-for", []) {
+        return
+    }
+    // the doc's owner works from the CLI, as in the doc lane
+    let home = s.dir("doc-for-home")?
+    s.login(api, home)?
+    let owner = s.cli_keys(home) ?? fail base.oops("the CLI logged in")
+    let label = s.name("docfor")
+    let made = (s.cli_json(api, home, ["create", label, "--template", "doc", "--visibility", "public", "--json"]) catch { e => js.obj([("error", js.of("$e"))]) })
+    let name = "${(js.at(made, "name").as_str() ?? "")}"
+    if !(!name.is_empty() && js.at(made, "visibility") == js.text("public")) { fail base.oops("no public doc to test: ${e2e.said(made)}") }
+
+    // A, a signed-in reader, leaves a thread; B is a stranger to A and the doc
+    let (a, b) = (api.person()?, api.person()?)
+    let a_id = api.identity(a)?
+    let r = api.op(a, name, "annotate", "a1", js.obj([("anchor", js.text("lede")), ("text", js.text("A's question"))]))?
+    let thread = id_of(r)
+    let r2 = api.op(a, name, "annotate", "a2", js.obj([("reply_to", js.of(thread)), ("text", js.text("A's follow-up"))]))?
+    let reply = id_of(r2)
+    if !(r.status == 200 && r2.status == 200 && thread > 0 && reply > thread) { fail base.oops("A's notes: $r / $r2") }
+
+    // controls: B as themselves, and B naming A with their own key, are refused today
+    let as_b = api.op(b, name, "remove_note", "b0", js.obj([("id", js.of(thread))]))?
+    let b_names = op_for(api, b, a_id, name, "remove_note", "b0b", js.obj([("id", js.of(thread))]))?
+    s.ok(
+        "control: B's own delete of A's thread is refused (the app's rule), and a person naming `for` is 403",
+        as_b.status == 422 && b_names.status == 403 && ids(notes(api, owner, name)) == [thread, reply],
+        "$as_b / $b_names",
+    )
+
+    // B registers an agent of their own: nothing more is needed
+    let (b_agent, b_agent_id) = fragment.e2e.lanes.delegation.agent_of(api, b)?
+    let as_itself = api.op(b_agent, name, "remove_note", "g0", js.obj([("id", js.of(thread))]))?
+    s.ok("control: B's agent as itself is refused by the app's rule", as_itself.status == 422, as_itself)
+
+    // the attack: B's agent names A
+    let resolved = op_for(api, b_agent, a_id, name, "resolve", "g1", js.obj([("id", js.of(thread)), ("resolved", js.yes(true))]))?
+    let after = notes(api, owner, name)
+    let still_open = (after.find({ n => js.at(n, "id") == js.of(thread) }) is .Some(n) && js.at(n, "resolved") == js.yes(false))
+    s.ok(
+        "a stranger's agent naming A (`resolve?for=<A>`) is refused, and A's thread stays open",
+        resolved.status != 200 && still_open,
+        "$resolved / ${std.json.encode(js.of(after))}",
+    )
+    let posed = op_for(api, b_agent, a_id, name, "annotate", "g2", js.obj([("anchor", js.text("lede")), ("text", js.text("written as A by B's agent"))]))?
+    let as_a = (notes(api, owner, name).find({ n => js.at(n, "id") == js.of(id_of(posed)) }) ?? std.json.Value.Null)
+    s.ok(
+        "a stranger's agent naming A (`annotate?for=<A>`) does not leave a note authored as A",
+        posed.status != 200 || js.at(as_a, "author") != js.of(a_id),
+        "$posed / ${std.json.encode(as_a)}",
+    )
+    let removed = op_for(api, b_agent, a_id, name, "remove_note", "g3", js.obj([("id", js.of(thread))]))?
+    let left = ids(notes(api, owner, name))
+    s.ok(
+        "a stranger's agent naming A (`remove_note?for=<A>`) is refused, and A's thread and its reply stay",
+        removed.status != 200 && left.contains(thread) && left.contains(reply),
+        "$removed / left ${e2e.debug(left)} (agent $b_agent_id)",
+    )
+
+    // the same on a members doc: A and B both members, B's agent names A
+    let r = api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    let b_id = api.identity(b)?
+    let (sa, sb) = (api.share(name, a_id, "editor")?, api.share(name, b_id, "editor")?)
+    if !(r.status == 200 && sa.status == 200 && sb.status == 200) { fail base.oops("members doc: $r / $sa / $sb") }
+    let r = api.op(a, name, "annotate", "a3", js.obj([("anchor", js.text("lede")), ("text", js.text("A's members-only note"))]))?
+    let members_note = id_of(r)
+    if !(r.status == 200 && members_note > 0) { fail base.oops("A's members-only note: $r") }
+    let removed = op_for(api, b_agent, a_id, name, "remove_note", "g4", js.obj([("id", js.of(members_note))]))?
+    s.ok(
+        "on a members doc, a fellow member's agent naming A (`remove_note?for=<A>`) is refused, and A's note stays",
+        removed.status != 200 && ids(notes(api, owner, name)).contains(members_note),
+        removed,
+    )
+
+}

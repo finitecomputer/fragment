@@ -1,0 +1,64 @@
+/// The SimpleX connector (docs/api.md, "An agent's doors": a hosted door,
+/// as Telegram's is). A chat that is also its owner's conversation with
+/// their SimpleX app, through the platform's SimpleX door: a small
+/// container of its own running SimpleX's core (cell/door.mjs,
+/// images/simplex-door), which this fragment's jobs alone reach, at
+/// `door.fragment.internal` (the platform sends each to the door of this
+/// fragment's life, never out to the internet).
+///
+/// - Its owner, in person, sets the inbox's secret (`SIMPLEX_DOOR_SECRET`,
+///   toward door.fragment.internal), then `connect` starts the door and
+///   gives it that secret, filled at the platform's egress (never this
+///   code's); the door's deliveries carry it to this chat's inbox, as a
+///   webhook's do (fragment.json `inbox`).
+/// - `link` asks the door for a one-time invitation for its owner's
+///   SimpleX app, kept for its owner alone (`state`, an owner's query):
+///   never in a run's output, which its agent, a viewer here, reads. It
+///   then watches for their app to answer it, for as long as a person takes
+///   to scan its code, and keeps whom it linked; `check` looks once, later.
+///   `unlink` ends that link. A step that fails says why in `state`.
+///   Its owner's setup page (site/setup.html, opened from Settings) runs
+///   them: the inbox's secret and `connect` first, then `link`.
+/// - `intake` (the inbox's trigger alone) takes each message the door
+///   delivers, once by its SimpleX id (`seen`), and publishes it here as
+///   its owner's words to their agent (`job.door`'s `relayed`, `to` that
+///   agent), which the platform takes only while its owner has bound this
+///   chat as that agent's `simplex` door. The file it carries (a voice
+///   message, a photo), which the door holds, is kept as one of this chat's
+///   blobs first (`job.fetch(…, {keep: true})`) and goes as its attachment.
+///   The agent's computer wakes for it as for any message: nothing here
+///   needs it awake.
+/// - `mirror` (each reply its bound agent posts here, and what of its turns
+///   on `work` its owner hears: its questions, a failed turn, and the
+///   platform's own card asking them, as applib/turn_status.blood takes and
+///   words each) sends it through the door, once by its record, asking again until the door's
+///   runner says it is sent (or its link ended, or there is none); a
+///   reply's files first given to the door (`job.fetch(…, {blob})`), which
+///   sends them after its text. Their next message from SimpleX answers a
+///   question that takes words.
+///
+/// No one but its owner edits this chat: its secrets, its code and the
+/// operations here that are an owner's are theirs alone, the platform's
+/// rule for a connector (docs/api.md, "An agent's doors").
+namespace simplex
+
+@export("app")
+pub fn main() needs { app.Host } {
+    app.serve({ mut ops =>
+        ops.start({ => try start() })
+        ops.job("connect", { it, job => try connect(it, job) })
+        ops.mutation("connected", { it, call => try connected(it, call) })
+        ops.query("state", { it, call => try state(it, call) })
+        ops.mutation("failed", { it, call => try failed(it, call) })
+        ops.job("link", { it, job => try link(it, job) })
+        ops.job("check", { it, job => try check(it, job) })
+        ops.query("current", { it, call => try current(it, call) })
+        ops.mutation("asking", { it, call => try asking(it, call) })
+        ops.mutation("invited", { it, call => try invited(it, call) })
+        ops.mutation("linked", { it, call => try linked(it, call) })
+        ops.job("unlink", { it, job => try unlink(it, job) })
+        ops.mutation("seen", { it, call => try seen(it, call) })
+        ops.job("intake", { it, job => try intake(it, job) })
+        ops.job("mirror", { it, job => try mirror(it, job) })
+    })
+}

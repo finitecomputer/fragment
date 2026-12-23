@@ -1,0 +1,112 @@
+/// What hyper 1.13 itself answered to these, with the same routes (printed
+/// by a Rust server): what was asked, whether its peer then ended its side,
+/// and every byte back.
+namespace http
+
+test "each request is answered byte for byte as hyper answers it" {
+    provide { task.Host } {
+        let vectors: Vec<(str, bool, str)> = hyper_said()
+        let asks: Vec<(str, bool)> = []
+        for (ask, ends, _) in vectors {
+            asks.push((ask.clone(), ends))
+        }
+        let got = answers(Limits {}, asks)?
+        for i in 0..got.len() {
+            assert "$i ${vectors[i].0} => ${got[i]}" == "$i ${vectors[i].0} => ${vectors[i].2}"
+        }
+        assert got.len() == 88
+    }
+}
+
+priv fn hyper_said() -> Vec<(str, bool, str)> {
+    [
+        ("GET /none?a=1 HTTP/1.1\r\nhost: h\r\n\r\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 12\r\ndate: D\r\n\r\nno /none?a=1[open]"),
+        ("GET /head HTTP/1.1\r\nx-asked:  yes \r\n\r\n", false, "HTTP/1.1 200 OK\r\ncontent-type: x\r\nx-two: 1\r\nx-two: 3\r\nx-one: 2\r\ncontent-length: 3\r\ndate: D\r\n\r\nyes[open]"),
+        ("HEAD /head HTTP/1.1\r\nconnection: close\r\n\r\n", false, "HTTP/1.1 200 OK\r\ncontent-type: x\r\nx-two: 1\r\nx-two: 3\r\nx-one: 2\r\nconnection: close\r\ncontent-length: 4\r\ndate: D\r\n\r\n[closed]"),
+        ("HEAD /head HTTP/1.1\r\n\r\n", false, "HTTP/1.1 200 OK\r\ncontent-type: x\r\nx-two: 1\r\nx-two: 3\r\nx-one: 2\r\ncontent-length: 4\r\ndate: D\r\n\r\n[open]"),
+        ("GET /none HTTP/1.0\r\n\r\n", false, "HTTP/1.0 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 8\r\ndate: D\r\n\r\nno /none[closed]"),
+        ("GET /none HTTP/1.0\r\nconnection: keep-alive\r\n\r\n", false, "HTTP/1.0 404 Not Found\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\ncontent-length: 8\r\ndate: D\r\n\r\nno /none[open]"),
+        ("GET /stream HTTP/1.1\r\nconnection: close\r\n\r\n", false, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ntransfer-encoding: chunked\r\ndate: D\r\n\r\n9\r\ndata: 0\n\n\r\n9\r\ndata: 1\n\n\r\n9\r\ndata: 2\n\n\r\n0\r\n\r\n[closed]"),
+        ("GET /stream HTTP/1.1\r\n\r\n", false, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\ndate: D\r\n\r\n9\r\ndata: 0\n\n\r\n9\r\ndata: 1\n\n\r\n9\r\ndata: 2\n\n\r\n0\r\n\r\n[open]"),
+        ("GET /stream HTTP/1.0\r\n\r\n", false, "HTTP/1.0 200 OK\r\ncontent-type: text/event-stream\r\ndate: D\r\n\r\ndata: 0\n\ndata: 1\n\ndata: 2\n\n[closed]"),
+        ("HEAD /stream HTTP/1.1\r\n\r\n", false, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ndate: D\r\n\r\n[open]"),
+        ("GET /stream HTTP/1.0\r\nconnection: keep-alive\r\n\r\n", false, "HTTP/1.0 200 OK\r\ncontent-type: text/event-stream\r\nconnection: keep-alive\r\ndate: D\r\n\r\ndata: 0\n\ndata: 1\n\ndata: 2\n\n[closed]"),
+        ("GET /204 HTTP/1.1\r\n\r\n", false, "HTTP/1.1 204 No Content\r\ndate: D\r\n\r\n[open]"),
+        ("GET /304 HTTP/1.1\r\n\r\n", false, "HTTP/1.1 304 Not Modified\r\ndate: D\r\n\r\n[open]"),
+        ("GET /close HTTP/1.1\r\n\r\n", false, "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 1\r\ndate: D\r\n\r\nx[closed]"),
+        ("GET /close HTTP/1.0\r\n\r\n", false, "HTTP/1.0 200 OK\r\nconnection: close\r\ncontent-length: 1\r\ndate: D\r\n\r\nx[closed]"),
+        ("GET /len HTTP/1.1\r\n\r\n", false, "HTTP/1.1 200 OK\r\ncontent-length: 3\r\ndate: D\r\n\r\nabc[open]"),
+        ("HEAD /len HTTP/1.1\r\n\r\n", false, "HTTP/1.1 200 OK\r\ncontent-length: 3\r\ndate: D\r\n\r\n[open]"),
+        ("GET /len HTTP/1.0\r\n\r\n", false, "HTTP/1.0 200 OK\r\ncontent-length: 3\r\ndate: D\r\n\r\nabc[closed]"),
+        ("POST /echo HTTP/1.1\r\ncontent-length: 5\r\n\r\nhelloPOST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n2;x=y\r\nhe\r\n3\r\nllo\r\n0\r\nx: y\r\n\r\n", false, "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 5\r\ndate: D\r\n\r\nhelloHTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 5\r\ndate: D\r\n\r\nhello[open]"),
+        ("POST /echo HTTP/1.1\r\ncontent-length: 5\r\nexpect: 100-continue\r\n\r\n", true, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ncontent-length: 5\r\nexpect: 100-continue\r\n\r\nhello", false, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 5\r\ndate: D\r\n\r\nhello[open]"),
+        ("POST /none HTTP/1.1\r\ncontent-length: 5\r\n\r\nhelloPOST /echo HTTP/1.1\r\ncontent-length: 5\r\n\r\nhello", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 8\r\ndate: D\r\n\r\nno /noneHTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 5\r\ndate: D\r\n\r\nhello[open]"),
+        ("POST /echo HTTP/1.1\r\ncontent-length: 5\r\n\r\nhel", true, "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n", false, "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n1X\r\n", false, "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n1 A\r\n", false, "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n1 ;ok\r\na\r\n0\r\n\r\n", false, "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 1\r\ndate: D\r\n\r\na[open]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n1\r\nab\r\n", false, "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n1\na\n", false, "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\nF0000000000000003\r\n", false, "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n", false, "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 10\r\ndate: D\r\n\r\n0123456789[open]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\na \t\r\n0123456789\r\n0\r\n\r\n", false, "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 10\r\ndate: D\r\n\r\n0123456789[open]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n1\r\na\r\n0\r\nbad trailer\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n1;a\rb\r\na\r\n0\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n", true, "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n1", true, "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n1\r\n", true, "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhel", true, "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n1\r\na\r\n", true, "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n1\r\na\r\n0\r\n", true, "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: gzip, chunked\r\n\r\n1\r\na\r\n0\r\n\r\n", false, "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 1\r\ndate: D\r\n\r\na[open]"),
+        ("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\ncontent-length: 9\r\n\r\n1\r\na\r\n0\r\n\r\n", false, "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\ncontent-length: 1\r\ndate: D\r\n\r\na[closed]"),
+        ("POST /echo HTTP/1.1\r\ncontent-length: 9\r\ntransfer-encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n", false, "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\ncontent-length: 1\r\ndate: D\r\n\r\na[closed]"),
+        ("POST /echo HTTP/1.1\r\ncontent-length: 2\r\ncontent-length: 2\r\n\r\nab", false, "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 2\r\ndate: D\r\n\r\nab[open]"),
+        ("GET\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("GET  /none HTTP/1.1\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("GET /none  HTTP/1.1\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("GET / HTTP/2.0\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("GET / HTTP/1.2\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("GET / http/1.1\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("G@T / HTTP/1.1\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("get /none HTTP/1.1\r\n\r\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 8\r\ndate: D\r\n\r\nno /none[open]"),
+        ("WHAT /none HTTP/1.1\r\n\r\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 8\r\ndate: D\r\n\r\nno /none[open]"),
+        ("GET x HTTP/1.1\r\n\r\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 4\r\ndate: D\r\n\r\nno x[open]"),
+        ("GET * HTTP/1.1\r\n\r\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 4\r\ndate: D\r\n\r\nno *[open]"),
+        ("GET /a<b HTTP/1.1\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("GET /a\"{}|^b HTTP/1.1\r\n\r\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 11\r\ndate: D\r\n\r\nno /a\"{}|^b[open]"),
+        ("GET /a`b HTTP/1.1\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("GET /a?`b HTTP/1.1\r\n\r\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 8\r\ndate: D\r\n\r\nno /a?`b[open]"),
+        ("GET /a?\"b HTTP/1.1\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("GET /a#b HTTP/1.1\r\n\r\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 5\r\ndate: D\r\n\r\nno /a[open]"),
+        ("GET /é HTTP/1.1\r\n\r\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 6\r\ndate: D\r\n\r\nno /é[open]"),
+        ("GET http://h.x/none?q HTTP/1.1\r\n\r\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 20\r\ndate: D\r\n\r\nno http://h.x/none?q[open]"),
+        ("CONNECT h.x:443 HTTP/1.1\r\n\r\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 10\r\ndate: D\r\n\r\nno h.x:443[open]"),
+        ("GET /none HTTP/1.1\n\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 8\r\ndate: D\r\n\r\nno /none[open]"),
+        ("\r\n\r\nGET /none HTTP/1.1\r\n\r\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 8\r\ndate: D\r\n\r\nno /none[open]"),
+        ("GET / HTTP/1.1\r\na b: c\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("GET / HTTP/1.1\r\na : c\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("GET / HTTP/1.1\r\na: b\r\n c\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("GET / HTTP/1.1\r\n: c\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("GET / HTTP/1.1\r\nabc\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("GET /none HTTP/1.1\r\na:\r\n\r\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 8\r\ndate: D\r\n\r\nno /none[open]"),
+        ("GET / HTTP/1.1\r\na: \u{1}\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("GET /head HTTP/1.1\r\nx-asked: a\tb  \r\n\r\n", false, "HTTP/1.1 200 OK\r\ncontent-type: x\r\nx-two: 1\r\nx-two: 3\r\nx-one: 2\r\ncontent-length: 3\r\ndate: D\r\n\r\na\tb[open]"),
+        ("GET / HTTP/1.1\r\na: b\rc\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("POST / HTTP/1.1\r\ncontent-length: +5\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("POST / HTTP/1.1\r\ncontent-length: \r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("POST / HTTP/1.1\r\ncontent-length: 5\r\ncontent-length: 6\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("POST / HTTP/1.1\r\ncontent-length: 99999999999999999999\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("POST / HTTP/1.1\r\ntransfer-encoding: gzip\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("POST / HTTP/1.0\r\ntransfer-encoding: chunked\r\n\r\n", false, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("GET /none HTTP/1.1\r\nconnection: Close, x\r\n\r\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\nconnection: close\r\ncontent-length: 8\r\ndate: D\r\n\r\nno /none[closed]"),
+        ("GET /none HTTP/1.1\r\nconnection: upgrade\r\nupgrade: x\r\n\r\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 8\r\ndate: D\r\n\r\nno /none[open]"),
+        ("GET / HTTP/1.1\r\nh0: 0\r\nh1: 1\r\nh2: 2\r\nh3: 3\r\nh4: 4\r\nh5: 5\r\nh6: 6\r\nh7: 7\r\nh8: 8\r\nh9: 9\r\nh10: 10\r\nh11: 11\r\nh12: 12\r\nh13: 13\r\nh14: 14\r\nh15: 15\r\nh16: 16\r\nh17: 17\r\nh18: 18\r\nh19: 19\r\nh20: 20\r\nh21: 21\r\nh22: 22\r\nh23: 23\r\nh24: 24\r\nh25: 25\r\nh26: 26\r\nh27: 27\r\nh28: 28\r\nh29: 29\r\nh30: 30\r\nh31: 31\r\nh32: 32\r\nh33: 33\r\nh34: 34\r\nh35: 35\r\nh36: 36\r\nh37: 37\r\nh38: 38\r\nh39: 39\r\nh40: 40\r\nh41: 41\r\nh42: 42\r\nh43: 43\r\nh44: 44\r\nh45: 45\r\nh46: 46\r\nh47: 47\r\nh48: 48\r\nh49: 49\r\nh50: 50\r\nh51: 51\r\nh52: 52\r\nh53: 53\r\nh54: 54\r\nh55: 55\r\nh56: 56\r\nh57: 57\r\nh58: 58\r\nh59: 59\r\nh60: 60\r\nh61: 61\r\nh62: 62\r\nh63: 63\r\nh64: 64\r\nh65: 65\r\nh66: 66\r\nh67: 67\r\nh68: 68\r\nh69: 69\r\nh70: 70\r\nh71: 71\r\nh72: 72\r\nh73: 73\r\nh74: 74\r\nh75: 75\r\nh76: 76\r\nh77: 77\r\nh78: 78\r\nh79: 79\r\nh80: 80\r\nh81: 81\r\nh82: 82\r\nh83: 83\r\nh84: 84\r\nh85: 85\r\nh86: 86\r\nh87: 87\r\nh88: 88\r\nh89: 89\r\nh90: 90\r\nh91: 91\r\nh92: 92\r\nh93: 93\r\nh94: 94\r\nh95: 95\r\nh96: 96\r\nh97: 97\r\nh98: 98\r\nh99: 99\r\n\r\n", false, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 4\r\ndate: D\r\n\r\nno /[open]"),
+        ("GET / HTTP/1.1\r\nh0: 0\r\nh1: 1\r\nh2: 2\r\nh3: 3\r\nh4: 4\r\nh5: 5\r\nh6: 6\r\nh7: 7\r\nh8: 8\r\nh9: 9\r\nh10: 10\r\nh11: 11\r\nh12: 12\r\nh13: 13\r\nh14: 14\r\nh15: 15\r\nh16: 16\r\nh17: 17\r\nh18: 18\r\nh19: 19\r\nh20: 20\r\nh21: 21\r\nh22: 22\r\nh23: 23\r\nh24: 24\r\nh25: 25\r\nh26: 26\r\nh27: 27\r\nh28: 28\r\nh29: 29\r\nh30: 30\r\nh31: 31\r\nh32: 32\r\nh33: 33\r\nh34: 34\r\nh35: 35\r\nh36: 36\r\nh37: 37\r\nh38: 38\r\nh39: 39\r\nh40: 40\r\nh41: 41\r\nh42: 42\r\nh43: 43\r\nh44: 44\r\nh45: 45\r\nh46: 46\r\nh47: 47\r\nh48: 48\r\nh49: 49\r\nh50: 50\r\nh51: 51\r\nh52: 52\r\nh53: 53\r\nh54: 54\r\nh55: 55\r\nh56: 56\r\nh57: 57\r\nh58: 58\r\nh59: 59\r\nh60: 60\r\nh61: 61\r\nh62: 62\r\nh63: 63\r\nh64: 64\r\nh65: 65\r\nh66: 66\r\nh67: 67\r\nh68: 68\r\nh69: 69\r\nh70: 70\r\nh71: 71\r\nh72: 72\r\nh73: 73\r\nh74: 74\r\nh75: 75\r\nh76: 76\r\nh77: 77\r\nh78: 78\r\nh79: 79\r\nh80: 80\r\nh81: 81\r\nh82: 82\r\nh83: 83\r\nh84: 84\r\nh85: 85\r\nh86: 86\r\nh87: 87\r\nh88: 88\r\nh89: 89\r\nh90: 90\r\nh91: 91\r\nh92: 92\r\nh93: 93\r\nh94: 94\r\nh95: 95\r\nh96: 96\r\nh97: 97\r\nh98: 98\r\nh99: 99\r\nh100: 100\r\n\r\n", false, "HTTP/1.1 431 Request Header Fields Too Large\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"),
+        ("GET / HT", true, "[closed]"),
+        ("GET /none HTTP/1.1\r\n\r\n", true, "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 8\r\ndate: D\r\n\r\nno /none[closed]"),
+    ]
+}

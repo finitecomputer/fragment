@@ -1,0 +1,255 @@
+/// `<out>.jsonl`, which a run that stopped goes on from.
+namespace fragment.bench_memory
+
+/// An id no other run has: a key of its own makes it so. (The Rust also counts the ids a process made.)
+pub fn generate_run_id() -> str needs { os.All } fails { base.Oops } {
+    let entropy = fragment.nip98.Keys.generate() catch { e => fail base.oops("no random bytes: errno ${e.code}") }
+    let digest = sha256_hex(std.bytes.of_str("memory-eval-run-id-v1\0${os.now_ns()}\0${os.pid()}\0${entropy.pubkey_hex()}"))
+    digest[..24].clone()
+}
+
+pub fn legacy_sidecar_run_id(stream_path: str, header_line: str) -> str needs { os.All } {
+    let canon = files.canonicalize(stream_path) ?? stream_path.clone()
+    let digest = sha256_hex(std.bytes.of_str("legacy-sidecar-v1\0$canon\0$header_line"))
+    "legacy-${digest[..16]}"
+}
+
+/// Writes `text` to the file at `path`: at its end, or in place of all it holds.
+priv fn put(path: str, text: str, anew: bool, synced: bool) needs { os.All } fails { base.Oops } {
+    let how = if anew {
+        files.Open { write: true, create: true, truncate: true, ..files.how() }
+    } else {
+        files.Open { append: true, create: true, ..files.how() }
+    }
+    let file = how.open(path) catch { e => fail base.oops(e.says) }
+    let wrote = try file.write_all(std.bytes.of_str(text))
+    let kept: Result<(), os.Error> = if synced && wrote.is_ok() { try file.sync_all() } else { .Ok(()) }
+    file.close()
+    if wrote is .Err(e) { fail base.oops(e.says) }
+    if kept is .Err(e) { fail base.oops(e.says) }
+}
+
+pub fn write_stream_header(path: str, header: fragment.bench_memory.report.StreamHeader) needs { os.All } fails { base.Oops } {
+    put(path, "${js.raw_of(header)}\n", true, true)?
+}
+
+/// A case and its trial.
+@derive(Eq, Ord)
+pub struct Key { pub id: str, pub trial: u64 }
+
+pub struct LoadedSidecar {
+    pub run_id: str,
+    pub prior_by_key: sorted.Map<Key, fragment.bench_memory.report.CaseRunResult>,
+    pub pending_state_checks: sorted.Map<Key, fragment.bench_memory.report.CaseRunResult>,
+    pub pending_dispatches: sorted.Map<Key, fragment.bench_memory.report.DispatchIntent>,
+    pub dispatch_attempts: sorted.Map<Key, u64>,
+    pub prior_world_drifted: bool,
+    pub replayed_pins: sorted.Map<str, str>,
+    pub observed_order: Vec<str>,
+    pub dispatched_keys: sorted.Set<Key>,
+    pub mutating_keys: sorted.Set<Key>,
+}
+
+priv fn empty_sidecar(run_id: str) -> LoadedSidecar {
+    LoadedSidecar {
+        run_id: run_id.clone(),
+        prior_by_key: sorted.Map.new(),
+        pending_state_checks: sorted.Map.new(),
+        pending_dispatches: sorted.Map.new(),
+        dispatch_attempts: sorted.Map.new(),
+        prior_world_drifted: false,
+        replayed_pins: sorted.Map.new(),
+        observed_order: [],
+        dispatched_keys: sorted.Set.new(),
+        mutating_keys: sorted.Set.new(),
+    }
+}
+
+/// `raw.split(|b| *b == b'\n')`.
+priv fn lines_of(raw: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let from = 0u64
+    for at in 0..raw.len() {
+        if raw[at] == '\n' {
+            out.push(raw[from..at].to_vec())
+            from = at + 1
+        }
+    }
+    out.push(raw[from..].to_vec())
+    out
+}
+
+/// `{:?}` of an order's seed.
+priv fn seed_shown(o: Option<u64>) -> str { if o is .Some(n) { "Some($n)" } else { "None" } }
+
+/// Loads an existing `<out>.jsonl` sidecar under `--resume`, verifying full provenance
+/// (`seed_id`, `world_hash`, `cases_hash`, `grader` including `judge_url`, `order_seed`,
+/// `trials`, and exact ordered `selected_cases`), preserving persisted `DriftMarker` lines,
+/// replaying authorized `post_turn_pins` from EVERY valid in-scope attempt in file order,
+/// AND repairing any byte/UTF-8 truncated trailing line before future appends.
+pub fn load_and_repair_sidecar(stream_path: str, expected: fragment.bench_memory.report.StreamHeader, selected_ids: sorted.Set<str>, trials: u64) -> LoadedSidecar needs { os.All } fails { base.Oops } {
+    let raw_bytes = files.read(stream_path) catch { e => fail base.oops(e.says) }
+    let ends_with_nl = !raw_bytes.is_empty() && raw_bytes[raw_bytes.len() - 1] == '\n'
+    let raw_lines = lines_of(raw_bytes)
+    let header_text = base.utf8(raw_lines[0]) catch { e => fail base.within(e.says, "resume sidecar header is not valid UTF-8") }
+    let header_line = base.trim_end(header_text, "\r")
+    let header: fragment.bench_memory.report.StreamHeader = js.decode(header_line) catch { e => fail base.within(js.says(e), "resume sidecar missing or incompatible provenance header; delete sidecar or run without --resume") }
+    if !(header.kind == "header"
+            && header.seed_id == expected.seed_id
+            && header.world_hash == expected.world_hash
+            && header.cases_hash == expected.cases_hash
+            && header.grader == expected.grader
+            && header.order_seed == expected.order_seed
+            && header.trials == expected.trials
+            && header.selected_cases == expected.selected_cases) { fail base.oops("resume sidecar provenance mismatch (sidecar seed=${header.seed_id} cases=${header.cases_hash[..std.num.min(header.cases_hash.len(), 10)]} grader=${fragment.bench_memory.report.shown(header.grader)} order_seed=${seed_shown(header.order_seed)} trials=${header.trials} selected=${base.quoted_all(header.selected_cases)} vs current seed=${expected.seed_id} cases=${expected.cases_hash[..std.num.min(expected.cases_hash.len(), 10)]} grader=${fragment.bench_memory.report.shown(expected.grader)} order_seed=${seed_shown(expected.order_seed)} trials=${expected.trials} selected=${base.quoted_all(expected.selected_cases)})") }
+
+    let run_id = match header.run_id {
+        .Some(raw) => {
+            let trimmed = base.trim(raw)
+            if trimmed.is_empty() { fail base.oops("resume sidecar header has empty run_id; delete sidecar or run without --resume") }
+            trimmed
+        }
+        .None => legacy_sidecar_run_id(stream_path, header_line),
+    }
+
+    let out = empty_sidecar(run_id)
+    let valid_lines: Vec<str> = [header_line.clone()]
+    let needs_repair = !ends_with_nl
+    // Collect remaining raw lines (ignoring trailing empty slice after final `\n`) so we can
+    // distinguish an interior corrupt line (hard error — NEVER silently drop!) from a torn tail!
+    let tail_lines: Vec<Vec<u8>> = seq.after(raw_lines, 1)
+    while !tail_lines.is_empty() && tail_lines[tail_lines.len() - 1].is_empty() {
+        let _ = try tail_lines.pop()
+    }
+    let last_idx = tail_lines.len().saturating_sub(1)
+    for idx in 0..tail_lines.len() {
+        let line_bytes = tail_lines[idx]
+        let line_no = idx + 2 // 1-based line number (header is line 1)
+        // Only auto-repair an UNTERMINATED final line (missing trailing `\n` from a torn write);
+        // any newline-terminated corrupt record (even on the last line) is a hard error!
+        let is_unterminated_tail = idx == last_idx && !ends_with_nl
+        if line_bytes.is_empty() {
+            continue
+        }
+        let read = try base.utf8(line_bytes)
+        let line_str: str = match read {
+            .Ok(s) => s.clone(),
+            .Err(e) => {
+                if is_unterminated_tail {
+                    needs_repair = true
+                    continue
+                }
+                fail base.oops("corrupt UTF-8 at $stream_path:$line_no (${e.says}); preserving sidecar — inspect or remove before rerunning")
+            }
+        }
+        let line = base.trim_end(line_str, "")
+        if base.trim(line).is_empty() {
+            continue
+        }
+        if (try js.decode<fragment.bench_memory.report.DriftMarker>(line)) is .Ok(marker) {
+            if marker.kind == "drift" {
+                out.prior_world_drifted = out.prior_world_drifted || marker.world_drifted
+                valid_lines.push(line.clone())
+                continue
+            }
+        }
+        if (try js.decode<fragment.bench_memory.report.DispatchIntent>(line)) is .Ok(intent) {
+            if intent.kind == "dispatch_intent" {
+                valid_lines.push(line.clone())
+                if selected_ids.contains(intent.id) && intent.trial <= trials {
+                    let key = Key { id: intent.id.clone(), trial: intent.trial }
+                    out.dispatch_attempts.edit(key.clone(), 0, { mut n => n += 1 })
+                    for (brain, sha) in intent.pre_turn_commit_pins.entries_view() {
+                        let _ = out.replayed_pins.insert(brain.clone(), sha.clone())
+                    }
+                    if !intent.pre_turn_commit_pins.is_empty() {
+                        let _ = out.mutating_keys.insert(key.clone())
+                    }
+                    let _ = out.pending_dispatches.insert(key, intent)
+                }
+                continue
+            }
+        }
+        let row = try js.decode<fragment.bench_memory.report.CaseRunResult>(line)
+        match row {
+            .Ok(rec) => {
+                valid_lines.push(line.clone())
+                // Preserve observed world drift AND authorized post-turn pin transitions from EVERY
+                // valid in-scope attempt (including retried `timeout` / `infra_error` rows)!
+                if selected_ids.contains(rec.id) && rec.trial <= trials {
+                    out.prior_world_drifted = out.prior_world_drifted || rec.world_drifted_at_turn
+                    let key = Key { id: rec.id.clone(), trial: rec.trial }
+                    let _ = out.pending_dispatches.remove(key)
+                    let order_label = "${rec.id}#t${rec.trial}"
+                    if !rec.is_regrade_update {
+                        for (brain, sha) in rec.post_turn_pins.entries_view() {
+                            let _ = out.replayed_pins.insert(brain.clone(), sha.clone())
+                        }
+                        if !rec.post_turn_pins.is_empty() {
+                            let _ = out.mutating_keys.insert(key.clone())
+                        }
+                        let was_dispatched = rec.dispatched
+                            || rec.status == "scored"
+                            || rec.status == "timeout"
+                            || rec.state_check_pending
+                            || (rec.status == "infra_error" && (rec.outcome == "stopped" || rec.tool_steps > 0))
+                        if was_dispatched {
+                            let _ = out.dispatched_keys.insert(key.clone())
+                            out.observed_order.push(order_label)
+                        }
+                    }
+                    if rec.status == "scored" || rec.status == "not_applicable" {
+                        let _ = out.pending_state_checks.remove(key)
+                        let _ = out.prior_by_key.insert(key, rec)
+                    } else if rec.status == "infra_error" && rec.state_check_pending {
+                        let _ = out.pending_state_checks.insert(key, rec)
+                    } else if rec.terminal {
+                        let _ = out.pending_state_checks.remove(key)
+                        let _ = out.prior_by_key.insert(key, rec)
+                    } else if rec.status == "infra_error" && !rec.state_check_pending {
+                        let _ = out.pending_state_checks.remove(key)
+                    } else if rec.status == "blocked" {
+                        let _ = out.pending_state_checks.remove(key)
+                        let _ = out.prior_by_key.remove(key)
+                    }
+                }
+            }
+            .Err(e) => {
+                if !is_unterminated_tail {
+                    fail base.oops("corrupt JSON record at $stream_path:$line_no (${js.says(e)}); preserving sidecar — inspect or remove before rerunning")
+                }
+                needs_repair = true
+            }
+        }
+    }
+    if needs_repair {
+        let repaired = std.text.join(valid_lines, "\n")
+        repaired.push("\n")
+        put(stream_path, repaired, true, true)?
+    }
+    out
+}
+
+pub fn append_drift_marker(path: str) needs { os.All } fails { base.Oops } {
+    let marker = fragment.bench_memory.report.DriftMarker { kind: "drift", world_drifted: true }
+    put(path, "${js.raw_of(marker)}\n", false, false)?
+}
+
+pub fn pins_disagree_where_both_observed(a: sorted.Map<str, str>, b: sorted.Map<str, str>) -> bool {
+    a.keys().any({ k => differ(a, b, k) })
+}
+
+pub fn compute_world_drifted(pins_before: sorted.Map<str, str>, pins_after: sorted.Map<str, str>, expected_pins: sorted.Map<str, str>, results: [fragment.bench_memory.report.CaseRunResult]) -> bool {
+    pins_disagree_where_both_observed(pins_before, pins_after)
+        || pins_have_observed_mismatch(expected_pins, pins_before)
+        || pins_have_observed_mismatch(expected_pins, pins_after)
+        || seq.find(results, { r => r.world_drifted_at_turn }).is_some()
+}
+
+pub fn append_dispatch_intent(path: str, intent: fragment.bench_memory.report.DispatchIntent) needs { os.All } fails { base.Oops } {
+    put(path, "${js.raw_of(intent)}\n", false, true)?
+}
+
+pub fn append_jsonl(path: str, rec: fragment.bench_memory.report.CaseRunResult) needs { os.All } fails { base.Oops } {
+    put(path, "${js.raw_of(rec)}\n", false, true)?
+}

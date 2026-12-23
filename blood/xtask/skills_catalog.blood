@@ -1,0 +1,178 @@
+/// `cargo xtask skills-catalog`: the catalog of
+/// Hermes' optional skills a person can switch on (the shell's Skills
+/// page), written to `cell/shell/optional-skills-hermes.json`, a file the
+/// shell publishes, so every skills fragment's page reads it from the
+/// release, whether or not the fragment still follows its template.
+///
+/// It is read from the Hermes image images/hermes/Dockerfile pins (`ARG
+/// HERMES`), the one the computers' image is built on, and only that one,
+/// so the version and the image it is stamped with are its own: its
+/// `/opt/hermes/optional-skills` is copied out with Docker
+/// (`docker create` and `docker cp`, nothing run in it). Each skill is a
+/// `SKILL.md` at any depth there; its id is its directory's path, as the
+/// boot finds it (images/hermes/boot/src/skills.rs, `settle_optional`).
+/// Only the index is written (id, name, description, license, labels):
+/// the tree is about 11 MB, and every computer already has it.
+///
+/// Run it again when the pin moves: crates/templates' test holds the
+/// catalog's `image` to the Dockerfile's whole pin, digest included, so a
+/// digest that moves under the same tag fails it too.
+namespace fragment.xtask.skills_catalog
+
+/// Where the catalog is written, under the repo.
+pub const CATALOG: str = "cell/shell/optional-skills-hermes.json"
+/// Where Hermes' image keeps its optional skills.
+priv const OPTIONAL_DIR: str = "/opt/hermes/optional-skills"
+/// Bounds: skills, how deep one sits, a description.
+priv const SKILLS_MAX: u64 = 1_000
+priv const DEPTH_MAX: u64 = 4
+priv const DESCRIPTION_MAX: u64 = 1_024
+
+/// Words the Skills page shows beside a skill, chosen by hand (they are not
+/// in the skills' own files): what it can do that a person should know
+/// before switching it on, since our agents ask no one before acting
+/// (docs/computers.md, "Approvals in our Hermes image"). Nothing is hidden.
+/// Each id must be in the catalog; its words are parted by a space.
+priv const LABELS: [(str, str); 13] = [
+    ("payments/stripe-link-cli", "spends"),
+    ("payments/stripe-projects", "spends"),
+    ("productivity/shop", "spends"),
+    ("productivity/telephony", "spends contacts"),
+    ("mlops/lambda-labs", "spends"),
+    ("mlops/modal", "spends"),
+    ("email/agentmail", "contacts"),
+    ("security/unbroker", "contacts"),
+    ("security/godmode", "care"),
+    ("mlops/obliteratus", "care"),
+    ("security/web-pentest", "care"),
+    ("security/sherlock", "care"),
+    ("research/osint-investigation", "care"),
+]
+
+@derive(std.Json, Eq)
+pub struct Skill {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    @std.Json(omit_empty: true)
+    pub license: str,
+    @std.Json(omit_empty: true)
+    pub labels: Vec<str>,
+}
+
+pub fn run(args: [str]) needs { task.All } fails { base.Oops } {
+    let root = fragment.devstack.repo_root()
+    let (reference, version) = pin(sh.read_text(paths.join(root, "images/hermes/Dockerfile")) catch { e => fail base.within(e, "read images/hermes/Dockerfile") })?
+    if !(args.is_empty()) { fail base.oops("skills-catalog takes no arguments, not ${sh.quoted_all(args)}") }
+    let image = reference
+    let scratch = paths.join(root, "target/skills-catalog")
+    let _ = try sh.remove_dir_all(scratch)
+    sh.create_dir_all(scratch)?
+    copy_out(image, scratch)?
+    let skills = read_tree(paths.join(scratch, "optional-skills"))?
+    let text = render(version, image, skills)
+    sh.create_dir_all(base.must(paths.parent(paths.join(root, CATALOG)), "the catalog has a directory"))?
+    sh.write_text(paths.join(root, CATALOG), text) catch { e => fail base.within(e, "write $CATALOG") }
+    let _ = try sh.remove_dir_all(scratch)
+    os.line("$CATALOG: ${skills.len()} optional skills of Hermes $version (from $image)")
+
+}
+
+/// The Dockerfile's Hermes pin, and the version its tag names
+/// (`rc.<N>-vX.Y.Z-desktop`: `vX.Y.Z`).
+pub fn pin(dockerfile: str) -> (str, str) fails { base.Oops } {
+    let line = seq.find(dockerfile.lines(), { l => l.starts_with("ARG HERMES=") }) ?? fail base.oops("the Dockerfile pins no ARG HERMES")
+    let reference = base.trim(line["ARG HERMES=".len()..])
+    let (_, rest) = base.split_once(reference, ":") ?? fail base.oops("the Hermes pin has no tag")
+    let tag = rest.split("@")[0].clone()
+    let version = seq.find(tag.split("-"), { p => p.starts_with("v") && sh.indices(p, ".").len() == 2 }) ?? fail base.oops("the Hermes pin's tag names no version: $tag")
+    (reference, version)
+}
+
+/// The image's optional skills, copied to `scratch/optional-skills`.
+priv fn copy_out(image: str, scratch: str) needs { task.All } fails { base.Oops } {
+    let out = sh.output(proc.Command.new("docker").args(["create", "--platform", "linux/amd64", image.clone()])) catch { e => fail base.within(e, "could not start docker") }
+    if !(out.status.success()) { fail base.oops("docker create $image failed: ${base.trim(sh.text(out.stderr))}") }
+    let id = "${base.trim(base.utf8(out.stdout)?)}"
+    let copied = try fragment.xtask.run(proc.Command.new("docker").args(["cp", "-q", "$id:$OPTIONAL_DIR", scratch.clone()]))
+    let _ = try sh.output(proc.Command.new("docker").args(["rm", "-f", id]))
+    copied?
+}
+
+/// Every `SKILL.md` under `dir` (bounded), as the catalog lists it, by id.
+pub fn read_tree(dir: str) -> Vec<Skill> needs { task.All } fails { base.Oops } {
+    let found: Vec<str> = []
+    let pending: Vec<(str, u64)> = [(dir.clone(), 0)]
+    while pending.try_pop() is .Some((at, depth)) {
+        let listed = sh.read_dir(at) catch { e => fail base.within(e, "read $at") }
+        for entry in listed {
+            if entry.kind is .Dir {
+                if !(depth < DEPTH_MAX) { fail base.oops("a skill deeper than $DEPTH_MAX: ${entry.path}") }
+                pending.push((entry.path.clone(), depth + 1))
+            } else if entry.name == "SKILL.md" && at != dir {
+                found.push(at.clone())
+                if !(found.len() <= SKILLS_MAX) { fail base.oops("more than $SKILLS_MAX optional skills") }
+            }
+        }
+    }
+    let skills = []
+    for at in found {
+        let id = base.must(paths.strip_prefix(at, dir), "under the tree")
+        let text = sh.read_text(paths.join(at, "SKILL.md")) catch { e => fail base.within(e, "read $id/SKILL.md") }
+        skills.push(skill(id, text) catch { e => fail base.within(e, "$id/SKILL.md") })
+    }
+    skills.sort_by({ a, b => a.id.cmp(b.id) })
+    let ids: sorted.Set<str> = sorted.Set.of(skills.map({ s => s.id.clone() }))
+    for (id, _) in LABELS {
+        if !(ids.contains(id)) { fail base.oops("a label names $id, which the image has no longer") }
+    }
+    skills
+}
+
+/// One skill's entry from its `SKILL.md`: its frontmatter's `name` (else
+/// its directory's), `description` and `license`, and its labels.
+pub fn skill(id: str, text: str) -> Skill fails { base.Oops } {
+    let text = (if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text.clone() }).replace("\r\n", "\n")
+    if !text.starts_with("---\n") { fail base.oops("no frontmatter") }
+    let (front, _) = base.split_once(text["---\n".len()..], "\n---") ?? fail base.oops("no frontmatter")
+    let alias = base.last_part(id, "/")
+    let said = field(front, "name")?
+    let name = if said.is_empty() { alias } else { said }
+    let description = field(front, "description")?
+    if description.is_empty() { fail base.oops("no description") }
+    if !(description.len() <= DESCRIPTION_MAX) { fail base.oops("a description past $DESCRIPTION_MAX bytes") }
+    let labels = []
+    for (l, words) in LABELS {
+        if l == id { labels = words.split(" ") }
+    }
+    Skill { id: "$id", name, description, license: field(front, "license")?, labels }
+}
+
+/// The frontmatter's `key`, or nothing.
+priv fn field(front: str, key: str) -> str fails { base.Oops } {
+    let line = seq.find(front.lines(), { l => l.starts_with("$key:") }) ?? return ""
+    scalar(base.trim(line[key.len() + 1..]))?
+}
+
+/// A one-line YAML scalar: double-quoted (as JSON reads it), single-quoted,
+/// or plain. A block scalar is refused: none of the skills has one.
+priv fn scalar(raw: str) -> str fails { base.Oops } {
+    if raw.starts_with("\"") {
+        return sh.json<str>(raw) catch { e => fail base.within(e, "a double-quoted value JSON does not read: $raw") }
+    }
+    if raw.len() >= 2 && raw.starts_with("'") && raw.ends_with("'") {
+        return std.text.replace("${raw[1..raw.len() - 1]}", "''", "'")
+    }
+    if raw.starts_with("|") || raw.starts_with(">") { fail base.oops("a block scalar: $raw") }
+    "$raw"
+}
+
+/// The catalog's text: its header (the version, the image it was read
+/// from), then one skill a line, so a pin's move reads as a diff of the
+/// skills it changed.
+pub fn render(version: str, image: str, skills: [Skill]) -> str {
+    let lines: Vec<str> = seq.map(skills, { s => "    ${std.json.encode(s)}" })
+    let source = "https://github.com/NousResearch/hermes-agent/tree/$version/optional-skills"
+    "{\n  \"runtime\": \"hermes\",\n  \"hermes\": ${std.json.encode(version)},\n  \"image\": ${std.json.encode(image)},\n  \"source\": ${std.json.encode(source)},\n  \"skills\": [\n${std.text.join(lines, ",\n")}\n  ]\n}\n"
+}
+

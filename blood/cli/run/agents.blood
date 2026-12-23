@@ -1,0 +1,176 @@
+/// The commands about agents: asking one, its face, its homes and its connections.
+namespace fragment.cli
+
+// a connected service's API, never the platform's: no host, no key
+fn run_connection_accounts(provider: str) needs { fcli.All } fails { fcli.Error } {
+    let status = fragment.cli.connected.run_accounts(provider) catch { e => fail usage(e.whole()) }
+    fail fcli.ended(status)
+}
+
+fn run_connection_call(provider: str, method: str, url: str, params: Vec<str>, body: Option<str>, content_type: Option<str>, query: Option<str>, variables: Option<str>, headers: Vec<str>, out: Option<str>, env: Option<str>, account: Option<str>, timeout: Option<u64>) needs { fcli.All } fails { fcli.Error } {
+    let status = fragment.cli.connected.run(fragment.cli.connected.Call { provider: provider.clone(), method: method.clone(), url: url.clone(), params: params.clone(), body: body.clone(), query: query.clone(), variables: variables.clone(), content_type: content_type.clone(), headers: headers.clone(), out: out.clone(), env: env.clone(), account: account.clone(), timeout }) catch { e => fail usage(e.whole()) }
+    fail fcli.ended(status)
+}
+
+fn run_home_here(j: bool, sub: commands.HomeCmd) needs { fcli.All } fails { fcli.Error } {
+    let done = fragment.cli.home.run(sub, .None)?
+    json_exit(j, done.json())?
+    fragment.cli.home.print(done)
+}
+
+fn run_awake(c: fragment.cli.api.Client, j: bool, reason: Option<str>, time: Option<str>, end: bool) needs { fcli.All } fails { fcli.Error } {
+    let held = fragment.cli.awake.run(c, reason, time, end)?
+    json_exit(j, held)?
+    os.line("${fragment.cli.awake.said(held, clock.wall_ms())}")
+}
+
+fn run_home(c: fragment.cli.api.Client, j: bool, sub: commands.HomeCmd) needs { fcli.All } fails { fcli.Error } {
+    let done = fragment.cli.home.run(sub, .Some(c.clone()))?
+    json_exit(j, done.json())?
+    fragment.cli.home.print(done)
+}
+
+fn run_session(c: fragment.cli.api.Client, j: bool, sub: commands.SessionCmd) needs { fcli.All } fails { fcli.Error } {
+    let imported = fragment.cli.session.run(c, sub)?
+    json_exit(j, imported)?
+    fragment.cli.session.print(imported)
+}
+
+fn run_gardener(c: fragment.cli.api.Client, j: bool, sub: commands.GardenerCmd) needs { fcli.All } fails { fcli.Error } {
+    match sub {
+        .Status { brain } => {
+            let st = fragment.cli.gardener.status(c, brain)?
+            json_exit(j, st)?
+            let cadence = (js.at(st, "cadence").as_str() ?? "off")
+            let agent = (js.at(st, "agent").as_str() ?? "(none)")
+            let digest = (js.at(st, "digestChat").as_str() ?? "quiet (wiki only)")
+            let pending = (js.at(st, "pending").as_u64() ?? 0)
+            let last = if js.at(st, "lastGardenedAt").as_i64() is .Some(ms) { chrono_like(std.num.max(ms, 0).to_u64() / 1000) } else { "never" }
+            os.line("${(js.at(st, "brain").as_str() ?? brain)}  cadence: $cadence  agent: $agent  digest: $digest")
+            os.line("last gardened: $last  pending: $pending")
+            if js.at(st, "lastSummary").as_str() is .Some(summary) && !summary.is_empty() {
+                os.line("last summary: $summary")
+            }
+            if js.is_true(st, "needsGardener") {
+                os.line("WARNING: ${(js.at(st, "reason").as_str() ?? "designated Gardener lost access; reassign with `fragment gardener set`")}")
+            }
+        }
+        .Set { brain, cadence, agent, digest_chat, quiet } => {
+            let st = fragment.cli.gardener.set(c, brain, cadence, agent, digest_chat, quiet)?
+            json_exit(j, st)?
+            let cadence = (js.at(st, "cadence").as_str() ?? "off")
+            let agent = (js.at(st, "agent").as_str() ?? "(none)")
+            let digest = (js.at(st, "digestChat").as_str() ?? "quiet (wiki only)")
+            os.line("${(js.at(st, "brain").as_str() ?? brain)}  gardener updated: cadence=$cadence, agent=$agent, digest=$digest")
+            if js.at(st, "scheduleId").as_i64() is .Some(sid) {
+                os.line("schedule #$sid installed on $agent")
+            }
+        }
+        .Run { brain, force } => {
+            let res = fragment.cli.gardener.run(c, brain, force)?
+            json_exit(j, res)?
+            if js.is_true(res, "fired") {
+                os.line("triggered Gardener ${(js.at(res, "agent").as_str() ?? "?")} for ${(js.at(res, "brain").as_str() ?? brain)}")
+            } else {
+                os.line("skipped: ${(js.at(res, "reason").as_str() ?? "no pending captures")} (pass --force to run anyway)")
+            }
+        }
+    }
+}
+
+fn run_ask(c: fragment.cli.api.Client, j: bool, agent: str, text: str, chat: Option<str>, wait: Option<u64>, return_to: Option<str>, id: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let id = (id.clone() ?? "ask-${fcli.random_hex(16)}")
+    let v = fragment.cli.ask.ask(c, agent, text, chat, wait, return_to, id)?
+    json_exit(j, v)?
+    os.line("asked ${v.asked.shown()} in ${v.chat} (record ${std.json.encode(js.at(v.record, "seq"))})")
+    for who in v.added {
+        os.line("  added $who to ${v.chat} as an editor")
+    }
+    if v.replayed {
+        os.warn("(replayed: this question was posted before)")
+    }
+    match (v.answer, v.waited_s) {
+        (.Some(a), _) => {
+            match (a.outcome, a.error) {
+                ("idle", _) => os.line("${v.asked.shown()} answered:"),
+                (outcome, .Some(why)) => os.line("${v.asked.shown()} could not answer ($outcome): $why"),
+                (outcome, .None) => os.line("${v.asked.shown()}'s turn ended $outcome:"),
+            }
+            for r in a.replies {
+                os.line("${r.text}")
+                if r.attachments > 0 {
+                    os.line("  (${r.attachments} file${if r.attachments == 1 { "" } else { "s" }} in the chat)")
+                }
+            }
+        }
+        (.None, .Some(s)) => os.line("no answer in $s s: it comes in ${v.chat} (`fragment channel ${v.chat} chat --after ${std.json.encode(js.at(v.record, "seq"))}`)"),
+        (.None, .None) => match v.return_to {
+            .Some(home) => os.line("its answer comes back to $home as a new turn of yours once ${v.asked.shown()} is done"),
+            .None => os.line("its answer comes in ${v.chat} (`--wait` waits for it)"),
+        },
+    }
+}
+
+fn run_agent(c: fragment.cli.api.Client, j: bool, agent: Option<str>, name: Option<str>, picture: Option<str>, no_picture: bool) needs { fcli.All } fails { fcli.Error } {
+    let .Some(agent) = base.either(agent.clone(), c.agent().map({ move m => m.agent.clone() })) else {
+        fail usage("name the agent fragment: `fragment agent juniper--k3x9 --name Frank`")
+    }
+    let changed = agent_face(c, agent, name, picture, no_picture)?
+    // as its list says it: the platform's face of it
+    let list: fragment.proto.FragmentList = c.call_as(c.get("/api/fragments")?)?
+    let row = seq.find(list.fragments, { f => f.name == agent })
+    let (title, seen) = if row is .Some(r) { (r.title.clone(), r.picture.clone()) } else { (Option<str>.None, Option<str>.None) }
+    let shown_name = name ?? fragment.core.face.agent_name(title, agent)
+    let shown_picture: Option<str> = if changed { .None } else { seen }
+    json_exit(j, js.obj([
+        ("agent", js.of(agent)),
+        ("name", js.of(shown_name)),
+        ("picture", js.of(shown_picture)),
+        ("changed", js.of(changed)),
+    ]))?
+    os.line("$agent: $shown_name")
+    match (picture, no_picture, shown_picture) {
+        (.Some(p), _, _) => os.line("picture: $p (it shows everywhere within seconds)"),
+        (.None, true, _) => os.line("no picture"),
+        (.None, false, .Some(url)) => os.line("picture: $url"),
+        (.None, false, .None) if !changed => os.line("no picture"),
+        _ => {}
+    }
+}
+
+/// What `fragment agent` changes of an agent (docs/api.md, "An agent's
+/// name and picture"): a new name, its face's title (its cell says it in
+/// its job too); a new picture, its `avatar.png`, or none, a commit (main
+/// shows it, with no deploy). Its picture is checked as the platform
+/// checks it before anything is sent, so a bad file changes nothing.
+/// Whether it asked for any change.
+pub fn agent_face(c: fragment.cli.api.Client, agent: str, name: Option<str>, picture: Option<str>, no_picture: bool) -> bool needs { fcli.All } fails { fcli.Error } {
+    let name: Option<str> = if name is .Some(n) { .Some(base.trim(n)) } else { Option<str>.None }
+    if name is .Some(n) && (n.is_empty() || seq.chars(n).len() > fragment.proto.limits.TITLE_MAX_CHARS) {
+        fail usage("a name is 1 to ${fragment.proto.limits.TITLE_MAX_CHARS} characters")
+    }
+    let at = fragment.core.face.AGENT_PICTURE
+    let write: Option<std.json.Value> = match picture {
+        .Some(path) => {
+            let bytes = files.read(path) catch { e => fail fcli.within(e, "reading $path") }
+            fragment.core.face.check_picture(bytes) catch { r => fail usage(r.message(path)) }
+            Option.Some(js.obj([("path", js.of(at)), ("base64", js.of(std.enc.base64_str(bytes, .Standard)))]))
+        }
+        .None if no_picture => .Some(js.obj([("path", js.of(at)), ("delete", js.yes(true))])),
+        .None => .None,
+    }
+    if name is .Some(name) {
+        let change = fragment.proto.FaceChange { title: .Some(name.clone()), ..fragment.proto.FaceChange.default() }
+        let _ = c.call(c.put_json("/api/f/$agent/face", change)?)?
+    }
+    if write is .Some(write) {
+        // one key a change: its retries commit nothing twice, and a later
+        // change back to this picture commits again
+        let key = "agent-picture-${fcli.random_hex(32)}"
+        let done = if name.is_some() { "its name was changed; its picture was not" } else { "its picture was not changed" }
+        // (a call no one answers leaves by `?` first, without these words)
+        let answer = c.post_json("/api/f/$agent/files", js.obj([("files", js.list([write.clone()])), ("message", js.text("its picture")), ("key", js.of(key))]))?
+        let _ = c.call(answer) catch { e => fail e.context(done) }
+    }
+    name.is_some() || write.is_some()
+}

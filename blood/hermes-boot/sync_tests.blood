@@ -1,0 +1,132 @@
+namespace fragment.hermes_boot.sync
+
+priv fn m(path: str, commit: str) -> MainFile {
+    MainFile { path: "$path", commit: "$commit" }
+}
+priv fn l(path: str, hash: str) -> Local {
+    Local { path: "$path", hash: "$hash" }
+}
+priv fn k(commit: str, hash: str) -> Known {
+    Known { commit: "$commit", hash: "$hash" }
+}
+
+priv fn none() -> sorted.Set<str> {
+    sorted.Set.new()
+}
+
+test "only the agents own files sync" {
+    let hermes = Place.hermes("/data/hermes/profiles/juniper--k3x9")
+    for yes in ["SOUL.md", "memories/MEMORY.md", "skills/cook/SKILL.md", "memories/claude/MEMORY.md"] {
+        assert hermes.takes(yes) // {yes}
+    }
+    for no in ["fragment.json", "site/index.html", "agent.json", "memories/.hidden", "skills/x/__pycache__/a.pyc", "memories/a.md.local-17", "memories//a", "soul.md", "memories", "memoriesx/a.md", "CLAUDE.md"] {
+        assert !hermes.takes(no) // {no}
+    }
+    assert Place.local(hermes, "skills/cook/SKILL.md") == .Some("/data/hermes/profiles/juniper--k3x9/skills/cook/SKILL.md")
+    // a Claude agent's: its soul and notes in its working folder, Claude
+    // Code's memory as memories/claude/, and nothing of Hermes'
+    let two = Place.claude("/data/work/rowan--k3x9", "/data/hermes/.claude/projects/-data-work-rowan--k3x9/memory", "/data/hermes")
+    assert two.len() == 2
+    let (work, memory) = (two[0].clone(), two[1].clone())
+    assert Place.local(work, "SOUL.md") == .Some("/data/work/rowan--k3x9/SOUL.md")
+    assert Place.local(work, "CLAUDE.md") == .Some("/data/work/rowan--k3x9/CLAUDE.md")
+    assert Place.local(memory, "memories/claude/MEMORY.md") == .Some("/data/hermes/.claude/projects/-data-work-rowan--k3x9/memory/MEMORY.md")
+    assert Place.local(memory, "memories/claude/topics/a.md") == .Some("/data/hermes/.claude/projects/-data-work-rowan--k3x9/memory/topics/a.md")
+    for no in ["memories/MEMORY.md", "skills/cook/SKILL.md", "memories/claude", "memories/claudex/a.md", "memories/claude/.fragment-sync.json", "AGENTS.md"] {
+        assert !work.takes(no) && !memory.takes(no) // {no}
+    }
+    assert (work.base, memory.base) == ("/data/work", "/data/hermes")
+    // a Codex or Antigravity agent's: its soul and notes in its working
+    // folder, and nothing of Hermes' or Claude Code's
+    let codex = Place.work("/data/work/rowan--k3x9")
+    assert Place.local(codex, "NOTES.md") == .Some("/data/work/rowan--k3x9/NOTES.md")
+    assert codex.takes("SOUL.md") && !codex.deletes
+    for no in ["AGENTS.md", "CLAUDE.md", "memories/MEMORY.md", "memories/claude/MEMORY.md", "skills/cook/SKILL.md", "notes.md"] {
+        assert !codex.takes(no) // {no}
+    }
+    assert codex.base == "/data/work"
+}
+
+/// Valid: every combination of who changed what since the last sync.
+test "a plan takes each sides changes" {
+    let known = sorted.Map.of<str, Known>([
+        ("SOUL.md", k("c1", "h1")),
+        ("memories/a.md", k("c1", "ha")),
+        ("memories/b.md", k("c1", "hb")),
+        ("memories/c.md", k("c1", "hc")),
+        ("memories/d.md", k("c1", "hd")),
+        ("memories/gone.md", k("c1", "hg")),
+    ])
+    let main = [m("SOUL.md", "c1"), m("memories/a.md", "c1"), m("memories/b.md", "c2"), m("memories/d.md", "c1"), m("memories/new-main.md", "c3")]
+    let local = [l("SOUL.md", "h1"), l("memories/a.md", "ha2"), l("memories/b.md", "hb"), l("memories/c.md", "hc"), l("memories/new-local.md", "hn")]
+    let got = plan(main, known, local, none(), true)
+    assert got == [
+            Action.Push("memories/a.md"),        // the profile changed it
+            Action.Fetch("memories/b.md"),       // main changed it
+            Action.DeleteLocal("memories/c.md"), // main deleted it, untouched here
+            Action.PushDelete("memories/d.md"),  // deleted here, untouched on main
+            Action.Forget("memories/gone.md"),   // gone on both sides
+            Action.Push("memories/new-local.md"),
+            Action.Fetch("memories/new-main.md"),
+        ]
+    // Invalid: a path either side does not sync is left as it is, whatever the rest
+    let every = sorted.Set.of(both(both(known.keys(), seq.map(main, { m => m.path.clone() })), seq.map(local, { l => l.path.clone() })))
+    assert plan(main, known, local, every, true).is_empty()
+    // a place that keeps main's files: deleted here, it comes back
+    assert plan(main, known, local, none(), false).contains(Action.Fetch("memories/d.md"))
+}
+
+test "replay a settled sync does nothing" {
+    let known = sorted.Map.of<str, Known>([("SOUL.md", k("c1", "h1"))])
+    assert plan([m("SOUL.md", "c1")], known, [l("SOUL.md", "h1")], none(), true).is_empty()
+    assert plan([], sorted.Map.new<str, Known>(), [], none(), true).is_empty()
+}
+
+test "resolving main changes" {
+    let kn = k("c1", "h1")
+    assert resolve(.Some(kn.clone()), .None, "h2") == Resolution.Pull // missing here: take main's
+    assert resolve(.Some(kn.clone()), .Some(l("x", "h2")), "h2") == Resolution.Same
+    assert resolve(.Some(kn.clone()), .Some(l("x", "h1")), "h2") == Resolution.Pull // unchanged here
+    assert resolve(.Some(kn.clone()), .Some(l("x", "h3")), "h2") == Resolution.Conflict // both changed: main wins, the profile's kept
+    // the first sync: Hermes' default SOUL.md loses to the agent's own
+    assert resolve(.None, .Some(l("SOUL.md", "default")), "agents") == Resolution.Conflict
+    // a file the bridge pushed comes back with main's new commit: the same
+    assert resolve(.Some(k("", "h5")), .Some(l("x", "h5")), "h5") == Resolution.Same
+    // and changed here since: main holds what both agreed, so the profile's goes up
+    assert resolve(.Some(k("", "h5")), .Some(l("x", "h6")), "h5") == Resolution.Push
+}
+
+test "scan reads the synced files and leaves the rest" {
+    provide { bridge.Host } {
+        let d = paths.join(os.temp_dir(), "hermes-boot-scan-${os.pid()}")
+        let _ = try files.remove_dir_all(d)
+        let big = std.text.repeat("x", FILE_MAX_BYTES + 1)
+        for (p, body) in [("SOUL.md", "me"), ("memories/MEMORY.md", "m"), ("memories/big.md", big), ("skills/mine/SKILL.md", "s"), ("skills/mine/__pycache__/a.pyc", "c"), ("skills/.git/HEAD", "h"), ("sessions/x.json", "{}")] {
+            files.create_dir_all(paths.parent(paths.join(d, p)).get()?)?
+            files.write_text(paths.join(d, p), body)?
+        }
+        files.symlink("MEMORY.md", paths.join(d, "memories/link.md"))?
+        let s = scan(Place.hermes(d))?
+        assert seq.map(s.files, { l => l.path.clone() }) == ["SOUL.md", "memories/MEMORY.md", "skills/mine/SKILL.md"]
+        assert s.unsynced.list() == ["memories/big.md", "memories/link.md"]
+        let _ = try files.remove_dir_all(d)
+    }
+}
+
+/// A pulled file and every directory made for it are Hermes'; what was
+/// there before (the profile, its `skills/`) is left as it was.
+test "a pull gives hermes each directory it makes" {
+    provide { bridge.Host } {
+        let profile = paths.join(os.temp_dir(), "hermes-boot-own-${os.pid()}")
+        let _ = try files.remove_dir_all(profile)
+        files.create_dir_all(paths.join(profile, "skills"))?
+        let owned: Vec<str> = []
+        write(profile, paths.join(profile, "skills/research/pesto/references/a.md"), b"a", { p => owned.push(base.must(paths.strip_prefix(p, profile), "in the profile")) })?
+        assert owned == ["skills/research", "skills/research/pesto", "skills/research/pesto/references", "skills/research/pesto/references/a.md"]
+        // replay: the directories are there now, only the file is written
+        owned.clear()
+        write(profile, paths.join(profile, "skills/research/pesto/references/a.md"), b"b", { p => owned.push(base.must(paths.strip_prefix(p, profile), "in the profile")) })?
+        assert owned == ["skills/research/pesto/references/a.md"]
+        let _ = try files.remove_dir_all(profile)
+    }
+}

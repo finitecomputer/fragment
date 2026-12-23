@@ -1,0 +1,278 @@
+/// An agent's awake hold (FIN-1198; docs/computers.md, "Awake holds"): from
+/// a turn, an agent keeps its computer awake for a job the turn leaves
+/// running, to a time, and its owner is told in the agent's chat, with
+/// Stop. On the stub, its fetch from a turn asks as `fragment awake` does
+/// (`POST /api/computer/awake`); its owner's page, in Chrome, shows the
+/// hold docked in the agent's chat, and its Stop ends the hold at once: the
+/// computer then sleeps as it would have with none.
+namespace fragment.e2e.lanes.awake
+
+pub const SECTION: str = "computer-awake"
+
+/// A stub's start, its turn, a sleep's save and stop: each well within this.
+priv const WAKE: u64 = os.secs(120)
+
+/// What its owner's notice is titled (`fragment_core::computer::said`).
+priv const TITLE: str = "Your computer is staying awake"
+
+/// What its Stop says once pressed (`fragment_core::computer::said`).
+priv const STOPPED: str = "Stopped. Your computer will sleep once it's idle."
+
+priv const CHECKS: [str; 8] = [
+    "an agent asks, from a turn, to keep its computer awake for a job (fragment awake): its hold, its end two hours on",
+    "an ask for longer than 8 hours, with no reason, or as an agent not on the computer, is refused before its computer keeps anything",
+    "its owner is told: the agent's words, when it can sleep again, and Stop, on the agent's chat; asked again sooner, its end stays",
+    "held past its idle wait (its clock moved on 30 minutes after its turn), it stays awake, its work saved, still told",
+    "its agent is reminded once, 30 minutes before its end: a routine on its own tasks, as its owner's ask, how to ask again or end in the platform's words, never its own, which its turn takes up in its home",
+    "its owner's page shows the hold docked in the agent's chat, at 1280 and 390 px, light and dark",
+    "its owner's Stop, pressed on that page, ends the hold at once, told no more, its work saved; it then sleeps as it would have with none, once its open chat's wait is past; no one else stops it, a Stop of an older hold's notice ends none newer, and a Stop again is nothing",
+    "the agent's own end (fragment awake --end) lets it sleep too: its hold and its notice gone",
+]
+
+/// The agent's chat, as its owner posts to it.
+priv struct Chat {
+    priv api: fragment.e2e.api.Api,
+    priv owner: fragment.nip98.Keys,
+    priv chat: str,
+    priv agent: str,
+    priv identity: str,
+}
+
+priv fn said_reply(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, chat: str, me: Chat, turn: str) -> Option<str> needs { e2e.All } {
+    fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, owner, chat, "chat"), me.identity).find({ x => js.at(js.at(x, "body"), "turn") == js.of(turn) }).and_then({ move x => js.at(js.at(x, "body"), "text").as_str().map({ move x => "$x" }) })
+}
+
+/// Its owner's message `n`'s reply, once its agent answers it.
+priv fn Chat.said(me: Chat, s: fragment.e2e.Suite, n: u32, text: str) -> str needs { e2e.All } fails { base.Oops } {
+    let (api, owner, chat) = (me.api.clone(), me.owner.clone(), me.chat.clone())
+    let r = api.signed(owner, "POST", "/api/f/$chat/channels/chat", .Some(js.obj([("id", js.of("awake$n")), ("body", js.obj([("text", js.of(text))]))])))?
+    if !(r.status == 200) { fail base.oops("the owner's message $n: $r") }
+    let turn = fragment.e2e.lanes.computers.turn_of(me.agent, chat, "chat", (js.at(js.at(r.body, "record"), "seq").as_i64() ?? 0))
+    s.eventually(WAKE, { => said_reply(api, owner, chat, me, turn).is_some() })
+    (said_reply(api, owner, chat, me, turn) ?? std.Default.default())
+}
+
+/// The stub's fetch of its computer's awake route from a turn, as
+/// `agent` (`verb` `posting` or `deleting`): what it said of the answer.
+priv fn Chat.awake(me: Chat, s: fragment.e2e.Suite, n: u32, verb: str, move body: std.json.Value, agent: str) -> str needs { e2e.All } fails { base.Oops } {
+    me.said(s, n, "fetch http://api.fragment.internal/api/computer/awake with $agent in x-fragment-agent $verb ${std.json.encode(body)}")?
+}
+
+/// An answer the stub said was 200: its JSON, else null.
+priv fn held(said: str) -> std.json.Value needs { e2e.All } {
+    ((try said.strip_prefix("fetched 200: ")).ok().and_then({ move j => (try js.parse(j)).ok() }) ?? std.json.Value.Null)
+}
+
+/// The owner's `awake` notice, in words (`GET /api/notices`), or null: a
+/// read that fails is an error, never none.
+priv fn told(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(owner, "GET", "/api/notices", .None)?
+    if !(r.status == 200 && js.at(r.body, "notices").is_array()) { fail base.oops("its owner's notices: $r") }
+    (js.items(js.at(r.body, "notices")).find({ n => js.at(n, "kind") == js.text("awake") }) ?? std.json.Value.Null)
+}
+
+/// The awake card docked above the chat's composer (computer.js
+/// `drawDock`), as JS: its title, its words and its buttons; null while it
+/// is not shown.
+priv const DOCKED: str = "(() => { const box = document.getElementById('ask-dock'); const c = box?.querySelector('.ask-card[data-kind=\"awake\"]'); if (!c || box.hidden) return null; return { title: c.querySelector('strong')?.textContent ?? null, text: c.querySelector('.ask-words p')?.textContent ?? null, until: c.querySelector('.ask-until')?.textContent ?? null, buttons: [...c.querySelectorAll('.ask-actions button')].map((b) => b.textContent) }; })()"
+
+/// The page as it is, at 1280 and 390 px, light and dark, into the
+/// section's evidence: each file, and whether the hold showed.
+priv fn shots(s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page) -> Vec<(str, bool)> needs { e2e.All } fails { base.Oops } {
+    let dir = s.dir(SECTION)?
+    let taken = []
+    for (width, height, mobile) in [(1280u32, 800u32, false), (390u32, 844u32, true)] {
+        b.viewport(page, width, height, mobile)?
+        for scheme in ["light", "dark"] {
+            b.color_scheme(page, scheme)?
+            let shown = b.until(page, "document.body.innerText.includes(${std.json.encode(js.of(TITLE))})", os.secs(10))
+            let file = paths.join(dir, "awake-$width-$scheme.png")
+            b.screenshot(page, file)?
+            taken.push(("${file}", shown))
+        }
+    }
+    taken
+}
+
+// ---- its reminder, its clock moved on to 30 minutes before its end
+// the platform's routine on its agent's tasks (a record names no key:
+// posted once by its key, it is the only one)
+priv fn awake_routines(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, agent: str) -> Vec<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.jobs.records(api, owner, agent, "tasks").filter({ r => js.at(js.at(r, "body"), "kind") == js.text("routine") && js.at(r, "author") == js.text("platform") })
+}
+
+priv fn awake_replies(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, chat: str, identity: str) -> u64 needs { e2e.All } {
+    fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, owner, chat, "chat"), identity).len()
+}
+
+pub fn awake(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section(SECTION, [fragment.e2e.needs.Need.Computers, fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Chrome]) {
+        return
+    }
+    let owner = e2e.key()
+    let stranger = api.person()?
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(owner))?
+    api.approve(session, owner)?
+    let made = api.signed(owner, "POST", "/api/computers", .Some(js.obj([])))?
+    let id = "${(js.at(made.body, "computer").as_str() ?? "")}"
+    if !(made.status == 200 && js.at(made.body, "image") == js.text("stub")) { fail base.oops("a computer on the stub: $made") }
+    // its agent and its chat, made as the shell makes them (the `agent` and
+    // `chat` templates), so its owner's shell opens on them as theirs, not
+    // on a first run making them an agent
+    let made_agent = api.create_with(owner, js.obj([("label", js.of(s.name("awake-agent"))), ("template", js.text("agent")), ("title", js.text("Juniper"))]))?
+    let agent = "${(js.at(made_agent.body, "name").as_str() ?? "")}"
+    if !(made_agent.status == 200) { fail base.oops("its agent: $made_agent") }
+    let r = api.signed(owner, "PUT", "/api/computers/$id/agents/$agent", .Some(js.obj([])))?
+    let identity = "${(js.array(js.at(r.body, "agents")).and_then({ move a => a.find({ x => js.at(x, "fragment") == js.of(agent) }) }).and_then({ move a => js.at(a, "identity").as_str() }) ?? "")}"
+    if !(fragment.core.npub.is_identity(identity)) { fail base.oops("$agent assigned: $r") }
+    // its own chat, labelled as the shell labels it (`<its label>-chat`,
+    // shell.js `makeAgent`): its home, where a routine naming no chat runs
+    let made_chat = api.create_with(owner, js.obj([
+        ("label", js.of("${s.name("awake-agent")}-chat")),
+        ("template", js.text("chat")),
+        ("title", js.text("The crawl")),
+    ]))?
+    let chat = "${(js.at(made_chat.body, "name").as_str() ?? "")}"
+    let joined = api.signed(owner, "PUT", "/api/f/$chat/members/$identity", .Some(js.obj([("role", js.text("editor"))])))?
+    if !(made_chat.status == 200 && joined.status == 200) { fail base.oops("its chat: $made_chat $joined") }
+    let talk = Chat { api: api.clone(), owner: owner.clone(), chat: chat.clone(), agent: agent.clone(), identity: identity.clone() }
+
+    // ---- asked from a turn, in bounds and out
+    let two_hours = 2 * 3_600_000
+    let said = talk.awake(s, 1, "posting", js.obj([("reason", js.text("an overnight crawl")), ("forMs", js.of(two_hours))]), agent)?
+    let first = held(said)
+    let until = (js.at(first, "until").as_i64() ?? 0)
+    s.ok(CHECKS[0], (js.at(first, "since").as_i64() is .Some(since) && until - since == two_hours) && first.get_view("alwaysOn").is_none(), said)
+    let long = talk.awake(s, 2, "posting", js.obj([("reason", js.text("an overnight crawl")), ("forMs", js.of(9 * 3_600_000i64))]), agent)?
+    let bare = talk.awake(s, 3, "posting", js.obj([("reason", js.text("")), ("forMs", js.of(two_hours))]), agent)?
+    let nobody = talk.awake(s, 4, "posting", js.obj([("reason", js.text("an overnight crawl")), ("forMs", js.of(two_hours))]), "nobody--k3x9")?
+    s.ok(CHECKS[1], long.starts_with("fetched 400") && bare.starts_with("fetched 400") && nobody.starts_with("fetched 404"), js.list([js.of(long), js.of(bare), js.of(nobody)]))
+    let n = told(api, owner)?
+    let stop = "/api/computers/$id/awake/stop"
+    let again = held(talk.awake(s, 5, "posting", js.obj([("reason", js.text("the crawl, part two")), ("forMs", js.of(3_600_000i64))]), agent)?)
+    let renamed = told(api, owner)?
+    s.ok(
+        CHECKS[2],
+        js.at(n, "title") == js.of(TITLE)
+            && js.at(n, "agent") == js.of(agent)
+            && js.at(n, "level") == js.text("info")
+            && (js.at(n, "text").as_str() is .Some(t) && t.contains("an overnight crawl"))
+            && js.at(js.at(n, "until"), "at") == js.of(until)
+            && js.at(js.nth(js.at(n, "actions"), 0), "label") == js.text("Stop")
+            && js.at(js.nth(js.at(n, "actions"), 0), "post") == js.of(stop)
+            && js.at(js.nth(js.at(n, "actions"), 0), "body") == js.obj([("agent", js.of(agent)), ("since", js.of(js.at(first, "since")))])
+            && js.at(again, "until") == js.of(until)
+            && (js.at(renamed, "text").as_str() is .Some(t) && t.contains("the crawl, part two")),
+        js.obj([("notice", js.of(n)), ("again", js.of(again)), ("renamed", js.of(renamed))]),
+    )
+
+    // ---- its turn over, its clock moved on past its idle wait
+    let idle = s.eventually(os.secs(30), { => js.at(fragment.e2e.lanes.computers.saves_of(api, id), "keepalives") == js.of(0i64) })
+    let before = js.at(fragment.e2e.lanes.computers.newest_save(api, id), "id").clone()
+    let moved = idle && (try fragment.e2e.lanes.computers.clock_on(api, id, 30 * 60_000)).is_ok()
+    let saved = moved && s.eventually(fragment.e2e.lanes.computers.SAVE_TAKEN, { => js.at(fragment.e2e.lanes.computers.newest_save(api, id), "id") != js.of(before) })
+    // a sleep it began would show by now: its hold and save come first
+    e2e.sleep(os.secs(3))
+    let then = fragment.e2e.lanes.computers.phase(api, owner, id)
+    s.ok(CHECKS[3], saved && then == "awake" && js.at(js.at(told(api, owner)?, "until"), "at") == js.of(until), js.obj([("idle", js.of(idle)), ("moved", js.of(moved)), ("saved", js.of(saved)), ("phase", js.of(then))]))
+
+    let replied = awake_replies(api, owner, chat, identity)
+    let now = (js.at(fragment.e2e.lanes.computers.saves_of(api, id), "now").as_i64() ?? i64.MAX)
+    let moved = (try fragment.e2e.lanes.computers.clock_on(api, id, until - fragment.core.computer.limits.AWAKE_REMIND_MS - now)).is_ok()
+    let came = moved && s.eventually(os.secs(30), { => !awake_routines(api, owner, agent).is_empty() })
+    // its turn on it, in its home (its own chat): a reminder no turn took up
+    // would hold its computer awake as any record does
+    let taken = came && s.eventually(WAKE, { => awake_replies(api, owner, chat, identity) > replied })
+    // and nothing more, a while on
+    e2e.sleep(os.secs(3))
+    let all = awake_routines(api, owner, agent)
+    let reminder = (all.get_view(0) ?? std.json.Value.Null)
+    let words = (js.at(js.at(reminder, "body"), "text").as_str() ?? "")
+    s.ok(
+        CHECKS[4],
+        came && taken && all.len() == 1 && js.at(reminder, "body").get_view("chat").is_none() && !words.contains("crawl") && words.contains("fragment awake --end") && fragment.e2e.lanes.computers.phase(api, owner, id) == "awake",
+        js.obj([("moved", js.of(moved)), ("taken", js.of(taken)), ("routines", js.of(all))]),
+    )
+    // its turn's idle wait passed, still held (its end 9 minutes on)
+    let quiet = s.eventually(WAKE, { => js.at(fragment.e2e.lanes.computers.saves_of(api, id), "keepalives") == js.of(0i64) })
+    let moved = quiet && (try fragment.e2e.lanes.computers.clock_on(api, id, 21 * 60_000)).is_ok()
+    if !(moved && fragment.e2e.lanes.computers.phase(api, owner, id) == "awake") { fail base.oops("held past its reminder's turn: ${std.json.encode(fragment.e2e.lanes.computers.saves_of(api, id))}") }
+
+    // ---- its owner's page: the hold docked in its agent's chat
+    let .Some(chrome) = s.browser()? else { fail base.oops("the section's Chrome") }
+    defer chrome.end()
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let page = chrome.open("${api.base}/")?
+    chrome.viewport(page, 1280, 800, false)?
+    // its chat opened from its sidebar, as its owner opens it (shell.js:
+    // its row's key, `chat:<name>`)
+    let row = "#chats .row[data-key=\"chat:$chat\"]"
+    let ready = chrome.until(page, "!document.getElementById('layout').hidden && document.querySelector(${base.quoted(row)}) !== null", os.secs(60))
+    let _ = (try chrome.click(page, row))
+    // the band offers its chat until it is open, then it docks there
+    if !chrome.until(page, "$DOCKED !== null", os.secs(10)) {
+        chrome.until(page, "document.querySelector('.notice-open-chat') !== null", os.secs(20))
+        let _ = (try chrome.click(page, ".notice-open-chat"))
+    }
+    let docked = chrome.until(page, "$DOCKED !== null", os.secs(20))
+    let card = (chrome.eval(page, DOCKED) ?? std.json.Value.Null)
+    let taken = shots(s, mut chrome, page)?
+    for (file, shown) in taken {
+        os.line("      $file ${if shown { "shown" } else { "NOT shown" }}")
+    }
+    s.ok(
+        CHECKS[5],
+        ready && docked && js.at(card, "title") == js.of(TITLE) && (js.at(card, "text").as_str() is .Some(t) && t.contains("the crawl, part two")) && js.at(card, "until").is_str() && js.at(card, "buttons") == js.list([js.text("Stop")]) && taken.all({ pair => let (_, shown) = pair; shown }),
+        js.obj([("card", js.of(card)), ("shots", js.twos(taken))]),
+    )
+
+    // ---- its owner's Stop, pressed on that page
+    let this = js.obj([("agent", js.of(agent)), ("since", js.of(js.at(first, "since")))])
+    let theirs = api.signed(stranger, "POST", stop, .Some(this.clone()))?
+    // a Stop of an older hold's notice (one seen in a tab not read again)
+    let older = api.signed(owner, "POST", stop, .Some(js.obj([("agent", js.of(agent)), ("since", js.of((js.at(first, "since").as_i64() ?? 0) - 1))])))?
+    let kept = older.status == 200 && js.at(older.body, "phase") == js.text("awake") && js.at(told(api, owner)?, "title") == js.of(TITLE)
+    chrome.viewport(page, 1280, 800, false)?
+    chrome.color_scheme(page, "light")?
+    let shown = chrome.until(page, "$DOCKED !== null", os.secs(20))
+    // settled from that resize first: a card drawn again between a press
+    // and its release (a read come back) takes no click, as for a hand
+    e2e.sleep(os.secs(1))
+    let before = js.at(fragment.e2e.lanes.computers.newest_save(api, id), "id").clone()
+    let pressed = shown && (try chrome.click(page, "#ask-dock .ask-card[data-kind=\"awake\"] .ask-actions button")).is_ok()
+    let done = pressed && chrome.until(page, "document.body.innerText.includes(${std.json.encode(js.of(STOPPED))})", os.secs(20))
+    let gone = done && chrome.until(page, "!document.body.innerText.includes(${std.json.encode(js.of(TITLE))})", os.secs(20))
+    // its job settles, then the save its end owes (`awake_settles`)
+    let settled = pressed && (try fragment.e2e.lanes.computers.clock_on(api, id, fragment.core.computer.limits.SAVE_SETTLE_MS + 1_000)).is_ok()
+    let saved = settled && s.eventually(fragment.e2e.lanes.computers.SAVE_TAKEN, { => js.at(fragment.e2e.lanes.computers.newest_save(api, id), "id") != js.of(before) })
+    // still awake: its chat, open, holds it as any open chat does (its
+    // frame's sign-in woke it); past that wait, it sleeps
+    let waiting = saved && fragment.e2e.lanes.computers.phase(api, owner, id) == "awake"
+    let waited = waiting && (try fragment.e2e.lanes.computers.clock_on(api, id, fragment.core.computer.limits.IDLE_MS + 1_000)).is_ok()
+    let asleep = waited && s.eventually(WAKE, { => fragment.e2e.lanes.computers.phase(api, owner, id) == "asleep" })
+    let twice = api.signed(owner, "POST", stop, .Some(this.clone()))?
+    s.ok(
+        CHECKS[6],
+        theirs.status == 404 && kept && done && gone && saved && waiting && asleep && told(api, owner)?.is_null() && twice.status == 200 && js.at(twice.body, "phase") == js.text("asleep"),
+        js.obj([
+            ("theirs", js.of(theirs.status)),
+            ("older", js.list([js.of(older.status), js.of(js.at(older.body, "phase"))])),
+            ("kept", js.of(kept)),
+            ("pressed", js.of(pressed)),
+            ("done", js.of(done)),
+            ("gone", js.of(gone)),
+            ("saved", js.of(saved)),
+            ("waiting", js.of(waiting)),
+            ("asleep", js.of(asleep)),
+            ("twice", js.list([js.of(twice.status), js.of(js.at(twice.body, "phase"))])),
+        ]),
+    )
+    chrome.close(page)?
+
+    // ---- woken by its next turn, the agent asks, then ends its own hold
+    let asked = held(talk.awake(s, 6, "posting", js.obj([("reason", js.text("a short build")), ("forMs", js.of(3_600_000i64))]), agent)?)
+    let shown = told(api, owner)?
+    let ended = talk.awake(s, 7, "deleting", js.obj([]), agent)?
+    s.ok(CHECKS[7], js.at(asked, "until").as_i64().is_some() && js.at(shown, "agent") == js.of(agent) && ended == "fetched 200: {}" && told(api, owner)?.is_null(), js.obj([("asked", js.of(asked)), ("shown", js.of(shown)), ("ended", js.of(ended))]))
+
+}

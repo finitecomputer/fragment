@@ -1,0 +1,52 @@
+namespace fragment.bridge.runtime.relay.fetch
+
+/// Valid: `https`, a host or an address, a port, a path with its query
+/// (the fragment dropped). Invalid: any other scheme, `http` unless
+/// local, a user, a bad port, a host of other characters, a control
+/// character in the path.
+test "urls it fetches" {
+    let u = parse("https://v3.fal.media/files/cat.png?x=1#top", false)?
+    assert u == Url { https: true, host: "v3.fal.media", port: 443, path: "/files/cat.png?x=1" }
+    assert (Url.authority(u), u.file_name()) == ("v3.fal.media", .Some("cat.png"))
+    assert parse("https://EXAMPLE.com:8443", false)? == Url { https: true, host: "example.com", port: 8443, path: "/" }
+    assert Url.authority(parse("https://[2606:4700::1]/a", false)?) == "[2606:4700::1]"
+    assert parse("http://127.0.0.1:9/x.png", true)? == Url { https: false, host: "127.0.0.1", port: 9, path: "/x.png" }
+    assert parse("https://a.test/", false)?.file_name() == .None
+    for bad in ["http://example.com/x.png", "ftp://example.com/x", "file:///etc/passwd", "//example.com/x", "https://user:pw@example.com/x", "https://example.com:0/x", "https://example.com:99999/x", "https://exa_mple.com/x", "https:///x", "https://[::1/x", "https://example.com/a b"] {
+        assert (try parse(bad, false)).is_err() // {bad}
+    }
+}
+
+/// Public addresses only: every private, local, shared, reserved or
+/// special range is not one, an IPv4 address carried in IPv6 as itself.
+test "public addresses only" {
+    for ip in ["1.1.1.1", "8.8.8.8", "151.101.1.69", "2606:4700::6810:84e5", "::ffff:8.8.8.8", "64:ff9b::808:808"] {
+        assert public(std.sys.IpAddr.parse(ip)?) // {ip}
+    }
+    for ip in [
+        "0.0.0.0", "10.1.2.3", "127.0.0.1", "100.64.0.1", "169.254.169.254", "172.16.0.1", "172.31.255.255", "192.168.1.1", "192.0.0.8", "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
+        "224.0.0.1", "240.0.0.1", "255.255.255.255", "::", "::1", "fc00::1", "fd12::1", "fe80::1", "ff02::1", "2001:db8::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b::a00:1", "::127.0.0.1",
+    ] {
+        assert !public(std.sys.IpAddr.parse(ip)?) // {ip}
+    }
+}
+
+/// The types a chat shows, by their essence; any other is refused.
+test "served types only" {
+    assert served("image/png") == .Some("image/png")
+    assert served(" Image/JPEG ; charset=binary") == .Some("image/jpeg")
+    assert served("application/pdf") == .Some("application/pdf")
+    for t in ["", "text/html", "image/svg+xml", "application/octet-stream", "application/javascript", "image/png+evil"] {
+        assert served(t) == .None // {t}
+    }
+}
+
+/// Invalid, before any request: an internal host, a private address, or
+/// a name that resolves to one (`localhost`).
+test "local hosts are refused" {
+    provide { bridge.Host } {
+        for url in ["https://api.fragment.internal/x.png", "https://127.0.0.1/x.png", "https://[::1]/x.png", "https://10.0.0.1/x.png", "https://169.254.169.254/latest/meta-data", "https://localhost/x.png"] {
+            assert (try fetch(url, false)) is .Err(.Address(_)) // {url}
+        }
+    }
+}

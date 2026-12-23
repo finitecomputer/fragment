@@ -1,0 +1,1603 @@
+/// A payer's usage ledger (docs/ledger.md; docs/cloudflare-v1.md,
+/// decisions 24–27, 36, 62 and 66–68): credit, plans, meters, caps, and
+/// the standing that says what may still spend.
+///
+/// One ledger per payer: a person, or an org (`org`: credit it bought or
+/// was given, a budget, and none of a person's plan, seat, overdraft,
+/// agents or computer). The caller decides who pays (an agent's model
+/// and compute bill the agent's owner; a fragment's hosting bills the
+/// fragment's owner) and sends each row to that payer's ledger, which
+/// keys on nothing else. Money is integer micro-dollars, months are UTC,
+/// and time is an argument, never read here: the ledger is a pure state
+/// machine that the cell's Ledger Durable Object runs and the tests
+/// simulate.
+///
+/// The state has two parts. `Ledger` is the head: small and bounded (the
+/// plan, the balance's parts), kept whole. A `Store` holds what grows with use, by id: each reference
+/// charged, each batch and command applied, each fragment's spend by
+/// month, and caps. The Durable Object keeps those in SQLite tables, and
+/// runs each mutation in one transaction with the head; tests keep them
+/// in memory (`Memory`). A mutation decides before it writes, so a
+/// refusal writes nothing.
+///
+/// Every mutation is idempotent by its own id (a command's, a reference,
+/// a batch's): a replay changes nothing and answers as the first did, and
+/// the same id with another body is refused. A refusal is not remembered,
+/// so the same id may be tried again (a step after a top-up). Every
+/// mutation first brings the ledger to its time's month.
+///
+/// Credit (decision 25): a seat's included credit arrives each UTC month
+/// and expires at its end; purchased credit stays until spent. A charge
+/// draws included credit first. Included credit that arrives while the
+/// person owes pays the debt first, so a debt is paid once.
+///
+/// Nothing is held before a paid call (decision 62): a spend asks the
+/// cell's cached gate (`may_spend`, `fragment_open`; `gate`), and what it
+/// used is metered after it, once by its reference. A head kept before
+/// (2026-10-21) may still name holds and a book: both are read past, its
+/// holds forgiven (what they held was never drawn).
+///
+/// The ledger keeps no price book (decision 62): every call into a
+/// person's ledger comes from its own release (the deploy-skew guard), so
+/// a batch is priced with the book that release configured, passed in
+/// (`meter`), and each book a ledger priced with is kept once as a
+/// command, `book:<digest>`, for the audit, beside each row's version.
+///
+/// Zero (decision 27): at a balance of zero or less, agents stop (no
+/// turns, no wakes, no AI steps). Fragments keep taking writes down to the
+/// overdraft; at it they go read-only, and stay read-only until the
+/// balance is above zero again or an operator changes the overdraft.
+/// Meters always record: what happened is charged, even past zero.
+///
+/// Guests (decision 25; Paul, 2026-10-03): a guest pays for nothing, so a
+/// guest makes no fragment either, whose hosting would bill them. They
+/// edit the fragments shared with them, which bill those fragments'
+/// owners.
+namespace fragment.core.ledger
+
+pub const HOUR_MS: i64 = 3_600_000
+pub const DAY_MS: i64 = 24 * HOUR_MS
+
+/// A seat's included credit each month, and the always-on seat's
+/// (decision 25).
+pub const SEAT_INCLUDED: i64 = 50 * fragment.core.price.limits.USD
+pub const SEAT_ALWAYS_ON_INCLUDED: i64 = 100 * fragment.core.price.limits.USD
+/// How far below zero a person's fragments keep taking writes, until an
+/// operator sets another (decision 27).
+pub const OVERDRAFT_DEFAULT: i64 = 2 * fragment.core.price.limits.USD
+/// A fragment's monthly cap until its owner sets one (decision 26).
+pub const CAP_DEFAULT: i64 = 5 * fragment.core.price.limits.USD
+
+/// Rows in one batch: a batch is one request and one transaction, and
+/// 1,000 rows of about 300 bytes stay far under the request body limit.
+pub const BATCH_ROWS_MAX: u64 = 1_000
+/// One grant: a purchase or an operator's gift; more is a typo.
+pub const GRANT_MAX: i64 = 10_000 * fragment.core.price.limits.USD
+/// A fragment's cap: more is no cap at all, and a typo.
+pub const CAP_MAX: i64 = 10_000 * fragment.core.price.limits.USD
+/// An overdraft an operator may set: someone trusted with more debt than
+/// this is someone to invoice.
+pub const OVERDRAFT_MAX: i64 = 1_000 * fragment.core.price.limits.USD
+/// An id (a reference, a batch, a command, who granted) or a name (a
+/// fragment, an agent, a computer): printable ASCII, at most this long.
+/// Sources prefix their references (`aig:<log id>`, `step:<fragment>@…`)
+/// so two sources never collide.
+pub const ID_MAX_BYTES: u64 = 256
+/// A grant's note for people.
+pub const NOTE_MAX_BYTES: u64 = 512
+/// How long references and batches are remembered (the audit records'
+/// retention). A row from before this is refused as stale: its reference
+/// may have been forgotten, so it could be a replay. Sources retry within
+/// minutes or hours.
+pub const REF_KEEP_MS: i64 = 90 * DAY_MS
+/// How far ahead of the ledger's clock a row may say it happened: its
+/// source is another Durable Object, on a clock of its own.
+pub const CLOCK_SKEW_MS: i64 = 5 * 60_000
+/// The sweep runs at least this often, to forget old references.
+pub const SWEEP_EVERY_MS: i64 = DAY_MS
+/// Fragments a status lists, the largest spend first.
+pub const STATUS_FRAGMENTS: u64 = 50
+
+// the larger seat includes more
+priv const HOLDS_1: () = { assert SEAT_INCLUDED <= SEAT_ALWAYS_ON_INCLUDED }
+// the defaults are within their limits
+priv const HOLDS_2: () = { assert OVERDRAFT_DEFAULT <= OVERDRAFT_MAX && CAP_DEFAULT <= CAP_MAX }
+
+/// A UTC month, counted from January 1970 (month 0).
+@derive(Copy, Eq, Ord, Hash, std.Json, shape.Serde)
+@std.Json(transparent: true)
+@shape.Serde(transparent: true)
+pub struct Month { pub v0: u32 }
+
+pub fn Month.of(ms: i64) -> Month {
+    assert ms >= 0 // the ledger's times are after 1970
+    let (year, month, _) = fragment.core.cron.civil(std.i64.div_floor(ms, DAY_MS))
+    let index = (year - 1970) * 12 + month.to_i64() - 1
+    Month { v0: base.must(nums.small(index), "a month since 1970 fits in 32 bits") }
+}
+
+/// `YYYY-MM`, for people.
+pub fn Month.label(move me: Month) -> str {
+    "${base.fmt(1970 + me.v0 / 12, "04")}-${base.fmt(me.v0 % 12 + 1, "02")}"
+}
+
+/// Its days, each counted from 1970-01-01 (UTC): the first to the
+/// next month's first.
+pub fn Month.days(move me: Month) -> (i64, i64) {
+    (first_day(me), first_day(Month { v0: me.v0 + 1 }))
+}
+
+priv fn first_day(m: Month) -> i64 {
+    fragment.core.session.days_from_civil(1970 + (m.v0 / 12).to_i64(), m.v0 % 12 + 1, 1)
+}
+
+/// The month `label` (`YYYY-MM`, `label`'s inverse) names.
+pub fn Month.parse(label: str) -> Option<Month> {
+    let (y, m) = base.split_once(label, "-")?
+    if y.len() != 4 || m.len() != 2 || !base.bytes("$y$m").all({ b => std.text.is_ascii_digit(b) }) {
+        return .None
+    }
+    let (y, m) = (nums.in_radix(y, 10, 9999)?.to_u32(), nums.in_radix(m, 10, 99)?.to_u32())
+    if y >= 1970 && y <= 9999 && m >= 1 && m <= 12 { .Some(Month { v0: (y - 1970) * 12 + m - 1 }) } else { .None }
+}
+
+/// A month as a key of a JSON object: its number, as text.
+impl sorted.Key for Month {
+    fn spell(k: Self) -> str {
+        "${k.v0}"
+    }
+    fn read(s: str) -> Option<Self> {
+        let n = nums.in_radix(s, 10, 0xFFFF_FFFF)?
+        let m = Month { v0: n.to_u32() }
+        if sorted.Key.spell(m) == s { .Some(m) } else { .None }
+    }
+}
+
+/// What a spend is, for the questions the platform asks before it lets
+/// one happen (`Ledger::gate`).
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum Spend {
+    /// An agent's turn: its model calls and operator-key calls (through
+    /// the computer's intercept), or the in-fragment agent's.
+    AgentTurn,
+    /// A fragment's AI step (a job's `ai.*`, voice input).
+    AiStep,
+    /// A computer's wake (its awake time is metered after).
+    Wake,
+    /// A write to a fragment, whose hosting its owner pays (metered after).
+    Write,
+    /// Making a fragment, whose hosting its maker will pay: a write to a
+    /// fragment of their own, and a guest makes none.
+    Create,
+}
+
+/// Rows a source metered since its last flush, under an id of the batch's
+/// own: a batch retried after a crash between meter and flush is applied
+/// once, and each row is charged once by its reference whatever batch
+/// carries it.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Meter {
+    pub batch: str,
+    pub rows: Vec<MeterRow>,
+}
+
+/// A batch on the ledger queue, on its way to its payer's ledger: from
+/// fragment `source`, its outbox's batch `seq`; or, `source` empty, a paid
+/// call's charge, which no fragment is told of (cell/src/meter.rs). The
+/// consumer reads it with `MeterBatch::from_queue`.
+@derive(Eq, std.Json, shape.Serde)
+pub struct MeterBatch {
+    pub payer: str,
+    pub source: str,
+    pub seq: i64,
+    pub meter: Meter,
+}
+
+/// A batch from the JSON text of a queue message. A field a later
+/// release added to the batch, its meter or a row is dropped first,
+/// so its message still reads here, mid-deploy or after a rollback:
+/// a paid call's charge has no outbox to send it again. That is what
+/// worker's serde_wasm_bindgen read did, visiting only the fields a
+/// struct names. What is left decodes through the one strict decoder
+/// the ledger's route uses for a `Meter`, which still refuses a field it
+/// does not know, so the cell's Wasm carries no second decoder of these
+/// types. A usage stays as strict as it was (that read saw all of an
+/// internally tagged enum's keys), and so does a missing or malformed field.
+pub fn MeterBatch.from_queue(text: [u8]) -> MeterBatch fails { base.Oops } {
+    let text = std.text.from_utf8_slice(text) catch { _ => fail base.oops("the message is not UTF-8") }
+    let v = js.parse(text) catch { e => fail base.oops(js.says(e)) }
+    keep_named(mut v, METER_BATCH_FIELDS)
+    let meter = js.at(v, "meter")
+    if meter.is_object() {
+        keep_named(mut meter, METER_FIELDS)
+        if js.array(js.at(meter, "rows")) is .Some(items) {
+            let rows: Vec<std.json.Value> = []
+            for row in move items {
+                let kept = row
+                keep_named(mut kept, METER_ROW_FIELDS)
+                rows.push(kept)
+            }
+            js.put(mut meter, "rows", js.list(rows))
+        }
+        js.put(mut v, "meter", meter)
+    }
+    shape.read(v) catch { e => fail base.oops(js.says(e)) }
+}
+
+/// The names `MeterBatch`, `Meter` and `MeterRow` read (their renames
+/// included): Rust asks each struct's derived reader for them; here a
+/// test holds each list to what its struct writes.
+pub const METER_BATCH_FIELDS: [str; 4] = ["payer", "source", "seq", "meter"]
+pub const METER_FIELDS: [str; 2] = ["batch", "rows"]
+pub const METER_ROW_FIELDS: [str; 6] = ["ref", "usage", "fragment", "agent", "computer", "at_ms"]
+
+/// Drops the keys of `v`, an object, that are not among `names`.
+pub fn keep_named(mut v: std.json.Value, names: [str]) {
+    if v.is_object() {
+        v = js.obj(js.members(v).filter({ pair => seq.has(names, pair.0) }))
+    }
+}
+
+/// The minute a fragment counts a request in (cell/src/meter.rs): now's
+/// (`now`), but above every minute it closed into a row or folded already,
+/// and never below its open count's. A clock step back then keeps counting
+/// into the open minute, and every count is in a minute a fold takes.
+pub fn request_minute(now: i64, closed: i64, folded: i64, open: Option<i64>) -> i64 {
+    std.num.max(std.num.max(std.num.max(now, closed + 1), folded + 1), (open ?? i64.MIN))
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct MeterRow {
+    /// The usage's reference (the gateway's log id, a run id, a computer's
+    /// awake interval, a storage sample): the ledger's replay key.
+    @std.Json(rename: "ref")
+    @shape.Serde(rename: "ref")
+    pub reference: str,
+    pub usage: fragment.core.price.usage.Usage,
+    pub fragment: Option<str>,
+    pub agent: Option<str>,
+    pub computer: Option<str>,
+    /// When it happened (a sample's time), Unix ms.
+    pub at_ms: i64,
+}
+
+/// A price book from the deploy's configuration, as a ledger keeps it the
+/// first time it prices with it: under `book:<digest>` (`PriceBook::digest`),
+/// for the audit.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct SetPriceBook {
+    pub id: str,
+    pub book: fragment.core.price.book.PriceBook,
+}
+
+/// Every command, as its record keeps it (to tell a replay from another
+/// body under the same id).
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "snake_case")
+pub enum Command {
+    Grant(fragment.proto.ledger.GrantCredit),
+    SetPlan(fragment.proto.ledger.SetPlan),
+    SetSeat(fragment.proto.ledger.SetSeat),
+    SetOverdraft(fragment.proto.ledger.SetOverdraft),
+    SetCap(fragment.proto.ledger.SetFragmentCap),
+    SetBook(SetPriceBook),
+    OrgBudget(fragment.proto.ledger.OrgBudget),
+}
+
+impl std.Json for Command {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        match x {
+            .Grant(c) => o.field("grant", c),
+            .SetPlan(c) => o.field("set_plan", c),
+            .SetSeat(c) => o.field("set_seat", c),
+            .SetOverdraft(c) => o.field("set_overdraft", c),
+            .SetCap(c) => o.field("set_cap", c),
+            .SetBook(c) => o.field("set_book", c),
+            .OrgBudget(c) => o.field("org_budget", c),
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Command.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = js.fields(bytes, mut at, depth)?
+        match f.sole(start)? {
+            "grant" => Command.Grant(f.need("grant")?),
+            "set_plan" => Command.SetPlan(f.need("set_plan")?),
+            "set_seat" => Command.SetSeat(f.need("set_seat")?),
+            "set_overdraft" => Command.SetOverdraft(f.need("set_overdraft")?),
+            "set_cap" => Command.SetCap(f.need("set_cap")?),
+            "set_book" => Command.SetBook(f.need("set_book")?),
+            "org_budget" => Command.OrgBudget(f.need("org_budget")?),
+            other => fail js.refused(start, "unknown variant `$other`"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a command")
+    }
+}
+
+/// A batch's answer, kept with the batch so a replay answers the same.
+@derive(Eq, Default, std.Json, shape.Serde)
+pub struct Metered {
+    /// What the batch's new rows charged, together.
+    pub charged: i64,
+    pub rows_new: u32,
+    /// Rows an earlier batch charged with the same body.
+    pub rows_before: u32,
+    /// Rows refused, by their index: they changed nothing, and a later
+    /// batch may carry them again (once the book prices them, say).
+    pub refused: Vec<RowRefused>,
+}
+
+@derive(Copy, Eq, std.Json, shape.Serde)
+pub struct RowRefused {
+    pub index: u32,
+    pub why: Refused,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+pub struct Swept {
+    /// References and batches forgotten (past `REF_KEEP_MS`).
+    pub forgotten: u64,
+}
+
+/// Why a mutation or a question was refused. A refusal changes nothing.
+/// Written tagged by `refused`; read as its fields (`RefusedFields`), not
+/// as serde's internally tagged reading, which buffers each refusal to find
+/// its tag: about 20 KB more of the cell's Wasm. Both read every form a
+/// release has written (a batch's stored answer holds its rows' refusals).
+@derive(Copy, Eq)
+pub enum Refused {
+    /// The request breaks a rule of its shape.
+    Invalid { what: Invalid },
+    /// This id was used with another body.
+    ConflictingBody,
+    /// A price book no newer than the ledger's: refused no more, since a
+    /// ledger keeps no book (decision 62); kept so an answer of the
+    /// releases before reads.
+    StaleBook { current: u32 },
+    /// A seat change no newer (by `seq`) than the last one applied
+    /// (`current`): it changes nothing, and is kept by nothing. The seat's
+    /// one writer, the registry, takes its next order past `current`.
+    StaleSeat { current: u64 },
+    /// The book prices no such model, instance type or key.
+    NoPrice,
+    /// More than one row may cost (`price::CHARGE_MAX`).
+    TooLarge,
+    /// A row from before what the ledger remembers (`REF_KEEP_MS`).
+    Stale,
+    /// A guest pays for nothing (decisions 25 and 36).
+    GuestPayer,
+    /// A guest makes no fragment: its hosting would bill them, and a guest
+    /// pays for nothing (Paul, 2026-10-03).
+    GuestCreates,
+    AgentsStopped { why: fragment.proto.ledger.Why },
+    ReadOnly { why: fragment.proto.ledger.Why },
+    /// The fragment spent its cap this month: only its owner spends in it
+    /// until the next month.
+    CapReached { cap: i64, spent: i64 },
+    /// What only a person's ledger has (a plan, a seat, an overdraft, an
+    /// agent's turn or a computer's time), asked of an org's: its credit
+    /// pays for its fragments alone (decision 67).
+    PersonsOnly,
+    /// What only an org's ledger has (a budget), asked of a person's.
+    OrgsOnly,
+    /// The org's fragments spent its budget this month: AI steps wait for
+    /// a larger one or the next month (decision 68).
+    BudgetReached { budget: i64, spent: i64 },
+    /// The person was wiped (docs/api.md, Operators): their ledger keeps
+    /// nothing but that, and takes nothing more. Not the core's to decide:
+    /// the cell answers it for a ledger it emptied, so a row still on its
+    /// way (a meter batch in the queue) is acknowledged, not retried.
+    Wiped,
+}
+
+impl shape.Serde for Refused {
+    fn write_json(x: Self, mut w: shape.Writer) {
+        let f = RefusedFields { refused: js.Tag { it: x.kind() }, what: .None, current: .None, why: .None, cap: .None, spent: .None, budget: .None }
+        match x {
+            .Invalid { what } => { f.what = .Some(what) }
+            .StaleBook { current } => { f.current = .Some(current.to_u64()) }
+            .StaleSeat { current } => { f.current = .Some(current) }
+            .AgentsStopped { why } | .ReadOnly { why } => { f.why = .Some(why) }
+            .CapReached { cap, spent } => {
+                f.cap = .Some(cap)
+                f.spent = .Some(spent)
+            }
+            .BudgetReached { budget, spent } => {
+                BudgetReached { refused: x.kind(), budget, spent }.write_json(mut w)
+                return
+            }
+            _ => {}
+        }
+        f.write_json(mut w)
+    }
+    fn read_json(mut r: shape.Reader) -> Self {
+        let f: RefusedFields = shape.Serde.read_json(mut r)
+        Refused.from_refused_fields(move f) catch { e => {
+            r.refuse(e.says)
+            Refused.Stale
+        } }
+    }
+}
+
+/// `Refused.BudgetReached` as it is written: the budget before what was
+/// spent of it, where `RefusedFields` has them the other way round.
+@derive(shape.Serde)
+priv struct BudgetReached {
+    priv refused: RefusedKind,
+    priv budget: i64,
+    priv spent: i64,
+}
+
+impl std.Json for Refused {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("refused", x.kind())
+        match x {
+            .Invalid { what } => o.field("what", what),
+            .StaleBook { current } => o.field("current", current),
+            .StaleSeat { current } => o.field("current", current),
+            .AgentsStopped { why } | .ReadOnly { why } => o.field("why", why),
+            .CapReached { cap, spent } => {
+                o.field("cap", cap)
+                o.field("spent", spent)
+            }
+            .BudgetReached { budget, spent } => {
+                o.field("budget", budget)
+                o.field("spent", spent)
+            }
+            _ => {}
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Refused.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f: RefusedFields = std.Json.from_json_at(bytes, mut at, depth)?
+        Refused.from_refused_fields(move f) catch { e => fail js.refused(start, e.says) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a refusal")
+    }
+}
+
+/// The refusal's name, its `refused` where it is written.
+priv fn Refused.kind(me: Refused) -> RefusedKind {
+    match me {
+        .Invalid { .. } => RefusedKind.Invalid,
+        .ConflictingBody => RefusedKind.ConflictingBody,
+        .StaleBook { .. } => RefusedKind.StaleBook,
+        .StaleSeat { .. } => RefusedKind.StaleSeat,
+        .NoPrice => RefusedKind.NoPrice,
+        .TooLarge => RefusedKind.TooLarge,
+        .Stale => RefusedKind.Stale,
+        .GuestPayer => RefusedKind.GuestPayer,
+        .GuestCreates => RefusedKind.GuestCreates,
+        .AgentsStopped { .. } => RefusedKind.AgentsStopped,
+        .ReadOnly { .. } => RefusedKind.ReadOnly,
+        .CapReached { .. } => RefusedKind.CapReached,
+        .PersonsOnly => RefusedKind.PersonsOnly,
+        .OrgsOnly => RefusedKind.OrgsOnly,
+        .BudgetReached { .. } => RefusedKind.BudgetReached,
+        .Wiped => RefusedKind.Wiped,
+    }
+}
+
+/// A `Refused` as it is read: every kind's fields, flat. A field it does
+/// not name is passed over, as the tagged reading passed it over.
+@derive(std.Json, shape.Serde)
+pub struct RefusedFields {
+    pub refused: js.Tag<RefusedKind>,
+    @shape.Serde(omit_empty: true)
+    pub what: Option<Invalid>,
+    @shape.Serde(omit_empty: true)
+    pub current: Option<u64>,
+    @shape.Serde(omit_empty: true)
+    pub why: Option<fragment.proto.ledger.Why>,
+    @shape.Serde(omit_empty: true)
+    pub cap: Option<i64>,
+    @shape.Serde(omit_empty: true)
+    pub spent: Option<i64>,
+    @shape.Serde(omit_empty: true)
+    pub budget: Option<i64>,
+}
+
+/// A refusal's `refused`: read as an identifier, a string alone, as the
+/// tagged reading read its tag (serde's derived enum also takes
+/// `{"<kind>": null}`; Blood's takes the string alone).
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum RefusedKind {
+    Invalid,
+    ConflictingBody,
+    StaleBook,
+    StaleSeat,
+    NoPrice,
+    TooLarge,
+    Stale,
+    GuestPayer,
+    GuestCreates,
+    AgentsStopped,
+    ReadOnly,
+    CapReached,
+    PersonsOnly,
+    OrgsOnly,
+    BudgetReached,
+    Wiped,
+}
+
+/// The refusal its `refused` names, with each of its fields.
+pub fn Refused.from_refused_fields(move f: RefusedFields) -> Refused fails { base.Oops } {
+    match f.refused.it {
+        .Invalid => Refused.Invalid { what: need(move f.what, "what")? },
+        .ConflictingBody => Refused.ConflictingBody,
+        .StaleBook => Refused.StaleBook { current: (nums.to_u32(need(move f.current, "current")?) ?? fail base.oops("a book's version is a u32")) },
+        .StaleSeat => Refused.StaleSeat { current: need(move f.current, "current")? },
+        .NoPrice => Refused.NoPrice,
+        .TooLarge => Refused.TooLarge,
+        .Stale => Refused.Stale,
+        .GuestPayer => Refused.GuestPayer,
+        .GuestCreates => Refused.GuestCreates,
+        .AgentsStopped => Refused.AgentsStopped { why: need(move f.why, "why")? },
+        .ReadOnly => Refused.ReadOnly { why: need(move f.why, "why")? },
+        .CapReached => Refused.CapReached { cap: need(move f.cap, "cap")?, spent: need(move f.spent, "spent")? },
+        .PersonsOnly => Refused.PersonsOnly,
+        .OrgsOnly => Refused.OrgsOnly,
+        .BudgetReached => Refused.BudgetReached { budget: need(move f.budget, "budget")?, spent: need(move f.spent, "spent")? },
+        .Wiped => Refused.Wiped,
+    }
+}
+
+priv fn need<T>(move v: Option<T>, name: str) -> T fails { base.Oops } {
+    v ?? fail base.oops("missing field `$name`")
+}
+
+/// The rule a request broke.
+@derive(Copy, Eq, shape.Serde)
+@shape.Serde(rename_all: "snake_case")
+pub enum Invalid {
+    /// An id or a name that is empty, too long, or not printable ASCII.
+    Id,
+    Usage(fragment.core.price.usage.UsageFault),
+    /// An amount outside its limit (a grant, a cap, an overdraft).
+    Amount,
+    /// A note longer than `NOTE_MAX_BYTES`.
+    Note,
+    /// A batch with no rows, or more than `BATCH_ROWS_MAX`.
+    Rows,
+    /// A row from before 1970, or past `CLOCK_SKEW_MS` ahead.
+    Time,
+    /// A seat change at order 0 (orders start at 1).
+    Order,
+}
+
+/// The rules that are only a name on the wire: all but `usage`, whose
+/// fault stands beside it (`{"usage": "name"}`).
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+priv enum InvalidName {
+    Id,
+    Amount,
+    Note,
+    Rows,
+    Time,
+    Order,
+}
+
+impl std.Json for Invalid {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let name = match x {
+            .Usage(fault) => {
+                let o = js.Out.new()
+                o.field("usage", fault)
+                return o.put(mut out, mut at)
+            }
+            .Id => InvalidName.Id,
+            .Amount => InvalidName.Amount,
+            .Note => InvalidName.Note,
+            .Rows => InvalidName.Rows,
+            .Time => InvalidName.Time,
+            .Order => InvalidName.Order,
+        }
+        name.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Invalid.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len() && bytes[start] == '{' {
+            let f = js.fields(bytes, mut at, depth)?
+            return match f.sole(start)? {
+                "usage" => Invalid.Usage(f.need("usage")?),
+                other => fail js.refused(start, "unknown variant `$other`"),
+            }
+        }
+        let name: InvalidName = std.Json.from_json_at(bytes, mut at, depth)?
+        match name {
+            .Id => Invalid.Id,
+            .Amount => Invalid.Amount,
+            .Note => Invalid.Note,
+            .Rows => Invalid.Rows,
+            .Time => Invalid.Time,
+            .Order => Invalid.Order,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a rule")
+    }
+}
+
+/// The rule as Rust's `{:?}` names it, in a refusal's message.
+impl Show for Invalid {
+    fn show(me: Self, mut out: str) {
+        out.push(match me {
+            .Id => "Id",
+            .Usage(.Name) => "Usage(Name)",
+            .Usage(.Quantity) => "Usage(Quantity)",
+            .Amount => "Amount",
+            .Note => "Note",
+            .Rows => "Rows",
+            .Time => "Time",
+            .Order => "Order",
+        })
+    }
+}
+
+pub fn Refused.from_price_error(e: fragment.core.price.book.PriceError) -> Refused {
+    match e {
+        .Invalid(fault) => Refused.Invalid { what: Invalid.Usage(fault) },
+        .NoPrice => Refused.NoPrice,
+        .TooLarge => Refused.TooLarge,
+    }
+}
+
+pub fn why_text(why: fragment.proto.ledger.Why) -> str {
+    match why {
+        .Guest => "a guest has no agents",
+        .SeatCanceled => "the seat was canceled",
+        .NoCredit => "the credit is used up; adding credit starts them again",
+        .Overdrawn => "the balance reached the overdraft; credit that brings it above zero ends it",
+    }
+}
+
+/// The platform's error code for the refusal: every money refusal is
+/// `budget_used_up` (402), with the reason in the message.
+pub fn Refused.code(move me: Refused) -> fragment.proto.ErrorCode {
+    match me {
+        .Invalid { .. } | .StaleBook { .. } | .StaleSeat { .. } | .NoPrice | .Stale => fragment.proto.ErrorCode.InvalidRequest,
+        .ConflictingBody => fragment.proto.ErrorCode.ConflictingBody,
+        .Wiped => fragment.proto.ErrorCode.NotFound,
+        .TooLarge => fragment.proto.ErrorCode.TooLarge,
+        // what a guest's plan does not allow, as a role does not: no
+        // amount of credit is short
+        .GuestPayer | .GuestCreates | .PersonsOnly | .OrgsOnly => fragment.proto.ErrorCode.Forbidden,
+        .AgentsStopped { .. } | .ReadOnly { .. } | .CapReached { .. } | .BudgetReached { .. } => fragment.proto.ErrorCode.BudgetUsedUp,
+    }
+}
+
+/// The refusal for people (the shell shows it).
+pub fn Refused.message(move me: Refused) -> str {
+    match me {
+        .Invalid { what } => "the request breaks a rule ($what)",
+        .ConflictingBody => "this id was used with a different body",
+        .StaleBook { current } => "the ledger charges with price book $current; a new book has a higher version",
+        .StaleSeat { current } => "the ledger's seat is at order $current; a change to it has a higher one",
+        .NoPrice => "the price book has no price for that",
+        .TooLarge => ("that is more than one row may cost"),
+        .Stale => ("that row is older than the ledger remembers"),
+        .GuestPayer => "a guest pays for nothing: no agents, no AI, nothing billed",
+        .GuestCreates => {
+            "guests can't create fragments: a fragment's hosting bills its owner, and a guest pays for nothing; a guest still edits the fragments shared with them, and a seat makes fragments of its own"
+        }
+        .AgentsStopped { why } => "agents are stopped: ${why_text(why)}",
+        .ReadOnly { why } => "fragments are read-only: ${why_text(why)}",
+        .CapReached { cap, spent } => {
+            "this fragment spent ${fragment.core.price.book.dollars(spent)} of its ${fragment.core.price.book.dollars(cap)} cap this month: only its owner spends in it until next month"
+        }
+        .PersonsOnly => "an org's credit pays for its fragments, never a person's plan, seat, agents or computer",
+        .OrgsOnly => "only an org's ledger has a budget",
+        .BudgetReached { budget, spent } => {
+            "this org's fragments spent ${fragment.core.price.book.dollars(spent)} of its ${fragment.core.price.book.dollars(budget)} budget this month: AI steps wait until its billing admins raise it, or next month"
+        }
+        .Wiped => "this person was wiped: their ledger takes nothing more",
+    }
+}
+
+pub fn invalid(what: Invalid) -> Refused {
+    Refused.Invalid { what }
+}
+
+pub fn valid_id(s: str) -> bool {
+    fragment.core.price.usage.printable(s, ID_MAX_BYTES)
+}
+
+/// Why a grant's body is refused, whatever its ledger holds: the router
+/// asks first for an org's, whose log records the grant before its ledger
+/// takes it, so the log never names one the ledger would refuse.
+pub fn grant_invalid(g: fragment.proto.ledger.GrantCredit) -> Option<Refused> {
+    if !((g.micros) >= 1 && (g.micros) <= GRANT_MAX) {
+        return .Some(invalid(Invalid.Amount))
+    }
+    if !valid_id(g.by) {
+        return .Some(invalid(Invalid.Id))
+    }
+    (if (g.why.len() > NOTE_MAX_BYTES) { .Some(invalid(Invalid.Note)) } else { .None })
+}
+
+pub fn valid_names(row: MeterRow) -> bool {
+    valid_name(row.fragment) && valid_name(row.agent) && valid_name(row.computer)
+}
+
+priv fn valid_name(name: Option<str>) -> bool {
+    match name { .Some(s) => valid_id(s), .None => true }
+}
+
+/// A reference's record in the store, `{"entry": "row", …}` (or, from
+/// before, `{"entry": "reservation", …}`). Read as its fields
+/// (`EntryFields`), once, from the stored text.
+@derive(Eq)
+pub enum Entry {
+    /// A meter row: its price under the book of the time (`book`, its
+    /// version; the book itself is kept by its digest, `book:<digest>`), and
+    /// its charge (the price's, or nothing for a waived meter).
+    Row { row: MeterRow, priced: fragment.core.price.book.Priced, charge: i64, book: u32 },
+    /// A reservation of the releases before decision 62 (held, settled or
+    /// released): never charged here, a row under its reference another
+    /// body, forgotten by its time as any. Its store keeps it as it was
+    /// written (no ledger writes one again); what it is read for is its time.
+    Before { at_ms: i64 },
+}
+
+impl shape.Serde for Entry {
+    fn write_json(x: Self, mut w: shape.Writer) {
+        match x {
+            .Row { row, priced, charge, book } => Row { entry: "row", row: row.clone(), priced: priced.clone(), charge, book }.write_json(mut w),
+            .Before { at_ms } => Before { entry: "reservation", at_ms }.write_json(mut w),
+        }
+    }
+    fn read_json(mut r: shape.Reader) -> Self {
+        let f: EntryFields = shape.Serde.read_json(mut r)
+        Entry.from_entry_fields(move f) catch { e => {
+            r.refuse(e.says)
+            Entry.Before { at_ms: 0 }
+        } }
+    }
+}
+
+impl std.Json for Entry {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Row { row, priced, charge, book } => std.Json.to_json(Row { entry: "row", row: row.clone(), priced: priced.clone(), charge, book }, mut out, mut at),
+            .Before { at_ms } => std.Json.to_json(Before { entry: "reservation", at_ms }, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Entry.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f: EntryFields = std.Json.from_json_at(bytes, mut at, depth)?
+        Entry.from_entry_fields(move f) catch { e => fail js.refused(start, e.says) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an entry")
+    }
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Row {
+    pub entry: str,
+    pub row: MeterRow,
+    pub priced: fragment.core.price.book.Priced,
+    pub charge: i64,
+    pub book: u32,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Before {
+    pub entry: str,
+    pub at_ms: i64,
+}
+
+/// An `Entry` as it is read: a row's fields, or a reservation's time; a
+/// reservation's other fields are passed over.
+@derive(std.Json, shape.Serde)
+pub struct EntryFields {
+    pub entry: js.Tag<EntryKind>,
+    pub row: Option<MeterRow>,
+    pub priced: Option<fragment.core.price.book.Priced>,
+    pub charge: Option<i64>,
+    pub book: Option<u32>,
+    pub at_ms: Option<i64>,
+}
+
+/// An entry's `entry`: read as an identifier, a string alone, as its
+/// reading through a `Value` took it (serde's derived enum also takes
+/// `{"<kind>": null}`; Blood's takes the string alone).
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum EntryKind {
+    Row,
+    Reservation,
+}
+
+pub fn Entry.from_entry_fields(move f: EntryFields) -> Entry fails { base.Oops } {
+    match f.entry.it {
+        .Row => Entry.Row { row: need(move f.row, "row")?, priced: need(move f.priced, "priced")?, charge: need(move f.charge, "charge")?, book: need(move f.book, "book")? },
+        .Reservation => Entry.Before { at_ms: (f.at_ms ?? fail base.oops("a reservation from before has its time (`at_ms`)")) },
+    }
+}
+
+/// When it happened: `Store::prune` forgets by this (a reservation from
+/// before, by its own time, so a replay of it stays refused as long).
+pub fn Entry.at_ms(me: Entry) -> i64 {
+    match me {
+        .Row { row, .. } => row.at_ms,
+        .Before { at_ms } => at_ms,
+    }
+}
+
+/// What it charged: a row's charge; a record from before, none here.
+pub fn Entry.charge(me: Entry) -> Option<i64> {
+    match me {
+        .Row { charge, .. } => .Some(charge),
+        .Before { .. } => .None,
+    }
+}
+
+@derive(Eq, std.Json, shape.Serde)
+pub struct BatchRecord {
+    /// SHA-256 of the batch's rows, to tell a replay from another body.
+    pub digest: str,
+    pub answer: Metered,
+    /// The latest of its time and its rows': the record outlives its
+    /// rows' references, so a replay answers from it while any is kept.
+    pub at_ms: i64,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+pub struct CommandRecord {
+    pub command: Command,
+    pub at_ms: i64,
+}
+
+/// What grows with use, by id. The Durable Object keeps each in a SQLite
+/// table and runs a mutation and the head's write in one transaction;
+/// `Memory` keeps them in maps. Commands are never forgotten (a grant's id
+/// is Stripe's, and may come again any time; they are few); references
+/// and batches are forgotten after `REF_KEEP_MS`.
+pub service Store {
+    fn entry(reference: str) -> Option<Entry>;
+    fn put_entry(reference: str, entry: Entry);
+    fn batch(id: str) -> Option<BatchRecord>;
+    fn put_batch(id: str, record: BatchRecord);
+    fn command(id: str) -> Option<CommandRecord>;
+    fn put_command(id: str, record: CommandRecord);
+    /// A fragment's charges in a month.
+    fn spent(month: Month, fragment: str) -> i64;
+    fn add_spent(month: Month, fragment: str, micros: i64);
+    /// A month's spend by fragment, the largest first, at most `limit`.
+    fn spends(month: Month, limit: u64) -> Vec<(str, i64)>;
+    /// A month's spend, every fragment's together.
+    fn month_spent(month: Month) -> i64;
+    fn cap(fragment: str) -> Option<i64>;
+    fn set_cap(fragment: str, micros: Option<i64>);
+    /// Forgets the entries and batches from before `before_ms` and the
+    /// months of spend before `before_month`; answers how many entries and
+    /// batches it forgot.
+    fn prune(before_ms: i64, before_month: Month) -> u64;
+}
+
+/// A store in memory, for tests and the simulation.
+@derive(Eq, Default, std.Json, shape.Serde)
+pub struct Memory {
+    pub entries: sorted.Map<str, Entry>,
+    pub batches: sorted.Map<str, BatchRecord>,
+    pub commands: sorted.Map<str, CommandRecord>,
+    pub spent: sorted.Map<Month, sorted.Map<str, i64>>,
+    pub caps: sorted.Map<str, i64>,
+}
+
+pub fn Memory.entry(me: Memory, reference: str) -> Option<Entry> {
+    me.entries.get(reference)
+}
+
+pub fn Memory.put_entry(mut me: Memory, reference: str, entry: Entry) {
+    let _ = me.entries.insert(reference.clone(), entry.clone())
+}
+
+pub fn Memory.batch(me: Memory, id: str) -> Option<BatchRecord> {
+    me.batches.get(id)
+}
+
+pub fn Memory.put_batch(mut me: Memory, id: str, record: BatchRecord) {
+    let _ = me.batches.insert(id.clone(), record.clone())
+}
+
+pub fn Memory.command(me: Memory, id: str) -> Option<CommandRecord> {
+    me.commands.get(id)
+}
+
+pub fn Memory.put_command(mut me: Memory, id: str, record: CommandRecord) {
+    let _ = me.commands.insert(id.clone(), record.clone())
+}
+
+pub fn Memory.spent(me: Memory, month: Month, fragment: str) -> i64 {
+    match me.spent.get_view(month) {
+        .Some(m) => m.get(fragment) ?? 0,
+        .None => 0,
+    }
+}
+
+pub fn Memory.add_spent(mut me: Memory, month: Month, fragment: str, micros: i64) {
+    me.spent.edit(month, sorted.Map.new<str, i64>(), { mut m => m.edit(fragment.clone(), 0, { mut spent => spent += micros }) })
+}
+
+pub fn Memory.month_spent(me: Memory, month: Month) -> i64 {
+    match me.spent.get_view(month) {
+        .Some(m) => m.values().fold(0, { sum, x => sum + x }),
+        .None => 0,
+    }
+}
+
+pub fn Memory.spends(me: Memory, month: Month, limit: u64) -> Vec<(str, i64)> {
+    let all: Vec<(str, i64)> = match me.spent.get_view(month) {
+        .Some(m) => m.pairs(),
+        .None => [],
+    }
+    all.sort_unstable_by({ a, b => if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } })
+    all.truncate(limit)
+    all
+}
+
+pub fn Memory.cap(me: Memory, fragment: str) -> Option<i64> {
+    me.caps.get(fragment)
+}
+
+pub fn Memory.set_cap(mut me: Memory, fragment: str, micros: Option<i64>) {
+    match micros {
+        .Some(m) => { let _ = me.caps.insert(fragment.clone(), m) }
+        .None => { let _ = me.caps.remove(fragment) }
+    }
+}
+
+pub fn Memory.prune(mut me: Memory, before_ms: i64, before_month: Month) -> u64 {
+    let (entries, batches) = (me.entries.len(), me.batches.len())
+    me.entries.retain({ _, e => e.at_ms() >= before_ms })
+    me.batches.retain({ _, b => b.at_ms >= before_ms })
+    me.spent.retain({ m, _ => m >= before_month })
+    ((entries - me.entries.len()) + (batches - me.batches.len()))
+}
+
+/// What a seat includes each month: nothing unless it is active (a seat
+/// past due keeps this month's credit, and gets next month's when it is
+/// active again).
+pub fn included(plan: fragment.proto.ledger.Plan, seat: fragment.proto.ledger.SeatState) -> i64 {
+    match (plan, seat) {
+        (.Seat, .Active) => SEAT_INCLUDED,
+        (.SeatAlwaysOn, .Active) => SEAT_ALWAYS_ON_INCLUDED,
+        _ => 0,
+    }
+}
+
+/// What a row of `usage` is charged on a ledger of `plan`, priced with
+/// `book`: its price, and the charge it draws. A $200 seat covers one
+/// always-on computer, its person's own (decision 25): the awake time of
+/// the computer it keeps always on (`always_on`: `covers`) is not
+/// metered. Every other computer's is, as any computer's that sleeps: an
+/// agent's own included (Paul, 2026-12-16). A ledger's rows and a quote's
+/// items (`quote`, which names no computer) are charged by this alone.
+pub fn row_charge(usage: fragment.core.price.usage.Usage, always_on: bool, book: fragment.core.price.book.PriceBook, plan: fragment.proto.ledger.Plan) -> (fragment.core.price.book.Priced, i64) fails { fragment.core.price.book.PriceError } {
+    let priced = book.price(usage)?
+    let waived = (usage is .Awake { .. }) && always_on && plan == fragment.proto.ledger.Plan.SeatAlwaysOn
+    (priced, if waived { 0 } else { priced.charge })
+}
+
+/// Whether a row of `computer`'s, on `payer`'s ledger, is the computer a
+/// $200 seat keeps always on: its person's own, by the rule that keeps it
+/// awake (`computer::may_be_always_on`), so the waiver follows the
+/// always-on computer. An agent's own computer, another person's, a row
+/// that names none, and an org's ledger are not.
+pub fn covers(payer: fragment.core.ledger.org.Payer, computer: Option<str>) -> bool {
+    match (payer, computer) {
+        (.Person(person), .Some(computer)) => fragment.core.computer.which.may_be_always_on(computer, person),
+        _ => false,
+    }
+}
+
+/// A person's standing, from their plan, seat, balance, and whether the
+/// overdraft made their fragments read-only (decision 27).
+pub fn standing_of(plan: fragment.proto.ledger.Plan, seat: fragment.proto.ledger.SeatState, balance: i64, read_only: bool) -> fragment.proto.ledger.Standing {
+    if read_only {
+        return fragment.proto.ledger.Standing.ReadOnly { why: fragment.proto.ledger.Why.Overdrawn }
+    }
+    match (plan, seat) {
+        (.Guest, _) => fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.Guest },
+        (_, .Canceled) => fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.SeatCanceled },
+        _ if balance > 0 => fragment.proto.ledger.Standing.Ok,
+        _ => fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit },
+    }
+}
+
+/// Everything that ever moved the balance: the balance is always
+/// `purchased + included - expired - charged`.
+@derive(Copy, Eq, Default, std.Json, shape.Serde)
+pub struct Totals {
+    pub purchased: i64,
+    pub included: i64,
+    pub expired: i64,
+    pub charged: i64,
+}
+
+/// The balance's parts and what decides them. Small and `Copy`: a read
+/// rolls a copy to its own month, so it sees that month's credit before
+/// any mutation has rolled the ledger.
+@derive(Copy, Eq, std.Json, shape.Serde)
+pub struct Money {
+    pub plan: fragment.proto.ledger.Plan,
+    pub seat: fragment.proto.ledger.SeatState,
+    /// The last seat change's order (`SetSeat::seq`).
+    pub seat_seq: u64,
+    pub overdraft: i64,
+    pub month: Month,
+    /// This month's included credit as granted, and what is left of it.
+    pub included_granted: i64,
+    pub included_left: i64,
+    /// Purchased credit left; below zero while the person owes.
+    pub purchased_left: i64,
+    /// Set at the overdraft, cleared above zero.
+    pub read_only: bool,
+    pub totals: Totals,
+}
+
+pub fn Money.balance(me: Money) -> i64 {
+    me.included_left + me.purchased_left
+}
+
+pub fn Money.standing(me: Money) -> fragment.proto.ledger.Standing {
+    standing_of(me.plan, me.seat, me.balance(), me.read_only)
+}
+
+/// Brings the money to `month`. Months only move forward: a late time
+/// rolls nothing back. Skipped months grant nothing (they are over).
+pub fn Money.roll(mut me: Money, month: Month) {
+    if month <= me.month {
+        return
+    }
+    // the old month's included credit expires: it never carries over
+    me.totals.expired += me.included_left
+    me.included_left = 0
+    me.included_granted = 0
+    me.month = month
+    me.entitle()
+    me.latch()
+}
+
+/// Grants what is missing of this month's included credit for the plan
+/// and seat now: a seat that becomes active, or a plan that grows,
+/// mid-month gets the difference, once; nothing is taken back when one
+/// shrinks (it expires at the month's end anyway). A debt is paid from
+/// it first.
+pub fn Money.entitle(mut me: Money) {
+    let target = included(me.plan, me.seat)
+    if target <= me.included_granted {
+        return
+    }
+    let grant = target - me.included_granted
+    let pay = std.num.min(grant, std.num.max((-me.purchased_left), 0))
+    me.included_granted = target
+    me.totals.included += grant
+    me.purchased_left += pay
+    me.included_left += grant - pay
+}
+
+/// A charge, drawn from included credit first.
+pub fn Money.draw(mut me: Money, amount: i64) {
+    assert (amount >= 0 && amount <= fragment.core.price.limits.CHARGE_MAX) // a charge was priced within CHARGE_MAX
+    let from_included = std.num.min(amount, me.included_left)
+    me.included_left -= from_included
+    me.purchased_left -= amount - from_included
+    me.totals.charged += amount
+}
+
+/// Read-only at the overdraft, writable again above zero.
+pub fn Money.latch(mut me: Money) {
+    let balance = me.balance()
+    if balance <= -me.overdraft {
+        me.read_only = true
+    } else if balance > 0 {
+        me.read_only = false
+    }
+}
+
+pub fn Money.assert_valid(me: Money) {
+    assert me.included_left >= 0 // included credit is never overspent
+    assert me.included_left <= me.included_granted // included credit never carries past its month
+    assert me.included_granted <= SEAT_ALWAYS_ON_INCLUDED // a month includes at most the largest seat's credit
+    assert me.purchased_left >= 0 || me.included_left == 0 // a debt is paid from included credit as it arrives
+    assert ((me.overdraft) >= 0 && (me.overdraft) <= OVERDRAFT_MAX) // an overdraft is within its limit
+    let balance = me.balance()
+    assert !me.read_only || balance <= 0 // read-only ends above zero
+    assert me.read_only || balance > -me.overdraft // the overdraft makes fragments read-only
+    let t = me.totals
+    assert balance == t.purchased + t.included - t.expired - t.charged // the balance is what moved it
+}
+
+/// What may still be charged before the person's fragments go read-only
+/// (`LedgerStatus::available_micros`): the balance plus the overdraft's
+/// room, none once read-only.
+pub fn available(money: Money) -> i64 {
+    if money.read_only {
+        0
+    } else {
+        money.balance() + money.overdraft
+    }
+}
+
+/// Whether `spend` may start on these means. Making a fragment is a write
+/// to one of the payer's own: it goes as a write does, but a guest
+/// (`permit::guest`: no plan, or a canceled seat) makes none (decision
+/// 49). A ledger with no plan of its own pays for nothing.
+pub fn gate(money: Money, spend: Spend) fails { Refused } {
+    if spend == Spend.Create && fragment.core.permit.guest(money.plan, money.seat) {
+        fail Refused.GuestCreates
+    }
+    if money.plan == fragment.proto.ledger.Plan.Guest {
+        fail Refused.GuestPayer
+    }
+    allowed(money.standing(), spend)?
+}
+
+/// Whether `spend` may start at `standing`: writes until read-only, the
+/// rest only at `Ok`.
+pub fn allowed(standing: fragment.proto.ledger.Standing, spend: Spend) fails { Refused } {
+    match (spend, standing) {
+        (_, .ReadOnly { why }) => fail Refused.ReadOnly { why },
+        (.Write | .Create, .AgentsStopped { .. } | .Ok) => {},
+        (_, .AgentsStopped { why }) => fail Refused.AgentsStopped { why },
+        (_, .Ok) => {},
+    }
+}
+
+/// A payer's ledger: the head of its state (see the module's docs). The
+/// fields a head kept before names that this one does not (`holds`,
+/// `book`) are let go.
+@derive(Eq, shape.Serde)
+pub struct Ledger {
+    pub money: Money,
+    /// An org's terms, never written in the head: an older release that
+    /// rewrites a head it reads (its sweep) drops what it does not know.
+    /// The cell binds them as it reads one, from its ledger's name and its
+    /// own row of the budget (`bind_org`).
+    @shape.Serde(skip: true)
+    pub org: Option<fragment.core.ledger.org.OrgTerms>,
+}
+
+impl std.Json for Ledger {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("money", x.money)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Ledger.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        Ledger { money: f.need("money")?, org: .None }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a ledger")
+    }
+}
+
+/// A new person's ledger: a guest with no credit.
+pub fn Ledger.new(now_ms: i64) -> Ledger {
+    let money = Money {
+        plan: fragment.proto.ledger.Plan.Guest,
+        seat: fragment.proto.ledger.SeatState.Active,
+        seat_seq: 0,
+        overdraft: OVERDRAFT_DEFAULT,
+        month: Month.of(now_ms),
+        included_granted: 0,
+        included_left: 0,
+        purchased_left: 0,
+        read_only: false,
+        totals: Totals.default(),
+    }
+    let ledger = Ledger { money, org: .None }
+    ledger.assert_valid()
+    ledger
+}
+
+// Reads. Each sees the ledger as of `now_ms`, changing nothing.
+
+pub fn Ledger.money_at(me: Ledger, now_ms: i64) -> Money {
+    let money = me.money
+    money.roll(Month.of(now_ms))
+    money
+}
+
+/// Whether this ledger's current standing is a guest's (`permit::guest`),
+/// matching `/api/seat` (`orgs.rs`).
+pub fn Ledger.is_guest(me: Ledger, now_ms: i64) -> bool {
+    let money = me.money_at(now_ms)
+    fragment.core.permit.guest(money.plan, money.seat)
+}
+
+/// What this ledger tells its person (FIN-458; `said::standing`): its
+/// standing short of `Ok` for want of credit, with a pack to buy when
+/// packs are `sold` and they hold an active seat the registry gave them
+/// (a pack's buyer holds one: `PackBegin`; a deployment's default plan,
+/// which no registry pushed, `seat_seq` 0, is none); and what its
+/// agents' calls on shared keys cost in the last hour, past a step
+/// (`said::spending`; `spent_hour`, `uses::spent_hour` and when it
+/// falls below the first step, `uses::spent_until`). An org's
+/// ledger tells no one here.
+pub fn Ledger.said(me: Ledger, now_ms: i64, sold: bool, spent_hour: (i64, Option<i64>)) -> Vec<fragment.proto.notice.Notice> {
+    if me.org.is_some() {
+        return []
+    }
+    let money = me.money_at(now_ms)
+    let standing = money.standing()
+    let active_seat = (money.plan is .Seat | .SeatAlwaysOn) && money.seat == fragment.proto.ledger.SeatState.Active
+    let may_buy = sold && active_seat && money.seat_seq > 0
+    let notices: Vec<fragment.proto.notice.Notice> = []
+    if fragment.core.ledger.said.standing(standing, may_buy) is .Some(n) {
+        notices.push(n)
+    }
+    if standing == fragment.proto.ledger.Standing.Ok {
+        if fragment.core.ledger.said.low_credit(money.plan, active_seat, money.balance(), money.month.label(), money.totals.purchased, may_buy) is .Some(n) {
+            notices.push(n)
+        }
+    }
+    if fragment.core.ledger.said.spending(spent_hour.0, spent_hour.1) is .Some(n) {
+        notices.push(n)
+    }
+    notices
+}
+
+/// What the ledger keeps of what it last told its person (`told` in its
+/// meta): its notices as `said` says them, so whatever changes them is
+/// told to their pages once (`said::news`), its standing or anything
+/// else they say (a seat's Buy credit). As the route answers them.
+pub fn Ledger.told_key(me: Ledger, now_ms: i64, sold: bool, spent_hour: (i64, Option<i64>)) -> str {
+    shape.text(fragment.proto.notice.NoticeList { notices: me.said(now_ms, sold, spent_hour), changelog: .None })
+}
+
+pub fn Ledger.standing(me: Ledger, now_ms: i64) -> fragment.proto.ledger.Standing {
+    let money = me.money_at(now_ms)
+    match me.org {
+        .Some(_) => fragment.core.ledger.org.standing(money),
+        .None => money.standing(),
+    }
+}
+
+/// Whether this payer's money lets `spend` start (decisions 25, 27
+/// and 67). A spend in a fragment someone else owns also asks that
+/// owner's ledger `fragment_open`.
+pub fn Ledger.gate(me: Ledger, spend: Spend, now_ms: i64) fails { Refused } {
+    let money = me.money_at(now_ms)
+    match me.org {
+        .Some(_) => fragment.core.ledger.org.gate(money, spend)?,
+        .None => fragment.core.ledger.gate(money, spend)?,
+    }
+}
+
+/// Whether `fragment`, which this ledger's person owns, is still open
+/// this month to spenders other than its owner (decision 26): its
+/// charges are under its cap.
+pub fn Ledger.fragment_open(me: Ledger, fragment: str, now_ms: i64) needs { Store } fails { Refused } {
+    if !valid_id(fragment) {
+        fail invalid(Invalid.Id)
+    }
+    let month = me.money_at(now_ms).month
+    let spent = Store.spent(month, fragment)
+    let cap = (Store.cap(fragment) ?? CAP_DEFAULT)
+    if spent < cap {
+
+    } else {
+        fail Refused.CapReached { cap, spent }
+    }
+}
+
+/// May this spend start: `spend` by this payer, in `fragment` (when
+/// it is in one), `by_owner` when the spender is the fragment's owner
+/// or their agent acting for them. When this payer owns the fragment
+/// (or there is none), this is the whole answer; when another person
+/// owns it, that owner's ledger answers `fragment_open` too (an agent
+/// working for Skyler in Paul's fragment: Skyler pays, Paul's cap
+/// applies; decisions 26 and 36). Caps stop AI steps and agent turns,
+/// never writes or wakes. An org's fragments have no owner who passes
+/// their cap, and their AI steps stop at its budget too (decision 68).
+pub fn Ledger.may_spend(me: Ledger, spend: Spend, fragment: Option<str>, by_owner: bool, now_ms: i64) needs { Store } fails { Refused } {
+    me.gate(spend, now_ms)?
+    if me.org is .Some(terms) {
+        return terms.may_spend(me, spend, fragment, now_ms)?
+    }
+    match (spend, fragment, by_owner) {
+        (.AgentTurn | .AiStep, .Some(f), false) => me.fragment_open(f, now_ms)?,
+        _ => {},
+    }
+}
+
+/// The ledger now, with the version of `book`, the configured book its
+/// release charges with.
+pub fn Ledger.status(me: Ledger, now_ms: i64, book: fragment.core.price.book.PriceBook) -> fragment.proto.ledger.LedgerStatus needs { Store } {
+    let money = me.money_at(now_ms)
+    let fragments: Vec<fragment.proto.ledger.FragmentSpend> = []
+    for (name, spent) in move Store.spends(money.month, STATUS_FRAGMENTS) {
+        let cap = Store.cap(name) ?? CAP_DEFAULT
+        fragments.push(fragment.proto.ledger.FragmentSpend { fragment: name, spent_micros: spent, cap_micros: cap })
+    }
+    fragment.proto.ledger.LedgerStatus {
+        plan: money.plan,
+        seat: money.seat,
+        month: money.month.label(),
+        balance_micros: money.balance(),
+        included_micros: money.included_left,
+        included_granted_micros: money.included_granted,
+        purchased_micros: money.purchased_left,
+        reserved_micros: 0,
+        available_micros: available(money),
+        overdraft_micros: money.overdraft,
+        standing: money.standing(),
+        price_book: book.version,
+        fragments,
+    }
+}
+
+pub fn Ledger.totals(me: Ledger) -> Totals {
+    me.money.totals
+}
+
+/// When the Durable Object's alarm should run `sweep` next: once a
+/// `SWEEP_EVERY_MS`, to forget what is past `REF_KEEP_MS`.
+pub fn Ledger.next_sweep_ms(me: Ledger, now_ms: i64) -> i64 {
+    now_ms + SWEEP_EVERY_MS
+}
+
+pub fn Ledger.roll(mut me: Ledger, now_ms: i64) {
+    me.money.roll(Month.of(now_ms))
+}
+
+/// A charge to the balance, counted in its fragment's month.
+pub fn Ledger.charge(mut me: Ledger, amount: i64, fragment: Option<str>, month: Month) needs { Store } {
+    me.money.draw(amount)
+    if amount > 0 {
+        if fragment is .Some(f) {
+            Store.add_spent(month, f, amount)
+        }
+    }
+}
+
+/// The head's invariants. Every mutation checks them as it ends; the
+/// Durable Object checks them again after reading the head back.
+pub fn Ledger.assert_valid(me: Ledger) {
+    me.money.assert_valid()
+    if me.org.is_some() {
+        fragment.core.ledger.org.assert_valid(me.money)
+    }
+}
+
+// Commands: each idempotent by its id.
+
+/// Whether command `id` is new (`true`) or a replay of the same
+/// command (`false`); the same id with another body is refused.
+pub fn Ledger.admit(id: str, command: Command) -> bool needs { Store } fails { Refused } {
+    if !valid_id(id) {
+        fail invalid(Invalid.Id)
+    }
+    match Store.command(id) {
+        .None => true,
+        .Some(record) if record.command == command => false,
+        .Some(_) => fail Refused.ConflictingBody,
+    }
+}
+
+pub fn Ledger.done(mut me: Ledger, id: str, move command: Command, now_ms: i64) needs { Store } {
+    me.money.latch()
+    Store.put_command(id, CommandRecord { command, at_ms: now_ms })
+    me.assert_valid()
+}
+
+/// Purchased credit (Stripe's hook) or an operator's gift.
+pub fn Ledger.grant(mut me: Ledger, g: fragment.proto.ledger.GrantCredit, now_ms: i64) needs { Store } fails { Refused } {
+    me.roll(now_ms)
+    let command = Command.Grant(g.clone())
+    if !Ledger.admit(g.id, command)? {
+        return
+    }
+    if grant_invalid(g) is .Some(why) {
+        fail why
+    }
+    me.money.purchased_left += g.micros
+    me.money.totals.purchased += g.micros
+    me.done(g.id, move command, now_ms)
+
+}
+
+pub fn Ledger.set_plan(mut me: Ledger, c: fragment.proto.ledger.SetPlan, now_ms: i64) needs { Store } fails { Refused } {
+    me.persons_only()?
+    me.roll(now_ms)
+    let command = Command.SetPlan(c.clone())
+    if !Ledger.admit(c.id, command)? {
+        return
+    }
+    me.money.plan = c.plan
+    me.money.entitle()
+    me.done(c.id, move command, now_ms)
+
+}
+
+/// A seat's state, from the registry, its one writer (docs/billing.md).
+/// A change no newer than the last one applied (by `seq`) is refused as
+/// stale, naming the order the ledger is at, so a late `active` never
+/// undoes a `canceled`, and its sender learns it was not applied (a
+/// replay of one that was answers as it did).
+pub fn Ledger.set_seat(mut me: Ledger, c: fragment.proto.ledger.SetSeat, now_ms: i64) needs { Store } fails { Refused } {
+    me.persons_only()?
+    me.roll(now_ms)
+    let command = Command.SetSeat(c.clone())
+    if !Ledger.admit(c.id, command)? {
+        return
+    }
+    if c.seq == 0 {
+        fail invalid(Invalid.Order)
+    }
+    if c.seq <= me.money.seat_seq {
+        fail Refused.StaleSeat { current: me.money.seat_seq }
+    }
+    me.money.seat = c.seat
+    me.money.seat_seq = c.seq
+    me.money.entitle()
+    me.done(c.id, move command, now_ms)
+
+}
+
+/// An operator's overdraft for this person. It decides read-only
+/// afresh: an operator who raises it lets the fragments write again.
+pub fn Ledger.set_overdraft(mut me: Ledger, c: fragment.proto.ledger.SetOverdraft, now_ms: i64) needs { Store } fails { Refused } {
+    me.persons_only()?
+    me.roll(now_ms)
+    let command = Command.SetOverdraft(c.clone())
+    if !Ledger.admit(c.id, command)? {
+        return
+    }
+    if !((c.micros) >= 0 && (c.micros) <= OVERDRAFT_MAX) {
+        fail invalid(Invalid.Amount)
+    }
+    me.money.overdraft = c.micros
+    me.money.read_only = me.money.balance() <= -c.micros
+    me.done(c.id, move command, now_ms)
+
+}
+
+/// A fragment's cap, set by its owner on the owner's ledger.
+pub fn Ledger.set_cap(mut me: Ledger, c: fragment.proto.ledger.SetFragmentCap, now_ms: i64) needs { Store } fails { Refused } {
+    me.roll(now_ms)
+    let command = Command.SetCap(c.clone())
+    if !Ledger.admit(c.id, command)? {
+        return
+    }
+    if !valid_id(c.fragment) {
+        fail invalid(Invalid.Id)
+    }
+    if (c.micros is .Some(m) && !(m >= 0 && m <= CAP_MAX)) {
+        fail invalid(Invalid.Amount)
+    }
+    Store.set_cap(c.fragment, c.micros)
+    me.done(c.id, move command, now_ms)
+
+}
+
+// Meters: usage that already happened, charged once by reference.
+
+/// A batch on `payer`'s ledger (this one), its rows priced with `book`:
+/// the configured book of the release applying it (every call into a
+/// ledger is its own release's), kept once as a command
+/// (`book:<digest>`) the first time it prices a batch, for the audit.
+pub fn Ledger.meter(mut me: Ledger, payer: fragment.core.ledger.org.Payer, m: Meter, now_ms: i64, book: fragment.core.price.book.PriceBook) -> Metered needs { Store } fails { Refused } {
+    assert (try book.validate()).is_ok() // a ledger charges with a valid book
+    assert (payer is .Org(_)) == me.is_org() // a ledger is metered as its own payer's
+    me.roll(now_ms)
+    if !valid_id(m.batch) {
+        fail invalid(Invalid.Id)
+    }
+    if m.rows.is_empty() || m.rows.len() > BATCH_ROWS_MAX {
+        fail invalid(Invalid.Rows)
+    }
+    let digest = std.enc.hex_str(std.crypto.sha256(shape.bytes(m.rows)))
+    if Store.batch(m.batch) is .Some(record) {
+        return if record.digest == digest { record.answer } else { fail Refused.ConflictingBody }
+    }
+    // an org's plan is a guest's, and it pays
+    if me.money.plan == fragment.proto.ledger.Plan.Guest && me.org.is_none() {
+        fail Refused.GuestPayer
+    }
+    let id = "book:${book.digest()}"
+    if Store.command(id).is_none() {
+        Store.put_command(id, CommandRecord { command: Command.SetBook(SetPriceBook { id: id.clone(), book: book.clone() }), at_ms: now_ms })
+    }
+    let charged_before = me.money.totals.charged
+    let answer = Metered.default()
+    let at_ms = now_ms
+    // bounded by BATCH_ROWS_MAX, checked above
+    for index in 0..m.rows.len() { let row = m.rows[index];
+        match (try me.meter_row(payer, row, now_ms, book)) {
+            .Ok(.Some(charge)) => {
+                answer.charged += charge
+                answer.rows_new += 1
+            }
+            .Ok(.None) => answer.rows_before += 1,
+            .Err(why) => answer.refused.push(RowRefused { index: index.to_u32(), why }),
+        }
+        at_ms = std.num.max(at_ms, row.at_ms)
+    }
+    assert me.money.totals.charged - charged_before == answer.charged // a batch charges what its new rows did
+    assert answer.rows_new.to_u64() + answer.rows_before.to_u64() + answer.refused.len() == m.rows.len() // every row has an outcome
+    Store.put_batch(m.batch, BatchRecord { digest, answer: answer.clone(), at_ms })
+    me.money.latch()
+    me.assert_valid()
+    answer
+}
+
+/// One row: `Some(charge)` when charged now, `None` when an earlier
+/// batch charged it with the same body.
+pub fn Ledger.meter_row(mut me: Ledger, payer: fragment.core.ledger.org.Payer, row: MeterRow, now_ms: i64, book: fragment.core.price.book.PriceBook) -> Option<i64> needs { Store } fails { Refused } {
+    if me.org.is_some() && !fragment.core.ledger.org.orgs_row(row) {
+        fail Refused.PersonsOnly
+    }
+    if !valid_id(row.reference) || !valid_names(row) {
+        fail invalid(Invalid.Id)
+    }
+    row.usage.validate() catch { fault => fail invalid(Invalid.Usage(fault)) }
+    if row.at_ms < 0 || row.at_ms > now_ms + CLOCK_SKEW_MS {
+        fail invalid(Invalid.Time)
+    }
+    if row.at_ms < now_ms - REF_KEEP_MS {
+        fail Refused.Stale
+    }
+    match Store.entry(row.reference) {
+        .None => {}
+        .Some(.Row { row: first, .. }) if first == row => return .None,
+        // another body under this reference, or a record from before
+        .Some(_) => fail Refused.ConflictingBody,
+    }
+    let (priced, charge) = row_charge(row.usage, covers(payer, row.computer), book, me.money.plan) catch { e => fail Refused.from_price_error(e) }
+    // a row counts in its own month: a late one from last month does
+    // not spend this month's cap
+    me.charge(charge, row.fragment, Month.of(row.at_ms))
+    Store.put_entry(row.reference, Entry.Row { row: row.clone(), priced, charge, book: book.version })
+    .Some(charge)
+}
+
+/// Forgets what is past `REF_KEEP_MS`. The Durable Object's alarm runs
+/// it at `next_sweep_ms`.
+pub fn Ledger.sweep(mut me: Ledger, now_ms: i64) -> Swept needs { Store } {
+    me.roll(now_ms)
+    let horizon = now_ms - REF_KEEP_MS
+    let forgotten = if horizon > 0 { Store.prune(horizon, Month.of(horizon)) } else { 0 }
+    me.money.latch()
+    me.assert_valid()
+    Swept { forgotten }
+}

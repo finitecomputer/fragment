@@ -1,0 +1,52 @@
+namespace fragment.identity_door.person
+
+priv const ISSUER: str = "https://idp.example.ts.net"
+
+priv fn token(email: Option<str>, verified: bool) -> fragment.identity_door.oidc.Verified {
+    fragment.identity_door.oidc.Verified { subject: "userid:7", email: email.clone(), email_verified: verified }
+}
+
+priv fn vouched() -> Vouched {
+    base.sure((try Vouched.new(["example.com"])), "a domain")
+}
+
+/// Goal: an email the provider verified, or one in a vouched domain,
+/// signs in, lower case, keyed by the issuer and sub together.
+test "a verified or vouched mailbox signs in" {
+    let p = person_of(ISSUER, token(.Some(" Grace@Example.com "), false), "email", vouched())?
+    assert p.email == "grace@example.com" // vouched for (tsidp sends no email_verified)
+    assert p.subject == subject_of(ISSUER, "userid:7")
+    assert person_of(ISSUER, token(.Some("jo@other.org"), true), "email", vouched())?.email == "jo@other.org" // verified by the provider
+    assert subject_of(ISSUER, "userid:7") != subject_of("https://dex.corp.example", "userid:7") // another provider's sub is another subject
+}
+
+/// Goal: no email, no mailbox, or an address neither verified nor
+/// vouched for, signs no one in; nothing is guessed.
+test "other emails are refused" {
+    let v = vouched()
+    assert (try person_of(ISSUER, token(.None, true), "email", v)) == .Err(EmailRefused.Absent { claim: "email" })
+    assert (try person_of(ISSUER, token(.Some("  "), true), "email", v)) == .Err(EmailRefused.Absent { claim: "email" })
+    assert (try person_of(ISSUER, token(.Some("alice@github"), true), "email", v)) == .Err(EmailRefused.NotMailbox("alice@github")) // verified or not, no mailbox
+    assert (try person_of(ISSUER, token(.Some("bob@passkey"), false), "email", v)) == .Err(EmailRefused.NotMailbox("bob@passkey"))
+    assert (try person_of(ISSUER, token(.Some("bob@other.org"), false), "email", v)) == .Err(EmailRefused.Unverified("bob@other.org"))
+    assert (try person_of(ISSUER, token(.Some("bob@sub.example.com"), false), "email", v)) == .Err(EmailRefused.Unverified("bob@sub.example.com")) // a parent domain vouches for no subdomain
+    assert (try person_of(ISSUER, token(.Some("${std.text.repeat("a", LOCAL_PART_BYTES_MAX + 1)}@example.com"), true), "email", v)).is_err()
+}
+
+/// Goal: `email_verified` speaks for the `email` claim alone. An address
+/// read from another claim signs in only in a vouched domain, whatever
+/// the token says it verified.
+test "email verified speaks for email alone" {
+    let v = vouched()
+    assert (try person_of(ISSUER, token(.Some("jo@other.org"), true), "preferred_username", v)) == .Err(EmailRefused.Unverified("jo@other.org"))
+    assert person_of(ISSUER, token(.Some("grace@example.com"), true), "preferred_username", v)?.email == "grace@example.com" // vouched for
+}
+
+/// Goal: a vouched domain that is no mail domain is refused at start.
+test "vouched domains are mail domains" {
+    assert (try Vouched.new(["github"])) == .Err(DomainError.NotMailDomain("github"))
+    assert (try Vouched.new(["@example.com"])) == .Err(DomainError.NotMailDomain("@example.com"))
+    let many: Vec<str> = seq.repeat("example.com", VOUCHED_DOMAINS_MAX + 1)
+    assert (try Vouched.new(many)) == .Err(DomainError.TooMany)
+    assert Vouched.new([" Example.COM "])?.vouches("a@example.com")
+}

@@ -1,0 +1,769 @@
+/// Hermes' Relay wire, as Hermes v0.21.5 (tag `v2026.9.24`, contract
+/// version 1) speaks it, read from its `gateway/relay/` (docs/bridge.md,
+/// "Hermes' Relay"; its code wins over its contract document). Pure:
+/// frames in, frames out.
+///
+/// Frames are JSON objects, one per line, each ending with `\n`, each under
+/// `limits::FRAME_MAX_BYTES`. Hermes dials; the bridge is its connector.
+namespace fragment.bridge.runtime.relay.wire
+
+/// The contract this connector speaks.
+pub const CONTRACT_VERSION: u64 = 1
+/// The platform the descriptor names: Hermes' own generic `relay`, so none
+/// of its per-platform branches (Slack's threads, Telegram's emoji) apply.
+pub const PLATFORM: str = "relay"
+/// A dial's token is good this much past its `exp` (the guest's own clock,
+/// so this is only a safety margin).
+pub const TOKEN_SKEW_S: i64 = 120
+priv const TOKEN_MAX_BYTES: u64 = 1024
+/// The longest reply Hermes sends in one message (it splits longer ones).
+pub const MESSAGE_MAX_CHARS: u64 = 16_000
+/// What Hermes appends to a message while it streams by edits.
+pub const CURSOR: str = " ▉"
+/// The reactions that bracket a turn: `👀` on as it starts, off as it
+/// ends, then `✅` or `❌` (Hermes has no other end-of-turn signal): its
+/// `RelayAdapter` processing hooks, with `_ACK_EMOJI_DEFAULT`, which every
+/// platform but Telegram gets.
+pub const STARTED: str = "👀"
+pub const DONE: str = "✅"
+pub const FAILED: str = "❌"
+
+/// The ops this connector takes (the descriptor's `supported_ops`). Of
+/// decision 21's list, `task_card` exists in v0.21.5 but Hermes sends it
+/// for Slack chats only (`run_turn.py`: `source.platform == SLACK`), so
+/// steps come from its tool hooks (`observed_tool`); `follow_up` is
+/// Discord's interaction tokens. Neither is advertised.
+pub const SUPPORTED_OPS: [str; 9] = ["send", "edit", "delete", "typing", "react", "draft", "prompt", "send_media", "get_chat_info"]
+
+/// The Authorization a gateway dials with: `Bearer
+/// base64url(id:exp:hex(HMAC-SHA256(secret, "id:exp")))`, unpadded (its
+/// `gateway/relay/auth.py`).
+pub fn token(gateway_id: str, secret: str, exp: i64) -> str {
+    let signed = "$gateway_id:$exp"
+    let sig = fragment.bridge.records.hex(mac(secret, signed))
+    base64.encode_url(std.bytes.of_str("$signed:$sig"))
+}
+
+priv fn mac(secret: str, msg: str) -> Vec<u8> {
+    std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(msg)).to_vec()
+}
+
+/// Why a dial is refused: closed 4401, `expired` for a token past its time
+/// (Hermes dials again), `unauthorized` otherwise (after a handshake once,
+/// Hermes stops: its secret was revoked).
+@derive(Copy, Eq)
+pub enum Refused {
+    Expired,
+    Unauthorized,
+}
+
+pub fn Refused.reason(move me: Refused) -> str {
+    match me {
+        .Expired => "expired",
+        .Unauthorized => "unauthorized",
+    }
+}
+
+priv fn unhex(s: str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    for i in 0..s.len() / 2 {
+        out.push((try ints.u8_radix(base.part(s, i * 2, i * 2 + 2)?, 16)).ok()?)
+    }
+    .Some(out)
+}
+
+/// Checks an `Authorization` header: a token for `gateway_id` under
+/// `secret`, not past its `exp` by more than the skew.
+pub fn verify(header: Option<str>, gateway_id: str, secret: str, now_s: i64) fails { Refused } {
+    let token = (header.clone().and_then({ move h => (try h.strip_prefix("Bearer ")).ok() }).filter({ t => t.len() <= TOKEN_MAX_BYTES }) ?? fail Refused.Unauthorized)
+    let raw = base64.decode_url(base.trim_end(token, "=")) catch { _ => fail Refused.Unauthorized }
+    let raw = std.text.from_utf8_slice(raw) catch { _ => fail Refused.Unauthorized }
+    // from the right: the signature, the expiry, and what is left
+    let (rest, sig) = (base.rsplit_once(raw, ":") ?? fail Refused.Unauthorized)
+    let (payload, exp) = (base.rsplit_once(rest, ":") ?? fail Refused.Unauthorized)
+    let exp = (nums.read_i64(exp) ?? fail Refused.Unauthorized)
+    let sig = (unhex(sig) ?? fail Refused.Unauthorized)
+    let signed_by_secret = std.crypto.ct_eq(mac(secret, "$payload:$exp"), sig)
+    if !signed_by_secret || payload != gateway_id {
+        fail Refused.Unauthorized
+    }
+    if exp != 0 && now_s > exp + TOKEN_SKEW_S {
+        fail Refused.Expired
+    }
+
+}
+
+/// A frame from the gateway.
+@derive(Eq)
+pub enum FromGateway {
+    /// One per fronted identity on each dial: answer with a descriptor.
+    Hello,
+    /// An action, answered by `outbound_result` under the same id (Hermes
+    /// waits 30 s for it).
+    Outbound { request_id: str, action: Action },
+    /// It took a delivered inbound (its handler returned).
+    InboundAck { buffer_id: str },
+    /// It is going away on purpose: answer `going_idle_ack`.
+    GoingIdle,
+    /// A type this connector does not read (`interrupt`: a `/stop` typed in
+    /// Hermes' own UI; the contract adds types additively).
+    Other(str),
+}
+
+/// An action Hermes asks for.
+@derive(Eq)
+pub enum Action {
+    /// A new message: a reply when it answers a message (`reply_to`, or
+    /// the metadata's `reply_to_message_id`, or a final's `notify`), else
+    /// its tool progress. `reply_to`: the message it answers, when it names
+    /// one.
+    Send { chat: str, content: str, reply: bool, reply_to: Option<str> },
+    /// The whole text of a message it sent, again.
+    Edit { chat: str, message_id: str, content: str },
+    /// A message it sent, taken back.
+    Delete { chat: str, message_id: str },
+    Typing { chat: str },
+    /// A reaction on a message of the chat's.
+    React { chat: str, message_id: str, emoji: str, remove: bool },
+    /// A streamed reply's text so far; `final` seals it (only for Slack's
+    /// stream-is-the-message chats: elsewhere the final is a `send`).
+    Draft { chat: str, draft_id: u64, content: str, done: bool },
+    /// A question with buttons; its answer is an inbound `prompt_response`.
+    /// `clarify`: the model's own question (`prompt_kind: "clarify"`), not
+    /// an approval.
+    Prompt { chat: str, prompt_id: str, content: str, options: Vec<fragment.bridge.records.PromptOption>, timeout_s: Option<u64>, clarify: bool },
+    /// A file, uploaded to `/relay/media` first (`source_url`).
+    SendMedia { chat: str, media_kind: str, source_url: str, caption: str, filename: Option<str> },
+    GetChatInfo { chat: str },
+    /// An op this connector does not take: answered `{success: false}`.
+    Unsupported { op: str },
+}
+
+/// The frames in one WebSocket message: one JSON object a line. A line that
+/// is not one is an error of its own; the rest still count.
+pub fn frames(text: str) -> Vec<Result<FromGateway, str>> {
+    let out: Vec<Result<FromGateway, str>> = []
+    for l in text.split("\n") {
+        let l = base.trim(l)
+        if l.is_empty() {
+            continue
+        }
+        match (try frame(l)) {
+            .Ok(f) => out.push(.Ok(f)),
+            .Err(e) => out.push(.Err("$e")),
+        }
+    }
+    out
+}
+
+priv fn frame(line: str) -> FromGateway fails { base.Oops } {
+    let v: std.json.Value = std.json.decode(line) catch { e => fail base.oops("not JSON: $e") }
+    match js.at(v, "type").as_str() {
+        .Some("hello") => FromGateway.Hello,
+        .Some("inbound_ack") => FromGateway.InboundAck { buffer_id: (js.at(v, "bufferId").as_str() ?? fail base.oops("inbound_ack names no bufferId")) },
+        .Some("going_idle") => FromGateway.GoingIdle,
+        .Some("outbound") => {
+            let request_id = (js.at(v, "requestId").as_str() ?? fail base.oops("outbound names no requestId"))
+            FromGateway.Outbound { request_id, action: action(js.at(v, "action")) }
+        }
+        .Some(other) => FromGateway.Other("$other"),
+        .None => fail base.oops("a frame with no type"),
+    }
+}
+
+/// A prompt's options. A clarify's "Other" (`other`: Hermes' ids are
+/// positional, `c0`… then `other`) is answered in words.
+priv fn options(v: std.json.Value, clarify: bool) -> Vec<fragment.bridge.records.PromptOption> {
+    let .Some(items) = js.array(v) else { return [] }
+    (seq.filter_map(items, { o =>
+            let id = "${js.at(o, "id").as_str()?}"
+            let label = "${(js.at(o, "label").as_str() ?? id)}"
+            let style = js.at(o, "style").as_str().filter({ s => !s.is_empty() })
+            let words = clarify && id == "other"
+            .Some(fragment.bridge.records.PromptOption { id, label, style, words, computer: false })
+        }))
+}
+
+/// A field's text, empty when it has none.
+priv fn text_at(a: std.json.Value, k: str) -> str {
+    (js.at(a, k).as_str() ?? "").clone()
+}
+
+priv fn action(a: std.json.Value) -> Action {
+    let op = text_at(a, "op")
+    match op {
+        "send" => {
+            let reply_to = base.either(js.at(a, "reply_to").as_str(), js.at(js.at(a, "metadata"), "reply_to_message_id").as_str())
+            let reply = reply_to.is_some() || js.at(js.at(a, "metadata"), "notify") == js.yes(true)
+            Action.Send { chat: text_at(a, "chat_id"), content: text_at(a, "content"), reply, reply_to }
+        }
+        "edit" => Action.Edit { chat: text_at(a, "chat_id"), message_id: text_at(a, "message_id"), content: text_at(a, "content") },
+        "delete" => Action.Delete { chat: text_at(a, "chat_id"), message_id: text_at(a, "message_id") },
+        "typing" => Action.Typing { chat: text_at(a, "chat_id") },
+        "react" => Action.React { chat: text_at(a, "chat_id"), message_id: text_at(a, "message_id"), emoji: text_at(a, "emoji"), remove: js.at(a, "remove") == js.yes(true) },
+        "draft" => Action.Draft { chat: text_at(a, "chat_id"), draft_id: (js.at(a, "draft_id").as_u64() ?? 0), content: text_at(a, "content"), done: js.at(a, "final") == js.yes(true) },
+        "prompt" => {
+            // a clarify with choices asks `❓ <question>`: the card shows the question
+            let clarify = text_at(a, "prompt_kind") == "clarify"
+            let content = text_at(a, "content")
+            let content = if clarify { (question(content) ?? content) } else { content }
+            Action.Prompt { chat: text_at(a, "chat_id"), prompt_id: text_at(a, "prompt_id"), content, options: options(js.at(a, "options"), clarify), timeout_s: js.at(a, "timeout_s").as_u64(), clarify }
+        }
+        "send_media" => Action.SendMedia {
+            chat: text_at(a, "chat_id"),
+            media_kind: text_at(a, "media_kind"),
+            source_url: text_at(a, "source_url"),
+            caption: text_at(a, "content"),
+            filename: js.at(a, "filename").as_str(),
+        },
+        "get_chat_info" => Action.GetChatInfo { chat: text_at(a, "chat_id") },
+        _ => Action.Unsupported { op },
+    }
+}
+
+priv fn line(move v: std.json.Value) -> str {
+    let out = "${std.json.encode(v)}"
+    out.push("\n")
+    out
+}
+
+/// The answer to each `hello`: the gateway's required keys and the ops
+/// this connector takes. Draft streaming on, so a reply streams as `draft`
+/// frames and its final arrives as one `send`.
+pub fn descriptor() -> str {
+    line(js.obj([
+        ("type", js.text("descriptor")),
+        ("descriptor", js.obj([
+            ("contract_version", js.of(CONTRACT_VERSION)),
+            ("platform", js.of(PLATFORM)),
+            ("label", js.text("Fragment")),
+            ("max_message_length", js.of(MESSAGE_MAX_CHARS)),
+            ("supports_draft_streaming", js.yes(true)),
+            ("supports_edit", js.yes(true)),
+            ("supports_threads", js.yes(false)),
+            ("markdown_dialect", js.text("markdown")),
+            ("len_unit", js.text("chars")),
+            ("supported_ops", js.all(SUPPORTED_OPS)),
+        ])),
+    ]))
+}
+
+pub fn result(request_id: str, move result: std.json.Value) -> str {
+    line(js.obj([("type", js.text("outbound_result")), ("requestId", js.of(request_id)), ("result", js.of(result))]))
+}
+
+pub fn going_idle_ack() -> str {
+    line(js.obj([("type", js.text("going_idle_ack"))]))
+}
+
+/// An agent's profile's directory, under Hermes' home: its sessions
+/// (`state.db`) and the rest of its memory.
+pub fn profile_dir(home: str, agent_fragment: str) -> str {
+    paths.join(paths.join(home, "profiles"), profile(agent_fragment))
+}
+
+/// A Hermes profile id for an agent fragment (`^[a-z0-9][a-z0-9_-]{0,63}$`,
+/// Hermes' `PROFILE_ID_RE`): its name, which is one already (`juniper--k3x9`),
+/// any other character as `-`. A name that does not fit is cut and keeps a
+/// hash of the whole, so two agents never share a profile.
+pub fn profile(agent_fragment: str) -> str {
+    let out = std.text.ascii_lower_str(base.map_chars(agent_fragment, { c => if alnum(c) || c == '_' || c == '-' { c } else { std.text.Char('-') } }))
+    if base.find_where(out, { c => alnum(c) }) != .Some(0) {
+        out = "a$out"
+    }
+    // Hermes reserves a few names; ours always hold a `-` (`label-user`),
+    // but a hand-made one may not.
+    if (out is "hermes" | "default" | "test" | "tmp" | "root" | "sudo" | "main") {
+        out.push("-agent")
+    }
+    if out.len() > 64 {
+        let digest = std.crypto.sha256(std.bytes.of_str(agent_fragment))
+        out = "${out[..55]}-${fragment.bridge.records.hex(digest)[..8]}"
+    }
+    assert valid_profile(out) // a profile id: {out}
+    out
+}
+
+/// `char::is_ascii_alphanumeric`.
+priv fn alnum(c: std.text.Char) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+pub fn valid_profile(p: str) -> bool {
+    let first_ok = base.find_where(p, { c => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') }) == .Some(0)
+    first_ok && p.len() <= 64 && base.every_char(p, { c => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' })
+}
+
+/// The chat id Hermes is given: the chat fragment and the agent, so two
+/// agents in one chat are two chats to Hermes (its adapter keeps per-chat
+/// state by this id alone), and the room of the agent's door it was said
+/// in, if any (`TurnStart::room`): a session of its own each.
+pub fn chat_id(fragment: str, agent_fragment: str, room: Option<str>) -> str {
+    match room {
+        .Some(room) => "$fragment/$agent_fragment/$room",
+        .None => "$fragment/$agent_fragment",
+    }
+}
+
+/// The chat fragment and agent of a chat id (its room aside).
+pub fn split_chat_id(chat: str) -> Option<(str, str)> {
+    let (f, rest) = base.split_once(chat, "/")?
+    let a = match base.split_once(rest, "/") { .Some((a, _)) => a, .None => rest }
+    (if (!f.is_empty() && !a.is_empty()) { .Some((f, a)) } else { .None })
+}
+
+/// The room of a chat id, if it names one (`chat_id`).
+pub fn room_of_chat_id(chat: str) -> Option<str> {
+    let (_, rest) = base.split_once(chat, "/")?
+    let (_, room) = base.split_once(rest, "/")?
+    if fragment.bridge.records.valid_token(room, 64) { .Some(room) } else { .None }
+}
+
+/// The session Hermes keeps for one agent's chat: one per chat, shared by
+/// everyone in it (`group_sessions_per_user: false`), in its profile's
+/// namespace (Hermes' `build_session_key`).
+pub fn session_key(profile: str, chat: str) -> str {
+    let ns = match profile {
+        "" | "default" => "main",
+        "main" => "main~",
+        p => "$p",
+    }
+    "agent:$ns:$PLATFORM:group:$chat"
+}
+
+/// Stops a chat's running turn (never a `/stop` message: one while the
+/// session is busy stalls Hermes' reader).
+pub fn interrupt(profile: str, chat: str) -> str {
+    line(js.obj([
+        ("type", js.text("interrupt_inbound")),
+        ("session_key", js.of(session_key(profile, chat))),
+        ("chat_id", js.of(chat)),
+    ]))
+}
+
+/// A message of a chat's, as Hermes reads it.
+@derive(Eq)
+pub struct Inbound {
+    pub chat: str,
+    pub chat_name: str,
+    /// The profile that answers it (Hermes' multiplexed gateway routes on it).
+    pub profile: str,
+    /// Its id to Hermes, who drops one delivered twice by it.
+    pub message_id: str,
+    pub user_id: str,
+    pub user_name: str,
+    pub text: str,
+    /// Re-hosted attachments: `(url, media type)`.
+    pub media: [(str, str)],
+    /// What the turn is told before its message, read-only: the platform's
+    /// note after a cut turn (crate::note). Carried as the inbound's
+    /// `context` (the contract's channel context, "reference only: it never
+    /// triggers the agent"), which Hermes renders before the message as
+    /// `[Recent channel messages]\n…\n\n[New message]\n[name] text`
+    /// (`gateway/relay/ws_transport.py`, `_render_relay_context`;
+    /// `gateway/run_inbound.py`, `_prefix_inbound_sender_context`): never
+    /// the person's words, so never attributed to them.
+    pub context: Option<str>,
+    /// Its text is a command of the runtime's menu (relay/menu.rs), said as
+    /// it is; a message's never reads as one.
+    pub command: bool,
+    /// The message it quotes: Hermes' quoted reply (`reply_to_message_id`,
+    /// `reply_to: {text, is_own}`), which it renders before the message as
+    /// `[Replying to: "<text>"]` (`[Replying to your previous message: …]`
+    /// for its own; `gateway/run_inbound.py`,
+    /// `_prepend_inbound_reply_context`).
+    pub quote: Option<fragment.bridge.runtime.Quote>,
+    /// What its chat is, said as the chat's topic (`source.chat_topic`):
+    /// Hermes renders it in that chat's session context, in its system
+    /// prompt (`**Channel Topic:** …`, `gateway/session.py`,
+    /// `build_session_context_prompt`), pinned per session and rendered
+    /// again only when it changes. Its owner's SimpleX chat alone has one
+    /// (`SIMPLEX_TOPIC`), on every inbound there, so the pin holds.
+    pub topic: Option<str>,
+}
+
+/// What an agent is told of its owner's SimpleX chat, in that chat alone
+/// (`TurnStart::simplex`): a fact, which Hermes' session context reads as
+/// a label (never an instruction; the rule never to set SimpleX up is the
+/// relay hint's, hermes-boot's `SIMPLEX`). Once in that chat's system
+/// prompt, never beside each message (a voice memo's transcript, which
+/// Hermes puts before the message and its context, stays the message's).
+pub const SIMPLEX_TOPIC: str = "Your owner's SimpleX: what you say here reaches their phone."
+
+/// The topic of a chat that is (or is not) its owner's SimpleX chat.
+pub fn topic(simplex: bool) -> Option<str> {
+    (if simplex { .Some(SIMPLEX_TOPIC) } else { .None })
+}
+
+/// A delivery, buffered until the gateway acks it: a group message, so
+/// Hermes reads it as `[name] …` in the chat's one session. A leading `/`
+/// is a command to Hermes (`/new` would reset the session), so a message's
+/// is kept from reading as one: only a command of the menu, which the
+/// agent's owner sent as one (`{kind: "command"}`), is said as it is.
+pub fn inbound(m: Inbound, buffer_id: str) -> str {
+    let text = match !m.command && base.trim_left(m.text).starts_with("/") {
+        true => "\u{200b}${m.text}",
+        false => "${m.text}",
+    }
+    line(event(m, buffer_id, text, .None))
+}
+
+/// The answer to a side question (`/btw`, relay/menu.rs), which Hermes sends
+/// as a message answering nothing once its auxiliary call is done: its
+/// first line `💬 /btw: "<question>"` (`gateway.btw.answer`), or `❌ /btw
+/// failed: …` (`gateway.btw.failed`), the glyph and `/btw` in every locale
+/// of v0.21.6. A message of its own, never a running turn's progress.
+pub fn btw_answer(text: str) -> bool {
+    let lines = base.trim_left(text).lines()
+    let first = if lines.is_empty() { "" } else { lines[0].clone() }
+    (first.starts_with("💬") || first.starts_with("❌")) && first.contains("/btw")
+}
+
+/// A prompt's answer: a structured `prompt_response` Hermes resolves
+/// mid-turn, never dispatched as chat. `text` is the option as Hermes' own
+/// buttons send it.
+pub fn prompt_answer(m: Inbound, buffer_id: str, prompt_id: str, option_id: str) -> str {
+    line(event(m, buffer_id, "/$option_id", .Some(js.obj([("prompt_id", js.of(prompt_id)), ("option_id", js.of(option_id))]))))
+}
+
+priv fn event(m: Inbound, buffer_id: str, text: str, prompt_response: Option<std.json.Value>) -> std.json.Value {
+    let event = js.obj([
+        ("text", js.of(text)),
+        ("message_id", js.of(m.message_id)),
+        ("source", js.obj([
+            ("platform", js.of(PLATFORM)),
+            ("chat_id", js.of(m.chat)),
+            ("chat_type", js.text("group")),
+            ("chat_name", js.of(m.chat_name)),
+            ("user_id", js.of(m.user_id)),
+            ("user_name", js.of(m.user_name)),
+            ("profile", js.of(m.profile)),
+            ("message_id", js.of(m.message_id)),
+        ])),
+    ])
+    if m.topic is .Some(t) {
+        let inner = js.at(event, "source"); js.put(mut inner, "chat_topic", js.of(t)); js.put(mut event, "source", inner)
+    }
+    if !m.media.is_empty() {
+        js.put(mut event, "media_urls", js.of(seq.map(m.media, { pair => let (u, _) = pair; u.clone() })))
+        js.put(mut event, "media", js.of(seq.map(m.media, { pair => let (u, t) = pair; js.obj([("url", js.of(u)), ("mime", js.of(t))]) })))
+    }
+    // one item with no source: Hermes renders it as the text alone
+    if m.context.clone().filter({ n => !base.trim(n).is_empty() }) is .Some(note) {
+        js.put(mut event, "context", js.list([js.obj([("text", js.of(note))])]))
+    }
+    if m.quote is .Some(q) {
+        js.put(mut event, "reply_to_message_id", js.of(q.id))
+        js.put(mut event, "reply_to", js.obj([("text", js.of(q.text)), ("is_own", js.of(q.own))]))
+    }
+    if prompt_response is .Some(pr) {
+        js.put(mut event, "prompt_response", pr.clone())
+    }
+    js.obj([("type", js.text("inbound")), ("bufferId", js.of(buffer_id)), ("event", js.of(event))])
+}
+
+/// What a Stop answers a clarify waiting on its person with (one asked in
+/// words, or a card of choices): Hermes' own word for skipping a question
+/// (v0.21.6's `clarify_gateway.SKIP_WORD`, which any clarify takes, choices
+/// or none). Its wait never reads an interrupt, so without an answer the
+/// interrupted turn would wait out the clarify's timeout; answered, it
+/// lets go and the turn ends.
+pub const STOP_WORDS: str = "skip"
+
+/// Hermes asking its person something to answer in words, as Relay carries
+/// it: an open `clarify` (the base adapter's `❓ <question>`, its choices
+/// numbered when it has some) or, after "Other" on a clarify's card,
+/// `✏️ Type your answer:`. Read by the glyph alone: the words are English
+/// in v0.21.5, and upstream's translations (`locales/`) keep each glyph.
+/// The words to show for it; `None` for any other message. Hermes takes
+/// the person's next message as the answer (its gateway's clarify
+/// intercept), even while the turn runs.
+pub fn question(text: str) -> Option<str> {
+    let t = base.trim_left(text)
+    let asked = base.trim(base.either((try t.strip_prefix("❓")).ok(), (try t.strip_prefix("✏️")).ok())?)
+    (if (!asked.is_empty()) { .Some("$asked") } else { .None })
+}
+
+/// The glyphs Hermes v0.21.6's gateway starts its notices with, and what
+/// each is about: every message it sends mid-turn that is neither a reply
+/// nor tool progress (its status and warning rails, its busy acks, a
+/// prompt's acks, its self-improvement review), read from its `gateway/`,
+/// `agent/` and `locales/en.yaml`. No tool's emoji is among them (its
+/// registry's, and `⚙️`/`⚡`, its default ones), so no progress line reads
+/// as one. Nor are its words on a person's own message (`⏩` a steer's,
+/// `↪` a redirect's) and a side question's answer (`💬 /btw: …`): those
+/// are messages of their own (`act`'s asides, before any notice). Longest
+/// first: `⚠️` before `⚠`.
+priv const NOTICES: [(str, fragment.bridge.records.NoticeCategory); 17] = [
+    // its self-improvement review (`display.review.summary_callback`)
+    ("💾", fragment.bridge.records.NoticeCategory.Memory),
+    // its inactivity warning ("I seem to be stuck"), a sub-agent's failure
+    // (`format_subagent_failure_line`), its agent's warnings
+    ("⚠️", fragment.bridge.records.NoticeCategory.Warning),
+    ("⚠", fragment.bridge.records.NoticeCategory.Warning),
+    // a denied approval's ack, and failures
+    ("❌", fragment.bridge.records.NoticeCategory.Warning),
+    ("⛔", fragment.bridge.records.NoticeCategory.Warning),
+    // busy acks ("⏳ Compressing context"), waits, expiries, timeouts
+    ("⏳", fragment.bridge.records.NoticeCategory.Info),
+    ("⌛", fragment.bridge.records.NoticeCategory.Info),
+    ("⏱️", fragment.bridge.records.NoticeCategory.Info),
+    ("⏱", fragment.bridge.records.NoticeCategory.Info),
+    // an approval's or a choice's ack ("✅ Approved once"), compaction done
+    ("✅", fragment.bridge.records.NoticeCategory.Info),
+    ("✓", fragment.bridge.records.NoticeCategory.Info),
+    // context compaction's status
+    ("🗜️", fragment.bridge.records.NoticeCategory.Info),
+    ("📦", fragment.bridge.records.NoticeCategory.Info),
+    ("💤", fragment.bridge.records.NoticeCategory.Info),
+    ("ℹ️", fragment.bridge.records.NoticeCategory.Info),
+    ("ℹ", fragment.bridge.records.NoticeCategory.Info),
+    // a cancelled clarify
+    ("↩️", fragment.bridge.records.NoticeCategory.Info),
+]
+
+/// A message of Hermes' that is a notice (`NOTICES`, by its leading
+/// glyph): what it is about, and its words without the glyph; `None` for
+/// any other.
+pub fn notice(text: str) -> Option<(fragment.bridge.records.NoticeCategory, str)> {
+    let t = base.trim_left(text)
+    let (glyph, category) = seq.find(NOTICES, { pair => let (g, _) = pair; t.starts_with(g) })?
+    let words = base.trim(base.trim_start(t[glyph.len()..], "️"))
+    (if (!words.is_empty()) { .Some((category, "$words")) } else { .None })
+}
+
+/// What Hermes v0.21.7 says in place of a reply when its model answered
+/// only a silence marker (exactly `[SILENT]`, `gateway/response_filters.py`)
+/// for a message it judges needed one: `_unexpected_silence_reply`
+/// (`gateway/run_turn.py`), `gateway.errors.unexpected_silence` in its
+/// `locales/en.yaml` (the image sets no language). A turn may stay silent
+/// only when the message was addressed to someone else (an event's
+/// `reply_expected: false`) or is Hermes' own machinery; Relay carries
+/// neither (its `_event_from_wire` reads no `reply_expected`, which only
+/// Slack's own adapter sets, nor `internal`: v0.21.7, and upstream's main on
+/// 2026-10-26), so every message it hands Hermes is one that needed a
+/// reply, a routine's too. The bridge says nothing of it for a routine
+/// (relay/mod.rs, `act`). The real-Hermes lane checks these words
+/// (tests/docker.rs, `a_routine_may_say_nothing`).
+pub const UNEXPECTED_SILENCE: str = "⚠️ The model returned only a silence marker for a message that needed a reply. Try again or rephrase."
+
+/// Whether a message of Hermes' is its `UNEXPECTED_SILENCE`, whole: words
+/// of the model's that merely quote it are not.
+pub fn unexpected_silence(text: str) -> bool {
+    base.trim(text) == UNEXPECTED_SILENCE
+}
+
+/// What in an image link's URL says it is an image, as Hermes reads one
+/// (`extract_images`): an image's extension, or FAL's or Replicate's CDN.
+priv const IMAGE_MARKERS: [str; 8] = [".png", ".jpg", ".jpeg", ".gif", ".webp", "fal.media", "fal-cdn", "replicate.delivery"]
+
+/// A reply's image links, as Hermes v0.21.6's `extract_images` reads them
+/// (`gateway/platforms/base.py`): `![alt](http(s)://…)` whose URL says it
+/// is an image (`IMAGE_MARKERS`), each as its markdown stands in the text,
+/// and its URL; at most `ATTACHMENTS_MAX`. Hermes sends them as images only
+/// from a reply it did not stream, and ours are all streamed (its
+/// post-stream delivery takes `MEDIA:` files alone), so the bridge does.
+pub fn image_links(text: str) -> Vec<(str, str)> {
+    let links: Vec<(str, str)> = []
+    let at = 0
+    // bounded by the text: each pass moves `at` forward
+    while (try text[at..].find("![")).ok() is .Some(found) {
+        let start = at + found
+        at = start + 2
+        let .Some(close) = (try text[at..].find("](")).ok() else { break }
+        if text[at..at + close].contains("[") || text[at..at + close].contains("]") {
+            continue
+        }
+        let from = at + close + 2
+        let .Some(end) = base.find_where(text[from..], { c => c == ')' || std.text.is_whitespace(c) }) else { continue }
+        if !text[from + end..].starts_with(")") {
+            continue
+        }
+        let url = text[from..from + end]
+        let lower = std.text.ascii_lower_str("$url")
+        if (lower.starts_with("https://") || lower.starts_with("http://")) && IMAGE_MARKERS.any({ m => lower.contains(m) }) {
+            links.push(("${text[start..from + end + 1]}", "$url"))
+            if links.len() == fragment.bridge.limits.ATTACHMENTS_MAX {
+                break
+            }
+        }
+        at = from + end + 1
+    }
+    links
+}
+
+/// A reply's text without the image links that are its files now, and the
+/// blank lines they leave.
+pub fn without_links(text: str, links: [str]) -> str {
+    let out = "$text"
+    for l in links {
+        if base.split_once(out, l) is .Some((before, after)) { out = "$before$after" }
+    }
+    let lines: Vec<str> = out.lines().map({ l => base.trim_right(l) })
+    let kept: Vec<str> = []
+    for l in lines {
+        if l.is_empty() && !(seq.last(kept) is .Some(p) && !(p.is_empty())) {
+            continue
+        }
+        kept.push(l.clone())
+    }
+    base.trim(std.text.join(kept, "\n"))
+}
+
+/// A message's text without the edit stream's cursor, and whether it still
+/// streams.
+pub fn uncursored(content: str) -> (str, bool) {
+    match (try content.strip_suffix(CURSOR)).ok() {
+        .Some(text) => (text, true),
+        .None => (content.clone(), false),
+    }
+}
+
+/// What Hermes' tools do (a step's category), by their names as v0.21.7
+/// registers them (`tools/`). A tool not here is `other`, but for its
+/// browser's (`browser_…`).
+priv const TOOLS: [(str, fragment.bridge.records.Category); 29] = [
+    ("terminal", fragment.bridge.records.Category.Shell),
+    ("execute_code", fragment.bridge.records.Category.Shell),
+    ("process_manage", fragment.bridge.records.Category.Shell),
+    ("web_search", fragment.bridge.records.Category.Web),
+    ("x_search", fragment.bridge.records.Category.Web),
+    ("read_file", fragment.bridge.records.Category.Read),
+    ("web_extract", fragment.bridge.records.Category.Read),
+    ("search_files", fragment.bridge.records.Category.Read),
+    ("session_search", fragment.bridge.records.Category.Read),
+    ("skill_view", fragment.bridge.records.Category.Read),
+    ("skills_list", fragment.bridge.records.Category.Read),
+    ("vision_analyze", fragment.bridge.records.Category.Read),
+    ("write_file", fragment.bridge.records.Category.Write),
+    ("patch", fragment.bridge.records.Category.Write),
+    ("skill_manage", fragment.bridge.records.Category.Write),
+    ("browser_navigate", fragment.bridge.records.Category.Browser),
+    ("browser_click", fragment.bridge.records.Category.Browser),
+    ("browser_type", fragment.bridge.records.Category.Browser),
+    ("browser_exec", fragment.bridge.records.Category.Browser),
+    ("computer_use", fragment.bridge.records.Category.Browser),
+    ("image_generate", fragment.bridge.records.Category.Image),
+    ("delegate_task", fragment.bridge.records.Category.Delegate),
+    ("message_agent", fragment.bridge.records.Category.Delegate),
+    ("memory", fragment.bridge.records.Category.Memory),
+    ("video_generate", fragment.bridge.records.Category.Other),
+    ("text_to_speech", fragment.bridge.records.Category.Other),
+    ("clarify", fragment.bridge.records.Category.Other),
+    ("todo_list", fragment.bridge.records.Category.Other),
+    ("cronjob_manage", fragment.bridge.records.Category.Other),
+]
+
+/// What a Hermes tool does.
+pub fn category_of(tool: str) -> fragment.bridge.records.Category {
+    match seq.find(TOOLS, { pair => let (name, _) = pair; name == tool }) {
+        .Some((_, c)) => c,
+        .None if tool.starts_with("browser_") => fragment.bridge.records.Category.Browser,
+        .None => fragment.bridge.records.Category.Other,
+    }
+}
+
+/// A tool call's end, as our image's `fragment-activity` plugin observes
+/// it (Hermes' `post_tool_call`) on the activity socket: the turn it is a
+/// step of (Hermes' message id, ours), the call's preview and exit code
+/// (Hermes' own display helpers'), its outcome.
+@derive(std.Json)
+priv struct Observed {
+    priv turn: str,
+    priv tool: str,
+    @std.Json(default: true)
+    priv args: str,
+    @std.Json(default: true)
+    priv excerpt: str,
+    priv tool_call_id: str,
+    priv status: fragment.bridge.records.ToolStatus,
+    priv duration_ms: u64,
+    /// The response whose calls were running (`Asked::response`); an older
+    /// image's plugin says none.
+    @std.Json(default: true)
+    priv response: Option<str>,
+}
+
+/// The step an observed end is, and its turn: the one source of steps
+/// (nothing is read from Hermes' progress text, nor inferred from silence).
+pub fn observed_tool(v: std.json.Value) -> Option<(str, fragment.bridge.records.Step)> {
+    let o = (try js.read<Observed>(v)).ok()?
+    if !fragment.bridge.records.valid_post_id(o.turn) || o.tool.is_empty() || !fragment.bridge.records.valid_post_id(o.tool_call_id) || (o.response is .Some(r) && !fragment.bridge.records.valid_post_id(r)) {
+        return .None
+    }
+    let evidence = fragment.bridge.records.ToolEvidence { tool_call_id: o.tool_call_id, status: o.status, duration_ms: o.duration_ms, response: o.response }
+    .Some((o.turn, fragment.bridge.records.Step { category: category_of(o.tool), ok: o.status == fragment.bridge.records.ToolStatus.Completed, tool: o.tool, args: o.args, excerpt: o.excerpt, evidence: .Some(evidence) }))
+}
+
+/// A tool call the model asked for, as our image's `fragment-activity`
+/// plugin hears it (Hermes' `post_api_request`, before Hermes runs any call
+/// of its response) on the activity socket: its turn (Hermes' message id,
+/// ours); the response that asked for it (an id the plugin gives each
+/// response once: its gateway's life and count) and its place there; the
+/// call's id, tool and preview (Hermes' own display helper's).
+@derive(std.Json)
+priv struct Asked {
+    priv turn: str,
+    priv response: str,
+    priv call: AskedCall,
+}
+
+@derive(std.Json)
+priv struct AskedCall {
+    priv position: u32,
+    priv tool_call_id: str,
+    priv tool: str,
+    @std.Json(default: true)
+    priv args: str,
+}
+
+/// The call an asked frame says the model wants, and its turn: its intent,
+/// before it runs (`turn.call`).
+pub fn asked_call(v: std.json.Value) -> Option<(str, fragment.bridge.records.Call)> {
+    let a = (try js.read<Asked>(v)).ok()?
+    if !fragment.bridge.records.valid_post_id(a.turn) || !fragment.bridge.records.valid_post_id(a.response) || a.call.tool.is_empty() || !fragment.bridge.records.valid_post_id(a.call.tool_call_id) {
+        return .None
+    }
+    .Some((a.turn, fragment.bridge.records.Call { category: category_of(a.call.tool), response: a.response, position: a.call.position, tool: a.call.tool, args: a.call.args, tool_call_id: a.call.tool_call_id }))
+}
+
+/// A frame says a helper wrongly (`activity_child`).
+@derive(Copy, Eq)
+pub struct ChildRefused {}
+
+/// A helper's runtime id (Hermes' child session id), at most: it is hashed
+/// into its records' (`records::child_id`), never kept as said.
+priv const CHILD_RUNTIME_ID_MAX_BYTES: u64 = 256
+
+/// A helper's start or end said beside a `working` frame (our image's
+/// plugin, at Hermes' `subagent_start` and `subagent_stop`): `child` (its
+/// session id) with `turn` (ours, the Relay message's) and `goal` as it
+/// starts, or with `ended: true` as it stops. `Ok(None)`: the frame says no
+/// helper (an older plugin's, or one recorded nowhere).
+pub fn activity_child(v: std.json.Value) -> Option<(str, fragment.bridge.runtime.ChildChange)> fails { ChildRefused } {
+    let said = js.read<Said>(v) catch { _ => fail ChildRefused {} }
+    let .Some(child) = said.child else { return .None }
+    if child.is_empty() || child.len() > CHILD_RUNTIME_ID_MAX_BYTES {
+        fail ChildRefused {}
+    }
+    let change = match (said.turn, said.ended) {
+        (.Some(turn), false) if fragment.bridge.records.valid_post_id(turn) => fragment.bridge.runtime.ChildChange.Started { turn, goal: said.goal },
+        (.None, true) => fragment.bridge.runtime.ChildChange.Ended,
+        _ => fail ChildRefused {},
+    }
+    .Some((child, change))
+}
+
+@derive(std.Json)
+priv struct Said {
+    priv child: Option<str>,
+    priv turn: Option<str>,
+    @std.Json(default: true)
+    priv goal: str,
+    @std.Json(default: true)
+    priv ended: bool,
+}
+

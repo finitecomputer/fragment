@@ -1,0 +1,465 @@
+/// A coding agent's scenario, which the tests of the three CLIs' runtimes
+/// share (Rust has a copy of `Scenario` in each: tests/claude.rs,
+/// codex.rs and antigravity.rs): the fake platform, an agent on that CLI,
+/// its chat, and the directory its bridges run in, its CLI a fake that
+/// replays the real one's wire (bridge/fakes).
+namespace fragment.bridge.tests.support.scenario
+
+/// Whose CLI it is.
+pub enum Cli { Claude, Codex, Antigravity }
+
+/// The runtime's name, and its recordings' folder.
+pub fn Cli.name(c: Cli) -> str {
+    match c {
+        .Claude => fragment.bridge.runtime.claude.NAME,
+        .Codex => fragment.bridge.runtime.codex.NAME,
+        .Antigravity => fragment.bridge.runtime.antigravity.NAME,
+    }
+}
+
+/// Its program.
+pub fn Cli.program(c: Cli) -> str {
+    match c {
+        .Claude => "claude",
+        .Codex => "codex",
+        .Antigravity => fragment.bridge.runtime.antigravity.BIN,
+    }
+}
+
+/// The model it runs: that of the recordings (its fake refuses any other).
+pub fn Cli.model(c: Cli) -> str {
+    match c {
+        .Claude => "claude-haiku-5-5",
+        .Codex => "gpt-6-luna",
+        .Antigravity => "gemini-4-hydrogen-low",
+    }
+}
+
+/// The real CLI to record with, when recording.
+pub fn Cli.recording(c: Cli) -> Option<str> needs { bridge.All } {
+    os.env(match c {
+        .Claude => "FRAGMENT_CLAUDE_RECORD",
+        .Codex => "FRAGMENT_CODEX_RECORD",
+        .Antigravity => "FRAGMENT_ANTIGRAVITY_RECORD",
+    })
+}
+
+/// How long a step may take: a real model's answer, or a replay's.
+pub fn Cli.wait(c: Cli) -> u64 needs { bridge.All } {
+    if c.recording().is_some() { 120_000 } else { 8_000 }
+}
+
+/// Where its recordings are, and the scripts written by hand.
+priv fn Cli.recorded(c: Cli, name: str) -> str {
+    "../images/bridge/tests/${c.name()}/$name"
+}
+
+pub fn Cli.composed(c: Cli, name: str) -> str {
+    "../images/bridge/tests/${c.name()}-composed/$name"
+}
+
+/// A scenario's world.
+pub struct Scenario {
+    pub cli: Cli,
+    pub name: str,
+    pub fake: fragment.bridge.tests.support.fake.Fake,
+    pub chat: str,
+    pub dir: str,
+    pub bin: str,
+    /// Claude Code's own; the others' is made of their home (`runtimes`).
+    pub config_dir: str,
+    pub settings: fragment.bridge.engine.Settings,
+    pub drain: u64,
+}
+
+/// A recorded scenario: recorded again when recording.
+pub fn recorded(stage: fragment.bridge.tests.support.Stage, cli: Cli, name: str) -> Scenario needs { bridge.All } {
+    let script = cli.recorded(name)
+    let mode = match cli.recording() {
+        .Some(real) => {
+            let _ = try files.remove_dir_all(script)
+            js.obj([("mode", js.text("record")), ("real", js.text(real)), ("out", js.text(paths.join(base.sure((try files.canonicalize("../images/bridge/tests")), "the recordings"), "${cli.name()}/$name")))])
+        }
+        .None => replay(script),
+    }
+    open(stage, cli, name, mode, fragment.bridge.tests.support.settings(), os.ms(fragment.bridge.runtime.cli.DRAIN_MS_DEFAULT))
+}
+
+/// A composed scenario: always replayed, its bridge's turns let go of
+/// after `turn_idle_ms` quiet, and a let-go turn given `drain` to end.
+pub fn composed(stage: fragment.bridge.tests.support.Stage, cli: Cli, name: str, turn_idle_ms: u64, drain: u64) -> Scenario needs { bridge.All } {
+    let settings = fragment.bridge.engine.Settings { turn_idle_ms, ..fragment.bridge.tests.support.settings() }
+    open(stage, cli, name, replay(cli.composed(name)), settings, drain)
+}
+
+/// A scenario on the fake's echo.
+pub fn echo(stage: fragment.bridge.tests.support.Stage, cli: Cli, name: str) -> Scenario needs { bridge.All } {
+    open(stage, cli, name, js.obj([("mode", js.text("echo"))]), fragment.bridge.tests.support.settings(), os.ms(fragment.bridge.runtime.cli.DRAIN_MS_DEFAULT))
+}
+
+pub fn replay(script: str) -> std.json.Value {
+    js.obj([("mode", js.text("replay")), ("script", js.text(script))])
+}
+
+pub fn open(stage: fragment.bridge.tests.support.Stage, cli: Cli, name: str, given: std.json.Value, settings: fragment.bridge.engine.Settings, drain: u64) -> Scenario needs { bridge.All } {
+    let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+    let agent = "{\"runtime\":\"${cli.name()}\"}"
+    fake.with({ mut w => w.put_file("juniper--k3x9", "agent.json", std.bytes.of_str(agent)) })
+    let chat = fake.chat("talk", ["juniper"])
+    let dir = fragment.bridge.tests.support.dir("${cli.name()}-$name")
+    let mode = given.clone()
+    let config_dir = paths.join(dir, "claude-config")
+    if js.word(mode, "mode") == "replay" {
+        // a replay takes each recording once: its markers go
+        let copy = paths.join(dir, "script")
+        copied(js.word(mode, "script"), copy)
+        js.put(mut mode, "script", js.text(copy))
+    }
+    if js.word(mode, "mode") == "record" {
+        match cli {
+            .Claude => config_dir = os.env("FRAGMENT_CLAUDE_RECORD_CONFIG") ?? paths.join(base.must(os.env("HOME"), "HOME"), ".claude"),
+            .Codex => js.put(mut mode, "home", js.text(recording_home(dir))),
+            .Antigravity => {
+                let home = paths.join(dir, "record-home")
+                base.sure((try files.create_dir_all(home)), "its home")
+                js.put(mut mode, "home", js.text(home))
+            }
+        }
+    }
+    let bin = installed(cli, paths.join(dir, "bin"), mode)
+    Scenario { cli: cli.clone(), name: name.clone(), fake: move fake, chat, dir, bin, config_dir, settings, drain }
+}
+
+/// The recordings of a script's folder, in one of the test's own.
+priv fn copied(script: str, copy: str) needs { bridge.All } {
+    base.sure((try files.create_dir_all(copy)), "a script dir")
+    for e in base.sure((try files.read_dir(script)), script) {
+        if e.name.ends_with(".jsonl") {
+            let _ = base.sure((try files.copy(e.path, paths.join(copy, e.name))), "copied")
+        }
+    }
+}
+
+/// A recording's Codex home in `dir`: its person's login linked, nothing
+/// else of theirs.
+priv fn recording_home(dir: str) -> str needs { bridge.All } {
+    let login = os.env("FRAGMENT_CODEX_RECORD_LOGIN") ?? paths.join(base.must(os.env("HOME"), "HOME"), ".codex/auth.json")
+    if !files.is_file(login) {
+        base.broken<()>("$login: no Codex login to record with")
+    }
+    let home = paths.join(dir, "record-home")
+    base.sure((try files.create_dir_all(home)), "its home")
+    base.sure((try files.symlink(login, paths.join(home, "auth.json"))), "its login linked")
+    home
+}
+
+/// The fake CLI in `folder`, its config beside it: its path.
+pub fn installed(cli: Cli, folder: str, mode: std.json.Value) -> str needs { bridge.All } {
+    base.sure((try files.create_dir_all(folder)), "its bin")
+    let bin = paths.join(folder, cli.program())
+    let _ = base.sure((try files.copy(fragment.bridge.tests.support.built.program("fake-${cli.program()}"), bin)), "its fake copied")
+    base.sure((try files.write_text(paths.join(folder, "fake-${cli.program()}.json"), std.json.encode(mode))), "its mode")
+    bin
+}
+
+/// A file beside its binary.
+pub fn Scenario.beside(s: Scenario, name: str) -> str {
+    paths.join(paths.join(s.dir, "bin"), name)
+}
+
+pub fn Scenario.free(move s: Scenario) needs { bridge.All } {
+    let Scenario { fake, .. } = move s
+    fake.free()
+}
+
+/// Its runtimes; with an `installer`, its CLI not installed: it puts it in
+/// its person's home (`<dir>/home`), as its vendor's does.
+pub fn Scenario.runtimes(s: Scenario, installer: Option<str>) -> fragment.bridge.runtime.Runtimes needs { bridge.All } {
+    let (bin, home) = if installer.is_some() { (paths.join(s.dir, "home/.local/bin/${s.cli.program()}"), paths.join(s.dir, "home")) } else { (s.bin.clone(), s.dir.clone()) }
+    let config_dir = match s.cli {
+        .Claude => s.config_dir.clone(),
+        .Codex => paths.join(s.dir, "codex-home"),
+        .Antigravity => fragment.bridge.runtime.antigravity.config_dir(home),
+    }
+    let config = fragment.bridge.runtime.cli.CliConfig {
+        bin, home, config_dir,
+        work_dir: paths.join(s.dir, "work"),
+        state_dir: paths.join(s.dir, "${s.cli.name()}-state"),
+        model: .Some(s.cli.model()),
+        idle: os.secs(60),
+        drain: s.drain,
+        run_as: .None,
+        installer: installer.clone(),
+    }
+    let runtime = match s.cli {
+        .Claude => fragment.bridge.runtime.Runtime.Claude { it: fragment.bridge.runtime.claude.Claude { config } },
+        .Codex => fragment.bridge.runtime.Runtime.Codex { it: fragment.bridge.runtime.codex.Codex { config } },
+        .Antigravity => fragment.bridge.runtime.Runtime.Antigravity { it: fragment.bridge.runtime.antigravity.Antigravity { config } },
+    }
+    fragment.bridge.runtime.Runtimes.new().with(fragment.bridge.runtime.DEFAULT, fragment.bridge.tests.support.script()).with(s.cli.name(), move runtime)
+}
+
+/// Its bridge's config.
+pub fn Scenario.config(s: Scenario) -> fragment.bridge.driver.Config {
+    fragment.bridge.tests.support.config(s.fake.url(), s.dir, s.settings)
+}
+
+pub fn Scenario.start(s: Scenario, stage: fragment.bridge.tests.support.Stage) -> fragment.bridge.tests.support.Running needs { bridge.All } {
+    s.start_with(stage, .None)
+}
+
+/// Its bridge with its CLI not installed (`runtimes`).
+pub fn Scenario.start_with(s: Scenario, stage: fragment.bridge.tests.support.Stage, installer: Option<str>) -> fragment.bridge.tests.support.Running needs { bridge.All } {
+    fragment.bridge.tests.support.start_runtimes(stage, s.config(), s.runtimes(installer))
+}
+
+/// Its bridge, its screen port listening for a card's answer for the
+/// computer (`on_computer`); with an `installer`, its CLI not installed.
+pub fn Scenario.start_screen(s: Scenario, stage: fragment.bridge.tests.support.Stage, installer: Option<str>) -> (fragment.bridge.tests.support.Running, fragment.bridge.net.Base) needs { bridge.All } {
+    // bound for the bridge's life, so no other socket takes it first
+    let listener = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a port")
+    let port = base.sure((try listener.port()), "its port")
+    let page = paths.join(s.dir, "page")
+    base.sure((try files.create_dir_all(page)), "its page")
+    let screen = fragment.bridge.screen.ScreenConfig { listener: move listener, dir: page, screens_file: .None, start: .None }
+    let bridge = fragment.bridge.tests.support.start_screened_runtimes(stage, s.config(), move screen, s.runtimes(installer))
+    (move bridge, base.sure((try fragment.bridge.net.Base.parse("http://127.0.0.1:$port")), "its base"))
+}
+
+/// `value` for a card's `option`, as the shell's unseen frame of its
+/// computer's `/answer/` posts it: its status and what it said.
+pub fn Scenario.on_computer(_: Scenario, at: fragment.bridge.net.Base, card: std.json.Value, option: str, value: str) -> (u16, str) needs { bridge.All } {
+    let body = std.json.encode(js.obj([("turn", js.at(card, "turn")), ("prompt", js.at(card, "prompt")), ("option", js.text(option)), ("value", js.text(value))]))
+    fragment.bridge.tests.support.http(at, "POST", "/answer?agent=juniper--k3x9", [("content-type", "application/json"), ("sec-fetch-site", "same-origin")], std.bytes.of_str(body))
+}
+
+/// Whether a record, request or line of the platform's log holds `text`.
+pub fn Scenario.kept(s: Scenario, text: str) -> bool {
+    let w = s.world()
+    w.log.any({ l => l.contains(text) }) || w.requests.any({ r => r.0.contains(text) || r.1.contains(text) || (r.2 ?? "").contains(text) }) || records_hold(w, text)
+}
+
+/// Whether any channel's record says so.
+priv fn records_hold(w: fragment.bridge.tests.support.fake.World, text: str) -> bool {
+    for f in w.fragments.values() {
+        for c in f.channels.values() {
+            if c.records.any({ r => std.json.encode(r).contains(text) }) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Its fake's config, with these changed.
+pub fn Scenario.configure(s: Scenario, changed: [(str, std.json.Value)]) needs { bridge.All } {
+    let path = s.beside("fake-${s.cli.program()}.json")
+    let mode = fragment.bridge.tests.support.read.json(base.sure((try files.read_to_string(path)), "its mode"))
+    for (key, value) in changed {
+        js.put(mut mode, key, value.clone())
+    }
+    base.sure((try files.write_text(path, std.json.encode(mode))), "its mode")
+}
+
+/// What its vendor's installer does, a test's: this scenario's fake, and its
+/// config, in `~/.local/bin`, and a mark that it ran. (Claude Code's is a
+/// version in `$XDG_DATA_HOME/claude/versions`, its launcher a link in
+/// `~/.local/bin`.)
+pub fn Scenario.installer(s: Scenario) -> str {
+    let program = s.cli.program()
+    let mode = s.beside("fake-$program.json")
+    let mark = paths.join(s.dir, "installer-ran")
+    if s.cli is .Claude {
+        "v=\"$$XDG_DATA_HOME/claude/versions/2.1.316\" && mkdir -p \"$$(dirname \"$$v\")\" \"$$HOME/.local/bin\" && cp '${s.bin}' \"$$v\" && cp '$mode' \"$$(dirname \"$$v\")/fake-claude.json\" && ln -sf \"$$v\" \"$$HOME/.local/bin/claude\" && echo ran >> '$mark'"
+    } else {
+        "mkdir -p \"$$HOME/.local/bin\" && cp '${s.bin}' \"$$HOME/.local/bin/$program\" && cp '$mode' \"$$HOME/.local/bin/fake-$program.json\" && echo ran >> '$mark'"
+    }
+}
+
+/// One option of a card, in words, answered on the computer alone.
+pub fn words_there(id: str, label: str) -> std.json.Value {
+    js.list([js.obj([("id", js.text(id)), ("label", js.text(label)), ("words", js.yes(true)), ("computer", js.yes(true))])])
+}
+
+/// How many times its installer ran.
+pub fn Scenario.installs(s: Scenario) -> u64 needs { bridge.All } {
+    let text = (try files.read_to_string(paths.join(s.dir, "installer-ran"))).ok() ?? ""
+    seq.keep(text.split("\n"), { l => !l.is_empty() }).len()
+}
+
+/// The agent's working directory, where its tools run.
+pub fn Scenario.work(s: Scenario) -> str needs { bridge.All } {
+    let w = paths.join(s.dir, "work/juniper--k3x9")
+    base.sure((try files.create_dir_all(w)), "its work")
+    w
+}
+
+/// Paul says so in its chat.
+pub fn Scenario.say(s: Scenario, body: std.json.Value) -> std.json.Value needs { bridge.All } {
+    fragment.bridge.tests.support.read.paul(s.fake, s.chat, body)
+}
+
+/// Paul says these words.
+pub fn Scenario.tell(s: Scenario, text: str) needs { bridge.All } {
+    let _ = s.say(js.obj([("text", js.text(text))]))
+}
+
+/// Paul's `/new`.
+pub fn Scenario.tell_new(s: Scenario) needs { bridge.All } {
+    let _ = s.say(js.obj([("kind", js.text("command")), ("command", js.text("new"))]))
+}
+
+/// Paul answers a card with this option.
+pub fn Scenario.answer(s: Scenario, prompt: str, option: str) needs { bridge.All } {
+    let _ = s.say(js.obj([("kind", js.text("prompt_response")), ("prompt", js.text(prompt)), ("option", js.text(option))]))
+}
+
+/// Paul presses Stop on `turn`.
+pub fn Scenario.stops(s: Scenario, turn: str) needs { bridge.All } {
+    let _ = s.say(fragment.bridge.tests.support.read.stop(turn))
+}
+
+/// Paul says these words: the turn they start.
+pub fn Scenario.asks(s: Scenario, text: str) -> str needs { bridge.All } {
+    fragment.bridge.tests.support.read.asked(s.fake, s.chat, text)
+}
+
+/// Until what is so of the world.
+pub fn Scenario.until(s: Scenario, what: str, done: |fragment.bridge.tests.support.fake.World| -> bool) needs { bridge.All } {
+    s.fake.until(s.cli.wait(), what, done)
+}
+
+pub fn Scenario.ended(s: Scenario, n: u64, what: str) needs { bridge.All } {
+    s.until(what, { w => w.bodies(s.chat, "work", "turn.end").len() >= n })
+}
+
+pub fn Scenario.following(s: Scenario) needs { bridge.All } {
+    s.until("the bridge to follow its channels", { w => w.follows() >= 2 })
+}
+
+pub fn Scenario.world(s: Scenario) -> fragment.bridge.tests.support.fake.World {
+    fragment.bridge.tests.support.read.world(s.fake)
+}
+
+/// Its chat's records of its turns, by kind.
+pub fn Scenario.work_of(s: Scenario, kind: str) -> Vec<std.json.Value> {
+    s.world().bodies(s.chat, "work", kind)
+}
+
+pub fn Scenario.replies(s: Scenario) -> Vec<str> {
+    seq.map(s.world().bodies(s.chat, "chat", "reply"), { r => js.word(r, "text") })
+}
+
+/// Whether a reply says so, in any case.
+pub fn Scenario.said(s: Scenario, word: str) -> bool {
+    s.replies().any({ r => base.lower(r).contains(word) })
+}
+
+/// Whether the last reply does.
+pub fn Scenario.said_last(s: Scenario, word: str) -> bool {
+    base.lower(seq.last(s.replies()) ?? "").contains(word)
+}
+
+pub fn Scenario.ends(s: Scenario) -> Vec<std.json.Value> {
+    s.work_of("turn.end")
+}
+
+/// How its `n`th turn ended (from 0): its outcome, and its error.
+pub fn Scenario.end(s: Scenario, n: u64) -> (str, str) {
+    let e = s.ends()[n].clone()
+    (js.word(e, "outcome"), js.word(e, "error"))
+}
+
+pub fn Scenario.cards(s: Scenario) -> Vec<std.json.Value> {
+    s.work_of("turn.prompt")
+}
+
+/// The chat's `n`th card (from 1), once a turn asked it.
+pub fn Scenario.card(s: Scenario, n: u64, what: str) -> std.json.Value needs { bridge.All } {
+    s.until(what, { w => w.bodies(s.chat, "work", "turn.prompt").len() >= n })
+    s.cards()[n - 1].clone()
+}
+
+/// The last of its replies.
+pub fn Scenario.last_reply(s: Scenario) -> str {
+    seq.last(s.replies()) ?? ""
+}
+
+/// Whether a step of its turns says these arguments.
+pub fn Scenario.stepped(s: Scenario, args: str) -> bool {
+    s.work_of("turn.step").any({ st => js.word(st, "args") == args })
+}
+
+/// Each line its CLI's processes were given, in order (wherever its
+/// binary is: the scenario's, or an install's).
+pub fn Scenario.heard(s: Scenario) -> Vec<std.json.Value> needs { bridge.All } {
+    let all = heard_beside(s.bin)
+    if !(s.cli is .Claude) {
+        all.append_cloned(heard_beside(paths.join(s.dir, "home/.local/bin/${s.cli.program()}")))
+    }
+    all
+}
+
+/// What the fake at `bin` heard, line by line.
+pub fn heard_beside(bin: str) -> Vec<std.json.Value> needs { bridge.All } {
+    let text = (try files.read_to_string(paths.join(base.must(paths.parent(bin), "its folder"), "heard.jsonl"))).ok() ?? ""
+    let all: Vec<std.json.Value> = Vec.new()
+    for l in text.split("\n") {
+        if (try js.parse(l)) is .Ok(v) {
+            all.push(v)
+        }
+    }
+    all
+}
+
+pub fn Scenario.heard_method(s: Scenario, method: str) -> Vec<std.json.Value> needs { bridge.All } {
+    seq.keep(s.heard(), { v => js.word(v, "method") == method })
+}
+
+/// How often its CLI was asked so.
+pub fn Scenario.heard_times(s: Scenario, method: str) -> u64 needs { bridge.All } {
+    s.heard_method(method).len()
+}
+
+/// Each process's arguments, in the order they started.
+pub fn started(bin: str) -> Vec<Vec<str>> needs { bridge.All } {
+    let all: Vec<Vec<str>> = Vec.new()
+    for v in heard_beside(bin) {
+        if fragment.bridge.tests.support.read.has(v, "args") {
+            all.push(seq.map(js.items(js.at(v, "args")), { a => (a.as_str() ?? "").clone() }))
+        }
+    }
+    all
+}
+
+/// What a flag was given.
+pub fn flag(args: [str], name: str) -> Option<str> {
+    let i = args.find_index({ a => a == name })?
+    if i + 1 < args.len() { Option.Some(args[i + 1].clone()) } else { .None }
+}
+
+/// How many of this scenario's processes run now (Linux's /proc).
+pub fn running(bin: str) -> u64 needs { bridge.All } {
+    seq.keep(command_lines(), { c => c.starts_with("$bin\0") || c == bin }).len()
+}
+
+/// How many of this scenario's `claude auth login`s run now.
+pub fn logging_in(bin: str) -> u64 needs { bridge.All } {
+    seq.keep(command_lines(), { c => c == "$bin\0auth\0login\0" }).len()
+}
+
+/// Every process's arguments, each ended by a zero.
+priv fn command_lines() -> Vec<str> needs { bridge.All } {
+    let all: Vec<str> = Vec.new()
+    for e in (try files.read_dir("/proc")).ok() ?? Vec.new() {
+        if (try files.read_to_string(paths.join(e.path, "cmdline"))) is .Ok(c) {
+            all.push(c)
+        }
+    }
+    all
+}
+
+/// Until it is so, or the test ends saying what it waited for.
+pub fn Scenario.gone(s: Scenario, ms: u64, what: str) needs { bridge.All } {
+    fragment.bridge.tests.support.until(ms, what, { => running(s.bin) == 0 })
+}

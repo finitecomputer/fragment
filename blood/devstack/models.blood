@@ -1,0 +1,75 @@
+/// A deployment config's `models` as the cell reads them
+/// (`FRAGMENT_MODELS`), and the store secret each slot names for its key:
+/// one rendering for every deployment that has a config, Cloudflare's
+/// (xtask/src/deploy.rs), `cargo xtask dev --real-agent`'s
+/// (xtask/src/dev_agent.rs) and a self-hosted box's (crates/box), so none
+/// reads a slot another way.
+namespace fragment.devstack.models
+
+/// A deployment config's `models`: the cell's (`FRAGMENT_MODELS`, its
+/// routes over its slots, each slot's upstream less its key) and the store
+/// secret each slot on an OpenAI-compatible API names for its key: each
+/// such slot, and its key's name in the store. Such a
+/// slot names one; a Workers AI slot names none. A config naming the four
+/// slots of before 2026-11-17 is read as the routes it meant
+/// (`fragment_core::models::legacy`: debt, docs/technical-debt-ledger.md).
+/// One naming no `transcription` slot transcribes nothing.
+/// Checked as the cell checks them (`fragment_core::models::Models::parse`),
+/// on no local address unless `local` (a local fleet's models file, whose
+/// egress reaches this machine). `cargo xtask dev --real-agent` reads one
+/// too (xtask/src/dev_agent.rs), and a self-hosted box (crates/box).
+pub fn cell(models: std.json.Value, local: bool) -> (std.json.Value, Vec<(str, str)>) fails { base.Oops } {
+    let cell = fragment.core.models.legacy(models) catch { e => fail base.oops("$e") }
+    let keys: Vec<(str, str)> = []
+    if js.object(cell).is_none() {
+        fail base.oops("models is an object: its default, routes and slots")
+    }
+    for (key, value) in js.members(cell) {
+        if key == fragment.core.embed.EMBEDDINGS || key == fragment.core.transcribe.TRANSCRIPTION {
+            js.put(mut cell, key, keyless(value, key, key, mut keys)?)
+        } else if key == "slots" && js.object(value).is_some() {
+            let slots = value.clone()
+            for (name, row) in js.members(value) {
+                js.put(mut slots, name, keyless(row, "slots.$name", name, mut keys)?)
+            }
+            js.put(mut cell, "slots", slots)
+        }
+    }
+    // the order a config's object named them in before (each slot's binding is its name's)
+    keys.sort()
+    let text = cell.encode()
+    let _ = fragment.core.models.Models.parse(.Some(text.clone()), fragment.core.price.book.PriceBook.defaults(), local) catch { e => fail base.oops("$e") }
+    if text.len() > WORKER_VAR_MAX_BYTES {
+        fail base.oops("models is ${text.len()} bytes as the cell's FRAGMENT_MODELS, past a Workers variable's $WORKER_VAR_MAX_BYTES: shorten the slots' bodies")
+    }
+    (cell, keys)
+}
+
+/// A slot's row less its key, whose name goes beside its slot into `keys`.
+/// `at` is where the config has it.
+priv fn keyless(row: std.json.Value, at: str, slot: str, mut keys: Vec<(str, str)>) -> std.json.Value fails { base.Oops } {
+    let left = row.clone()
+    let key = (try left.get("key")).ok()
+    let _ = js.drop(mut left, "key")
+    let provider = js.at(left, "provider").as_str()
+    match (provider ?? "", key) {
+        ("openai", .Some(k)) => match k.as_str() {
+            .Some(k) => keys.push((slot.clone(), "$k")),
+            .None => fail base.oops("models.$at: its key is its secret's name in the store, a string"),
+        },
+        ("openai", .None) => fail base.oops("models.$at: an OpenAI-compatible API names its key: its secret's name in the store (cargo xtask secret set <name> --config <file>)"),
+        ("workers_ai", .Some(_)) => fail base.oops("models.$at: only an OpenAI-compatible API (provider openai) names a key"),
+        ("workers_ai", .None) => {}
+        _ => {
+            let other = if provider is .Some(p) { base.quoted(p) } else { "none" }
+            fail base.oops("models.$at: its provider is workers_ai (a Workers AI model, through the gateway) or openai (an OpenAI-compatible API), not $other")
+        }
+    }
+    left
+}
+
+/// A Workers variable's largest value: 5 KB (developers.cloudflare.com/
+/// workers/platform/limits, Environment variables: "Variable size 5 KB"),
+/// taken as 5,000 bytes. The API refuses an upload past 5,120 ("Text
+/// binding … exceeds the limit of 5.1 kB", code 10054).
+pub const WORKER_VAR_MAX_BYTES: u64 = 5_000

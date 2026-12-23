@@ -1,0 +1,112 @@
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+mod wire;
+
+fn is_default<T: Default + PartialEq>(x: &T) -> bool { *x == T::default() }
+fn yes() -> bool { true }
+fn is_yes(x: &bool) -> bool { *x }
+fn some<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> { T::deserialize(d).map(Some) }
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Leaf { a_b: i64, b: Option<String>, #[serde(rename = "type")] kind: bool }
+#[derive(Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+enum Colour { Red, #[default] DeepBlue, #[serde(rename = "g")] Green }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tree {
+    name: String, leaves: Vec<Leaf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] one: Option<Leaf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] live: bool,
+    #[serde(default)] n: u8,
+    #[serde(default = "yes", skip_serializing_if = "is_yes")] dock: bool,
+    colour: Colour,
+    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")] was: Option<Option<u32>>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Held { Nothing, One(u32), ManyOf { x_y: String, #[serde(default)] z: Vec<u8> }, Deep(Leaf) }
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Step { Start, GoOn { at: u32, #[serde(default, skip_serializing_if = "Option::is_none")] why: Option<String> }, Whole(Leaf) }
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", deny_unknown_fields, rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum Shut { DoIt { the_id: u64, held: Held, step: Option<Step> }, Stop }
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+struct Id { it: String }
+#[derive(Serialize, Deserialize)]
+struct Outer { id: Id, #[serde(flatten)] step: Step, last: u16 }
+#[derive(Serialize, Deserialize)]
+struct Loose { id: u32, #[serde(flatten)] rest: BTreeMap<String, serde_json::Value> }
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum On { Cron(String), Files(Vec<String>), Woke(bool) }
+#[derive(Serialize, Deserialize)]
+struct Trigger { #[serde(flatten)] on: On, run: String, #[serde(default, skip_serializing_if = "Vec::is_empty")] kinds: Vec<Colour> }
+#[derive(Serialize, Deserialize)]
+struct Many {
+    big: u64, small: i32, short: u16, far: f64,
+    #[serde(default, skip_serializing_if = "is_default")] colour: Colour,
+    by: BTreeMap<String, Step>, set: BTreeSet<String>, any: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")] maybe: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")] kept: Option<serde_json::Value>,
+    #[serde(deserialize_with = "Option::deserialize")] needed: Option<bool>,
+    raw: Box<serde_json::value::RawValue>,
+    list: Vec<Option<Shut>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] map: BTreeMap<String, Vec<i64>>,
+    #[serde(default, skip_serializing_if = "String::is_empty")] text: String,
+    #[serde(default, skip_serializing_if = "is_default")] zero: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", content = "args", rename_all = "snake_case")]
+enum Paired { Keep, Set(String), Maybe(Option<u32>), Open { a: u8, #[serde(default)] b: bool }, Whole(Leaf) }
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Sort { One, Three, #[serde(other)] Other }
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "t")]
+enum Sorted { A { x: u8 }, #[serde(other)] Rest }
+#[derive(Serialize, Deserialize)]
+struct Mixed { p: Paired, s: Option<Sort>, #[serde(flatten)] z: Sorted, #[serde(skip)] n: u8, q: Vec<Paired>, pair: (i64, bool), #[serde(default = "deep")] or: Colour, two: Two, #[serde(default, skip_serializing)] un: Option<u8> }
+#[derive(Serialize, Deserialize)]
+struct Two(String, u8);
+fn deep() -> Colour { Colour::Green }
+
+pub fn both<T: Serialize + DeserializeOwned>(how: u8, bytes: &[u8]) -> String { told::<T>(how, bytes, |x| serde_json::to_string(x).unwrap()) }
+/// A type that is only read.
+pub fn reads<T: DeserializeOwned>(how: u8, bytes: &[u8]) -> String { told::<T>(how, bytes, |_| "read".into()) }
+fn told<T: DeserializeOwned>(how: u8, bytes: &[u8], show: fn(&T) -> String) -> String {
+    let read = match how {
+        b's' => match std::str::from_utf8(bytes) { Ok(s) => serde_json::from_str::<T>(s), Err(_) => return "no text".into() },
+        b'b' => serde_json::from_slice::<T>(bytes),
+        _ => match serde_json::from_slice::<serde_json::Value>(bytes) { Ok(v) => serde_json::from_value::<T>(v), Err(_) => return "no value".into() },
+    };
+    match read { Ok(x) => format!("ok {}", show(&x)), Err(e) => format!("no {e}") }
+}
+
+fn one(name: &str, how: u8, b: &[u8]) -> String {
+    match name {
+        "Leaf" => both::<Leaf>(how, b), "Tree" => both::<Tree>(how, b), "Held" => both::<Held>(how, b), "Step" => both::<Step>(how, b),
+        "Shut" => both::<Shut>(how, b), "Outer" => both::<Outer>(how, b), "Loose" => both::<Loose>(how, b), "Trigger" => both::<Trigger>(how, b),
+        "Many" => both::<Many>(how, b), "Value" => both::<serde_json::Value>(how, b), "Colour" => both::<Colour>(how, b),
+        "Paired" => both::<Paired>(how, b), "Sort" => both::<Sort>(how, b), "Mixed" => both::<Mixed>(how, b),
+        _ => wire::one(name, how, b),
+    }
+}
+
+/// Lines of `NAME HOW HEX`; the answers are lines too.
+fn main() {
+    let mut all = String::new();
+    std::io::stdin().read_to_string(&mut all).unwrap();
+    let mut out = std::io::BufWriter::new(std::io::stdout());
+    for line in all.lines() {
+        let mut p = line.split(' ');
+        let (name, how, hex) = (p.next().unwrap(), p.next().unwrap().as_bytes()[0], p.next().unwrap_or(""));
+        let bytes: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+        writeln!(out, "{}", one(name, how, &bytes).replace("\n", "⏎")).unwrap();
+    }
+}

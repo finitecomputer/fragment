@@ -1,0 +1,301 @@
+/// Only a newly allocated branch whose entire inventory was empty can be
+/// retired. Compare cloud identities, never a substring of a resource name.
+namespace fragment.xtask.deploy.preview.resources
+
+priv fn read(api: fragment.xtask.cloudflare.Api, path: str) -> Option<std.json.Value> needs { task.All } fails { base.Oops } {
+    let (status, body) = api.call("GET", path, .None)?
+    if status == 404 && !js.items(js.at(body, "errors")).is_empty() {
+        return .None
+    }
+    if !(status == 200 && js.is_true(body, "success")) { fail base.oops("reading $path: ${fragment.xtask.cloudflare.errors(status, body)}") }
+    .Some(js.at(body, "result"))
+}
+
+// The cleaner has no HTTP route or object bindings. Ask Cloudflare for
+// the live Worker's release variable without exposing its settings.
+pub fn verify_cleaner(api: fragment.xtask.cloudflare.Api, n: fragment.xtask.deploy.Names, expected: Option<str>) needs { task.All } fails { base.Oops } {
+    let settings = read(api, "/workers/scripts/${n.cleaner}/settings")? ?? fail base.oops("missing cleaner Worker")
+    check_cleaner(settings, expected)?
+}
+
+pub fn check_cleaner(settings: std.json.Value, expected: Option<str>) fails { base.Oops } {
+    // The legacy deployer publishes a cleaner with no release variable.
+    // Still require its live settings and reject any stale modern binding.
+    let bindings = js.array(js.at(settings, "bindings")) ?? fail base.oops("missing cleaner bindings")
+    let ids = bindings.filter({ b => js.word(b, "name") == "FRAGMENT_DEPLOY_ID" })
+    let right = match expected {
+        .Some(id) => ids.len() == 1 && js.word(ids[0], "type") == "plain_text" && js.word(ids[0], "text") == id,
+        .None => ids.is_empty(),
+    }
+    if !right { fail base.oops("unexpected cleaner release") }
+}
+
+pub fn id(row: std.json.Value, field: str) -> str fails { base.Oops } {
+    let value = js.at(row, field).as_str() ?? fail base.oops("missing resource identifier")
+    if value.is_empty() || !std.bytes.of_str(value).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' }) { fail base.oops("unexpected Cloudflare identifier") }
+    value
+}
+
+priv fn queue(api: fragment.xtask.cloudflare.Api, name: str) -> Option<std.json.Value> needs { task.All } fails { base.Oops } {
+    let rows = read(api, "/queues?name=$name")? ?? fail base.oops("missing queue list")
+    let hits = (js.array(rows) ?? fail base.oops("expected queues")).filter({ q => js.word(q, "queue_name") == name })
+    if hits.len() > 1 { fail base.oops("ambiguous queue") }
+    seq.first(hits)
+}
+
+pub fn inventory(api: fragment.xtask.cloudflare.Api, n: fragment.xtask.deploy.Names, containers: bool) -> sorted.Map<str, str> needs { task.All } fails { base.Oops } {
+    let out = sorted.Map.new<str, str>()
+    let zones = js.nth(api.zone_read("/zones?name=${n.suffix}&account.id=${api.account}")?, 0)
+    let zone = id(zones, "id")?
+    if !(js.word(zones, "name") == n.suffix && js.word(js.at(zones, "account"), "id") == api.account) { fail base.oops("wrong dev zone") }
+    let routes = api.zone_read("/zones/$zone/workers/routes")?
+    for route in js.array(routes) ?? fail base.oops("expected routes") {
+        if n.routes.any({ r => js.word(route, "pattern") == r.pattern }) {
+            if js.word(route, "script") != n.cell { fail base.oops("route owned by another Worker") }
+            let _ = out.insert("route:${std.json.encode(js.at(route, "pattern"))}", id(route, "id")?)
+        }
+    }
+    for script in [n.cell.clone(), n.admin.clone(), n.cleaner.clone()] {
+        if read(api, "/workers/scripts/$script/deployments")? is .Some(data) {
+            let _ = out.insert("worker:$script", id(js.nth(js.at(data, "deployments"), 0), "id")?)
+            let service = read(api, "/workers/services/$script")? ?? fail base.oops("missing Worker service")
+            let _ = out.insert("service:$script", js.at(service, "created_on").as_str() ?? fail base.oops("missing Worker creation time"))
+            if containers && script == n.cell { applications(api, script, mut out)? }
+        }
+    }
+    for name in [n.deliveries.clone(), n.dead.clone(), n.ledger.clone()] {
+        if queue(api, name)? is .Some(row) {
+            let _ = out.insert("queue:$name", id(row, "queue_id")?)
+        }
+    }
+    if read(api, "/workflows/${n.jobs}")? is .Some(job) {
+        if !(js.word(job, "name") == n.jobs && js.word(job, "script_name") == n.cell) { fail base.oops("unexpected workflow owner") }
+        let _ = out.insert("workflow", id(job, "id")?)
+    }
+    if read(api, "/r2/buckets/${n.bucket}")? is .Some(bucket) {
+        if js.word(bucket, "name") != n.bucket { fail base.oops("wrong bucket") }
+        let _ = out.insert("bucket", js.at(bucket, "creation_date").as_str() ?? fail base.oops("missing bucket creation time"))
+    }
+    out
+}
+
+/// The container applications the cell's object namespaces own.
+priv fn applications(api: fragment.xtask.cloudflare.Api, script: str, mut out: sorted.Map<str, str>) needs { task.All } fails { base.Oops } {
+    let settings = read(api, "/workers/scripts/$script/settings")? ?? fail base.oops("missing Worker settings")
+    for binding in js.array(js.at(settings, "bindings")) ?? fail base.oops("missing Worker bindings") {
+        let class = js.word(binding, "class_name")
+        if js.word(binding, "type") == "durable_object_namespace" && (class == "Computer" || class == fragment.xtask.deploy.DOOR_CLASS) {
+            let ns = id(binding, "namespace_id")?
+            if read(api, "/containers/applications/$ns")? is .Some(app) {
+                if !(js.word(js.at(app, "durable_objects"), "namespace_id") == ns && js.word(app, "scheduling_policy") == "durable_object") { fail base.oops("unexpected container owner") }
+                let _ = out.insert("app:$ns", id(app, "id")?)
+            }
+        }
+    }
+}
+
+// Stable resources must survive a sync with the same remote identity.
+// Deployments change their version ID but not the Worker's creation time.
+// New allocations are possible only during the initial deployment, whose
+// entire namespace was checked for absence before recording the intent.
+pub fn reconcile(previous: sorted.Map<str, str>, now: sorted.Map<str, str>, initial: bool, rolling: bool) fails { base.Oops } {
+    for (key, value) in previous.entries_view() {
+        // Wrangler recreates route IDs on a rollout. inventory already
+        // checked the exact pattern and owning script in the configured zone.
+        // The service creation time below must still match.
+        let version = (try key.strip_prefix("worker:")) is .Ok(name) && previous.contains("service:$name")
+        if rolling && (version || key.starts_with("route:")) {
+            if !now.contains(key) { fail base.oops("missing Worker or route: $key") }
+        } else if now.get_view(key) != .Some(value) {
+            fail base.oops("resource disappeared or was replaced: $key")
+        }
+    }
+    for (key, _) in now.entries_view() {
+        if previous.contains(key) { continue }
+        let service = (try key.strip_prefix("service:")) is .Ok(name) && previous.contains("worker:$name") && previous.get_view("worker:$name") == now.get_view("worker:$name")
+        if !(service || (initial && rolling)) { fail base.oops("unexpected resource before deployment: $key") }
+    }
+}
+
+// A retry may have fewer resources. A new ID or an additional resource
+// means we no longer know what we would remove.
+pub fn subset(owned: sorted.Map<str, str>, live: sorted.Map<str, str>) fails { base.Oops } {
+    for (key, value) in live.entries_view() {
+        if owned.get_view(key) != .Some(value) { fail base.oops("unexpected resource or changed owner: $key") }
+    }
+}
+
+priv fn remove(api: fragment.xtask.cloudflare.Api, path: str) needs { task.All } fails { base.Oops } {
+    let (status, body) = api.call("DELETE", path, .None)?
+    if !(status == 204 || (status == 200 && js.is_true(body, "success"))) { fail base.oops("Cloudflare deletion: ${fragment.xtask.cloudflare.errors(status, body)}") }
+}
+
+pub fn queue_consumers(row: std.json.Value, cell: str) -> Vec<str> fails { base.Oops } {
+    for field in ["producers", "consumers"] {
+        let rows = js.array(js.at(row, field)) ?? fail base.oops("incomplete queue details")
+        let total = js.at(row, "${field}_total_count").as_u64() ?? fail base.oops("missing queue totals")
+        if !(rows.len() == total && rows.all({ r => js.word(r, "type") == "worker" && js.word(r, "script") == cell })) { fail base.oops("queue in use outside the scenario") }
+    }
+    let ids: Vec<str> = []
+    for c in js.items(js.at(row, "consumers")) { ids.push(id(c, "consumer_id")?) }
+    ids
+}
+
+pub fn object_path(bucket: str, key: str) -> str fails { base.Oops } {
+    if key.is_empty() || key == "." || key == ".." { fail base.oops("ambiguous object key") }
+    // each a segment of the path, as the `url` crate spells one
+    "/r2/buckets/${segment(bucket)}/objects/${segment(key)}"
+}
+
+/// A path's segment, encoded as the `url` crate's
+/// `path_segments_mut().extend` does: a tab or a line's end is dropped.
+priv fn segment(text: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(text) {
+        if b == 9 || b == 10 || b == 13 { continue }
+        if b <= 0x20 || b >= 0x7f || std.bytes.of_str("\"#<>?^`{}/%\\").contains(b) {
+            out.push_bytes(['%', digits.byte((b >> 4).to_u64()), digits.byte((b & 15).to_u64())])
+        } else {
+            out.push(b)
+        }
+    }
+    sh.text(out)
+}
+
+priv fn empty(api: fragment.xtask.cloudflare.Api, n: fragment.xtask.deploy.Names, created: str) needs { task.All } fails { base.Oops } {
+    let path = "/r2/buckets/${n.bucket}"
+    let previous: std.json.Value = .Null
+    // bounded: each turn deletes objects, and fails when a page comes twice
+    loop {
+        let bucket = read(api, path)? ?? return
+        if js.word(bucket, "creation_date") != created { fail base.oops("bucket was replaced") }
+        let page = read(api, "$path/objects")? ?? fail base.oops("missing object list")
+        let objects = js.array(page) ?? fail base.oops("expected objects")
+        if objects.is_empty() {
+            break
+        }
+        if js.same(previous, page) { fail base.oops("bucket still has the same objects. Retry teardown") }
+        for object in objects {
+            let key = js.at(object, "key").as_str() ?? fail base.oops("missing object key")
+            remove(api, object_path(n.bucket, key)?)?
+        }
+        previous = page
+    }
+    remove(api, path)?
+}
+
+// After deleting a Worker a namespace or an application may still be
+// draining. Do not release the branch's claim until both have gone.
+priv fn check_namespaces(api: fragment.xtask.cloudflare.Api, n: fragment.xtask.deploy.Names) needs { task.All } fails { base.Oops } {
+    let page = 0u64
+    // bounded: by the pages the answers say there are
+    loop {
+        page += 1
+        let (status, body) = api.call("GET", "/workers/durable_objects/namespaces?per_page=100&page=$page", .None)?
+        if !(status == 200 && js.is_true(body, "success")) { fail base.oops("reading Durable Object namespaces: ${fragment.xtask.cloudflare.errors(status, body)}") }
+        let rows = js.array(js.at(body, "result")) ?? fail base.oops("missing Durable Object namespaces")
+        if rows.any({ r => js.word(r, "script") == n.cell || js.word(r, "script") == n.admin || js.word(r, "script") == n.cleaner }) { fail base.oops("a scenario namespace is still present. Retry teardown") }
+        let info = js.at(body, "result_info")
+        if js.at(info, "page").as_u64() != .Some(page) { fail base.oops("unexpected namespace page") }
+        let size = js.at(info, "per_page").as_u64().filter({ v => v > 0 }) ?? fail base.oops("missing page size")
+        if size * page >= (js.at(info, "total_count").as_u64() ?? fail base.oops("missing namespace total")) {
+            return
+        }
+    }
+}
+
+priv fn application(api: fragment.xtask.cloudflare.Api, ns: str, expected: str) -> bool needs { task.All } fails { base.Oops } {
+    let app = read(api, "/containers/applications/$expected")? ?? return false
+    if !(js.word(js.at(app, "durable_objects"), "namespace_id") == ns && js.word(app, "scheduling_policy") == "durable_object" && js.word(app, "id") == expected) { fail base.oops("container application changed owner") }
+    true
+}
+
+// The admin binds this cell's Durable Objects, and the cell binds ADMIN.
+// Only break that specific cycle. No other Worker gets a forced delete.
+pub fn internal_admin_link(references: std.json.Value, cell: str) -> bool fails { base.Oops } {
+    let incoming = js.array(js.at(js.at(references, "services"), "incoming")) ?? return false
+    if incoming.is_empty() {
+        return false
+    }
+    let known = js.object(references).is_some() && js.members(references).all({ pair => pair.0 == "services" || pair.0 == "domains" })
+    if !(incoming.len() == 1 && js.word(incoming[0], "service") == cell && known && js.items(js.at(references, "domains")).is_empty()) { fail base.oops("admin Worker has outside dependents") }
+    true
+}
+
+pub fn teardown(api: fragment.xtask.cloudflare.Api, n: fragment.xtask.deploy.Names, owned: sorted.Map<str, str>, dry: bool, containers: bool) -> u64 needs { task.All } fails { base.Oops } {
+    let live = inventory(api, n, containers)?
+    let recorded = owned.clone()
+    for (key, stamp) in live.entries_view() {
+        if (try key.strip_prefix("service:")) is .Ok(script) {
+            let version = "worker:$script"
+            if owned.contains(version) && live.get_view(version) == owned.get_view(version) && !recorded.contains(key) {
+                let _ = recorded.insert(key.clone(), stamp.clone())
+            }
+        }
+    }
+    subset(recorded, live)?
+    let admin_cycle = false
+    if live.contains("worker:${n.admin}") && live.contains("worker:${n.cell}") {
+        let deps = read(api, "/workers/scripts/${n.admin}/references")? ?? fail base.oops("missing admin Worker references")
+        admin_cycle = internal_admin_link(deps, n.cell)?
+    }
+    let consumers: Vec<str> = []
+    let queues: Vec<str> = []
+    for name in [n.deliveries.clone(), n.ledger.clone(), n.dead.clone()] {
+        if queue(api, name)? is .Some(q) {
+            let qid = id(q, "queue_id")?
+            if owned.get("queue:$name") != .Some(qid.clone()) { fail base.oops("queue changed owner") }
+            for consumer in queue_consumers(q, n.cell)? {
+                consumers.push("/queues/$qid/consumers/$consumer")
+            }
+            queues.push("/queues/$qid")
+        }
+    }
+    let apps: Vec<(str, str)> = []
+    for (key, app) in owned.entries_view() {
+        if (try key.strip_prefix("app:")) is .Ok(ns) { apps.push((ns.clone(), app.clone())) }
+    }
+    for (ns, app) in apps {
+        let _ = application(api, ns, app)?
+    }
+    if dry {
+        return live.keys().filter({ k => !k.starts_with("service:") }).len()
+    }
+    remove_worker(api, owned, n.admin, admin_cycle)?
+    for path in consumers {
+        remove(api, path)?
+    }
+    remove_worker(api, owned, n.cell, false)?
+    remove_worker(api, owned, n.cleaner, false)?
+    for (ns, app) in apps {
+        if application(api, ns, app)? {
+            remove(api, "/containers/applications/$app")?
+        }
+    }
+    let path = "/workflows/${n.jobs}"
+    if read(api, path)? is .Some(row) {
+        if !(owned.get("workflow") == .Some(id(row, "id")?) && js.word(row, "script_name") == n.cell) { fail base.oops("workflow changed owner") }
+        remove(api, path)?
+    }
+    for path in queues {
+        remove(api, path)?
+    }
+    if owned.get_view("bucket") is .Some(created) {
+        empty(api, n, created)?
+    }
+    for (ns, app) in apps {
+        if application(api, ns, app)? { fail base.oops("container still present. Retry teardown") }
+    }
+    if !inventory(api, n, containers)?.is_empty() { fail base.oops("Cloudflare resources still present. Retry teardown") }
+    check_namespaces(api, n)?
+    live.keys().filter({ k => !k.starts_with("service:") }).len()
+}
+
+priv fn remove_worker(api: fragment.xtask.cloudflare.Api, owned: sorted.Map<str, str>, name: str, forced: bool) needs { task.All } fails { base.Oops } {
+    if read(api, "/workers/scripts/$name/deployments")? is .Some(row) {
+        if owned.get("worker:$name") != .Some(id(js.nth(js.at(row, "deployments"), 0), "id")?) { fail base.oops("Worker changed during teardown") }
+        let query = if forced { "?force=true" } else { "" }
+        remove(api, "/workers/scripts/$name$query")?
+    }
+}

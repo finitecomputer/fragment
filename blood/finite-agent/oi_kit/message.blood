@@ -1,0 +1,287 @@
+/// The part of goose's `oi-kit` a turn stands on, ported from
+/// `oi-kit-agent` and `oi-kit-provider-types` 0.1.0-alpha.16 and the types
+/// of `rmcp` 3.12.1 they pass around: a loop over a model's answers and its
+/// tool calls (`machine.blood`, `inference.blood`, `tool.blood`), the
+/// conversation it keeps (`conversation.blood`) and OpenAI's wire format,
+/// written (`request.blood`) and read as it streams (`stream.blood`).
+///
+/// Here is what a turn of words and tools can reach of them. A message's
+/// images, documents, confirmations and audiences, the metadata only
+/// goose's own app reads, the tracing spans and the other providers are not
+/// here, and nothing here can make one.
+namespace oi_kit
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    User,
+    Assistant,
+}
+
+/// What a tool call came to when it could not be made or failed
+/// (`rmcp::model::ErrorData`; none here carries `data`).
+@derive(Eq, Show)
+pub struct ErrorData {
+    pub code: i64,
+    pub message: str,
+}
+
+/// JSON-RPC's code for parameters that are wrong.
+pub const INVALID_PARAMS: i64 = -32602
+
+/// Its `Display`.
+pub fn ErrorData.words(e: ErrorData) -> str {
+    "${e.code}: ${e.message}"
+}
+
+/// A tool to call and what with, an object's members in the order the model
+/// wrote them (`CallToolRequestParams`).
+pub struct ToolCall {
+    pub name: str,
+    pub arguments: std.json.Value,
+}
+
+/// What a tool answered, its texts (`CallToolResult`).
+@derive(Eq, Show)
+pub struct ToolAnswer {
+    pub content: Vec<str>,
+    pub is_error: bool,
+}
+
+pub fn ToolAnswer.success(text: str) -> ToolAnswer {
+    ToolAnswer { content: [text.clone()], is_error: false }
+}
+
+pub fn ToolAnswer.error(text: str) -> ToolAnswer {
+    ToolAnswer { content: [text.clone()], is_error: true }
+}
+
+/// A call a model asked for. `metadata` is what else its provider sent of
+/// it, an object, sent back with it.
+pub struct ToolRequest {
+    pub id: str,
+    pub tool_call: Result<ToolCall, ErrorData>,
+    pub metadata: Option<std.json.Value>,
+}
+
+pub struct ToolResponse {
+    pub id: str,
+    pub tool_result: Result<ToolAnswer, ErrorData>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MessageErrorKind {
+    Authentication,
+    ContextLengthExceeded,
+    CreditsExhausted,
+    ResourceExhausted,
+    Other,
+}
+
+pub fn MessageErrorKind.of(err: ProviderError) -> MessageErrorKind {
+    match err {
+        .Authentication(_) => .Authentication,
+        .ContextLengthExceeded(_) => .ContextLengthExceeded,
+        .CreditsExhausted { .. } => .CreditsExhausted,
+        _ => .Other,
+    }
+}
+
+/// Content passed inside a message, which can be both simple content and tool content
+pub enum Content {
+    Text(str),
+    ToolRequest(ToolRequest),
+    ToolResponse(ToolResponse),
+    Thinking { thinking: str, signature: str },
+    /// A system notification that the provider's credits are used up.
+    CreditsExhausted { msg: str },
+    Error { kind: MessageErrorKind, message: str },
+}
+
+/// Get the text content if this is a TextContent variant
+pub fn Content.as_text(c: Content) -> Option<str> {
+    match c {
+        .Text(text) => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Content.as_tool_request(c: Content) -> Option<ToolRequest> {
+    match c {
+        .ToolRequest(request) => .Some(request.clone()),
+        _ => .None,
+    }
+}
+
+/// Whose inference a message came of.
+@derive(Eq, Show)
+pub struct InferenceMetadata {
+    pub provider: str,
+    pub requested_model: str,
+}
+
+/// Metadata for message visibility and model inference details
+@derive(Eq, Show)
+pub struct MessageMetadata {
+    /// Whether the message should be visible to the user in the UI
+    pub user_visible: bool,
+    /// Whether the message should be included in the agent's context window
+    pub agent_visible: bool,
+    pub inference: Option<InferenceMetadata>,
+    /// Whether the provider stopped generating because it reached its output token limit
+    pub output_token_limit_reached: bool,
+}
+
+pub fn MessageMetadata.new() -> MessageMetadata {
+    MessageMetadata { user_visible: true, agent_visible: true, inference: .None, output_token_limit_reached: false }
+}
+
+/// A message to or from an LLM
+pub struct Message {
+    pub id: Option<str>,
+    pub role: Role,
+    pub content: Vec<Content>,
+    pub metadata: MessageMetadata,
+}
+
+pub fn Message.new(role: Role, move content: Vec<Content>) -> Message {
+    Message { id: .None, role, content, metadata: MessageMetadata.new() }
+}
+
+pub fn Message.user() -> Message {
+    Message.new(.User, [])
+}
+
+pub fn Message.assistant() -> Message {
+    Message.new(.Assistant, [])
+}
+
+pub fn Message.with_id(move m: Message, id: Option<str>) -> Message {
+    if id is .Some(id) { m.id = .Some(id.clone()) }
+    m
+}
+
+/// Add text content to the message
+pub fn Message.with_text(move m: Message, text: str) -> Message {
+    m.content.push(.Text(sanitize_unicode_tags(text)))
+    m
+}
+
+pub fn Message.add_tool_response(mut m: Message, id: str, move result: Result<ToolAnswer, ErrorData>) {
+    m.content.push(.ToolResponse(ToolResponse { id: id.clone(), tool_result: sanitize_tool_result(result) }))
+}
+
+priv fn sanitize_tool_result(result: Result<ToolAnswer, ErrorData>) -> Result<ToolAnswer, ErrorData> {
+    match result {
+        .Ok(answer) => .Ok(ToolAnswer { content: answer.content.map({ t => sanitize_unicode_tags(t) }), is_error: answer.is_error }),
+        .Err(error) => .Err(ErrorData { code: error.code, message: sanitize_unicode_tags(error.message) }),
+    }
+}
+
+/// Get the concatenated text content of the message, separated by newlines
+pub fn Message.as_concat_text(m: Message) -> str {
+    std.text.join(seq.filter_map(m.content, { c => c.as_text() }), "\n")
+}
+
+/// Check if the message is a tool response
+pub fn Message.is_tool_response(m: Message) -> bool {
+    m.content.any({ c => c is .ToolResponse(_) })
+}
+
+/// Retrieves all tool `id` from ToolResponse messages
+pub fn Message.tool_response_ids(m: Message) -> Vec<str> {
+    seq.filter_map(m.content, { c => if c is .ToolResponse(response) { Option.Some(response.id.clone()) } else { .None } })
+}
+
+priv fn user_only(move m: Message) -> Message {
+    m.metadata = MessageMetadata { agent_visible: false, ..MessageMetadata.new() }
+    m
+}
+
+pub fn Message.from_provider_error(err: ProviderError) -> Message {
+    if err is .CreditsExhausted { top_up_url, .. } {
+        let msg = if top_up_url.is_some() {
+            "Please add credits to your account, then resend your message to continue."
+        } else {
+            "Please check your account with your provider to add more credits, then resend your message to continue."
+        }
+        return user_only(Message.new(.Assistant, [.CreditsExhausted { msg: msg.clone() }]))
+    }
+    let words = err.words()
+    let text = match err {
+        .NetworkError(_) => "$words\n\nPlease resend your message to try again.",
+        .ContextLengthExceeded(_) => "$words\n\nThe conversation is too long for the model's context window.",
+        .Refusal { details, category } => {
+            let category = match category { .Some(category) => "\n\nCategory: $category", .None => "" }
+            "The provider refused this request.\n\n$details$category\n\nPlease start a new session to continue — resending this conversation is likely to be refused again."
+        }
+        _ => "Ran into this error: $words.\n\nPlease retry if you think this is a transient or recoverable error.",
+    }
+    user_only(Message.new(.Assistant, [.Error { kind: MessageErrorKind.of(err), message: text }]))
+}
+
+pub fn Message.error_kind(m: Message) -> Option<MessageErrorKind> {
+    let error = seq.find_map(m.content, { c => if c is .Error { kind, .. } { Option.Some(kind) } else { .None } })
+    if error.is_none() && m.content.any({ c => c is .CreditsExhausted { .. } }) {
+        return .Some(.CreditsExhausted)
+    }
+    error
+}
+
+pub fn Message.with_inference_if_assistant(move m: Message, inference: InferenceMetadata) -> Message {
+    if m.role == .Assistant && m.metadata.inference.is_none() {
+        m.metadata.inference = .Some(inference.clone())
+    }
+    m
+}
+
+/// `text` in Unicode's normal form C, without the characters of its block
+/// of tags (U+E0000 to U+E007F), which say things a person does not see.
+pub fn sanitize_unicode_tags(text: str) -> str {
+    let normal = fragment.formats.nfc.nfc(text)
+    base.keep_chars(normal, { c => c < 0xe0000 || c > 0xe007f })
+}
+
+/// Why a provider could not answer.
+@derive(Eq, Show)
+pub enum ProviderError {
+    NotConfigured,
+    Authentication(str),
+    ContextLengthExceeded(str),
+    RateLimitExceeded { details: str, retry_delay_ms: Option<u64> },
+    ServerError(str),
+    NetworkError(str),
+    RequestFailed(str),
+    /// Bad input rather than an operational failure: retrying is pointless, but
+    /// a different value may succeed.
+    InvalidValue(str),
+    ExecutionError(str),
+    UsageError(str),
+    NotImplemented(str),
+    EndpointNotFound(str),
+    CreditsExhausted { details: str, top_up_url: Option<str> },
+    Refusal { details: str, category: Option<str> },
+}
+
+/// Its `Display`.
+pub fn ProviderError.words(e: ProviderError) -> str {
+    match e {
+        .NotConfigured => "Provider is not configured",
+        .Authentication(details) => "Authentication error: $details",
+        .ContextLengthExceeded(details) => "Context length exceeded: $details",
+        .RateLimitExceeded { details, .. } => "Rate limit exceeded: $details",
+        .ServerError(details) => "Server error: $details",
+        .NetworkError(details) => "Network error: $details",
+        .RequestFailed(details) => "Request failed: $details",
+        .InvalidValue(details) => "Invalid value: $details",
+        .ExecutionError(details) => "Execution error: $details",
+        .UsageError(details) => "Usage data error: $details",
+        .NotImplemented(details) => "Unsupported operation: $details",
+        .EndpointNotFound(details) => "Endpoint not found (404): $details",
+        .CreditsExhausted { details, .. } => "Credits exhausted: $details",
+        .Refusal { details, .. } => "Provider refused request: $details",
+    }
+}
+
+pub fn ProviderError.stream_decode_error(error: str) -> ProviderError {
+    ProviderError.NetworkError("Stream decode error: $error")
+}

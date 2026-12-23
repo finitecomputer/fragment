@@ -1,0 +1,17 @@
+namespace base
+
+test "trims take every space Unicode knows, as Rust's do" {
+    let nbsp = std.text.from_scalar(0xA0)
+    let wide = std.text.from_scalar(0x3000)
+    let tab = std.text.from_scalar(0x0B)
+    let hidden = std.text.from_scalar(0x200B)
+    assert trim(" $nbsp$wide a b $tab\n") == "a b"
+    assert trim_left("$nbsp a ") == "a "
+    assert trim_right(" a$wide") == " a"
+    assert trim("$wide \t") == ""
+    assert trim("") == ""
+    // a zero-width space is no White_Space
+    assert trim("${hidden}a") == "${hidden}a"
+    assert words(" a${nbsp}bc\n\nd$tab") == ["a", "bc", "d"]
+    assert words(" $wide ").is_empty()
+}

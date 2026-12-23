@@ -1,0 +1,22 @@
+namespace base
+
+test "then answers only where it is asked for" {
+    let n = 3u64
+    assert then<str>(n > 2, { => "yes" }) == .Some("yes")
+    assert then<str>(n > 3, { => broken("not asked") }).is_none()
+}
+
+priv fn halved(n: u64) -> u64 fails { Oops } {
+    if n % 2 == 1 { fail oops("$n is odd") }
+    n / 2
+}
+
+priv fn halved_when(c: bool, n: u64) -> Option<u64> fails { Oops } {
+    then(c, { => halved(n)? })
+}
+
+test "a refusal in then's closure is its function's" {
+    assert (try halved_when(true, 4)) == .Ok(.Some(2))
+    assert (try halved_when(false, 3)) == .Ok(.None)
+    assert (try halved_when(true, 3)).is_err()
+}

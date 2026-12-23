@@ -1,0 +1,57 @@
+/// Against unicode-normalization 0.1.26 (`str::nfc`).
+namespace fragment.formats.nfc
+
+/// FNV-1a over each string's normal form and a line's end, as the Rust
+/// crate answers them: every scalar value, and 40,000 random strings.
+priv const EVERY: u64 = 0x3ce40516aab8cae9
+priv const RANDOM: u64 = 0x626a210778745337
+
+priv fn add(mut h: u64, s: str) {
+    for b in std.bytes.of_str(s) { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    h = (h ^ 10).wrapping_mul(0x100000001b3)
+}
+
+test "every character's normal form is the crate's" {
+    let h = 0xcbf29ce484222325u64
+    let c: u32 = 0
+    while c <= 0x10ffff {
+        if c == 0xd800 { c = 0xe000 }
+        let s: str = ""
+        std.text.push_char(mut s, std.text.Char(c))
+        add(mut h, nfc(s))
+        c += 1
+    }
+    assert h == EVERY
+}
+
+test "random strings' normal forms are the crate's" {
+    let from: Vec<(u32, u64)> = [(0x41, 58), (0xc0, 0x180), (0x300, 0x70), (0x300, 0x70), (0x370, 0x90), (0x5b0, 0x20), (0x900, 0x100), (0x1100, 0x13), (0x1161, 0x15), (0x11a7, 0x1c), (0xac00, 11172), (0x1e00, 0x200)]
+    let h = 0xcbf29ce484222325u64
+    let x = 7u64
+    for _ in 0..40000u64 {
+        let n = 1 + next(mut x, 8)
+        let s: str = ""
+        for _ in 0..n {
+            let (first, wide) = from[next(mut x, 12)]
+            std.text.push_char(mut s, std.text.Char(first + next(mut x, wide).to_u32()))
+        }
+        add(mut h, nfc(s))
+    }
+    assert h == RANDOM
+}
+
+priv fn next(mut x: u64, n: u64) -> u64 {
+    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (x >> 33) % n
+}
+
+test "marks are put in order and together" {
+    assert nfc("e\u{301}") == "é"
+    // a dot below goes before a dot above, whichever was written first
+    assert nfc("q\u{307}\u{323}") == "q\u{323}\u{307}"
+    assert nfc("s\u{307}\u{323}") == "\u{1e69}"
+    // the kelvin sign is K, and an excluded pair stays apart
+    assert nfc("\u{212a}") == "K" && nfc("\u{958}") == "\u{915}\u{93c}"
+    assert nfc("\u{1100}\u{1161}\u{11a8}") == "각"
+    assert nfc("plain") == "plain"
+}

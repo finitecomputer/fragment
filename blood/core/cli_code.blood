@@ -1,0 +1,183 @@
+/// The code a person types to add a CLI's key to themselves (docs/api.md,
+/// Sign-in; Paul, 2026-10-17: a typed device code, RFC 8628's shape).
+/// `fragment login` asks for one with its new key (`POST /cli/begin`,
+/// signed by that key), prints it, and waits; the person opens `/cli`, a
+/// page that reads nothing from its URL, signed in, and types it. So no
+/// link anyone sends approves a key: only what the person typed from their
+/// own terminal does.
+///
+/// A code is `LEN` letters from RFC 8628's base-20 (consonants only: no
+/// vowels, so no words, and no 0/O or 1/I to confuse), shown as two
+/// groups of four (`WDJB-MJHT`). The registry keeps its SHA-256 for
+/// `TTL_MS`, spends it once, and counts a person's wrong codes: past
+/// `MISSES_MAX` in `TTL_MS` they wait, so guessing someone else's pending
+/// code (one in `20^8 / pending`) is out of reach.
+namespace fragment.core.cli_code
+
+/// RFC 8628 section 6.1's alphabet for a code a person types.
+pub const ALPHABET: [u8; 20] = b"BCDFGHJKLMNPQRSTVWXZ"
+/// Letters in a code: 20^8, about 34.5 bits.
+pub const LEN: u64 = 8
+/// A code is typed within this, or not at all (the CLI waits as long).
+pub const TTL_MS: i64 = 10 * 60_000
+/// Wrong codes a person may type within `TTL_MS` before they must wait.
+pub const MISSES_MAX: u32 = 10
+/// Codes one key keeps waiting at once: a `fragment login` run again
+/// asks again, and past this its oldest goes first (a flood of codes for
+/// one key pushes out no one else's).
+pub const CODES_PER_KEY_MAX: u64 = 3
+/// Random bytes a code is drawn from: rejection sampling keeps a byte
+/// below `ACCEPT_BELOW` (240 = 12 × 20, so each letter is equally likely);
+/// 32 bytes hold 8 such bytes but with odds of about 10^-25 against.
+pub const RANDOM_BYTES: u64 = 32
+priv const ACCEPT_BELOW: u8 = 240
+/// What a person may type, at most: a code, its hyphen, and some spaces.
+pub const TYPED_MAX_BYTES: u64 = 32
+
+// every letter is drawn equally often
+priv const HOLDS_1: () = { assert ((ACCEPT_BELOW.to_u64()) % ALPHABET.len() == 0) }
+// a draw almost never runs out of bytes
+priv const HOLDS_2: () = { assert RANDOM_BYTES >= 2 * LEN }
+// a code and its hyphen fit what may be typed
+priv const HOLDS_3: () = { assert TYPED_MAX_BYTES > LEN + 1 }
+
+/// A code from `random` (the caller's randomness), as the registry keeps
+/// it: `LEN` letters of `ALPHABET`, no hyphen. `None` in the vanishing
+/// case that too few bytes were below `ACCEPT_BELOW`: draw again.
+pub fn from_random(random: [u8; 32]) -> Option<str> {
+    let code = ""
+    // bounded: one pass over RANDOM_BYTES bytes
+    for b in random {
+        if code.len() == LEN {
+            break
+        }
+        if b < ACCEPT_BELOW {
+            code.push_byte(ALPHABET[b.to_u64() % ALPHABET.len()])
+        }
+    }
+    if code.len() == LEN {
+        assert valid(code) // a drawn code is one a person can type back
+        .Some(code)
+    } else {
+        .None
+    }
+}
+
+/// Whether `code` is a code as kept: `LEN` letters of `ALPHABET`.
+pub fn valid(code: str) -> bool {
+    code.len() == LEN && base.bytes(code).all({ b => seq.has(ALPHABET, b) })
+}
+
+/// What a person typed, as kept: upper case, without the hyphen or any
+/// spaces. `None` when it is no code (a letter outside the alphabet, the
+/// wrong length): a miss like any other wrong code.
+pub fn normalize(typed: str) -> Option<str> {
+    if typed.len() > TYPED_MAX_BYTES {
+        return .None
+    }
+    let code = std.text.ascii_upper_str(base.keep_chars(typed, { c => !std.text.is_whitespace(c) && c != '-' }))
+    if valid(code) {
+        .Some(code)
+    } else {
+        .None
+    }
+}
+
+/// A code as shown: two groups of four, `WDJB-MJHT`.
+pub fn display(code: str) -> str {
+    assert valid(code) // only a code as kept is shown
+    "${code[..LEN / 2]}-${code[LEN / 2..]}"
+}
+
+/// A place, as shown, at most (a city and a country).
+pub const PLACE_MAX_CHARS: u64 = 80
+/// A request's user agent, as shown, at most.
+pub const AGENT_MAX_CHARS: u64 = 120
+
+/// What the platform knew of the request that asked for a code (`POST
+/// /cli/begin`): when, from where (Cloudflare's reading of its address),
+/// and what it called itself. Shown to whoever types the code, and in the
+/// mail that its key was added, so a code someone else asked for, and
+/// sent them to type, says so: "asked 2 minutes ago from Lagos, NG".
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Asked {
+    pub at_ms: i64,
+    pub place: Option<str>,
+    pub agent: Option<str>,
+}
+
+/// `s` on one line, at most `max` characters: control characters become
+/// spaces, and an empty result is none.
+priv fn shown(s: str, max: u64) -> Option<str> {
+    let line = base.first_chars(base.map_chars(s, { c => if base.is_control(c) { std.text.Char(' ') } else { c } }), max)
+    let line = base.trim(line)
+    if line.is_empty() {
+        .None
+    } else {
+        .Some(line)
+    }
+}
+
+/// From the request: its time, its city and country (`request.cf`),
+/// and its user agent, each bounded to a line.
+pub fn Asked.of(at_ms: i64, city: Option<str>, country: Option<str>, agent: Option<str>) -> Asked {
+    let place = match (city.clone().and_then({ move c => shown(c, PLACE_MAX_CHARS) }), country.clone().and_then({ move c => shown(c, PLACE_MAX_CHARS) })) {
+        (.Some(city), .Some(country)) => shown("$city, $country", PLACE_MAX_CHARS),
+        (one, other) => base.either(one, other),
+    }
+    Asked { at_ms, place, agent: agent.clone().and_then({ move a => shown(a, AGENT_MAX_CHARS) }) }
+}
+
+/// "asked 2 minutes ago from Lagos, NG, by fragment-cli/0.14.1 (linux;
+/// x86_64)", as of `now_ms`.
+pub fn Asked.line(me: Asked, now_ms: i64) -> str {
+    let minutes = std.num.max((now_ms - me.at_ms), 0) / 60_000
+    let ago = match minutes {
+        0 => "just now",
+        1 => "1 minute ago",
+        n => "$n minutes ago",
+    }
+    let place = (me.place ?? "a place the platform could not tell")
+    match me.agent {
+        .Some(agent) => "asked $ago from $place, by $agent",
+        .None => "asked $ago from $place",
+    }
+}
+
+/// What every page and mail about a code says.
+pub const NEVER_SENT: str = "Never type a code someone sent you: only the one your own terminal shows."
+
+/// A person's wrong codes: how many, since when.
+@derive(Copy, Eq)
+pub struct Misses {
+    pub count: u32,
+    pub since_ms: i64,
+}
+
+/// Whether someone with `misses` may type another code at `now_ms`: their
+/// misses are forgotten `TTL_MS` after the first of them.
+pub fn may_try(misses: Option<Misses>, now_ms: i64) -> bool {
+    match misses {
+        .Some(m) if now_ms - m.since_ms < TTL_MS => m.count < MISSES_MAX,
+        _ => true,
+    }
+}
+
+/// `misses`, after one more at `now_ms`.
+pub fn missed(misses: Option<Misses>, now_ms: i64) -> Misses {
+    let next = match misses {
+        .Some(m) if now_ms - m.since_ms < TTL_MS => Misses { count: m.count.saturating_add(1), since_ms: m.since_ms },
+        _ => Misses { count: 1, since_ms: now_ms },
+    }
+    assert next.count >= 1 && next.since_ms <= now_ms // a miss is counted, at or before now
+    next
+}
+
+/// Whether a code made at `created_ms` may still be typed at `now_ms`; the
+/// registry's sweep deletes those for which it is false.
+pub fn live(created_ms: i64, now_ms: i64) -> bool {
+    now_ms - created_ms < TTL_MS
+}
+

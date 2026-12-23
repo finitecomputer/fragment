@@ -1,0 +1,54 @@
+namespace fragment.bridge.reach
+
+test "a lookup failure is told by its words" {
+    for w in ["client error (Connect): dns error: failed to lookup address information: Try again", "Temporary failure in name resolution", "ws://api.fragment.internal/x: failed to lookup address information: Name or service not known"] {
+        assert lookup(w) // {w}
+    }
+    for w in ["client error (Connect): tcp connect error: Connection refused (os error 111)", "/api/computer: no answer in 30000 ms"] {
+        assert !lookup(w) // {w}
+    }
+}
+
+test "failures add up saturating from the earliest" {
+    let a = Failures { failed: 2, lookups: 1, since: 50 }
+    assert Failures.default().with(a) == a
+    assert a.with(Failures.default()) == a
+    assert a.with(Failures { failed: 1, lookups: 0, since: 20 }) == Failures { failed: 3, lookups: 1, since: 20 }
+    assert (Failures { failed: std.u32.MAX, lookups: 0, since: 9 }).with(a).failed == std.u32.MAX
+}
+
+test "the state says only its own words" {
+    assert state_query(r#"{"pin":"pinned","dns":"failing","dnsSince":1796400000000}"#) == "pin=pinned&dns=failing&dnsSince=1796400000000"
+    assert state_query(r#"{"pin":"pinned","dns":"ok","dnsSince":5}"#) == "pin=pinned&dns=ok" // a since only while failing
+    assert state_query(r#"{"pin":"pinned"}"#) == "pin=pinned"
+    assert state_query(r#"{"pin":"x&y=1","dns":"down"}"#) == ""
+    assert state_query("") == ""
+}
+
+test "failures are said once from their first" {
+    provide { bridge.Host } {
+        // the failures alone (this test's process has no hosts state)
+        failed("dns error: failed to lookup address information: Try again")
+        let first = bridge.look({ s => s.failures.with({ f => f.since }) })
+        failed("Connection refused")
+        let (q, told) = query()
+        assert q == "failed=2&lookups=1&failedSince=$first"
+        // one more while that read was out, and a second read at once:
+        // each failure is told by one read, none twice, none lost
+        failed("Connection refused")
+        let (q2, told2) = query()
+        assert q2.starts_with("failed=1&lookups=0&failedSince=") // {q2}
+        said(told)
+        said(told2)
+        assert query().0 == ""
+        // a read that failed gives its failures back to the next, from the earliest
+        failed("Try again")
+        let (_, lost) = query()
+        let since = lost.failures.since
+        unsaid(lost)
+        failed("Connection refused")
+        let (q, told) = query()
+        assert q == "failed=2&lookups=1&failedSince=$since"
+        said(told)
+    }
+}

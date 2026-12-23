@@ -1,0 +1,887 @@
+namespace fragment.core.catalog
+
+priv fn google() -> std.json.Value {
+    js.obj([
+        ("name", js.text("google")),
+        ("kind", js.text("connection")),
+        ("hosts", js.list([js.text("gmail.googleapis.com"), js.text("www.googleapis.com")])),
+        ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+        ("env", js.list([js.text("GOOGLE_OAUTH_ACCESS_TOKEN")])),
+    ])
+}
+
+priv fn parse(move v: std.json.Value) -> Catalog fails { CatalogError } {
+    Catalog.parse(v.encode())?
+}
+
+/// Valid: each kind, each placement, and an operator key's default
+/// price from the price book.
+test "a catalog of every kind and placement" {
+    let c = parse(js.list([shape.of(google()), js.obj([
+        ("name", js.text("perplexity")),
+        ("kind", js.text("operator")),
+        ("hosts", js.list([js.text("api.perplexity.ai")])),
+        ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+        ("env", js.list([js.text("PERPLEXITY_API_KEY")])),
+    ]), js.obj([
+        ("name", js.text("google-places")),
+        ("kind", js.text("operator")),
+        ("hosts", js.list([js.text("places.googleapis.com")])),
+        ("placements", js.list([js.obj([("header", js.text("x-goog-api-key"))]), js.obj([("query", js.text("key"))])])),
+        ("env", js.list([js.text("GOOGLE_PLACES_API_KEY")])),
+        ("price", js.obj([("micros", shape.of(1i64)), ("per", shape.of(1i64))])),
+    ]), js.obj([
+        ("name", js.text("mail")),
+        ("kind", js.text("own")),
+        ("hosts", js.list([js.text("api.mail.test")])),
+        ("placements", js.list([js.obj([("basic", js.text("password"))])])),
+        ("env", js.list([js.text("MAIL_API_KEY")])),
+    ])]))?
+    assert c.providers().len() == 4
+    assert (base.must(c.get("perplexity"), "it is there").price, base.must(c.get("perplexity"), "it is there").charges) == (.None, default_charges("perplexity")) // the price book's charges, and no price of its own
+    assert base.must(c.get("google-places"), "it is there").price == .Some(Price { micros: 1, per: 1 }) // a row's own price wins
+    assert base.must(c.get("google-places"), "it is there").placements[0] == Placement.Header { name: "x-goog-api-key", format: "{}" } // a header's format is {{}} unless named
+    assert base.must(c.get("mail"), "it is there").placements[0] == Placement.Basic { half: Half.Password }
+    assert c.hosts() == ["api.mail.test", "api.perplexity.ai", "gmail.googleapis.com", "places.googleapis.com", "www.googleapis.com"]
+    assert c.env_names() == ["GOOGLE_OAUTH_ACCESS_TOKEN", "GOOGLE_PLACES_API_KEY", "MAIL_API_KEY", "PERPLEXITY_API_KEY"]
+    assert c.key_prices().map({ k => k.key.clone() }) == ["perplexity:call", "perplexity", "google-places", "google-places:photo"] // only operator keys are priced: their charges, their own and an older release's names
+    // the wire form reads back as it is written
+    let again = Catalog.parse(shape.text(c.providers))?
+    assert again == c
+    assert Catalog.parse("[]")?.is_empty()
+}
+
+priv fn vendor_row(name: str, extra: std.json.Value) -> std.json.Value {
+    let row = js.obj([
+        ("name", shape.of(name)),
+        ("kind", js.text("operator")),
+        ("hosts", js.list([shape.of("api.$name.test")])),
+        ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+        ("env", js.list([shape.of("${std.text.upper(name).replace("-", "_")}_KEY")])),
+    ])
+    for (k, v) in js.members(extra) { js.put(mut row, k, v.clone()) }
+    row
+}
+
+priv fn path_of(path: str) -> Vec<Vec<u8>> {
+    path.split("/").filter({ s => !s.is_empty() }).map({ s => std.bytes.of_str(s).clone() })
+}
+
+priv fn call_charged(c: Catalog, name: str, methods: [str], path: str, status: u16, said: [(str, u64)]) -> Option<(str, u64)> {
+    let row = c.get(name)?
+    match row.charged(methods, path_of(path), status, { ch => said_for(said, ch) })? {
+        .Key { key, units } => .Some((key.clone(), units)),
+        _ => base.broken("a key's usage, not a model's"),
+    }
+}
+
+priv fn said_for(said: [(str, u64)], ch: Charge) -> Option<u64> {
+    for (at, n) in said {
+        if (ch.header is .Some(h) && h == at) || (ch.json is .Some(j) && j == at) { return .Some(n) }
+    }
+    .None
+}
+
+priv fn charged_key(k: str, units: u64) -> Option<(str, u64)> {
+    .Some(("$k", units))
+}
+
+/// FIN-616: what one call of each vendor is charged, by the first of
+/// its row's charges that is for the call and whose number its answer
+/// says: xAI's ticks on a POST (a read says its cost again), ElevenLabs'
+/// characters by either header, its music a call, Firecrawl's credits
+/// on a scrape and a v2 search (a crawl's poll is not read), fal's
+/// units on Klein alone, X's posts on a read, Perplexity's and Browser
+/// Use's starts a call each; a call its vendor refused nothing; a row's
+/// own price for every call its charges don't price; Google Places'
+/// nothing. A request's method override counts as its method, as a
+/// deny's does. The book prices each name once, an older release's too.
+test "a call is charged by its vendors own number" {
+    let names: Vec<str> = ["xai", "elevenlabs", "firecrawl", "fal", "x", "perplexity", "browser-use", "google-places"]
+    let c = parse(shape.of(names.map({ n => vendor_row(n, js.obj([])) })))?
+    // `said`: what an answer names, by header or pointer
+    let ticks = [("/usage/cost_in_usd_ticks", 1_234_500u64)]
+    assert call_charged(c, "xai", ["POST"], "/v1/responses", 200, ticks) == charged_key("xai:tick", 1_234_500)
+    assert call_charged(c, "xai", ["POST"], "/v1/images/generations", 200, ticks) == charged_key("xai:tick", 1_234_500) // an image, by its cost
+    assert call_charged(c, "xai", ["POST"], "/v1/responses", 200, [("/response/usage/cost_in_usd_ticks", 77)]) == charged_key("xai:tick", 77) // a Responses stream, in its last event's response
+    assert call_charged(c, "xai", ["GET"], "/v1/responses/r1", 200, ticks) == .None // a stored response read says its cost again: not read
+    assert call_charged(c, "xai", ["POST"], "/v1/chat/completions", 200, []) == .None // an answer that says nothing, nothing
+    assert call_charged(c, "xai", ["POST"], "/v1/responses", 429, ticks) == .None // a call its vendor refused made nothing
+    assert call_charged(c, "elevenlabs", ["POST"], "/v1/text-to-speech/voice", 200, [("character-cost", 200)]) == charged_key("elevenlabs:character", 200)
+    assert call_charged(c, "elevenlabs", ["POST"], "/v1/text-to-speech/voice/stream", 200, [("x-character-count", 120)]) == charged_key("elevenlabs:character", 120) // either header
+    assert call_charged(c, "elevenlabs", ["POST"], "/v1/music", 200, []) == charged_key("elevenlabs:music", 1) // music a call
+    assert call_charged(c, "elevenlabs", ["GET"], "/v1/voices", 200, []) == .None // a voice list, nothing
+    let credits = [("/data/metadata/creditsUsed", 5u64), ("/creditsUsed", 2)]
+    assert call_charged(c, "firecrawl", ["POST"], "/v2/scrape", 200, credits) == charged_key("firecrawl:credit", 5)
+    assert call_charged(c, "firecrawl", ["POST"], "/v1/scrape", 200, credits) == charged_key("firecrawl:credit", 5)
+    assert call_charged(c, "firecrawl", ["POST"], "/v2/scrape", 200, [("/data/creditsCost", 5)]) == charged_key("firecrawl:credit", 5) // Alexandria scrape says creditsCost under data
+    assert call_charged(c, "firecrawl", ["POST"], "/v2/scrape", 200, [("/data/alexandria/0/creditsCost", 10)]) == charged_key("firecrawl:credit", 10) // Alexandria item-only creditsCost fallback
+    assert call_charged(c, "firecrawl", ["POST"], "/v2/scrape", 200, [("/creditsUsed", 15)]) == charged_key("firecrawl:credit", 15) // fallback top-level creditsUsed on scrape
+    assert call_charged(c, "firecrawl", ["POST"], "/v2/scrape", 200, [("/data/creditsCost", 0)]) == charged_key("firecrawl:credit", 0) // free Alexandria call is 0 credits
+    assert call_charged(c, "firecrawl", ["POST"], "/v2/scrape", 403, credits) == .None // a blocked prompt-injection scrape is refused and charged nothing
+    assert call_charged(c, "firecrawl", ["POST"], "/v2/parse", 200, [("/creditsUsed", 12), ("/data/metadata/numPages", 12)]) == charged_key("firecrawl:credit", 12) // v2 parse says creditsUsed at top level
+    assert call_charged(c, "firecrawl", ["POST"], "/v2/parse", 200, [("/data/metadata/creditsUsed", 8), ("/data/metadata/numPages", 8)]) == charged_key("firecrawl:credit", 8) // parse metadata creditsUsed wins once
+    assert call_charged(c, "firecrawl", ["POST"], "/v2/parse", 200, [("/data/metadata/numPages", 6)]) == charged_key("firecrawl:credit", 6) // parse falls back to numPages
+    assert call_charged(c, "firecrawl", ["POST"], "/v2/search", 200, credits) == charged_key("firecrawl:credit", 2)
+    assert call_charged(c, "firecrawl", ["POST"], "/v2/search", 200, [("/creditsUsed", 0)]) == charged_key("firecrawl:credit", 0) // Alexandria discovery search is 0 credits
+    assert call_charged(c, "firecrawl", ["POST"], "/v2/map", 200, []) == charged_key("firecrawl:credit", 1) // a map, a credit
+    assert call_charged(c, "firecrawl", ["GET"], "/v2/crawl/c1", 200, credits) == .None // a crawl's poll says the credits so far, again
+    assert call_charged(c, "firecrawl", ["GET"], "/v2/batch/scrape/b1", 200, credits) == .None // a batch scrape's poll says the credits so far, again
+    let units = [("x-fal-billable-units", 2u64)]
+    assert call_charged(c, "fal", ["POST"], "/fal-ai/flux-2/klein/9b", 200, units) == charged_key("fal:flux-2-klein-9b", 2)
+    assert call_charged(c, "fal", ["POST"], "/fal-ai/flux-pro", 200, units) == .None // another model's units are priced by no charge
+    let posts = [("/meta/result_count", 7u64)]
+    assert call_charged(c, "x", ["GET"], "/2/tweets/search/recent", 200, posts) == charged_key("x:post", 7)
+    assert call_charged(c, "x", ["POST", "GET"], "/2/tweets/search/recent", 200, posts) == charged_key("x:post", 7) // a method override counts
+    assert call_charged(c, "perplexity", ["POST"], "/search", 200, []) == charged_key("perplexity:call", 1)
+    assert call_charged(c, "perplexity", ["POST"], "/search", 400, []) == .None
+    assert call_charged(c, "browser-use", ["POST"], "/api/v3/sessions", 201, []) == charged_key("browser-use:session", 1)
+    assert call_charged(c, "browser-use", ["POST"], "/api/v3/sessions/s1/stop", 200, []) == .None // a stop is no start
+    assert call_charged(c, "google-places", ["GET"], "/v1/places:searchText", 200, []) == .None // Places is charged nothing
+    // a row's own price: every call its charges don't price
+    let own = parse(js.list([shape.of(vendor_row("xai", js.obj([("price", js.obj([("micros", shape.of(7i64)), ("per", shape.of(1i64))]))])))]))?
+    assert base.must(own.get("xai"), "it is there").charged(["GET"], path_of("/v1/models"), 200, { _ => .None }) == .Some(fragment.core.price.usage.Usage.Key { key: "xai", units: 1 })
+
+    let priced: Vec<str> = c.key_prices().map({ k => k.key.clone() })
+    let sorted = priced.clone()
+    sorted.sort_unstable()
+    sorted.dedup()
+    assert sorted.len() == priced.len() // each name priced once: {priced:?}
+    for name in ["xai:tick", "elevenlabs:character", "elevenlabs:music", "firecrawl:credit", "fal:flux-2-klein-9b", "x:post", "perplexity:call", "browser-use:session"] {
+        assert priced.any({ p => p == name }) // {name}
+    }
+    for (name, _, _) in fragment.core.price.defaults.LEGACY_KEYS {
+        assert priced.any({ p => p == name }) // an older release's {name}, still priced
+    }
+    let book = fragment.core.price.book.PriceBook.defaults()
+    book.keys = c.key_prices()
+    assert (try book.validate()).is_ok() // a book the ledger takes
+    let mine = vendor_row("elevenlabs", js.obj([]))
+    js.put(mut mine, "kind", js.text("own"))
+    assert parse(js.list([mine]))?.key_prices().is_empty() // a person's own key is never metered
+}
+
+priv fn google_with(f: (mut std.json.Value) -> ()) -> Catalog fails { CatalogError } {
+    let g = google()
+    f(mut g)
+    parse(js.list([shape.of(g)]))?
+}
+
+/// Invalid: every rule, each a typed refusal.
+test "a catalog that breaks a rule is refused" {
+    assert ((try Catalog.parse("{}")) is .Err(.Shape(_)))
+    assert ((try google_with({ mut g => js.put(mut g, "kind", js.text("partner")) })) is .Err(.Shape(_)))
+    assert ((try google_with({ mut g => js.put(mut g, "extra", shape.of(1i64)) })) is .Err(.Shape(_))) // unknown fields are refused
+    assert ((try google_with({ mut g => js.put(mut g, "name", js.text("Google")) })) is .Err(.Name(_)))
+    assert ((try parse(js.list([shape.of(google()), shape.of(google())]))) is .Err(.Duplicate(_)))
+    assert ((try google_with({ mut g => js.put(mut g, "hosts", js.list([])) })) is .Err(.Hosts { .. }))
+    assert ((try google_with({ mut g => js.put(mut g, "hosts", js.list([js.text("localhost")])) })) is .Err(.Hosts { .. }))
+    assert ((try google_with({ mut g => js.put(mut g, "hosts", js.list([js.text("*.googleapis.com")])) })) is .Err(.Hosts { .. }))
+    assert ((try google_with({ mut g => js.put(mut g, "placements", js.list([])) })) is .Err(.Placement { .. }))
+    for bad in [
+        js.obj([("header", js.text("Authorization"))]),
+        js.obj([("header", js.text("host"))]),
+        js.obj([("header", js.text("x-fragment-agent"))]),
+        js.obj([("header", js.text("authorization")), ("format", js.text("Bearer"))]),
+        js.obj([("header", js.text("authorization")), ("format", js.text("{} {}"))]),
+        js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {x}"))]),
+        js.obj([("query", js.text("a b"))]),
+        js.obj([("query", js.text("key")), ("format", js.text("{}"))]),
+        js.obj([("basic", js.text("both"))]),
+        js.obj([]),
+    ] {
+        let r = try google_with({ mut g => js.put(mut g, "placements", js.list([shape.of(bad.clone())])) })
+        assert (r is .Err(.Placement { .. }) | .Err(.Shape(_))) // {bad}: {r:?}
+    }
+    assert ((try google_with({ mut g => js.put(mut g, "placements", js.list([js.obj([("basic", js.text("user"))]), js.obj([("header", js.text("authorization"))])])) })) is .Err(.Placement { .. }))
+    assert ((try google_with({ mut g => js.put(mut g, "placements", js.list([js.obj([("query", js.text("k"))]), js.obj([("query", js.text("k"))])])) })) is .Err(.Placement { .. }))
+    assert ((try google_with({ mut g => js.put(mut g, "env", js.list([])) })) is .Err(.Env { .. }))
+    for bad in ["lower", "PATH", "FRAGMENT_API", "LD_PRELOAD", "HERMES_HOME", "1KEY", "A-B"] {
+        assert ((try google_with({ mut g => js.put(mut g, "env", js.list([shape.of(bad)])) })) is .Err(.Env { .. })) // {bad}
+    }
+    let twice = js.list([shape.of(google()), js.obj([
+        ("name", js.text("gmail")),
+        ("kind", js.text("connection")),
+        ("hosts", js.list([js.text("gmail.googleapis.com")])),
+        ("placements", js.list([js.obj([("header", js.text("authorization"))])])),
+        ("env", js.list([js.text("GOOGLE_OAUTH_ACCESS_TOKEN")])),
+    ])])
+    assert ((try parse(twice)) is .Err(.DuplicateEnv(_)))
+    assert ((try google_with({ mut g => js.put(mut g, "price", js.obj([("micros", shape.of(1i64)), ("per", shape.of(1i64))])) })) is .Err(.Price { .. })) // a connection is not metered
+    let free = js.list([js.obj([
+        ("name", js.text("nonesuch")),
+        ("kind", js.text("operator")),
+        ("hosts", js.list([js.text("a.test")])),
+        ("placements", js.list([js.obj([("header", js.text("x-api-key"))])])),
+        ("env", js.list([js.text("NONESUCH_KEY")])),
+    ])])
+    let free = parse(free)?
+    assert free.key_prices().is_empty() && base.must(free.get("nonesuch"), "it is there").charged(["GET"], [], 200, { _ => .Some(1) }).is_none() // and charged nothing (the swap says so aloud)
+    let zero = js.list([js.obj([
+        ("name", js.text("k")),
+        ("kind", js.text("operator")),
+        ("hosts", js.list([js.text("a.test")])),
+        ("placements", js.list([js.obj([("header", js.text("x-api-key"))])])),
+        ("env", js.list([js.text("K_KEY")])),
+        ("price", js.obj([("micros", shape.of(0i64)), ("per", shape.of(1i64))])),
+    ])])
+    assert ((try parse(zero)) is .Err(.Price { .. }))
+    let many: Vec<std.json.Value> = seq.range(0, PROVIDERS_MAX + 1).map({ i => js.obj([
+        ("name", shape.of("p$i")),
+        ("kind", js.text("connection")),
+        ("hosts", js.list([js.text("a.test")])),
+        ("placements", js.list([js.obj([("header", js.text("x-api-key"))])])),
+        ("env", js.list([shape.of("P${i}_KEY")])),
+    ])
+    })
+    assert ((try parse(shape.of(many))) is .Err(.TooMany(_)))
+}
+
+priv fn google_noted(note: str) -> Catalog fails { CatalogError } {
+    let g = google()
+    js.put(mut g, "note", shape.of(note))
+    parse(js.list([shape.of(g)]))?
+}
+
+/// A note: any kind's, kept as written, up to `NOTE_MAX_CHARS`
+/// characters (not bytes); one over, a blank one, or one of two lines
+/// is refused at load.
+test "a note is one line of at most its length" {
+    let said = "Google is still reviewing Finite, so Google shows a warning that the app isn't verified when you connect."
+    assert base.must(google_noted(said)?.get("google"), "it is there").note == .Some(said)
+    assert base.must(parse(js.list([shape.of(google())]))?.get("google"), "it is there").note == .None // no note, none
+    let longest = std.text.repeat("é", NOTE_MAX_CHARS)
+    assert (try google_noted(longest)).is_ok() // {NOTE_MAX_CHARS} characters, though more bytes
+    let over = try google_noted(std.text.repeat("a", NOTE_MAX_CHARS + 1))
+    assert (over is .Err(.Note { provider, .. }) && provider == "google") // {over:?}
+    assert "${base.refusal(over)}" == "google's note: 1 to 280 characters, not blank (it has 281)"
+    for bad in ["", "   ", "\u{A0}", "\u{3000} \u{A0}", "one line\nand another", "a\u{7}bell"] {
+        assert ((try google_noted(bad)) is .Err(.Note { .. })) // {bad:?}
+    }
+    let key = router()
+    js.put(mut key, "note", js.text("Your OpenRouter credit pays."))
+    assert (try parse(js.list([shape.of(key)]))).is_ok() // an own key's too
+}
+
+/// A title of Unicode's spaces alone is blank, as Rust's `trim` says it is.
+test "a title of no-break spaces is blank" {
+    let g = google()
+    js.put(mut g, "title", js.text("\u{A0}\u{3000}"))
+    assert ((try parse(js.list([shape.of(g)]))) is .Err(.Names { .. }))
+}
+
+/// A row's names for people (FIN-509): its title over its name's
+/// words, and a connection's scopes each by a name; a blank or over-long
+/// one, one of two lines, or scope names on another kind are refused at
+/// load, naming the row.
+test "a row names itself and its scopes for people" {
+    let g = google()
+    assert base.must(parse(js.list([shape.of(g.clone())]))?.get("google"), "it is there").title() == "Google" // no title: its name's words
+    js.put(mut g, "title", js.text("Google Workspace"))
+    js.put(mut g, "scope_names", js.obj([("https://www.googleapis.com/auth/gmail.readonly", js.text("Gmail (read)")), ("repo", js.text("Repositories"))]))
+    let c = parse(js.list([shape.of(g.clone())]))?
+    let p = base.must(c.get("google"), "it is there")
+    assert (p.title(), p.scope_names.get_view("repo").map({ move s => s.clone() })) == ("Google Workspace", .Some("Repositories"))
+    assert js.at(js.at(shape.of(p), "scope_names"), "repo") == shape.of("Repositories") // kept as written
+    for (field, bad) in [("title", js.text("")), ("title", shape.of(std.text.repeat("a", TITLE_MAX_CHARS + 1))), ("title", js.text("two\nlines")), ("scope_names", js.obj([("repo", js.text(" "))])), ("scope_names", js.obj([("a scope", js.text("Spaced"))]))] {
+        let row = google()
+        js.put(mut row, field, bad.clone())
+        let refused = try parse(js.list([shape.of(row)]))
+        assert (refused is .Err(.Names { provider, .. }) && provider == "google") // {field} {bad}: {refused:?}
+    }
+    let key = router()
+    js.put(mut key, "scope_names", js.obj([("repo", js.text("Repositories"))]))
+    assert "${base.refusal((try parse(js.list([shape.of(key)]))))}" == "openrouter's names: a own has no scopes to name: only a connection does"
+}
+
+priv fn perplexity_denying(deny: std.json.Value) -> Catalog fails { CatalogError } {
+    parse(js.list([js.obj([
+    ("name", js.text("perplexity")),
+    ("kind", js.text("operator")),
+    ("hosts", js.list([js.text("api.perplexity.ai")])),
+    ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+    ("env", js.list([js.text("PERPLEXITY_API_KEY")])),
+    ("deny", shape.of(deny)),
+])]))?
+}
+
+/// Valid: an operator key's denied calls, read back as written, and a
+/// row without them written as before. Invalid: a malformed call, one
+/// on a row that is no operator key, and more than `DENY_MAX`.
+test "an operator key names the calls it denies" {
+    let calls: Vec<str> = ["* /generate_auth_token", "GET /v1/files", "* /*/team/**", "GET /api/*/browsers", "* /**", "GET /", "DELETE /v1/places:batch/x.json"]
+    let c = perplexity_denying(shape.of(calls))?
+    let row = base.must(c.get("perplexity"), "it is there")
+    assert row.deny.map({ d => "$d" }) == calls // each as written
+    assert js.at(shape.of(row), "deny") == shape.of(calls) // and so in FRAGMENT_PROVIDERS
+    assert shape.of(base.must(parse(js.list([shape.of(google())]))?.get("google"), "it is there")).get_view("deny").is_none() // none, not written
+    assert base.must(perplexity_denying(js.list([]))?.get("perplexity"), "it is there").deny.is_empty()
+    for bad in ["GET", "/v1/files", "get /v1/files", "FETCH /v1/files", "GET v1/files", "GET  /v1/files", "GET /v1/files/", "GET /v1//files", "GET /v1/**/x", "GET /v1/f*", "GET /v1/./x", "GET /v1/../x", "GET /v1/%2F", "GET /v1/a;b", "GET /v1/a b", "* /***"] {
+        assert ((try perplexity_denying(js.list([shape.of(bad)]))) is .Err(.Shape(_))) // {bad}
+    }
+    assert ((try perplexity_denying(js.list([shape.of("GET /${std.text.repeat("a", DENY_ENTRY_MAX_BYTES)}")]))) is .Err(.Shape(_)))
+    assert (try perplexity_denying(shape.of(seq.repeat("GET /a", DENY_MAX)))).is_ok()
+    let over = try perplexity_denying(shape.of(seq.repeat("GET /a", DENY_MAX + 1)))
+    assert (over is .Err(.Deny { .. })) && "${base.refusal(over)}" == "perplexity's deny: at most 32 calls, not 33"
+    let g = google()
+    js.put(mut g, "deny", js.list([js.text("GET /gmail/v1/users")]))
+    assert ((try parse(js.list([shape.of(g)]))) is .Err(.Deny { .. })) // a connection is its person's own
+    let own = router()
+    js.put(mut own, "deny", js.list([js.text("GET /api/v1/keys")]))
+    assert ((try parse(js.list([shape.of(own)]))) is .Err(.Deny { .. })) // and an own key
+}
+
+priv fn denies(text: str) -> Deny fails { base.Oops } {
+    Deny.from_str(text)?
+}
+
+priv fn denied_path(p: str) -> Vec<Vec<u8>> {
+    p.split("/").filter({ s => !s.is_empty() }).map({ s => std.bytes.of_str(s).clone() })
+}
+
+/// A denied call matches its method (a GET also HEAD) and its path
+/// case aside, a `*` segment any one, a last `**` the rest or none, a
+/// literal also with a `.` suffix; nothing else.
+test "a denied call matches its method and path" {
+    let cases = [
+        ("GET /v1/history", "GET", "/v1/history", true),
+        ("GET /v1/history", "head", "/V1/HISTORY", true),
+        ("GET /v1/history", "GET", "/v1/history.json", true),
+        ("GET /v1/history", "POST", "/v1/history", false),
+        ("GET /v1/history", "GET", "/v1/history/abc", false),
+        ("GET /v1/history", "GET", "/v1/historyx", false),
+        ("GET /v1/history", "GET", "/v1", false),
+        ("* /*/team/**", "DELETE", "/v2/team", true),
+        ("* /*/team/**", "GET", "/v1/team/activity/x", true),
+        ("* /*/team/**", "GET", "/team", false),
+        ("GET /api/*/browsers", "GET", "/api/v3/browsers", true),
+        ("GET /api/*/browsers", "GET", "/api/v3/browsers/abc", false),
+        ("HEAD /x", "GET", "/x", false),
+        ("* /**", "PATCH", "/", true),
+        ("GET /", "GET", "/", true),
+        ("GET /", "GET", "/a", false),
+    ]
+    for (entry, method, p, denied) in cases {
+        assert denies(entry)?.matches(method, denied_path(p)) == denied // {entry} on {method} {p}
+    }
+}
+
+priv fn org() -> std.json.Value {
+    js.obj([
+        ("name", js.text("salesforce")),
+        ("kind", js.text("connection")),
+        ("hosts", js.list([js.text("login.salesforce.com")])),
+        ("account_host", js.obj([("metadata", js.text("instance_url")), ("under", js.text("my.salesforce.com"))])),
+        ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+        ("env", js.list([js.text("SALESFORCE_ACCESS_TOKEN")])),
+    ])
+}
+
+priv fn org_with(f: (mut std.json.Value) -> ()) -> Catalog fails { CatalogError } {
+    let o = org()
+    f(mut o)
+    parse(js.list([shape.of(o)]))?
+}
+
+/// An account's own host: a connection may name the suffix its
+/// accounts' hosts are under and the Pipes metadata field naming each
+/// one's. It takes its named hosts as before, a host under the suffix
+/// only as an account's (`Takes::Account`, which the computer holds to
+/// the account's own), and nothing beside the suffix; the egress
+/// catches the suffix's glob. A row without it reads and writes as
+/// before.
+test "an account host is a connections under its suffix" {
+    let c = parse(js.list([shape.of(google()), shape.of(org())]))?
+    let p = base.must(c.get("salesforce"), "it is there")
+    let a = base.must(p.account_host.clone(), "it is there")
+    assert p.takes("login.salesforce.com") == .Some(Takes.Named)
+    for host in ["acme.my.salesforce.com", "acme--uat.sandbox.my.salesforce.com", "x.develop.my.salesforce.com"] {
+        assert p.takes(host) == .Some(Takes.Account(a.clone())) // {host}
+    }
+    for host in ["my.salesforce.com", "evilmy.salesforce.com", "acme.my.salesforce.com.evil.test", "acme.my.salesforce.co", "ACME.my.salesforce.com", ".my.salesforce.com", "acme..my.salesforce.com", "acme.my.site.com", "login.salesforce.com.evil.test", ""] {
+        assert p.takes(host) == .None // {host:?}
+    }
+    assert base.must(c.get("google"), "it is there").takes("acme.my.salesforce.com") == .None // another row's suffix is not google's
+    assert base.must(c.get("google"), "it is there").takes("www.googleapis.com") == .Some(Takes.Named)
+    assert c.intercepts() == ["*.my.salesforce.com", "gmail.googleapis.com", "login.salesforce.com", "www.googleapis.com"]
+    assert c.hosts() == ["gmail.googleapis.com", "login.salesforce.com", "www.googleapis.com"] // a named host is never a glob
+    assert Catalog.parse(shape.text(c.providers))? == c // the wire form reads back
+    assert !shape.text(base.must(c.get("google"), "it is there")).contains("account_host") // a row without it writes as before
+    assert ((try org_with({ mut o => js.put(mut o, "kind", js.text("own")) })) is .Err(.AccountHost { .. })) // a connection's alone
+    for under in [js.text("com"), js.text("*.my.salesforce.com"), js.text("My.Salesforce.com"), js.text("")] {
+        assert ((try org_with({ mut o => js.set(mut o, ["account_host", "under"], under.clone()) })) is .Err(.AccountHost { .. })) // {under}
+    }
+    for field in [js.text(""), js.text("instance url"), js.text("Instance_URL"), shape.of(std.text.repeat("x", 65))] {
+        assert ((try org_with({ mut o => js.set(mut o, ["account_host", "metadata"], field.clone()) })) is .Err(.AccountHost { .. })) // {field}
+    }
+    assert ((try org_with({ mut o => js.set(mut o, ["account_host", "more"], shape.of(1i64)) })) is .Err(.Shape(_)))
+    assert ((try org_with({ mut o => js.put(mut o, "hosts", js.list([js.text("login.salesforce.com"), js.text("acme.my.salesforce.com")])) })) is .Err(.AccountHost { .. })) // a named host under the suffix would skip its account's check
+    assert ((try org_with({ mut o => js.put(mut o, "accounts_max", shape.of(2i64)) })) is .Err(.AccountHost { .. }) | .Err(.Accounts { .. })) // one account: a reconnect of one of several can't carry metadata
+    assert ((try org_with({ mut o => js.set(mut o, ["account_host", "under"], shape.of(7i64)) })) is .Err(.Shape(_)))
+}
+
+priv fn instance_of(a: AccountHost, v: std.json.Value) -> Option<str> {
+    a.of_metadata(js.obj([("instance_url", shape.of(v))]))
+}
+
+/// The host an account's Pipes metadata names: its field's https URL's
+/// host, under the suffix; never another scheme, a port, a user, or a
+/// host beside the suffix.
+test "an accounts host is its metadatas https host under the suffix" {
+    let a = AccountHost { metadata: "instance_url", under: "my.salesforce.com" }
+    assert instance_of(a, js.text("https://acme.my.salesforce.com")) == .Some("acme.my.salesforce.com")
+    assert instance_of(a, js.text("https://acme.my.salesforce.com/")) == .Some("acme.my.salesforce.com") // a trailing slash
+    assert instance_of(a, js.text("https://ACME.my.salesforce.com:443/")) == .Some("acme.my.salesforce.com") // as a URL reads it
+    for bad in [js.text("http://acme.my.salesforce.com"), js.text("https://acme.my.salesforce.com:8443"), js.text("https://u:p@acme.my.salesforce.com"), js.text("https://evil.test"), js.text("https://my.salesforce.com"), js.text("https://acme.my.salesforce.com.evil.test"), js.text("acme.my.salesforce.com"), js.text(""), shape.of(7i64), .Null] {
+        assert instance_of(a, bad.clone()) == .None // {bad}
+    }
+    assert a.of_metadata(js.obj([])) == .None
+    assert a.of_metadata(.Null) == .None
+}
+
+priv fn google_oauth(access: std.json.Value) -> Catalog fails { CatalogError } {
+    let g = google()
+    js.put(mut g, "connection_oauth", js.obj([
+        ("authorize", js.text("https://accounts.example/authorize")),
+        ("exchange", js.text("https://accounts.example/token")),
+        ("client_id", js.text("client")),
+        ("access", shape.of(access)),
+    ]))
+    parse(js.list([shape.of(g)]))?
+}
+
+/// A connection's authorization names what each access asks for, read
+/// only and read and write: a person picks one as they connect. A row
+/// naming one list of scopes for both is refused (no access to pick).
+test "a connections authorization names its read and its write access" {
+    let c = google_oauth(js.obj([
+        ("read", js.obj([("scopes", js.list([js.text("mail.read")]))])),
+        ("write", js.obj([("scopes", js.list([js.text("mail.read"), js.text("mail.send")]))])),
+    ]))?
+    let o = base.must(base.must(c.get("google"), "it is there").connection_oauth.clone(), "it is there")
+    assert (base.must(o.access.of(.Read), "it is there").scopes, base.must(o.access.of(.Write), "it is there").scopes) == (["mail.read"], ["mail.read", "mail.send"])
+    assert o.access.offered() == [fragment.proto.computer.ConnectionAccess.Read, fragment.proto.computer.ConnectionAccess.Write]
+    // a provider with no read-only scope: read and write alone
+    let one = google_oauth(js.obj([("write", js.obj([("scopes", js.list([js.text("api"), js.text("refresh_token")]))]))]))?
+    let o = base.must(base.must(one.get("google"), "it is there").connection_oauth.clone(), "it is there")
+    assert (o.access.of(fragment.proto.computer.ConnectionAccess.Read), o.access.offered()) == (.None, [fragment.proto.computer.ConnectionAccess.Write])
+    assert Catalog.parse(shape.text(one.providers))? == one // it reads back, naming no read
+    // a connection that only reads: read only alone
+    let read_only = google_oauth(js.obj([("read", js.obj([("scopes", js.list([js.text("mail.read")]))]))]))?
+    let o = base.must(base.must(read_only.get("google"), "it is there").connection_oauth.clone(), "it is there")
+    assert (o.access.of(fragment.proto.computer.ConnectionAccess.Write), o.access.offered()) == (.None, [fragment.proto.computer.ConnectionAccess.Read])
+    assert Catalog.parse(shape.text(read_only.providers))? == read_only // it reads back, naming no write
+    assert Catalog.parse(shape.text(c.providers))? == c // the wire form reads back
+    for bad in [js.obj([]), js.obj([
+        ("read", js.obj([("scopes", js.list([js.text("mail.read")]))])),
+        ("write", js.obj([("scopes", js.list([js.text("mail.read")]))])),
+    ]), js.obj([("read", js.obj([("scopes", js.list([]))])), ("write", js.obj([("scopes", js.list([js.text("mail.send")]))]))]), js.obj([
+        ("read", js.obj([("scopes", js.list([js.text("mail.read")]))])),
+        ("write", js.obj([("scopes", js.list([js.text("mail.send")]))])),
+        ("admin", js.obj([("scopes", js.list([js.text("all")]))])),
+    ]), js.obj([
+        ("read", js.obj([("scopes", js.list([js.text("mail.read")])), ("extra", shape.of(1i64))])),
+        ("write", js.obj([("scopes", js.list([js.text("mail.send")]))])),
+    ])] {
+        assert ((try google_oauth(bad.clone())) is .Err(.OAuth { .. }) | .Err(.Shape(_))) // {bad}
+    }
+    let g = google()
+    js.put(mut g, "connection_oauth", js.obj([
+        ("authorize", js.text("https://accounts.example/authorize")),
+        ("exchange", js.text("https://accounts.example/token")),
+        ("client_id", js.text("client")),
+        ("scopes", js.list([js.text("mail.read")])),
+    ]))
+    assert ((try parse(js.list([shape.of(g)]))) is .Err(.Shape(_))) // one list of scopes for both is a row of before: refused, never read as either
+}
+
+/// A person's Vault secret (an own key) may share a connection's name,
+/// each placeholder naming its kind's row; a key's name is the
+/// catalog's alone.
+test "a vault secret may share a connections name and never a keys" {
+    let c = parse(js.list([shape.of(google()), js.obj([
+        ("name", js.text("perplexity")),
+        ("kind", js.text("operator")),
+        ("hosts", js.list([js.text("api.perplexity.ai")])),
+        ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+        ("env", js.list([js.text("PERPLEXITY_API_KEY")])),
+    ])]))?
+    let bearer = Placement.Header { name: "authorization", format: "Bearer {}" }
+    let with = c.with([fragment.core.vault.row("google", ["api.vault.test"], bearer.clone())])
+    assert with.named("google", true).map({ move p => p.hosts.clone() }) == .Some(["gmail.googleapis.com", "www.googleapis.com"]) // the connection's
+    assert with.named("google", false).map({ move p => p.hosts.clone() }) == .Some(["api.vault.test"]) // the Vault's
+    assert (c.named("google", false), c.named("perplexity", true)) == (.None, .None) // no row of the other kind
+    assert c.named("perplexity", false).map({ move p => p.kind }) == .Some(fragment.proto.computer.ProviderKind.Operator)
+    let key = fragment.core.vault.row("perplexity", ["api.vault.test"], bearer)
+    provide { std.test.TrapChild } { std.test.expect_trap({ => let _ = c.with([key.clone()]) }) } // a key's name is never a Vault's
+}
+
+priv fn google_client(auth: Option<std.json.Value>, oauth: Option<std.json.Value>) -> Catalog fails { CatalogError } {
+    let g = google()
+    if auth is .Some(auth) {
+        js.put(mut g, "client_auth", auth.clone())
+    }
+    if oauth is .Some(o) {
+        js.put(mut g, "connection_oauth", o.clone())
+    }
+    parse(js.list([shape.of(g)]))?
+}
+
+/// How a connection's OAuth client authenticates (`client_auth`): a
+/// connection with `connection_oauth` may say HTTP Basic; absent it is
+/// the body, and the row writes as before the field was. No other row
+/// has a client to say it of.
+test "a connections client may authenticate with http basic" {
+    let oauth = js.obj([
+        ("authorize", js.text("https://accounts.example/authorize")),
+        ("exchange", js.text("https://accounts.example/token")),
+        ("client_id", js.text("client")),
+        ("access", js.obj([("write", js.obj([("scopes", js.list([js.text("mail.read")]))]))])),
+    ])
+    let c = google_client(.None, .Some(oauth.clone()))?
+    assert base.must(c.get("google"), "it is there").client_auth == ClientAuth.Post // absent is the body
+    assert !shape.text(base.must(c.get("google"), "it is there")).contains("client_auth") // a row without it writes as before
+    assert google_client(.Some(js.text("post")), .Some(oauth.clone()))? == c // named, the body is as absent
+    let basic = google_client(.Some(js.text("basic")), .Some(oauth.clone()))?
+    assert base.must(basic.get("google"), "it is there").client_auth == ClientAuth.Basic
+    assert shape.text(base.must(basic.get("google"), "it is there")).contains(r#""client_auth":"basic""#) // and reaches the cell as its row says it
+    for bad in [js.text("digest"), js.text("Basic"), js.text(""), .Null, js.yes(true)] {
+        assert ((try google_client(.Some(bad.clone()), .Some(oauth.clone()))) is .Err(.Shape(_))) // {bad}
+    }
+    assert ((try google_client(.Some(js.text("basic")), .None)) is .Err(.ClientAuth { .. })) // a connection with no browser-bound connect has no client
+    assert (try google_client(.Some(js.text("post")), .None)).is_ok() // the body is every row's, said or not
+    let key = js.obj([
+        ("name", js.text("perplexity")),
+        ("kind", js.text("operator")),
+        ("hosts", js.list([js.text("api.perplexity.ai")])),
+        ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+        ("env", js.list([js.text("PERPLEXITY_API_KEY")])),
+    ])
+    js.put(mut key, "client_auth", js.text("basic"))
+    assert ((try parse(js.list([shape.of(key)]))) is .Err(.ClientAuth { .. })) // nor has an operator's key
+}
+
+priv fn google_accounts(accounts: std.json.Value, oauth: Option<std.json.Value>) -> Catalog fails { CatalogError } {
+    let g = google()
+    js.put(mut g, "accounts_max", accounts.clone())
+    if oauth is .Some(o) {
+        js.put(mut g, "connection_oauth", o.clone())
+    }
+    parse(js.list([shape.of(g)]))?
+}
+
+/// Several accounts: a connection whose callback imports them (its
+/// `connection_oauth`) may name 1 to Pipes' 25; absent, it is 1, and the
+/// row hashes and reads back as before the field was.
+test "several accounts are a browser bound connections up to pipes limit" {
+    let oauth = js.obj([
+        ("authorize", js.text("https://accounts.example/authorize")),
+        ("exchange", js.text("https://accounts.example/token")),
+        ("client_id", js.text("client")),
+        ("access", js.obj([
+            ("read", js.obj([("scopes", js.list([js.text("mail.read")]))])),
+            ("write", js.obj([("scopes", js.list([js.text("mail.modify")]))])),
+        ])),
+    ])
+    for n in [1u8, 2, 25] {
+        let c = google_accounts(shape.of(n), .Some(oauth.clone()))?
+        let p = base.must(c.get("google"), "it is there")
+        assert (p.accounts_max(), p.several()) == (n, n > 1) // {n}
+        assert Catalog.parse(shape.text(c.providers))? == c // the wire form reads back
+    }
+    let plain = parse(js.list([shape.of(google())]))?
+    let p = base.must(plain.get("google"), "it is there")
+    assert (p.accounts_max(), p.several()) == (1, false) // absent is one account
+    assert !shape.text(p).contains("accounts_max") // a row without it writes as before
+    for n in [shape.of(0i64), shape.of(26i64), shape.of(-1i64), js.text("2"), std.json.Value.from_f64(2.5)] {
+        let r = try google_accounts(n.clone(), .Some(oauth.clone()))
+        assert (r is .Err(.Accounts { .. }) | .Err(.Shape(_))) // {n}: {r:?}
+    }
+    assert ((try google_accounts(shape.of(2i64), .None)) is .Err(.Accounts { .. })) // a connection Pipes' own page connects has no callback to import several
+    let key = router()
+    js.put(mut key, "accounts_max", shape.of(2i64))
+    assert ((try parse(js.list([shape.of(key)]))) is .Err(.Accounts { .. })) // an own key is one key
+}
+
+/// An own key connected through its provider's sign-in, with models: OpenRouter's row.
+pub fn router() -> std.json.Value {
+    js.obj([
+        ("name", js.text("openrouter")),
+        ("kind", js.text("own")),
+        ("hosts", js.list([js.text("openrouter.ai")])),
+        ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+        ("env", js.list([js.text("OPENROUTER_API_KEY")])),
+        ("oauth", js.obj([
+            ("authorize", js.text("https://openrouter.ai/auth")),
+            ("exchange", js.text("https://openrouter.ai/api/v1/auth/keys")),
+            ("manage", js.text("https://openrouter.ai/settings/keys")),
+        ])),
+        ("models", js.obj([
+            ("base_url", js.text("https://openrouter.ai/api/v1")),
+            ("offer", js.list([js.obj([("id", js.text("anthropic/claude-sonnet-5.5")), ("name", js.text("Claude Sonnet 5.5"))]), js.obj([("id", js.text("z-ai/glm-5.3")), ("name", js.text("GLM-5.3"))])])),
+        ])),
+    ])
+}
+
+/// Valid: an own key's sign-in and models, read back as written; a
+/// local fleet's fake may be signed in to over loopback http.
+test "an own key signed in to with models" {
+    let c = parse(js.list([shape.of(router())]))?
+    let p = base.must(c.get("openrouter"), "it is there")
+    assert base.must(p.oauth.clone(), "it is there").exchange == "https://openrouter.ai/api/v1/auth/keys"
+    assert base.must(p.models.clone(), "it is there").offer[0] == OfferedModel { id: "anthropic/claude-sonnet-5.5", name: "Claude Sonnet 5.5" }
+    assert Catalog.parse(shape.text(c.providers))? == c // the wire form reads back
+    let local = router()
+    js.set(mut local, ["oauth", "authorize"], js.text("http://127.0.0.1:4810/auth"))
+    js.set(mut local, ["oauth", "exchange"], js.text("http://localhost:4810/api/v1/auth/keys"))
+    assert (try parse(js.list([shape.of(local)]))).is_ok() // a local fleet's fake
+    assert row_url("https://openrouter.ai/auth", false)? == "openrouter.ai"
+}
+
+priv fn router_with(f: (mut std.json.Value) -> ()) -> Catalog fails { CatalogError } {
+    let r = router()
+    f(mut r)
+    parse(js.list([shape.of(r)]))?
+}
+
+/// Invalid: a sign-in or models on a row that is no own key, a URL that
+/// is not https (or loopback where it may be), a base URL off its hosts,
+/// and an offer that is empty, too long, or names a model badly or twice.
+test "a sign in or models that break a rule are refused" {
+    assert ((try router_with({ mut r => js.put(mut r, "kind", js.text("connection")) })) is .Err(.OAuth { .. }))
+    assert ((try router_with({ mut r =>  js.put(mut r, "kind", js.text("connection")); let _ = js.drop(mut r, "oauth") })) is .Err(.Models { .. }))
+    for bad in ["http://openrouter.ai/auth", "https://openrouter.ai:8443/auth", "https://user@openrouter.ai/auth", "https://openrouter.ai/auth#x", "ftp://openrouter.ai/auth", "http://10.0.0.1:80/auth", "http://127.0.0.1/auth", "not a url"] {
+        assert ((try router_with({ mut r => js.set(mut r, ["oauth", "authorize"], shape.of(bad)) })) is .Err(.OAuth { .. })) // {bad}
+    }
+    assert ((try router_with({ mut r => js.set(mut r, ["oauth", "manage"], js.text("http://127.0.0.1:4810/keys")) })) is .Err(.OAuth { .. })) // a page for people is https
+    assert ((try router_with({ mut r => js.set(mut r, ["oauth", "extra"], shape.of(1i64)) })) is .Err(.Shape(_)))
+    assert ((try router_with({ mut r => js.set(mut r, ["oauth", "authorize"], shape.of("https://openrouter.ai/${std.text.repeat("a", URL_MAX_BYTES)}")) })) is .Err(.OAuth { .. }))
+    for bad in ["https://api.openrouter.ai/v1", "https://openrouter.ai/api/v1/", "https://openrouter.ai/api/v1?x=1", "http://127.0.0.1:4810/v1"] {
+        assert ((try router_with({ mut r => js.set(mut r, ["models", "base_url"], shape.of(bad)) })) is .Err(.Models { .. })) // {bad}
+    }
+    assert ((try router_with({ mut r => js.set(mut r, ["models", "offer"], js.list([])) })) is .Err(.Models { .. }))
+    let many: Vec<std.json.Value> = seq.range(0, MODELS_OFFERED_MAX + 1).map({ i => js.obj([("id", shape.of("m/$i")), ("name", shape.of("M$i"))]) })
+    assert ((try router_with({ mut r => js.set(mut r, ["models", "offer"], shape.of(many)) })) is .Err(.Models { .. }))
+    for bad in [js.obj([("id", js.text("a b")), ("name", js.text("A"))]), js.obj([("id", js.text("")), ("name", js.text("A"))]), js.obj([("id", js.text("a")), ("name", js.text(""))]), js.obj([("id", js.text("a")), ("name", js.text("tab\there"))]), js.obj([("id", shape.of(std.text.repeat("x", MODEL_ID_MAX_BYTES + 1))), ("name", js.text("X"))])] {
+        assert ((try router_with({ mut r => js.set(mut r, ["models", "offer"], js.list([shape.of(bad.clone())])) })) is .Err(.Models { .. })) // {bad}
+    }
+    assert ((try router_with({ mut r => js.set(mut r, ["models", "offer"], js.list([js.obj([("id", js.text("a")), ("name", js.text("A"))]), js.obj([("id", js.text("a")), ("name", js.text("B"))])])) })) is .Err(.Models { .. })) // named twice
+    assert valid_model_id("anthropic/claude-sonnet-5.5") && valid_model_id("deepseek/deepseek-v4.1-flash:floor") && !valid_model_id("a\"b")
+}
+
+/// Valid: an own key with models, set, runs an agent's own model, unless
+/// the agent is narrowed from it. Invalid: not set, an own key with no
+/// models, a connection, or a provider the catalog lacks is none.
+test "the providers whose models an agent may run" {
+    let voice = js.obj([
+        ("name", js.text("elevenlabs")),
+        ("kind", js.text("own")),
+        ("hosts", js.list([js.text("api.elevenlabs.io")])),
+        ("placements", js.list([js.obj([("header", js.text("xi-api-key"))])])),
+        ("env", js.list([js.text("ELEVENLABS_API_KEY")])),
+    ])
+    let c = parse(js.list([shape.of(google()), shape.of(voice), shape.of(router())]))?
+    let every: Vec<str> = seq.map(["google", "elevenlabs", "openrouter", "nonesuch"], { s => s.clone() }).clone()
+    assert c.model_providers(every, .None) == ["openrouter"] // an own key with models, set, the agent narrowed from nothing
+    assert c.model_providers(every, .Some(["openrouter"])) == ["openrouter"] // narrowed to it
+    assert c.model_providers(every, .Some(["elevenlabs", "google"])).is_empty() // narrowed from it
+    assert c.model_providers(every, .Some([])).is_empty() // narrowed from every one
+    assert c.model_providers(["elevenlabs", "google"], .None).is_empty() // its key not set
+    assert Catalog.default().model_providers(every, .None).is_empty() // a catalog with no providers
+}
+
+test "names and hosts" {
+    for ok in ["github", "google-calendar", "x1"] {
+        assert valid_name(ok) // {ok}
+    }
+    for bad in ["", "GitHub", "a_b", "-a", "a-", std.text.repeat("a", 33)] {
+        assert !valid_name(bad) // {bad}
+    }
+    for ok in ["api.github.com", "api.github.test", "a-b.example"] {
+        assert valid_host(ok) // {ok}
+    }
+    for bad in ["localhost", "API.github.com", "*.github.com", "api.github.com:443", "a..b", "-a.b"] {
+        assert !valid_host(bad) // {bad}
+    }
+}
+
+priv fn priced_once_in(priced: [str], key: str) -> bool {
+    seq.keep(priced, { k => k == key }).len() == 1
+}
+
+/// FIN-616: an operator row takes the price book's charges for its
+/// name, each parsed and in bounds (a deploy never refuses the book's
+/// own), and the book prices each charge's name once, beside its key's
+/// own price and parts; a row's own charges replace its name's.
+test "an operator row takes its names charges" {
+    for (name, defaults) in fragment.core.price.defaults.DEFAULT_CHARGES {
+        let charges = default_charges(name)
+        assert charges.len() == defaults.len() // {name}
+        for c in charges {
+            assert (try check_charge(c)).is_ok() // {name}: {c:?}
+        }
+    }
+    let c = parse(js.list([shape.of(vendor_row("xai", js.obj([]))), shape.of(vendor_row("elevenlabs", js.obj([]))), shape.of(vendor_row("firecrawl", js.obj([])))]))?
+    assert base.must(c.get("xai"), "it is there").charges == default_charges("xai")
+    assert base.must(c.get("xai"), "it is there").charges[0].priced_as("xai") == "xai:tick"
+    let priced: Vec<str> = c.key_prices().map({ k => k.key.clone() })
+    assert ["xai", "xai:tick", "xai:image", "elevenlabs", "elevenlabs:character", "elevenlabs:music", "elevenlabs:speech", "firecrawl", "firecrawl:credit"].all({ k => priced_once_in(priced, k) }) // each name priced once: {priced:?}
+    let tick = base.must(c.key_prices().find({ k => k.key == "xai:tick" }), "it is there")
+    assert (tick.micros, tick.per) == (1, 10_000) // a tick is 10^-10 dollars
+    let book = fragment.core.price.book.PriceBook.defaults()
+    book.keys = c.key_prices()
+    assert (try book.validate()).is_ok() // the book prices every charge
+
+    // a row's own charges are its, not its name's
+    let own = js.obj([
+        ("charges", js.list([js.obj([
+            ("calls", js.list([js.text("GET /v1/**")])),
+            ("header", js.text("x-units")),
+            ("unit", js.text("unit")),
+            ("price", js.obj([("micros", shape.of(7i64)), ("per", shape.of(1i64))])),
+        ])])),
+    ])
+    let c = parse(js.list([shape.of(vendor_row("xai", own))]))?
+    assert base.must(c.get("xai"), "it is there").charges.len() == 1
+    assert base.must(c.get("xai"), "it is there").charges[0].header == .Some("x-units")
+    assert c.key_prices().any({ k => k.key == "xai:unit" && k.micros == 7 })
+    assert !c.key_prices().any({ k => k.key == "xai:tick" }) // its name's charges are replaced
+    // as a deployment names them: defaults left out, filled in again by the cell's parse
+    let defaulted = parse(js.list([shape.of(vendor_row("xai", js.obj([]))), shape.of(vendor_row("elevenlabs", js.obj([]))), shape.of(vendor_row("firecrawl", js.obj([])))]))?
+    let configured = defaulted.as_configured()
+    assert configured.all({ p => p.charges.is_empty() }) // the book's own are left out
+    assert Catalog.parse(shape.text(configured))? == defaulted
+    let mine = parse(js.list([shape.of(vendor_row("xai", js.obj([
+        ("charges", js.list([js.obj([
+            ("calls", js.list([js.text("GET /v1/**")])),
+            ("header", js.text("x-units")),
+            ("unit", js.text("unit")),
+            ("price", js.obj([("micros", shape.of(7i64)), ("per", shape.of(1i64))])),
+        ])])),
+    ])))]))?
+    assert mine.as_configured()[0].charges.len() == 1 // a row's own are kept
+    // a vendor the book has no charges for has none
+    let places = parse(js.list([shape.of(vendor_row("perplexity", js.obj([]))), shape.of(vendor_row("google-places", js.obj([])))]))?
+    assert base.must(places.get("google-places"), "it is there").charges == []
+    // Google Places, kept free, at most its calls an hour; a row's own wins
+    assert (base.must(places.get("google-places"), "it is there").calls_an_hour, base.must(places.get("perplexity"), "it is there").calls_an_hour) == (.Some(120), .None)
+    assert base.must(parse(js.list([shape.of(vendor_row("google-places", js.obj([("calls_an_hour", shape.of(4i64))])))]))?.get("google-places"), "it is there").calls_an_hour == .Some(4)
+    for bad in [shape.of(0i64), shape.of(CALLS_AN_HOUR_MAX + 1)] {
+        assert ((try parse(js.list([shape.of(vendor_row("google-places", js.obj([("calls_an_hour", shape.of(bad))])))]))) is .Err(.Charges { .. })) // {bad}
+    }
+}
+
+priv fn vend_charge(extra: std.json.Value) -> std.json.Value {
+    let c = js.obj([
+        ("calls", js.list([js.text("POST /v1/**")])),
+        ("unit", js.text("call")),
+        ("price", js.obj([("micros", shape.of(1i64)), ("per", shape.of(1i64))])),
+    ])
+    for (k, v) in js.members(extra) { js.put(mut c, k, v.clone()) }
+    c
+}
+
+priv fn vend_row(kind: str, charges: std.json.Value) -> std.json.Value {
+    js.list([js.obj([
+    ("name", js.text("vend")),
+    ("kind", shape.of(kind)),
+    ("hosts", js.list([js.text("api.vend.test")])),
+    ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+    ("env", js.list([js.text("VEND_KEY")])),
+    ("price", js.obj([("micros", shape.of(1i64)), ("per", shape.of(1i64))])),
+    ("charges", shape.of(charges)),
+])])
+}
+
+priv fn vend_refused(charges: std.json.Value) -> bool {
+    ((try parse(vend_row("operator", charges))) is .Err(.Charges { provider, .. }) && provider == "vend")
+}
+
+priv fn vend_twice(a: i64, b: i64) -> std.json.Value {
+    js.list([shape.of(vend_charge(js.obj([("unit", js.text("unit")), ("price", js.obj([("micros", shape.of(a)), ("per", shape.of(1i64))]))]))), shape.of(vend_charge(js.obj([
+    ("header", js.text("x-units")),
+    ("unit", js.text("unit")),
+    ("price", js.obj([("micros", shape.of(b)), ("per", shape.of(1i64))])),
+])))])
+}
+
+/// Invalid: charges on a row that is no operator key, too many, or one
+/// malformed, each refused naming its row.
+test "a malformed charge is refused" {
+    assert (try parse(vend_row("operator", js.list([shape.of(vend_charge(js.obj([("json", js.text("/usage/cost")), ("unit", js.text("usd"))])))])))).is_ok()
+    assert (try parse(vend_row("operator", js.list([shape.of(vend_charge(js.obj([])))])))).is_ok() // a call's own price
+    for bad in [
+        js.list([shape.of(vend_charge(js.obj([("header", js.text("X-Units"))])))]),
+        js.list([shape.of(vend_charge(js.obj([("header", js.text("x-units")), ("json", js.text("/a"))])))]),
+        js.list([shape.of(vend_charge(js.obj([("json", js.text("usage/cost"))])))]),
+        js.list([shape.of(vend_charge(js.obj([("json", js.text("/a/b/c/d/e/f/g/h/i"))])))]),
+        js.list([shape.of(vend_charge(js.obj([("unit", js.text("Credits"))])))]),
+        js.list([shape.of(vend_charge(js.obj([("unit", js.text(""))])))]),
+        js.list([shape.of(vend_charge(js.obj([("calls", js.list([]))])))]),
+        js.list([shape.of(vend_charge(js.obj([("price", js.obj([("micros", shape.of(0i64)), ("per", shape.of(1i64))]))])))]),
+        shape.of(seq.repeat(vend_charge(js.obj([])), CHARGES_MAX + 1)),
+    ] {
+        assert vend_refused(bad.clone()) // {bad}
+    }
+    assert ((try parse(vend_row("own", js.list([shape.of(vend_charge(js.obj([])))])))) is .Err(.Charges { .. }) | .Err(.Price { .. })) // only an operator key is charged
+    // a name priced twice is refused at two prices, never priced as whichever came first
+    assert (try parse(vend_row("operator", vend_twice(5, 5)))).is_ok() // two places to read one unit, at one price
+    let thousand = js.list([shape.of(vend_charge(js.obj([("unit", js.text("unit")), ("price", js.obj([("micros", shape.of(5_000i64)), ("per", shape.of(1i64))]))]))), shape.of(vend_charge(js.obj([
+        ("header", js.text("x-units")),
+        ("unit", js.text("unit")),
+        ("price", js.obj([("micros", shape.of(5_000_000i64)), ("per", shape.of(1_000i64))])),
+    ])))])
+    assert (try parse(vend_row("operator", thousand))).is_ok() // one rate, however written
+    assert vend_refused(vend_twice(5, 6)) // one unit at two prices
+    let speech = js.list([js.obj([
+        ("name", js.text("elevenlabs")),
+        ("kind", js.text("operator")),
+        ("hosts", js.list([js.text("api.elevenlabs.io")])),
+        ("placements", js.list([js.obj([("header", js.text("xi-api-key"))])])),
+        ("env", js.list([js.text("ELEVENLABS_API_KEY")])),
+        ("charges", js.list([js.obj([
+            ("calls", js.list([js.text("GET /v1/example")])),
+            ("unit", js.text("speech")),
+            ("price", js.obj([("micros", shape.of(100_000i64)), ("per", shape.of(1i64))])),
+        ])])),
+    ])])
+    assert ((try parse(speech)) is .Err(.Charges { provider, .. }) && provider == "elevenlabs") // a charge's unit never takes a part's name at another price
+    assert ((try parse(vend_row("operator", js.list([shape.of(vend_charge(js.obj([("calls", js.list([js.text("FETCH /x")]))])))])))) is .Err(.Shape(_))) // a call is one a deny could name
+}
+
+/// Goal: a catalog longer than a Workers variable holds is written in
+/// parts, each within it and every row whole in one, and reads back as
+/// the catalog it was; one that fits is the one list it always was.
+/// Invalid: a row longer alone than a part holds, named; and a row in
+/// two parts, which are one catalog.
+test "a catalog is written in parts each within a variable" {
+    let rows: Vec<std.json.Value> = seq.range(0, 12)
+        .map({ i => js.obj([
+            ("name", shape.of("own-$i")),
+            ("kind", js.text("own")),
+            ("hosts", js.list([shape.of("api.own-$i.test")])),
+            ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+            ("env", js.list([shape.of("OWN_${i}_KEY")])),
+        ])
+        })
+    let c = parse(shape.of(rows))?
+    let whole = shape.text(c.as_configured())
+    assert c.parts(whole.len())? == [whole.clone()] // one that fits is one list, as it was
+    assert Catalog.parse(whole)? == c
+    let max = whole.len() / 3
+    let parts = c.parts(max)?
+    assert parts.len() > 3 && parts.all({ p => p.len() <= max }) // {} parts of at most {max} bytes
+    for p in parts {
+        assert !shape.decode<Vec<Provider>>(p)?.is_empty() // each a list of whole rows: {p}
+    }
+    assert Catalog.parse_parts(parts.map({ s: str => s.clone() }))? == c // read back whole, in order
+    assert Catalog.default().parts(max)?.is_empty() && Catalog.parse_parts([])?.is_empty() // none for none
+    // a part holds `[row]` at least: the longest row alone, or refused
+    let longest = base.must(seq.most(c.as_configured().map({ p => shape.text(p).len() })), "it is there")
+    assert c.parts(longest + 2)?.len() == 12 // one row a part
+    let refused = base.refusal((try c.parts(longest + 1)))
+    assert (refused is .TooLong { provider, bytes, max } && provider == "own-10" && bytes == longest + 2 && max == longest + 1) // {refused}
+    assert ((try Catalog.parse_parts([parts[0].clone(), parts[0].clone()])) is .Err(.Duplicate(_))) // a row in two parts is named twice
+    assert ((try Catalog.parse_parts([parts[0].clone(), "{}"])) is .Err(.Shape(_))) // each part is a list
+    assert (part_var(1), part_var(2), part_var(12)) == ("FRAGMENT_PROVIDERS", "FRAGMENT_PROVIDERS_2", "FRAGMENT_PROVIDERS_12")
+}

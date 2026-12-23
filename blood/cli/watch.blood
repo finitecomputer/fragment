@@ -1,0 +1,476 @@
+namespace fragment.cli.watch
+
+// Continuous sync: OS events (settled by notify's debouncer) + a live `__watch` websocket
+// from the cell + periodic sweeps as the correctness floor. Falls back to
+// polling when native watching is unavailable. A wakeup costs what it
+// needs: the folder's echo of a pull and the feed's echo of our own commit
+// cost nothing, a local change is one pass, and an idle sweep is a scan
+// and one head read.
+
+/// How long a path's OS events must be quiet before the watcher hears of
+/// them: notify's debouncer holds them that long, the one wait between a
+/// save and its pass. An editor's save and its droppings (a temp file, a
+/// rename, a mode change) land within it. A second quiet period of our own
+/// (300 ms more, polled every 50 ms) once followed it, for about 0.6 s from
+/// a save to its first request (bench, 2026-11-02).
+priv const QUIET_MS: u64 = 200
+priv const POLL_INTERVAL_SECS: u64 = 5
+priv const RESCAN_SECS: u64 = 60
+/// Wakeups one batch takes from the queue at most: a burst (a checkout,
+/// an editor's save and its droppings) settles into one pass however many
+/// it queued; any past this make the next batch.
+priv const WAKEUPS_BATCH_MAX: u64 = 100_000
+
+/// Whether an OS event touched a path that syncs (`sync::syncable`): any
+/// of its paths, taken relative to the folder. An event that names no path
+/// (the OS asking for a rescan), or a path outside the folder (a root the
+/// OS reports by its real path), counts.
+priv fn relevant(roots: [str], touched: [str]) -> bool {
+    if touched.is_empty() {
+        return true
+    }
+    touched.any({ p => counts_here(roots, p) })
+}
+
+priv fn counts_here(roots: [str], path: str) -> bool {
+    for root in roots {
+        if paths.strip_prefix(path, root) is .Some(rel) {
+            return fragment.cli.sync.scan.syncable(rel.replace("\\", "/"))
+        }
+    }
+    true
+}
+
+/// What woke the watcher.
+@derive(Eq)
+priv enum Wakeup {
+    /// the folder changed (OS events, or the poll fallback's tick)
+    Events,
+    /// the change feed says main is at this commit (`None`: no commit yet)
+    Head(Option<str>),
+    /// a feed frame this CLI does not read: taken as a move
+    Moved,
+    /// the periodic sweep
+    Sweep,
+}
+
+/// What one batch of wakeups asks of the watcher.
+@derive(Default, Copy, Eq)
+priv struct Due {
+    /// the folder may have changed
+    local: bool,
+    /// main moved somewhere a pass has not seen
+    remote: bool,
+    sweep: bool,
+}
+
+/// What the watcher did with a batch.
+priv enum Served {
+    /// nothing to do: echoes, or OS events that changed nothing that syncs
+    Nothing,
+    /// an idle sweep: the folder matched its journal and main its last head
+    Checked,
+    Passed(fragment.cli.sync.report.Report),
+}
+
+/// One folder's watcher, between passes.
+struct Watcher {
+    client: fragment.cli.api.Client,
+    name: str,
+    dir: str,
+    opts: fragment.cli.sync.SyncOptions,
+    /// one code.storage client and token for the watcher's life
+    storage: fragment.cli.codestorage.Held,
+    /// main's head as the last pass left it: the feed's frame naming it is
+    /// our own commit's echo, or a move a pass already took
+    head: Option<str>,
+    /// the folder as it was (`Local::content_hash`) when a pass left
+    /// changes in it unsent, its fragment only read: the same folder is
+    /// no change to pass for
+    unsent_at: Option<str>,
+}
+
+fn Watcher.new(client: fragment.cli.api.Client, name: str, dir: str, opts: fragment.cli.sync.SyncOptions) -> Watcher {
+    Watcher {
+        client: client.clone(),
+        name: name.clone(),
+        dir: dir.clone(),
+        opts: opts.clone(),
+        storage: fragment.cli.codestorage.Held.new(name, opts.mode.wants()),
+        head: .None,
+        unsent_at: .None,
+    }
+}
+
+/// Folds one wakeup into its batch.
+fn Watcher.note(me: Watcher, mut due: Due, wakeup: Wakeup) {
+    match wakeup {
+        .Events => due.local = true,
+        .Head(sha) => if sha != me.head {
+            due.remote = true
+        }
+        .Moved => due.remote = true,
+        .Sweep => due.sweep = true,
+    }
+}
+
+/// Serves a batch. A full pass runs when main moved or the folder
+/// differs from its journal; a sweep also passes when the feed is down
+/// (`live_up` false) or one head read finds main moved. Anything else
+/// costs no request: an OS event is a local scan, a feed echo nothing.
+fn Watcher.serve(mut me: Watcher, due: Due, live_up: bool) -> Served needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    if !(due.local || due.remote || due.sweep) {
+        return Served.Nothing
+    }
+    let local = fragment.cli.sync.scan.read_local(me.dir, me.name)?
+    let folder = local.content_hash()
+    // the folder as a pass that only read left it is settled while the
+    // token still only reads: once it writes (the viewer made an editor,
+    // which a sweep's head read mints again within a minute), the
+    // changes it held go out with the next pass
+    let unsent = me.unsent_at == .Some(folder.clone())
+    let full = due.remote
+        || !(local.matches_journal() || unsent)
+        || (due.sweep && (!live_up || me.head_moved()?))
+        || (unsent && me.storage.writes())
+    if !full {
+        return if due.sweep { Served.Checked } else { Served.Nothing }
+    }
+    let report = me.passes(move local) catch { e => fail me.refused_on_auth(e) }
+    if report.landed {
+        fragment.cli.sync.pass.refresh_pins(me.client, me.name, fragment.cli.codestorage.MAIN)
+    }
+    me.head = report.head.clone()
+    me.unsent_at = if report.unsent.is_empty() { .None } else { .Some(folder.clone()) }
+    Served.Passed(report)
+}
+
+fn Watcher.passes(mut me: Watcher, move local: fragment.cli.sync.scan.Local) -> fragment.cli.sync.report.Report needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    let storage = me.storage.get(me.client) catch { e => fail fragment.cli.sync.SyncError.Cs(e) }
+    fragment.cli.sync.pass.pass_over(me.client, storage, me.name, me.dir, me.opts, move local)?
+}
+
+/// Whether main moved from the head the last pass left: one request.
+fn Watcher.head_moved(mut me: Watcher) -> bool needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    let head = me.main_head() catch { e => fail me.refused_on_auth(.Cs(e)) }
+    head != me.head
+}
+
+fn Watcher.main_head(mut me: Watcher) -> Option<str> needs { fcli.All } fails { fragment.cli.codestorage.CsError } {
+    let storage = me.storage.get(me.client)?
+    storage.branch_head(fragment.cli.codestorage.MAIN)?
+}
+
+/// A token code.storage refused is minted again by the next `get`.
+fn Watcher.refused_on_auth(mut me: Watcher, e: fragment.cli.sync.SyncError) -> fragment.cli.sync.SyncError {
+    if e is .Cs(.Auth(_)) {
+        me.storage.refused()
+    }
+    e.clone()
+}
+
+/// Blocks for the next wakeup (or the sweep's deadline), then folds
+/// everything queued into one batch: a burst of saves spanning a pass is
+/// one more pass, not one per save. OS events arrive settled (`QUIET_MS`).
+priv fn next_batch(wakeups: chan.Queue<Wakeup>, watcher: Watcher) -> Due needs { fcli.All } {
+    // (the queue is `run`'s, and stays open for as long as it loops)
+    let first = wakeups.recv_within(os.secs(RESCAN_SECS)) ?? Wakeup.Sweep
+    let due = Due.default()
+    watcher.note(mut due, first)
+    for _ in 0..WAKEUPS_BATCH_MAX {
+        match wakeups.try_recv() {
+            .Ok(wakeup) => watcher.note(mut due, wakeup),
+            .Err(_) => break,
+        }
+    }
+    due
+}
+
+/// Syncs `dir` until the process ends, woken by the OS's events, the
+/// cell's change feed, and a sweep.
+pub fn run(client: fragment.cli.api.Client, name: str, dir: str, opts: fragment.cli.sync.SyncOptions) needs { fcli.All } fails { fcli.Error } {
+    // in full: the folder's journal and the live socket both name it so;
+    // a refusal keeps its code (`Client::fragment`'s own error)
+    let name = client.fragment(name)?
+    let lock = fragment.cli.sync.journal.SyncLock.acquire(dir)? // one watcher per folder, ever
+    defer { lock.free() }
+
+    // channel of wakeups; it lives as long as the loop in `passes`
+    let wakeups = chan.Queue.new<Wakeup>(0)
+    defer { wakeups.free() }
+
+    let live_up = std.sync.Atomic.new(false)
+    // which backend tells of the folder, said once it does
+    let watching = chan.Queue.new<str>(1)
+    defer { watching.free() }
+    let ended = scope {
+        // ---- backend 1: OS events (with poll fallback) ----
+        let events = fork { folder_wakes(dir, wakeups, watching) }
+        let backend_in_use = watching.recv() ?? "poll"
+
+        // ---- backend 2: live channel from the cell ----
+        let url = watch_url(client.host, client.signer, name, view_token(client, name))
+        let live = fork { live_listener(url, client.signer, wakeups, live_up) }
+
+        os.line("sync $name ($dir) — watch: $backend_in_use, live: connecting, sweep: every ${RESCAN_SECS}s")
+
+        let watcher = Watcher.new(client, name, dir, opts)
+        let ended = passes(mut watcher, wakeups, live_up)
+        // (Rust's two threads end with the process, which a refusal ends)
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move events)
+        std.tasks.Task.join_ok(move live)
+        ended
+    }
+    fail ended
+}
+
+/// The main loop: a batch of wakeups → at most one pass. It ends at a
+/// refusal of the folder, which it returns.
+priv fn passes(mut watcher: Watcher, wakeups: chan.Queue<Wakeup>, live_up: std.sync.Atomic<bool>) -> fcli.Error needs { fcli.All } {
+    // the first pass runs at once: nothing is known yet
+    let due = Due { local: false, remote: true, sweep: false }
+    let err_backoff = 1u64
+    loop {
+        // a transient sync error must not exit: under launchd KeepAlive an
+        // exiting watcher respawns into a full TLS + scan cycle every few
+        // seconds for as long as the host has a bad window (found live:
+        // banner/error churn in watch.log during a server blip). Log it,
+        // back off, keep the process and its warm watcher alive.
+        match (try watcher.serve(due, live_up.load(.Relaxed))) {
+            .Ok(served) => {
+                err_backoff = 1
+                if served is .Passed(report) {
+                    if !report.pulled.is_empty() || !report.pushed.is_empty() || !report.deleted_remote.is_empty() || !report.deleted_local.is_empty() || !report.conflicts.is_empty() || !report.unsent.is_empty() || !report.outside_sync.is_empty() {
+                        let at = now_utc()
+                        let unsent = if report.unsent.is_empty() { "" } else { " not sent ${report.unsent.len()} (you may only read it)" }
+                        let outside = if report.outside_sync.is_empty() { "" } else { " no longer synced ${report.outside_sync.len()} (kept here)" }
+                        os.line("$at pushed ${report.pushed.len()} pulled ${report.pulled.len()} deleted ${report.deleted_remote.len() + report.deleted_local.len()} conflicts ${report.conflicts.len()}$unsent$outside")
+                    }
+                }
+            }
+            // a folder sync refuses stays refused: stop, as a fresh sync would
+            .Err(.Refused(e)) => return fcli.own(fragment.cli.api.CodedError.from_dir_refused(e)),
+            .Err(e) => {
+                let at = now_utc()
+                os.warn("$at sync failed (retrying in ${err_backoff}s): $e")
+                fcli.sleep(os.secs(err_backoff))
+                err_backoff = std.num.min(err_backoff * 2, 60)
+            }
+        }
+        due = next_batch(wakeups, watcher)
+        // a failed pass is retried by the next batch: the folder still
+        // differs from its journal, or main from the head we hold
+    }
+}
+
+priv fn view_token(client: fragment.cli.api.Client, name: str) -> Option<str> needs { fcli.All } {
+    let resp = client.get("/api/f/$name/status") catch { _ => return .None }
+    let status = client.call_as<fragment.proto.FragmentStatus>(resp) catch { _ => return .None }
+    status.view_token
+}
+
+/// Backend 1, until its task is cancelled: a wakeup for each change of the
+/// folder that counts, or, when the OS will not tell, one every few seconds.
+priv fn folder_wakes(dir: str, wakeups: chan.Queue<Wakeup>, watching: chan.Queue<str>) needs { fcli.All } {
+    match move (try spawn_native(dir)) {
+        .Ok(watcher) => {
+            let _ = watching.send("native")
+            // the folder as given, and as the OS may report it (macOS names
+            // /var/… by its real path, /private/var/…)
+            let roots = [dir.clone(), (files.canonicalize(dir) catch { _ => dir.clone() })]
+            while watcher.next() is .Some(touched) {
+                if relevant(roots, touched) {
+                    let _ = wakeups.send(Wakeup.Events)
+                }
+            }
+            watcher.free()
+        }
+        .Err(e) => {
+            os.warn("warning: native watcher unavailable ($e); falling back to polling every ${POLL_INTERVAL_SECS}s")
+            let _ = watching.send("poll")
+            while task.sleep(os.secs(POLL_INTERVAL_SECS)) {
+                let _ = wakeups.send(Wakeup.Events)
+            }
+        }
+    }
+}
+
+/// native OS watcher; it is watching from here on (freeing it stops events)
+priv fn spawn_native(dir: str) -> watch.Watch needs { fcli.All } fails { fcli.Error } {
+    // too many of the machine's watchers are open: none starts at all;
+    // anything else is this folder's
+    watch.open(dir, os.ms(QUIET_MS)) catch { e => fail fcli.within(e, if e.code == .Some(std.os.EMFILE) || e.code == .Some(std.os.ENFILE) { "start watcher" } else { "watch folder" }) }
+}
+
+/// The change feed's frames (docs/api.md, `__watch`): `{type: "hello", ref,
+/// sha}` on connect, then `{type: "changed", ref: "main", sha, paths}` per
+/// move of main. Only where main is matters here.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Frame {
+    Hello { sha: Option<str> },
+    Changed { sha: Option<str> },
+}
+
+priv fn wakeup_of(frame: str) -> Wakeup {
+    match (try std.json.decode<Frame>(frame)) {
+        .Ok(.Hello { sha }) => Wakeup.Head(sha),
+        .Ok(.Changed { sha }) => Wakeup.Head(sha),
+        // a frame from a newer cell: a pass finds out what it meant
+        .Err(_) => Wakeup.Moved,
+    }
+}
+
+/// The change feed's URL: the host's with its scheme made a websocket's
+/// (http → ws, https → wss), and the share link's view token if any.
+priv fn watch_url(host: str, signer: fragment.cli.api.Signer, name: str, view: Option<str>) -> str {
+    let ws = websocket_of(fcli.unslashed(host))
+    let path = match view {
+        .Some(t) => "/f/$name/__watch?view=$t",
+        .None => "/f/$name/__watch",
+    }
+    "$ws${signer.path("GET", path)}"
+}
+
+/// `replacen(from, to, 1)`: the first one only, so the scheme.
+priv fn first_replaced(text: str, from: str, to: str) -> str {
+    match (try text.find(from)) {
+        .Ok(at) => "${text[..at]}$to${text[at + from.len()..]}",
+        .Err(_) => text.clone(),
+    }
+}
+
+/// http → ws, https → wss.
+priv fn websocket_of(url: str) -> str {
+    first_replaced(url, "http", "ws")
+}
+
+/// the cell's change channel: frames arrive per remote mutation; reconnect
+/// with backoff forever (degradation is reported by the sweep still
+/// working). `up` says whether the socket is open: a sweep while it is not
+/// runs a full pass.
+priv fn live_listener(url: str, signer: fragment.cli.api.Signer, wakeups: chan.Queue<Wakeup>, up: std.sync.Atomic<bool>) needs { fcli.All } {
+    let backoff = 1u64
+    if (try std.url.parse(url)) is .Err(_) {
+        return
+    }
+    loop {
+        // signed fresh on every connect (NIP-98 events are good for a
+        // minute): members-only fragments have no share link to present.
+        // The server sees the upgrade as a GET of the http(s) URL. An agent
+        // names itself, and its computer's egress signs.
+        let asked = http.headers()
+        let (header, value) = signer.header("GET", first_replaced(url, "ws", "http"), [])
+        asked.add(header, value)
+        // (`connect` adds the handshake's own headers)
+        match move (try wsock.connect(url, asked, wsock.Limits {}, clock.NEVER)) {
+            .Ok(socket) => {
+                backoff = 1
+                up.store(true, .Relaxed)
+                loop {
+                    match socket.recv() {
+                        .Some(.Ok(.Text { text })) => {
+                            let _ = wakeups.send(wakeup_of(text))
+                        }
+                        .Some(.Ok(.Close { .. })) => break,
+                        .Some(.Err(_)) => break,
+                        .None => break,
+                        .Some(.Ok(_)) => {}
+                    }
+                }
+                up.store(false, .Relaxed)
+                socket.free()
+            }
+            .Err(_) => {}
+        }
+        // cap the value itself, not just the sleep: an uncapped doubling
+        // overflows u64 after ~64 reconnects, wraps to 0, and sleep(0)
+        // hot-spins the thread at 100% CPU forever (found live: a watcher
+        // left pegging a core for hours after a morning of reconnects)
+        if !task.sleep(os.secs(backoff)) {
+            return // cancelled: `run` has ended
+        }
+        backoff = std.num.min(backoff * 2, 30)
+    }
+}
+
+/// The log's UTC wall-clock prefix.
+priv fn now_utc() -> str needs { fcli.All } {
+    fragment.cli.chrono_like(fcli.now_s().to_u64())
+}
+
+/// Streams a channel's records as JSON lines from the fragment's live
+/// socket, a page of backlog at a time until it is live, resuming after
+/// the last record seen when the socket drops. Frames are
+/// `fragment_proto::live`'s: each line printed is a record frame as sent.
+pub fn follow_channel(client: fragment.cli.api.Client, name: str, channel: str, after: i64) needs { fcli.All } fails { fcli.Error } {
+    let asked = client.url("GET", "/f/$name/__live")
+    let ws_url = websocket_of(asked)
+    let last = after
+    let backoff = 1u64
+    loop {
+        let _ = std.url.parse(ws_url) catch { e => fail fcli.within(fcli.oops("$e"), "the live socket URL") }
+        let headers = http.headers()
+        let (header, value) = client.signer.header("GET", asked, [])
+        headers.add(header, value)
+        match move (try wsock.connect(ws_url, headers, wsock.Limits {}, clock.NEVER)) {
+            .Ok(socket) => {
+                backoff = 1
+                let followed = try follow_socket(socket, channel, mut last)
+                socket.free()
+                followed?
+            }
+            .Err(.Refused { status, body }) => {
+                let body = std.text.from_utf8_lossy(body)
+                let said = "$status ${http.reason(status)}"
+                if status == 401 || status == 403 || status == 404 {
+                    fail fcli.oops("the live socket refused ($said): $body")
+                }
+                // said, not swallowed: a socket that never connects (a wss:// URL
+                // this build cannot speak, a host that is down) must not look idle
+                os.warn("warning: the live socket answered $said: $body (trying again in $backoff s)")
+            }
+            .Err(e) => os.warn("warning: the live socket: $e (trying again in $backoff s)"),
+        }
+        if !task.sleep(os.secs(backoff)) {
+            return // cancelled, as no task of the CLI's that follows is
+        }
+        backoff = std.num.min(backoff * 2, 30)
+    }
+}
+
+/// One socket's frames, from after `last`, until it drops.
+priv fn follow_socket(socket: wsock.Socket, channel: str, mut last: i64) needs { fcli.All } fails { fcli.Error } {
+    subscribes(socket, channel, last)?
+    loop {
+        let t = match socket.recv() {
+            .Some(.Ok(.Text { text })) => text,
+            .Some(.Ok(.Close { .. })) => return,
+            .Some(.Err(_)) => return,
+            .None => return,
+            .Some(.Ok(_)) => continue,
+        }
+        match (try std.json.decode<fragment.proto.live.LiveOut>(t)) {
+            .Ok(.Record(r)) => if r.channel == channel {
+                last = r.seq
+                os.line(t)
+            }
+            // a page at a time: the socket follows the channel live
+            // only once a page reaches the end
+            .Ok(.Subscribed { channel: c, next, more }) => if more && c == channel {
+                last = std.num.max(next, last)
+                subscribes(socket, channel, last)?
+            }
+            .Ok(.Error { message }) => fail fcli.oops("the live socket refused: $message"),
+            .Ok(_) => {}
+            // a frame from a newer fragment: records still come as records
+            .Err(e) => os.warn("warning: a live frame this CLI does not read: ${js.says(e)}"),
+        }
+    }
+}
+
+priv fn subscribes(socket: wsock.Socket, channel: str, after: i64) needs { fcli.All } fails { fcli.Error } {
+    let page = fragment.proto.live.LiveIn.Subscribe(fragment.proto.live.Subscribe { channel: channel.clone(), from: fragment.proto.live.Cursor.After(after) })
+    socket.send(.Text { text: page.encode() }) catch { e => fail fcli.oops("$e") }
+}

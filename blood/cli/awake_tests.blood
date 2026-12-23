@@ -1,0 +1,59 @@
+namespace fragment.cli.awake
+
+/// Goal: a time is hours, minutes or both, as a person writes one;
+/// nothing else is one (seconds, days, spaces, signs, a unit twice or
+/// out of order). Method: each form.
+test "a time is hours and minutes" {
+    for (s, ms) in [("90m", 90i64 * 60_000), ("2h", 2 * 3_600_000), ("1h30m", 90 * 60_000), ("8h", 8 * 3_600_000), ("0h1m", 60_000)] {
+        assert time_ms(s) == .Some(ms) // {s}
+    }
+    for s in ["", "h", "m", "hm", "90", "30s", "1d", "1.5h", "-2h", "+2h", "2 h", "2H", "30m1h", "1h1h", "1m30m", "2hm", "99999m"] {
+        assert time_ms(s) == .None // {s:?}
+    }
+}
+
+/// Goal: the agent's guide names a hold's bound and its reminder as the
+/// platform keeps them (`AWAKE_FOR_MAX_MS`, `AWAKE_REMIND_MS`), never a
+/// copy that drifts from them.
+test "the guide names the bound the platform keeps" {
+    let guide = std.text.join(EMBED_GUIDE_MD.split_whitespace(), " ")
+    let hours = fragment.core.computer.limits.AWAKE_FOR_MAX_MS / 3_600_000
+    assert hours * 3_600_000 == fragment.core.computer.limits.AWAKE_FOR_MAX_MS // a bound in whole hours
+    let minutes = fragment.core.computer.limits.AWAKE_REMIND_MS / 60_000
+    for said in ["($hours hours at most an ask; asking again moves the end later)", "its computer awake for a job (${hours}h at most)", "the agent reminded $minutes minutes before its end"] {
+        assert guide.contains(said) // GUIDE.md says {said}
+    }
+}
+
+/// Goal: our Hermes image's computer page names them as the platform
+/// keeps them too (images/ has no `fragment_core` to read them from).
+test "the hermes page names the bound and the reminder the platform keeps" {
+    let page = std.text.join(EMBED_COMPUTER_MD.split_whitespace(), " ")
+    let (hours, minutes) = (fragment.core.computer.limits.AWAKE_FOR_MAX_MS / 3_600_000, fragment.core.computer.limits.AWAKE_REMIND_MS / 60_000)
+    for said in ["$hours hours at most an ask", "you are reminded $minutes minutes before it"] {
+        assert page.contains(said) // computer.md says {said}
+    }
+}
+
+/// Goal: an ask names its reason and time, or ends with `--end`
+/// alone; both at once is no ask. Method: the command lines clap takes.
+test "an ask or its end" {
+    assert parses(["fragment", "awake", "an overnight crawl", "--for", "6h"])
+    assert parses(["fragment", "awake", "--end"])
+    assert !parses(["fragment", "awake", "an overnight crawl", "--end"])
+    assert !parses(["fragment", "awake", "--for", "6h", "--end"])
+}
+
+/// Goal: what an ask left, said: its end, and that its owner can stop
+/// it; always on, that it stays awake anyway; ended, that it can sleep.
+test "what an ask left in words" {
+    let at = 1_800_000_000_000
+    let held = fragment.proto.computer.AwakeHeld { since: .Some(at), until: .Some(at + 2 * 3_600_000), always_on: false }
+    assert said(held, at) == "your computer stays awake until 10:00 UTC (in 120 min); its owner sees why, and can stop it. Run `fragment awake --end` when the job is done"
+    assert said(fragment.proto.computer.AwakeHeld { since: .None, until: .None, always_on: true }, at).contains("always on")
+    assert said(fragment.proto.computer.AwakeHeld { since: .None, until: .None, always_on: false }, at) == "your computer can sleep again"
+}
+
+priv fn parses(args: [str]) -> bool {
+    (try commands.read_line(args)).is_ok()
+}

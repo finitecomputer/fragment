@@ -1,0 +1,63 @@
+/// What of a computer's object is reckoned without the runtime:
+/// `blood test cell -k "computer:"`. The rest runs beside the Rust's own
+/// Wasm: cell_computer/test.
+namespace fragment.cell.computer.object
+
+test "computer: a port is a number from 1 to the most it serves" {
+    assert port_of("6080") == .Some(6080)
+    assert port_of("+80") == .Some(80)
+    assert port_of("1") == .Some(1)
+    assert port_of("$PORT_MAX") == .Some(PORT_MAX)
+    for said in ["", "0", "-1", "80 ", " 80", "8o", "65536", "99999999999999999999", "0x50"] {
+        assert port_of(said).is_none()
+    }
+}
+
+test "computer: names are kept once each, in order" {
+    assert once_each(["search", "sample", "search", "mail", "sample"]) == ["mail", "sample", "search"]
+    assert once_each([]).is_empty()
+    assert once_each(["a"]) == ["a"]
+    // by their bytes, as Rust sorts a String
+    assert once_each(["é", "z", "Z", "aa", "a"]) == ["Z", "a", "aa", "z", "é"]
+}
+
+test "computer: an exit's code and a script's last words" {
+    assert code_said(.Some(137)) == "Some(137)"
+    assert code_said(.Some(-1)) == "Some(-1)"
+    assert code_said(.None) == "None"
+    assert last_chars("no space left on device", 6) == "device"
+    assert last_chars("short", 400) == "short"
+    // characters, not bytes
+    assert last_chars("aé🙂b", 3) == "é🙂b"
+    assert last_chars("", 3) == ""
+}
+
+test "computer: a reference is named by its SHA-256" {
+    assert sha_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "computer: a snapshot is given what its sleep has left, within its bounds" {
+    let until = 1_000_000_000
+    assert snapshot_ms(until, until) == SNAPSHOT_MIN_MS
+    assert snapshot_ms(until, until + 5) == SNAPSHOT_MIN_MS
+    assert snapshot_ms(until, until - AFTER_SNAPSHOT_MS - SNAPSHOT_MIN_MS - 7) == SNAPSHOT_MIN_MS + 7
+    assert snapshot_ms(until, until - AFTER_SNAPSHOT_MS - SNAPSHOT_MAX_MS) == SNAPSHOT_MAX_MS
+    assert snapshot_ms(until, 0) == SNAPSHOT_MAX_MS
+}
+
+priv fn a_meter() -> fragment.core.ledger.Meter {
+    fragment.core.computer.awake.awake_batch("computer:c1", [(1_000, 5_000), (7_000, 9_000)]).0 ?? base.broken("a batch of two rows")
+}
+
+test "computer: a moved clock's rows are handed on in real time" {
+    let still = Clock { offset_ms: 0 }
+    assert still.own(7) == 7
+    assert still.real(a_meter()) == a_meter()
+    let moved = Clock { offset_ms: 3_000 }
+    assert moved.own(7) == 3_007
+    let said = moved.real(a_meter())
+    assert said.batch == "awake:computer:c1:1000-7000:clock3000"
+    assert seq.map(said.rows, { r => r.at_ms }) == [2_000, 6_000]
+    assert seq.map(said.rows, { r => r.reference.clone() }) == ["awake:computer:c1:1000", "awake:computer:c1:7000"]
+}

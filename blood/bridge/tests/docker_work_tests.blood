@@ -1,0 +1,632 @@
+/// The Docker tests (`docker_tests` says what they are): its helpers, work left running, and what Hermes itself keeps.
+namespace fragment.bridge.tests.docker
+
+/// Decision 65's image gate: a real Hermes background delegate finishes
+/// after its parent's reply, its result comes back through the bridge
+/// once, and the computer remains held while the child is still working.
+@tag("docker")
+test "a background delegate delivers and keeps the computer awake" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        background_delegate_gate(false, .None, false)
+    }
+}
+
+@tag("docker")
+test "a background delegate delivers a file" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let _ = asked(fake, chat, c, "delegate the gate work", { w, t => ended_turn(w, chat, t) })
+            within(fake, chat, c, 90_000, "the checked background result", { w => w.bodies(chat, "chat", "reply").any({ r => js.word(r, "text").contains("checked the delegated result") }) })
+            within(fake, chat, c, 10_000, "the background result's explicit MEDIA file", { w => w.bodies(chat, "chat", "reply").any({ r => js.items(js.at(r, "attachments")).any({ a => js.word(a, "name") == "delegate.txt" }) }) })
+            let _ = task.sleep(os.ms(300))
+            {
+                let w = fake.seen()
+                let files = seq.keep(seq.flat_map(w.bodies(chat, "chat", "reply"), { r => js.items(js.at(r, "attachments")) }), { a => js.word(a, "name") == "delegate.txt" })
+                assert files.len() == 1
+                let sha = js.word(files[0], "sha256")
+                assert w.fragments.at(chat).blobs.at(sha).1 == b"fragment-delegate-complete\n"
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// The child is still working while its next model call waits through a
+/// deployment longer than Fast's two stale windows (#674 + #654).
+@tag("docker")
+test "a background delegate waits out deploying and keeps the computer awake" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        background_delegate_gate(true, .None, false)
+    }
+}
+
+/// The same gate on both platform tiers: Fast handles chat, Deep the child;
+/// the latter keeps its tier identity, Max effort and larger output cap.
+@tag("docker")
+test "private fast delegates to private deep" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        background_delegate_gate(false, .Some("cheap"), false)
+    }
+}
+
+@tag("docker")
+test "standard fast delegates to standard deep" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        background_delegate_gate(false, .Some("medium"), false)
+    }
+}
+
+@tag("docker")
+test "private deep falls back to private fast" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        background_delegate_gate(false, .Some("cheap"), true)
+    }
+}
+
+@tag("docker")
+test "standard deep falls back to cloudflare" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        background_delegate_gate(false, .Some("medium"), true)
+    }
+}
+
+/// Goal: an agent whose agent.json picks a route no code names, a third
+/// one its deployment lists (FIN-1185), runs on that route's model by its
+/// id, its route said in each call, at the route's effort; its config
+/// names both. Failed before FIN-1185: Hermes read two fixed routes, and
+/// ran an unknown pick on `cheap`'s.
+@tag("docker")
+test "an agent on a third route runs on it" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, _, c) = hermes_running_with_modes(ground, model, .Some(THIRD_ROUTE))
+            let calls = seq.keep(model.calls(), { c => c.path.ends_with("/chat/completions") && js.pointer(c.body, "/tools").is_some() })
+            assert !calls.is_empty() && calls.all({ c => c.model == THIRD_ID && c.tier == .Some(THIRD_ROUTE) && js.word(c.body, "reasoning_effort") == "high" }) // its route's model, its route said, at its effort: {calls:?}
+            let config = c.exec_out(["cat", "/data/hermes/profiles/juniper--k3x9/config.yaml"])
+            for want in ["  default: \"$THIRD_ID\"\n", "    x-fragment-tier: \"$THIRD_ROUTE\"\n"] {
+                assert config.contains(want) // its config has {want:?}: {config}
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+fn background_delegate_gate(deploying: bool, tier: Option<str>, fallback: bool) needs { bridge.All } {
+    let ground = fragment.bridge.tests.support.Stage.new()
+    let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+    scope {
+        let work = fork { ground.run() }
+        let serving = fork { model.run() }
+        delegate_gate(ground, model, deploying, tier, fallback)
+        model.stop()
+        std.tasks.Task.join_ok(move serving)
+        ground.end()
+        std.tasks.Task.join_ok(move work)
+    }
+    model.free()
+    ground.free()
+}
+
+/// The replies that carry the delegate's result.
+priv fn delegated(w: fragment.bridge.tests.support.fake.World, chat: str) -> Vec<std.json.Value> {
+    seq.keep(w.bodies(chat, "chat", "reply"), { r => js.word(r, "text").contains("checked the delegated result: fragment-delegate-complete") })
+}
+
+/// Whether `b` is a set of `turn.helpers` that names none.
+priv fn no_helpers(b: std.json.Value) -> bool {
+    js.word(b, "kind") == "turn.helpers" && js.at(b, "helpers") == js.list([])
+}
+
+priv fn delegate_gate(ground: fragment.bridge.tests.support.Stage, model: fragment.bridge.tests.support.model.Model, deploying: bool, tier: Option<str>, fallback: bool) needs { bridge.All } {
+    let (fake, chat, c) = hermes_running_with_modes(ground, model, tier)
+    if fallback {
+        model.fail_model(if tier == .Some("cheap") { fragment.bridge.tests.support.model.ROUTE_FALLBACK_ID.clone() } else { "deepseek/deepseek-v4.1-flash" })
+    }
+    let parent = asked(fake, chat, c, "delegate the gate work", { w, t => ended_turn(w, chat, t) })
+    let started = "/data/work/juniper--k3x9/delegate-started"
+    let finished = "/data/work/juniper--k3x9/delegate-finished"
+    let active = false
+    let held = true
+    let delivered: Vec<std.json.Value> = []
+    let deployment: Option<(u64, u64)> = .None
+    let t0 = clock.now()
+    while (clock.now() - t0) < os.secs(120) {
+        if c.exec(["test", "-f", started.clone()]) && !c.exec(["test", "-f", finished.clone()]) {
+            active = true
+            held = fake.seen().keepalive_open > 0 && held
+            if deploying && deployment.is_none() {
+                let calls = model.calls().len()
+                model.deploying_for(os.secs(90))
+                deployment = .Some((clock.now(), calls))
+            }
+        }
+        // The terminal tool finishes first; the child then waits for its
+        // model's signing preflight. Leave a margin before admission so
+        // its eventual stop hook can legitimately release the hold.
+        if deployment is .Some((at, _)) && clock.now() - at < os.secs(85) {
+            held = fake.seen().keepalive_open > 0 && held
+        }
+        delivered = delegated(fake.seen(), chat)
+        if !delivered.is_empty() {
+            break
+        }
+        let _ = task.sleep(os.ms(200))
+    }
+    os.warn("delegation gate: active after parent ended=$active, held=$held, replies=${listed(delivered)}; ${told(fake, chat, c)}")
+    holds(c, active, "the delegate runs after the parent's turn ends")
+    // its child's calls are no steps of its parent's turn, nor of any: they
+    // ran after it, in a run of their own
+    let tools: Vec<str> = seq.map(work_of(fake.seen(), chat, "turn.step", parent), { s => js.word(s, "tool") })
+    holds(c, tools == ["delegate_task"], "the parent's own call alone: ${base.quoted_all(tools)}")
+    holds(c, !fake.seen().bodies(chat, "work", "turn.step").any({ s => js.word(s, "args").contains("delegate-started") }), "no child's call is a step")
+    holds(c, delivered.len() == 1, "the background result arrives in the chat once")
+    holds(c, js.word(delivered[0], "turn") != parent, "its completion has a turn of its own")
+    // the helper as the chat's bar reads it (FIN-432): its chat's set names
+    // it as it starts (under the parent's turn, its task in one line), and
+    // a later set names none once it finished, after the parent's own end
+    within(fake, chat, c, 10_000, "the helper's set, then none", { w => (seq.last(w.bodies(chat, "work", "turn.helpers")) is .Some(b) && js.at(b, "helpers") == js.list([])) })
+    let work = fake.seen().records(chat, "work")
+    let bodies = seq.map(work, { r => js.at(r, "body") })
+    let sets = seq.keep(bodies, { b => js.word(b, "kind") == "turn.helpers" })
+    let named = seq.flat_map(sets, { b => base.must(js.array(js.at(b, "helpers")), "it is there") })
+    holds(c, !named.is_empty() && named.all({ h => js.at(h, "child") == js.at(named[0], "child") && js.word(h, "parent") == parent }), "one helper, under its parent's turn: ${listed(sets)}")
+    let goal = js.word(named[0], "goal")
+    holds(c, goal.starts_with("run: touch /data/work/juniper--k3x9/delegate-started; sleep 12;") && goal.ends_with("…") && std.text.char_count(goal) == fragment.bridge.limits.CHILD_GOAL_MAX_CHARS, listed(sets))
+    holds(c, sets.all({ b => js.pointer(b, "/turn").is_none() && js.at(b, "until").as_u64().is_some() }), listed(sets))
+    let ended = base.must(bodies.find_index({ b => js.word(b, "kind") == "turn.end" && js.word(b, "turn") == parent }), "recorded")
+    let none = base.must(bodies.find_index({ b => no_helpers(b) }), "recorded")
+    holds(c, ended < none, "it ends after its parent")
+    holds(c, held, "the computer stays awake throughout the background delegate")
+    if tier is .Some(tier) {
+        let deep = if tier == "cheap" { fragment.bridge.tests.support.model.ROUTE_FALLBACK_ID.clone() } else { "deepseek/deepseek-v4.1-flash" }
+        let backup = if tier == "cheap" { fragment.bridge.tests.support.model.CHEAP_ID.clone() } else { fragment.bridge.tests.support.model.FALLBACK_ID.clone() }
+        let calls = model.calls()
+        let child = seq.keep(calls, { c => fragment.bridge.tests.support.model.delegate_goal(c.body) })
+        holds(c, !child.is_empty(), "the child called its model")
+        holds(c, child.all({ call => (call.model == deep || (fallback && call.model == backup)) && call.tier == .Some(tier.clone()) && call.agent == .Some("juniper--k3x9") && js.word(call.body, "reasoning_effort") == (if call.model == deep { "max" } else { "high" }) && js.at(call.body, "max_tokens").as_u64() == .Some(32768) }), "Deep calls retain their route and limits (Fast fallback restores its High effort): ${calls_told(child)}")
+        holds(c, child.any({ call => call.model == backup }) == fallback, "only its own chain is used: ${calls_told(child)}")
+        holds(c, !c.logs().contains("Stream stale for"), "Deep waits past Fast's stale window")
+        let main = seq.keep(calls, { call => js.pointer(call.body, "/tools").is_some() && !fragment.bridge.tests.support.model.delegate_goal(call.body) })
+        holds(c, !main.is_empty() && main.all({ call => call.model == fragment.bridge.tests.support.model.CHEAP_ID && call.tier == .Some(tier.clone()) && js.word(call.body, "reasoning_effort") == "high" }), "Fast answers chats at High despite the old Low pick: ${calls_told(main)}")
+        let settings = hermes_python(c, [], "import json\nfrom pathlib import Path\nimport hermes_yaml as yaml\ncfg=yaml.safe_load(Path('/data/hermes/profiles/juniper--k3x9/config.yaml').read_text())\nprint(json.dumps({'delegation':cfg['delegation'],'models':cfg['providers']['custom']['models']}))")
+        let models = js.at(settings, "models")
+        let delegation = js.at(settings, "delegation")
+        let said = std.json.encode(settings)
+        holds(c, js.at(js.at(models, fragment.bridge.tests.support.model.CHEAP_ID), "stale_timeout_seconds") == js.of(20u64), said)
+        holds(c, js.at(js.at(models, deep), "stale_timeout_seconds") == js.of(180u64), said)
+        holds(c, js.at(delegation, "max_concurrent_children") == js.of(3u64), said)
+        holds(c, js.word(js.nth(js.at(delegation, "fallback_providers"), 0), "model") == backup, said)
+    }
+    if deploying {
+        let (at, before) = base.must(deployment, "the child ran through the deployment window")
+        holds(c, clock.now() - at >= os.secs(90), "the window ran out")
+        holds(c, model.refused() > 2, "multiple marked preflight refusals")
+        let calls = model.calls()
+        let dispatched = seq.keep(calls[before..], { call => fragment.bridge.tests.support.model.delegate_goal(call.body) })
+        holds(c, dispatched.len() == 1, "one admitted child model call: ${calls_told(dispatched)}")
+        holds(c, dispatched[0].model == fragment.bridge.tests.support.model.CHEAP_ID, "the deployment caused no fallback")
+        holds(c, !c.logs().contains("Stream stale for"), "marked preflight kept its own patience budget")
+        holds(c, !unavailable(fake.seen(), chat), "no provider recovery message")
+    }
+    within(fake, chat, c, 10_000, "the child's hold to end", { w => w.keepalive_open == 0 })
+    let _ = task.sleep(os.secs(3))
+    holds(c, delegated(fake.seen(), chat).len() == 1, "no duplicate arrives after the completion settles")
+    c.drop()
+    fake.free()
+}
+
+/// Whether Hermes told the chat its provider was unavailable.
+priv fn unavailable(w: fragment.bridge.tests.support.fake.World, chat: str) -> bool {
+    w.records(chat, "chat").any({ r => std.json.encode(r).contains("Provider temporarily unavailable") })
+}
+
+/// Those calls, each by its model, tier, agent and effort.
+priv fn calls_told(calls: [fragment.bridge.tests.support.model.Call]) -> str {
+    base.quoted_all(seq.map(calls, { c => "${c.model} tier=${c.tier ?? "none"} agent=${c.agent ?? "none"} effort=${js.word(c.body, "reasoning_effort")} stream=${c.stream}" }))
+}
+
+/// Whether anything holds the computer now.
+priv fn held_open(w: fragment.bridge.tests.support.fake.World) -> bool {
+    w.keepalive_open > 0
+}
+
+/// Each time the bridge decided a hold for work left running, whether it
+/// held.
+priv fn left(c: Container) -> Vec<bool> needs { bridge.All } {
+    seq.map(seq.keep(c.logs().lines(), { l => l.contains("\"keepalive.left\"") }), { l => l.contains("\"hold\":true") })
+}
+
+/// Goal (the plan to a sandbox per agent, P6; docs/bridge.md, "Work left
+/// running"): work an agent leaves running holds its computer while it
+/// works, and lets go once it idles, as the computer's own counters show.
+/// Invalid: an idle server the agent started, beside idle Hermes and its
+/// bridge, never holds it: the keepalive closes after the turn and stays
+/// closed for a whole window. Valid: a background command that computes
+/// for 50 s, then downloads for 30 s at 200 KB/s (its CPU under the floor,
+/// its network over it), holds the computer through both, from the first
+/// slice after its turn (its keepalive open within seconds of the hold the
+/// bridge decides there); once it idles, still running, it lets go within
+/// the window and a slice.
+@tag("docker")
+test "work left running holds the computer while it works" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let window = fragment.bridge.limits.LOAD_SLICES * fragment.bridge.limits.LOAD_SLICE_MS
+            // invalid: an idle server left running
+            let _ = tool_said(fake, chat, c, "start: python3 -m http.server 8123")
+            within(fake, chat, c, window + 3 * fragment.bridge.limits.LOAD_SLICE_MS, "the keepalive to close under an idle server", { w => !held_open(w) })
+            assert c.exec(["pgrep", "-f", "http.server 8123"]) // the server still runs
+            let t = clock.now()
+            // bounded: a window
+            while (clock.now() - t) < os.ms(window) {
+                assert !held_open(fake.seen()) // an idle server held the computer after {:?}
+                let _ = task.sleep(os.ms(500))
+            }
+            // valid: work, then a download, then idle, the process still running
+            let slow = Serving.start()
+            let slowing = fork { slow_download(slow, 6_000_000, 200_000) }
+            let port = slow.port
+            let dir = "/data/work/juniper--k3x9"
+            let command = "start: sh -c 'timeout 50 python3 -c \"while True: pass\"; touch $dir/computed; curl -s http://api.fragment.internal:$port/big -o $dir/big; touch $dir/downloaded; sleep 900'"
+            let before = left(c).len()
+            let _ = tool_said(fake, chat, c, command)
+            let started = clock.now()
+            // bounded: the turn's end and the first slice after it
+            while left(c).len() == before {
+                assert (clock.now() - started) < os.ms(3 * fragment.bridge.limits.LOAD_SLICE_MS) // the work never held the computer
+                let _ = task.sleep(os.ms(500))
+            }
+            let first = (clock.now() - started)
+            // The hold is decided, and logged, a moment before its keepalive opens:
+            // the socket's handshake with the platform follows the line, by a
+            // millisecond in the bridge's own log, by tens while the work's busy
+            // loop holds the CPU. Read too soon after the line, the socket was not
+            // open yet, and counted as a gap (FIN-1033: three CI runs, each 37 to
+            // 56 ms after the hold): held from the keepalive's opening, then.
+            let opening = clock.now()
+            // bounded: a handshake's seconds
+            while !held_open(fake.seen()) {
+                assert (clock.now() - opening) < os.secs(5) // the hold opened no keepalive within 5 s of its decision
+                let _ = task.sleep(os.ms(50))
+            }
+            let gaps: Vec<str> = []
+            // bounded: the work's 80 s and a margin
+            while !c.exec(["test", "-f", "$dir/downloaded"]) {
+                assert (clock.now() - started) < os.secs(180) // the work did not finish
+                if !held_open(fake.seen()) {
+                    gaps.push("${(clock.now() - started) / os.ms(1)} ms in, computed ${c.exec(["test", "-f", "$dir/computed"])}")
+                }
+                let _ = task.sleep(os.ms(500))
+            }
+            let worked = (clock.now() - started)
+            let downloaded = c.exec_out(["stat", "-c", "%s", "$dir/big"])
+            let said = left(c)
+            os.warn("work left running: held from ${first / os.ms(1)} ms, gaps ${base.quoted_all(gaps)}, done at ${worked / os.ms(1)} ms, downloaded $downloaded, said ${told_of(said)}")
+            assert base.trimmed(downloaded) == "6000000" // the download finished whole
+            assert said[before..].to_vec() == [true] // one hold, from the first slice after its turn: {said:?}
+            assert gaps.is_empty() // held throughout the work, the download's too: {gaps:?}
+            // idle, still running: it lets go within the window and a slice
+            within(fake, chat, c, window + 2 * fragment.bridge.limits.LOAD_SLICE_MS, "the keepalive to close once the work idles", { w => !held_open(w) })
+            assert c.exec(["pgrep", "-f", "sleep 900"]) // the idle command still runs
+            assert left(c)[before..].to_vec() == [true, false] // let go once
+            let log = c.logs()
+            assert log.contains("\"load.counters\"") && log.contains("\"read\":true") // the container's own cgroup is read
+            c.drop()
+            fake.free()
+            slow.ends()
+            std.tasks.Task.join_ok(move slowing)
+            slow.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+priv fn told_of(held: [bool]) -> str {
+    "[${std.text.join(seq.map(held, { h => "$h" }), ", ")}]"
+}
+
+/// How many helpers the chat's newest set names, if it has one.
+priv fn newest(w: fragment.bridge.tests.support.fake.World, chat: str) -> Option<u64> {
+    seq.last(w.bodies(chat, "work", "turn.helpers")).map({ move b => js.items(js.at(b, "helpers")).len() })
+}
+
+/// Goal (Alex on #1086): a `group` Hermes runs as one completion unit.
+/// Two background tasks of one group, independent completions on: both
+/// helpers start under the parent's turn; the fast one, finished, stays in
+/// its chat's set while its sibling runs, as Hermes stops a group's
+/// children only once it joins (no supported hook says one child of a
+/// group finished: docs/bridge.md); then the set names none, after the
+/// parent's end, and the group reports.
+@tag("docker")
+test "a groups helpers end together" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running_with_modes(ground, model, .None)
+            let parent = asked(fake, chat, c, "delegate the grouped work", { w, t => ended_turn(w, chat, t) })
+            within(fake, chat, c, 60_000, "both helpers started", { w => newest(w, chat) == .Some(2) })
+            let t = clock.now()
+            // bounded: 90 s
+            while !c.exec(["test", "-f", "/data/work/juniper--k3x9/group-fast-done"]) {
+                holds(c, clock.now() - t < os.secs(90), "the fast task ran; ${told(fake, chat, c)}")
+                let _ = task.sleep(os.ms(250))
+            }
+            // the fast one done, its sibling still running: both still in the set
+            let _ = task.sleep(os.secs(2))
+            let early = newest(fake.seen(), chat)
+            assert !c.exec(["test", "-f", "/data/work/juniper--k3x9/group-slow-done"]) // the slow task still runs
+            assert early == .Some(2) // a group's helpers end together
+            within(fake, chat, c, 120_000, "both helpers ended", { w => newest(w, chat) == .Some(0) })
+            let recorded = fake.seen().records(chat, "work")
+            let bodies = seq.map(recorded, { r => js.at(r, "body") })
+            let sets = seq.keep(bodies, { b => js.word(b, "kind") == "turn.helpers" })
+            let helpers = seq.flat_map(sets, { b => js.items(js.at(b, "helpers")) })
+            let named = sorted.Set.of(seq.map(helpers, { h => js.word(h, "child") }))
+            assert named.len() == 2 // {sets:?}
+            assert helpers.all({ h => js.word(h, "parent") == parent }) // {sets:?}
+            let parent_end = base.must(bodies.find_index({ b => js.word(b, "kind") == "turn.end" && js.word(b, "turn") == parent }), "its end")
+            let none = base.must(bodies.find_index({ b => no_helpers(b) }), "none working")
+            assert none > parent_end // they end after their parent
+            within(fake, chat, c, 60_000, "the group's one report", { w => w.bodies(chat, "chat", "reply").any({ r => js.word(r, "text").contains("the group reported") }) })
+            within(fake, chat, c, 10_000, "the hold to end", { w => w.keepalive_open == 0 })
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// A deployment is platform preflight, not provider silence: real Hermes
+/// waits beyond Fast's two stale windows without falling back or posting a
+/// provider error. The fake refuses before counting a provider dispatch.
+@tag("docker")
+test "hermes waits out model preflight deploying" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let before = model.calls().len()
+            model.deploying_for(os.secs(90))
+            let started = clock.now()
+            let said = says(fake, chat, "hello after the deployment")
+            let turn = turn_of("juniper--k3x9", chat, said)
+            fake.until(180_000, "one reply after a 90s deployment", { w => ended_turn(w, chat, turn) })
+            let calls = model.calls()
+            let dispatched = seq.keep(calls[before..], { c => std.json.encode(js.at(c.body, "messages")).contains("hello after the deployment") })
+            assert (clock.now() - started) >= os.secs(90) // the deploy window really elapsed
+            assert model.refused() > 2 // multiple marked preflight refusals
+            assert dispatched.len() == 1 // one provider dispatch, no stale retry/fallback: {dispatched:?}
+            assert dispatched[0].model == fragment.bridge.tests.support.model.CHEAP_ID // same model throughout
+            {
+                let w = fake.seen()
+                let replies = replies_of(w, chat, turn)
+                assert replies.len() == 1 // one reply: {replies:?}
+                assert js.word(replies[0], "text").contains("hello after the deployment") // {replies:?}
+                assert !unavailable(w, chat) // no provider recovery message
+            }
+            assert !c.logs().contains("Stream stale for") // the deployment never tripped the provider watchdog
+
+            // Stop while the preflight is refusing. After the gate opens, the
+            // abandoned turn must never dispatch a provider request.
+            let refused_before = model.refused()
+            model.deploying_for(os.secs(6))
+            let said = says(fake, chat, "cancel this deployment wait")
+            let turn = turn_of("juniper--k3x9", chat, said)
+            fake.until(20_000, "the cancelled turn's preflight refusal", { _ => model.refused() > refused_before })
+            let _ = fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([("kind", js.text("stop")), ("turn", js.of(turn))]))
+            fake.until(30_000, "the cancelled turn ends", { w => ended_turn(w, chat, turn) })
+            let _ = task.sleep(os.secs(8))
+            assert !model.calls()[before..].any({ c => std.json.encode(js.at(c.body, "messages")).contains("cancel this deployment wait") }) // no provider dispatch after cancellation
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+@tag("docker")
+test "hermes deployment adapter contract" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+        let c = Container.idle(hermes_tag())
+        let (code, report) = c.exec_code(["/opt/hermes/.venv/bin/python", "-c", EMBED_DEPLOY_WAIT_PY])
+        assert code == 0 // {report}
+        c.drop()
+    }
+}
+
+/// A command never stops for an interrupt meant for an ended thread (#776):
+/// pinned Hermes' tool worker, on a recycled thread id, takes the ended
+/// thread's interrupt as its own; with the image's `tool_threads.py` it
+/// starts clean, and its own agent's interrupt still stops it.
+@tag("docker")
+test "hermes tool workers start clean" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+        let c = Container.idle(hermes_tag())
+        let (code, report) = c.exec_code(["/opt/hermes/.venv/bin/python", "-c", EMBED_TOOL_THREADS_PY])
+        assert code == 0 // {report}
+        c.drop()
+    }
+}
+
+/// A tool call is never blocked because another session's call has the
+/// same provider id (`call_0`) and is still in the same hook: pinned
+/// Hermes gates a hook's callback by that id alone, so a delegated group's
+/// two children calling at once were one call, and one child's command was
+/// blocked (`a_groups_helpers_end_together`'s rare red); with the image's
+/// `hook_gate.py` each session's call is its own.
+@tag("docker")
+test "hermes hooks tell sessions apart" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+        let c = Container.idle(hermes_tag())
+        let (code, report) = c.exec_code(["/opt/hermes/.venv/bin/python", "-c", EMBED_HOOK_GATE_PY])
+        assert code == 0 // {report}
+        // and the gateway's preload installs it before Hermes runs
+        let preload = c.exec_out(["cat", "/opt/fragment/preload.py"])
+        assert preload.lines().any({ l => l == "hook_gate.install()" }) // the gateway's preload installs hook_gate: {preload}
+        c.drop()
+    }
+}
+
+/// Hermes' dashboard waits for a request (FIN-1203): pinned Hermes mounts
+/// it as its gateway is READY, as a wake's first turn begins, and its
+/// import held Python's lock beside that turn; a computer serves no one
+/// its routes are for. With the image's `dashboard_lazy.py` the READY
+/// warm-up starts nothing, and the mount waits for a first request.
+@tag("docker")
+test "hermes dashboard waits for a request" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+        let c = Container.idle(hermes_tag())
+        let (code, report) = c.exec_code(["/opt/hermes/.venv/bin/python", "-c", EMBED_DASHBOARD_LAZY_PY])
+        assert code == 0 // {report}
+        // and the gateway's preload installs it before Hermes runs
+        let preload = c.exec_out(["cat", "/opt/fragment/preload.py"])
+        assert preload.lines().any({ l => l == "dashboard_lazy.install()" }) // the gateway's preload installs dashboard_lazy: {preload}
+        c.drop()
+    }
+}
+
+/// Whether the last message of a person's in `call` says `words`.
+priv fn mentions(call: fragment.bridge.tests.support.model.Call, words: str) -> bool {
+    match seq.last(seq.keep(js.items(js.at(call.body, "messages")), { m => js.word(m, "role") == "user" })) {
+        .Some(m) => std.json.encode(js.at(m, "content")).contains(words),
+        .None => false,
+    }
+}
+
+/// Goal (Paul, 2026-10-09: a time-based fallback "only if time-based
+/// fallback is built into hermes"): a tier agent whose model stalls, its
+/// call streaming nothing, switches to the route's `fallback` by Hermes'
+/// own mechanism, as the image configures it (hermes-boot's
+/// `STALE_TIMEOUT_S`, `STREAM_RETRIES`, `api_max_retries` and
+/// `fallback_providers`): its stale detector gives up on the call after
+/// 20 s, tries it once more, then switches; the fallback's call names the
+/// agent; and its next turn is on its tier again. Method: the scripted
+/// model holds every tier call about `stall` for `STALL_S` (past the stale
+/// timeout) and answers `fallback`'s at once.
+@tag("docker")
+test "a stalled model falls back to the routes fallback" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let before = model.calls().len()
+            let asked = clock.now()
+            let said = says(fake, chat, "stall, then answer")
+            let t = turn_of("juniper--k3x9", chat, said)
+            if !came(fake, 240_000, { w => reply_of(w, chat, t).is_some() }) {
+                let tried = seq.map(model.calls()[before..], { c => "${c.model} stream=${c.stream}" })
+                lost(c, "no reply to a stalled turn; the model was asked ${base.quoted_all(tried)}; the container said:\n${last_lines(c.logs(), 60)}")
+            }
+            let took = clock.now() - asked
+            let made = seq.keep(model.calls()[before..], { c => c.path.ends_with("/chat/completions") && mentions(c, "stall, then answer") })
+            // its route's fallback (Paul, 2026-10-24: a route falls back within itself), by its id
+            let fell = made.find_index({ c => c.model == fragment.bridge.tests.support.model.ROUTE_FALLBACK_ID })
+            os.warn("hermes: a stalled turn's reply in ${took / os.ms(1)} ms; its calls: ${base.quoted_all(seq.map(made, { c => "${c.model} stream=${c.stream}" }))}")
+            if fell.is_none() {
+                lost(c, "the turn never asked the route's fallback: ${base.quoted_all(seq.map(made, { c => c.model.clone() }))}")
+            }
+            let fell = fell ?? 0
+            let stalled = seq.keep(made[..fell], { c => c.model == fragment.bridge.tests.support.model.CHEAP_ID }).len()
+            assert stalled >= 2 // its tier was asked, and asked once more, before the fallback: {stalled} tries
+            let fallback = made[fell]
+            assert fallback.agent == .Some("juniper--k3x9") || fallback.authorization == .Some("Bearer agent:juniper--k3x9") // the fallback's call names its agent, by header or key: {:?} {:?}
+            assert took >= os.secs(38) && took < os.secs(150) // about two stale timeouts of 20 s, then the fallback's answer: {took:?}
+            {
+                let w = fake.seen()
+                let reply = base.must(reply_of(w, chat, t), "it is there")
+                let text = js.word(reply, "text")
+                assert text.starts_with("scripted:") && text.contains("stall, then answer") // the fallback's answer is the reply: {reply}
+            }
+            fake.until(30_000, "the stalled turn's end", { w => ended_turn(w, chat, t) })
+
+            // the next turn starts on its tier again
+            let before = model.calls().len()
+            let said = says(fake, chat, "and now?")
+            let t2 = turn_of("juniper--k3x9", chat, said)
+            fake.until(120_000, "the next turn's reply", { w => reply_of(w, chat, t2).is_some() })
+            let next = seq.map(seq.keep(model.calls()[before..], { c => c.path.ends_with("/chat/completions") && mentions(c, "and now?") }), { c => c.model.clone() })
+            assert seq.first(next) == .Some(fragment.bridge.tests.support.model.CHEAP_ID.clone()) // the next turn is on its tier: {next:?}
+            assert !next.any({ m => m == fragment.bridge.tests.support.model.ROUTE_FALLBACK_ID }) // and needs no fallback: {next:?}
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}

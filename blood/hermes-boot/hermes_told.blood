@@ -1,0 +1,307 @@
+namespace fragment.hermes_boot.hermes
+
+/// What every agent is told of the people it talks to, in its system
+/// prompt on every turn in our chats (Hermes' `platform_hints.relay`,
+/// appended to the relay's hint, which is empty): they are not technical,
+/// so it asks them about outcomes in plain words, never about a command,
+/// a file or code (Paul, 2026-10-14). The `fragment` skill's first page
+/// (`computer.md`, "Asking your owner") says the same at more length.
+pub const ASKING: str = "You are in a Fragment chat, and its people are not technical. Never ask them to approve a command, a file, a path or code: do the technical work yourself, and tell them what changed in plain words. Ask only about outcomes that are theirs to decide, in plain words, with the clarify tool and its choices (its card is your owner's to answer): before you make something of theirs public or share it with someone new, send an email or a message in their name, delete something of theirs, or spend their money, unless they asked for exactly that in this chat."
+
+/// What every agent is told of the files people attach in our chats, beside
+/// `ASKING` on every turn (2026-10-22: nothing told it an attachment is a
+/// file it can use). The bridge downloads originals into its media scratch
+/// and names each file, MIME and path after the message's words,
+/// independent of Hermes' cache hints and image routing. browser_exec's
+/// `upload_file` sets a file on a page's file input; only a page with none
+/// needs the file dialog on its desktop, where `computer_use` types the
+/// path (2026-11-17: GLM-5.3 Flash, through the dialog, sent an empty file
+/// and said it was done). The `fragment` skill's first page
+/// (`computer.md`, "Files your owner sends you") says the same at more
+/// length.
+pub const FILES: str = "Chat attachments are already on your computer. The attachment note names each file, its type and its local path under /tmp/bridge-media. Use that path with your tools to copy or edit the original; copy it into your app or work to keep it across a sleep. To put it on a website, use browser_exec's upload_file(selector, full path) on the page's file input, and check the page shows it. With no file input, type the path into the desktop's file dialog with computer_use."
+
+/// What every agent is told of a voice memo, after `FILES` on every turn
+/// (Austin, 2026-11-17: his agent, sent web voice memos, pip-installed
+/// faster-whisper, downloaded a model and wrote itself a skill to
+/// transcribe them, though Hermes had transcribed every one through the
+/// route before its turn, `stt` in `profile_config`). Hermes puts the
+/// words above its `[User sent audio: <path>]` note as a bare quote, which
+/// it keeps unlabeled on purpose (a wrapper read as a meta-instruction:
+/// its `transcript_note`), and the bridge's attachment note after them
+/// names the same recording, which `FILES` says to use with tools; so
+/// nothing told the agent the quote was the memo. Its file stays for work
+/// on the recording itself (timings for an edit, the one time it needed
+/// it; keeping or sending it on).
+/// Hermes' own notes when it could not transcribe one, or heard nothing,
+/// keep their wording, which this names.
+pub const VOICE: str = "A voice memo arrives already transcribed: the quoted words just above the note that the user sent audio are what they said in it. Answer those words, and never transcribe the recording again or install speech-to-text to hear it. Use its file only for work on the recording itself, such as timings, an edit, or keeping or sending it on. If a note says the voice message could not be transcribed or came through empty, ask them in plain words to send it again or type it."
+
+/// What every agent is told of the files it sends in our chats, after
+/// `FILES` on every turn (Paul, 2026-10-23: asked for a PDF in the chat,
+/// his agent named a path on its computer, then emailed it, and attached
+/// it only when told to). Hermes tells every platform it knows that a
+/// reply's `MEDIA:` tag sends a file (its `_MEDIA_NATIVE` hint); `relay`
+/// has no hint of Hermes', so this is ours. Hermes delivers a tag only
+/// outside code and quotes (its `_mask_media_scan_text`), and the bridge
+/// posts each file as the reply's attachment. The `fragment` skill's first
+/// page (`computer.md`, "Files you send") says the same at more length.
+pub const SENDING: str = "To give someone in this chat a file (a PDF, an image, a document, a spreadsheet, audio or video), put MEDIA: and its absolute path on a line of its own in your reply, outside code and quotes, for example MEDIA:/data/work/report.pdf. It arrives in this chat as an attachment they can open and download. Attach it whenever they ask for a file here, rather than emailing it or naming a path on your computer."
+
+/// What every agent is told of SimpleX, after `SENDING` on every turn
+/// (Paul, 2026-10-26: asked over SimpleX to send its voice reply there, his
+/// agent found the bridge's SimpleX core and began setting up a SimpleX of
+/// its own): the rule, here, where its system prompt holds it, at a few
+/// tokens a turn. Which chat is its owner's SimpleX is that chat's own to
+/// say, as its topic (the bridge's relay wire.rs, `SIMPLEX_TOPIC`), and
+/// where its owner's home is, its profile's (`told_home`).
+pub const SIMPLEX: str = "Fragment carries your owner's SimpleX for you, with any file you attach: never install, run or set up SimpleX, even when asked to send something there."
+
+/// Native delegate_task children cannot ask the person. Settle the scope
+/// first; the main agent remains responsible for checking their work.
+pub const DELEGATING: str = "Hand big builds (a new app, a large change, or wide research) to a subagent with delegate_task. Settle questions about the outcome with the person first: subagents cannot ask them. Give the subagent the agreed goal and enough context to finish. Keep helping while it works, then inspect and test its result before telling the person it is done."
+
+/// What every agent is told of its disk, after `DELEGATING` on every turn
+/// (Paul, 2026-11-18: a pressure release for a disk filling). Its files
+/// count at their full size (`du`), never as `df` reads the disk, which
+/// compresses them: a restore writes them whole (docs/computers.md, "Room
+/// to restore"). The managed `disk-space-finite` skill says how much fits
+/// and makes room, big files moved into storage with `fragment offload`,
+/// checked before anything is removed. It and its owner are told as it
+/// fills (`disk_filling`; the bridge's disk note at its next turn).
+pub const DISK: str = "Your computer's disk holds 20 GB, and your files count at their full size there: check with du -sh /data and du -sh --apparent-size /data, the larger, as df -h / shows more room than a restart has. Check before a big download, dataset or build. When told it is almost full, a write fails for lack of space, or your owner says so, load the disk-space-finite skill: it says how much fits and moves big files to storage, safely."
+
+/// What every agent is told of secrets, after `DISK` on every turn
+/// (Austin, 2026-12-02: asked to connect GitHub on preview, his agent loaded
+/// the bundled `github` skill rather than `fragment`, asked him to paste a
+/// token in chat, and after pushback called Hermes' desktop `browser_vault`
+/// tool and told him to open a Settings page Fragment does not have;
+/// FIN-988). Then (Austin, 2026-12-03, FIN-1057: asked again on preview,
+/// his agent sent the card's link in Finite's own chat, where it only
+/// reloaded the page the card was on; scoped GitHub's token to github.com,
+/// not the api.github.com its calls go to; and, after its same-name ask
+/// for that host went unanswered, asked under a new name for the token to
+/// be pasted again): one --to per host the API uses, the same name for
+/// another host (an Allow), and the link only where no card shows. The
+/// `fragment` skill's first page (`computer.md`, "Connections") says the
+/// same beside the rest of the environment.
+pub const SECRETS: str = "Never ask your owner to paste a secret, token or API key in chat, attach it as a file, or save it in a desktop app. Run fragment vault ask <name> --why \"<one line>\" --to <host> (timeout >10m), one --to per host its API uses (GitHub: also api.github.com): they get a masked card on screen and you a placeholder, never the value. For another host, ask again by the same name: they tap Allow, no second paste. Send the /vault/ask/<id> link only over Telegram or SimpleX (with --no-wait, then fragment vault wait <id>), never in Finite's own chat, where the card already shows."
+
+/// What every agent is told of non-ZDR web tools, after `SECRETS` on every turn:
+/// `web_search` and `web_extract` route through Firecrawl (non-ZDR), so agents must
+/// never send private, internal, or secret-token URLs (`?token=`) to them before
+/// warning their owner via `clarify`.
+pub const WEB_PRIVACY: str = "web_search and web_extract route through an external web service (non-ZDR): never send private, internal, or secret-token URLs (such as ?token= links) to them. Pause and ask your owner via clarify before fetching any link that looks private."
+
+/// The relay's hint, appended to every agent's system prompt on every turn
+/// in our chats (Hermes' `platform_hints.relay.append`): how it asks
+/// (`ASKING`), then the files it is sent (`FILES`) and its voice memos
+/// (`VOICE`), then how it sends one (`SENDING`), SimpleX's rule
+/// (`SIMPLEX`), delegation (`DELEGATING`), its disk (`DISK`), how it
+/// asks for a secret (`SECRETS`), and web privacy (`WEB_PRIVACY`).
+pub fn relay_hint() -> str {
+    "$ASKING\n\n$FILES\n\n$VOICE\n\n$SENDING\n\n$SIMPLEX\n\n$DELEGATING\n\n$DISK\n\n$SECRETS\n\n$WEB_PRIVACY"
+}
+
+/// How long Hermes' janitor leaves a browser browser_exec started and no
+/// longer uses (its `browser.inactivity_timeout`, in seconds): a day, so the
+/// desktop's own idle stop, which counts a person watching, is what closes
+/// it.
+pub const BROWSER_IDLE_S: u64 = 86_400
+
+/// The managed overlay: how every profile streams, shows progress, asks
+/// (nothing technical; a card waits `card_timeout_s`), that its desktop's
+/// idle stop is the boot's, how long its browser is left
+/// (`BROWSER_IDLE_S`), and what it never runs.
+pub fn managed_config(disabled_plugins: [str], card_timeout_s: u64) -> str {
+    let y = ""
+    y.push("# Written by hermes-boot at every boot (images/hermes): Hermes' managed overlay,\n")
+    y.push("# merged over each profile's own config. Hand edits are lost.\n")
+    // One session per chat, shared by everyone in it; each message names its writer.
+    y.push("group_sessions_per_user: false\n")
+    // One gateway for every profile (one profile per agent), said outright.
+    y.push("gateway:\n  multiplex_profiles: true\n")
+    // Hermes' own first-contact profile-building flow is off: an agent's first
+    // run is the shell's (decision 10).
+    y.push("onboarding:\n  profile_build: \"off\"\n")
+    // A reply streams as Relay `draft` frames (the chat's drafts); its final is one send.
+    y.push("streaming:\n  enabled: true\n  transport: \"draft\"\n")
+    // The bridge hands one message of a chat at a time. No tool progress: a step is
+    // a tool call's end, which the image's plugin says (`fragment-activity`), never
+    // its progress text. No interim messages: the model's text beside a tool call
+    // is no message of its own (Hermes' default for a platform it has no tier for,
+    // as `relay`, is to send each as one). Hermes reads `display` for a turn from
+    // the profile's config with this overlay merged over it (its
+    // `_load_gateway_config`, under the profile's scope).
+    y.push("display:\n  busy_input_mode: \"queue\"\n  tool_progress: \"off\"\n  long_running_notifications: false\n  interim_assistant_messages: false\n")
+    y.push("platforms:\n  relay:\n    gateway_restart_notification: false\n")
+    // No technical approvals (Paul, 2026-10-14: its people are not technical,
+    // and a question about a command makes no sense to them; finite-mono ran
+    // Hermes so). `off` is Hermes' own switch past its approval gate: a
+    // terminal command it flags, an execute_code script, a computer_use
+    // action, a write to an SSH config, and a plugin's rule all run unasked,
+    // with no smart guardian. Its hard floors come before the gate and
+    // stand (docs/computers.md, "Approvals in our Hermes image"). What still
+    // asks (a card filling a saved payment card) waits as long as the
+    // bridge's prompt does. Slash confirmations stay off: `/new` from the
+    // menu asks nothing.
+    y.push("approvals:\n  mode: \"off\"\n  timeout: $card_timeout_s\n  destructive_slash_confirm: false\n")
+    // Hermes' own cron is off: an agent's routines are scheduled records on
+    // its own agent fragment (decision 38: `fragment schedule`, which the
+    // platform skill's page teaches; the image's `hermes` refuses `cron`,
+    // images/hermes/Dockerfile). A clarify's card waits as long as the bridge's prompt
+    // does, as an approval's (Hermes' default is an hour, the bridge's too).
+    // Hermes' own Bot Mode protocol is off (its roster and `message_agent`,
+    // whose mailbox lives in /data and dies with a cut turn): an agent asks
+    // a teammate with `fragment_ask` (images/hermes/plugins/fragment-ask),
+    // whose answer the bridge brings back, and is told its teammates in its
+    // config (`told_team`).
+    y.push("agent:\n  disabled_toolsets: [\"cronjob\"]\n  clarify_timeout: $card_timeout_s\n  bot_mode_protocol: false\n")
+    // The agent asks its people about outcomes alone, in plain words
+    // (`ASKING`), knows the files they attach are on its computer
+    // (`FILES`), and that a voice memo's words are already in its message
+    // (`VOICE`).
+    y.push("platform_hints:\n  relay:\n    append: ${q(relay_hint())}\n")
+    // A voice memo's transcript is no message of its own: the agent hears it
+    // and answers once (one reply a turn, #160). The gateway reads this from
+    // its own home's config, with this overlay merged over it; each profile
+    // transcribes through the route (`profile_config`, `stt`).
+    y.push("stt:\n  echo_transcripts: false\n")
+    // Hermes' remote model catalogs are off: every profile's model is the
+    // platform's route, and they serve only its `/model` picker (which a
+    // person never reaches: the bridge keeps a leading `/` from reading as a
+    // command) and OpenRouter's and Nous' routes. On, the gateway fetched
+    // them from four hosts 30 s after it started and every 20 minutes, and
+    // rewrote four caches in its home while the computer was held
+    // (docs/computers.md, "What changes under the hold").
+    y.push("model_catalog:\n  enabled: false\n")
+    // Every session is kept: an agent's chat is its history, read again in
+    // the Session Archive. Hermes keeps them by default too, but from v0.22,
+    // while nothing says so, a gateway posts a question about pruning them
+    // into a profile's home chat once the disk runs low
+    // (`hermes_cli/prune_advisor.py`); a managed value is its answer.
+    y.push("sessions:\n  auto_prune: false\n")
+    // Each agent's desktop starts for its screen's first viewer (the
+    // bridge's `screen-start`), or at the agent's first computer_use or
+    // browser call, never at boot (measured: about 300 MiB more once it
+    // runs). Its browser, on that desktop, is each profile's own config's
+    // (`profile_config`). Its idle stop is the boot's alone (desktop.rs),
+    // which closes its browser first, its cookies written: Hermes' own
+    // watchers (its gateway's, and since v0.23 its desktop launcher's
+    // `idle_watch`) stop it with no such close, so they are off (0, Hermes'
+    // "never"). A person's Take over ends with their socket, and no lease
+    // outlives the bridge (images/bridge/src/screen.rs), so none is left
+    // for Hermes' abandoned-lease rule to stop.
+    y.push("bot_desktop:\n  auto_start: true\n  idle_stop_minutes: 0\n")
+    // The browser browser_exec starts on that desktop stays up as long as
+    // the desktop does, as the screen shows it: its idle stop, which counts
+    // a person watching, closes it first (desktop.rs, `close_browser`).
+    // Hermes' own janitor stops a browser its tool started once that tool
+    // goes unused `BROWSER_IDLE_S`, counting a Take over but never a viewer
+    // (its default, two minutes, closed the agent's browser under a person
+    // who watched it). Hermes reads this once, process-wide, so the overlay
+    // carries it.
+    y.push("browser:\n  inactivity_timeout: $BROWSER_IDLE_S\n")
+    // Lazy installs are off (upstream's image turns them on): they fetch
+    // Hermes' own optional backends (providers, platforms, speech) into its
+    // home, which a computer configures none of (its model is the platform's
+    // route, its chat the relay). What our agents use is in the image (Edge's
+    // speech for text_to_speech: images/hermes/Dockerfile). Software the
+    // agent wants is its terminal's to install.
+    // A write to a project's `AGENTS.md`, `CLAUDE.md`, `SOUL.md`,
+    // `.cursorrules` or `.hermes/` (a brain's guide, an app's notes, an
+    // agent fragment synced to its work) asks no one: Hermes asks for these
+    // whatever `approvals.mode` says, and they are the agent's own files to
+    // keep.
+    y.push("security:\n  allow_lazy_installs: false\n  protected_instruction_files: false\n")
+    if !disabled_plugins.is_empty() {
+        // Messaging platforms this computer never serves (it is reached through its
+        // bridge) and the dashboard's auth providers: the gateway imports every one
+        // it is not told to skip (spike S3b: 1.4 s).
+        y.push("plugins:\n  disabled:\n")
+        for p in disabled_plugins {
+            y.push("    - ${q(p)}\n")
+        }
+    }
+    y
+}
+
+/// What tells an agent its name (`name`, its agent fragment's title:
+/// docs/api.md, "An agent's name and picture"), at every turn: its profile
+/// config's `agent.system_prompt`, which Hermes reads from the profile's
+/// config at each turn and adds to that turn's system prompt alone, never
+/// to the prompt a session keeps (v0.21.7: its gateway's
+/// `_get_system_prompt_for_channel`, the ephemeral system prompt). So a
+/// rename reaches the agent's next turn in every chat, its own chat's
+/// lasting session too, nothing restarted. Nothing else it reads names it
+/// (its `SOUL.md` is its job), and
+/// what an earlier message or its memory calls it may be from before a
+/// rename. Hermes expands `${VAR}` in a config's strings from its
+/// environment, so a `${` in a name is broken apart (`$ {`).
+pub fn told_name(name: str) -> str {
+    let name = name.replace("$${", "$ {")
+    "Your name is $name: your agent fragment's title, as it is now. If an earlier message or your memory calls you something else, you have been renamed since, and $name is your name."
+}
+
+/// What tells an agent its role (its agent fragment's `meta.role`, its
+/// status's `agentRole`: docs/api.md, "An agent's name and picture"; Paul,
+/// 2026-10-30), beside its name, at every turn, as its name is told: one
+/// source, so a role its owner edits reaches its next turn, nothing
+/// restarted, and its job (`SOUL.md`) never copies it.
+pub fn told_role(role: str) -> str {
+    let role = role.replace("$${", "$ {")
+    "Your role is $role: what your owner made you for, as it is now."
+}
+
+/// What tells an agent where its owner's home is (docs/api.md, "An agent's
+/// home": its `agent.json`'s `home`), beside its name, at every turn: the
+/// chat by its label (the session context names a chat so: `group: <label>`),
+/// and that a routine scheduled without `--chat` runs there. A change is its
+/// next turn's, as a rename is, nothing restarted. Hermes' own home channel
+/// is none of it: v0.21.7's multiplexed gateway reads a relay home only from
+/// its launch profile, and nothing an agent's tools do delivers there
+/// (`gateway_env`).
+pub fn told_home(agent_fragment: str, home: fragment.bridge.api.Home) -> str {
+    let label = fragment.bridge.api.label(agent_fragment)
+    let at = match home {
+        .Chat => "your chat $label-chat",
+        .Simplex => "their SimpleX, your chat ${fragment.bridge.api.simplex_label(agent_fragment)}, which reaches their phone",
+    }
+    "Your owner's home is $at: a routine you schedule without --chat (a reminder, a check to report on) runs there."
+}
+
+/// One of an agent's teammates: another agent of its owner's on this
+/// computer, by its name (its agent fragment's title), its fragment, and
+/// its role (its fragment's role, else its job's first line: bots.rs,
+/// `about`).
+@derive(Eq)
+pub struct Teammate {
+    pub name: str,
+    pub fragment: str,
+    pub role: str,
+}
+
+/// What tells an agent its teammates, at every turn (as `told_name`, so a
+/// rename or a new agent reaches its next turn), and how asking one goes:
+/// `fragment_ask`, its answer back as a new message, an answer that is no
+/// new question, and a teammate's question answered where it was asked.
+/// Nothing with no teammates.
+pub fn told_team(team: [Teammate]) -> str {
+    if team.is_empty() {
+        return ""
+    }
+    let listed: Vec<str> = seq.map(team, { t => if t.role.is_empty() { "${t.name} (${t.fragment})" } else { "${t.name} (${t.fragment}): ${t.role}" } })
+    let told = "Your teammates, your owner's other agents: ${std.text.join(listed, "; ")}. Ask one something with fragment_ask: its answer comes back to you here as a new message, so ask, then end your turn. An answer that comes back is not a new question: tell your owner what it says. When a teammate asks you something, answer it where it asked: your answer goes back to it on its own, so don't ask it back."
+    told.replace("$${", "$ {")
+}
+
+/// An agent's `agent.system_prompt`: its name, its role when it has one,
+/// its owner's home, and its teammates (`team`, itself not among them).
+pub fn told(name: str, role: Option<str>, agent_fragment: str, home: fragment.bridge.api.Home, team: [Teammate]) -> str {
+    let mates: Vec<Teammate> = seq.keep(team, { t => t.fragment != agent_fragment })
+    let role = match role {
+        .Some(role) => told_role(role),
+        .None => "",
+    }
+    std.text.join(seq.keep([told_name(name), role, told_home(agent_fragment, home), told_team(mates)], { s => !s.is_empty() }), " ")
+}

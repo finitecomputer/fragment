@@ -1,0 +1,156 @@
+/// Brain Ingest v1 (docs/brain-ingest.md): an item as it was sent, checked
+/// strictly, and the raw/ file it becomes.
+namespace brain
+
+const INGEST_URL_MAX: u64 = 2048
+const INGEST_ORIGIN_MAX: u64 = 128
+
+/// An item that may be captured. `occurred_date`: the day `occurred_at` begins with.
+struct Item {
+    wiki: str,
+    source: str,
+    external_id: str,
+    title: str,
+    url: Option<str>,
+    occurred_at: Option<str>,
+    occurred_date: Option<str>,
+    markdown: str,
+    origin: Option<str>,
+}
+
+fn low(b: u8) -> bool { b >= 97 && b <= 122 }
+fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+/// `/^[a-z0-9][a-z0-9_-]{0,63}$/`.
+fn safe_segment(s: str) -> bool {
+    !s.is_empty() && s.len() <= 64 && (low(s.byte(0)) || digit(s.byte(0))) && std.bytes.of_str(s).all({ b => low(b) || digit(b) || b == 95 || b == 45 })
+}
+
+fn letter_or_digit(b: u8) -> bool { low(b) || digit(b) || (b >= 65 && b <= 90) }
+
+/// `/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/`.
+fn safe_external_id(s: str) -> bool {
+    !s.is_empty() && s.len() <= 128 && letter_or_digit(s.byte(0)) && std.bytes.of_str(s).all({ b => letter_or_digit(b) || b == 46 || b == 95 || b == 58 || b == 64 || b == 45 })
+}
+
+fn number(s: str) -> Option<i32> {
+    if !std.bytes.of_str(s).all({ b => digit(b) }) { return .None }
+    let n = std.num.parse_i64(s) catch { _ => return .None }
+    .Some(n.to_i32())
+}
+
+/// The day an ISO-8601 date or timestamp begins with, if there is such a day.
+fn iso_date_prefix(raw: str) -> Option<str> {
+    let s = app.trim(raw)
+    if s.len() < 10 || !s.is_char_boundary(10) || s.byte(4) != 45 || s.byte(7) != 45 { return .None }
+    if s.len() > 10 && s.byte(10) != 84 { return .None }
+    let year = number(s[..4].clone()) ?? return .None
+    let month = number(s[5..7].clone()) ?? return .None
+    let day = number(s[8..10].clone()) ?? return .None
+    // JavaScript's years 0 to 99 are of the last century: no such day
+    if year < 100 || month < 1 || month > 12 || day < 1 || day > days_in(year, month) { return .None }
+    .Some(s[..10].clone())
+}
+
+fn days_in(year: i32, month: i32) -> i32 {
+    match month {
+        2 => if std.time.is_leap(year) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The UTC day of a time in milliseconds.
+fn day_of(ms: i64) -> str {
+    let day = 24 * 60 * 60 * 1000
+    std.time.format_date(std.time.civil_from_days((ms - (ms % day + day) % day) / day))
+}
+
+fn slug_of(external_id: str) -> str {
+    let out = ""
+    let gap = false
+    for b in std.bytes.of_str(std.text.ascii_lower_str(external_id)) {
+        if !low(b) && !digit(b) { gap = true; continue }
+        if gap && !out.is_empty() { out.push("-") }
+        gap = false
+        out.push(std.text.from_scalar(b.to_u32()))
+    }
+    let s = app.cut(out, 48)
+    if s.is_empty() { "item" } else { s }
+}
+
+/// The text at `key`, "" when it is none.
+fn text_at(raw: std.json.Value, key: str) -> str {
+    let v = js.at(raw, key)
+    let s = v.as_str() ?? return ""
+    s.clone()
+}
+
+/// What may be left out or null, and is otherwise of one line; or why it is not.
+fn line_at(raw: std.json.Value, key: str, says: str) -> Option<str> fails { base.Oops } {
+    let v = js.at(raw, key)
+    if v.is_null() { return .None }
+    let s = v.as_str() ?? fail base.oops(says)
+    if has_controls(s) { fail base.oops(says) }
+    let line = app.trim(s)
+    if line.is_empty() { .None } else { .Some(line) }
+}
+
+/// An item of a batch, or the words that refuse it.
+fn checked(raw: std.json.Value, wikis: Set<str>) -> Item fails { base.Oops } {
+    if !raw.is_object() && !raw.is_array() { fail base.oops("item must be an object") }
+    let wiki = text_at(raw, "wiki")
+    let source = text_at(raw, "source")
+    let external_id = text_at(raw, "externalId")
+    if !safe_segment(wiki) || reserved(wiki) { fail base.oops("wiki ${app.json(wiki)} must be a single safe lowercase segment (not site or applib)") }
+    if !wikis.contains(wiki) { fail base.oops("wiki ${app.json(wiki)} does not exist in this brain; create $wiki/index.md first") }
+    if !safe_segment(source) || source == "assets" { fail base.oops("source ${app.json(source)} must be a single safe lowercase segment (not assets)") }
+    if !safe_external_id(external_id) || external_id.contains("..") || external_id.contains(".conflict-") {
+        fail base.oops("externalId ${app.json(external_id)} must be a single safe segment without '/', '..', or leading '.'")
+    }
+    let title = clean_line(text_at(raw, "title"))
+    if title.is_empty() { fail base.oops("title must be non-empty") }
+    let markdown = clean(text_at(raw, "markdown"))
+    if app.trim(markdown).is_empty() { fail base.oops("markdown must be non-empty") }
+    let url = line_at(raw, "url", "url must be a single-line string without control characters")?
+    if url is .Some(u) && app.units(u) > INGEST_URL_MAX { fail base.oops("url exceeds $INGEST_URL_MAX characters") }
+    let occurred_at = line_at(raw, "occurredAt", "occurredAt must be an ISO-8601 date or timestamp")?
+    let occurred_date: Option<str> = .None
+    if occurred_at is .Some(at) {
+        occurred_date = iso_date_prefix(at)
+        if occurred_date.is_none() { fail base.oops("occurredAt ${app.json(at)} must start with a valid YYYY-MM-DD date") }
+    }
+    let origin = line_at(raw, "origin", "origin must be a single-line string without control characters")?
+    if origin is .Some(o) && app.units(o) > INGEST_ORIGIN_MAX { fail base.oops("origin exceeds $INGEST_ORIGIN_MAX characters") }
+    Item { wiki, source, external_id, title, url, occurred_at, occurred_date, markdown, origin }
+}
+
+/// The folders that are no wiki.
+fn reserved(wiki: str) -> bool { wiki == "site" || wiki == "applib" }
+
+fn quoted(mut out: str, key: str, value: str) { out.push("$key: ${app.json(value)}\n") }
+
+/// An item's file: what it is, where from, and its text.
+fn rendered(it: Item, captured_date: str, content_hash: str) -> str {
+    let out = "---\ntype: source\n"
+    quoted(mut out, "title", it.title)
+    quoted(mut out, "source_kind", it.source)
+    quoted(mut out, "external_id", it.external_id)
+    if it.url is .Some(url) { quoted(mut out, "source", url) }
+    if it.occurred_at is .Some(at) { quoted(mut out, "occurred_at", at) }
+    quoted(mut out, "captured", captured_date)
+    if it.origin is .Some(origin) { quoted(mut out, "origin", origin) }
+    quoted(mut out, "content_hash", "sha256:$content_hash")
+    out.push("---\n\n")
+    out.push(it.markdown)
+    if !it.markdown.ends_with("\n") { out.push("\n") }
+    out
+}
+
+/// Whether a file at main is this very capture.
+fn is_capture(text: str, source: str, external_id: str, content_hash: str) -> bool {
+    if !text.starts_with("---\n") { return false }
+    let end = app.find(text, "\n---\n", 4) ?? return false
+    let lines = text[4..end].clone().split("\n")
+    seq.has(lines, "source_kind: ${app.json(source)}") && seq.has(lines, "external_id: ${app.json(external_id)}") && seq.has(lines, "content_hash: ${app.json("sha256:$content_hash")}")
+}

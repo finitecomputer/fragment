@@ -1,0 +1,171 @@
+namespace fragment.devstack.pnpm
+
+/// Each machine the repo runs on gets its own binary and the integrity
+/// pinned for it, from the registry's package for that platform; any
+/// other machine gets none. Method: the table, read through
+/// `tarball_for`, and the integrities' shape.
+test "each platform gets its binary and integrity" {
+    let darwin = base.must(tarball_for("macos", "aarch64"), "Apple silicon")
+    assert darwin.url() == "https://registry.npmjs.org/@pnpm/exe.darwin-arm64/-/exe.darwin-arm64-${fragment.devstack.pnpm_release.PNPM_VERSION}.tgz"
+    assert darwin.dir_name() == "pnpm-${fragment.devstack.pnpm_release.PNPM_VERSION}-darwin-arm64"
+    assert base.must(tarball_for("macos", "x86_64"), "an Intel Mac").platform == "darwin-x64"
+    assert base.must(tarball_for("linux", "aarch64"), "an arm64 Linux").platform == "linux-arm64"
+    assert base.must(tarball_for("linux", "x86_64"), "an x64 Linux").package() == "@pnpm/exe.linux-x64"
+    for (os, arch) in [("windows", "x86_64"), ("freebsd", "x86_64"), ("linux", "riscv64")] {
+        assert tarball_for(os, arch).is_none() // {os}/{arch}
+    }
+    for i in 0..fragment.devstack.pnpm_release.TARBALLS.len() {
+        let t = fragment.devstack.pnpm_release.TARBALLS[i]
+        let digest = base64.decode(t.integrity.strip_prefix("sha512-")?)?
+        assert digest.len() == 64 // {}'s integrity is a SHA-512
+        assert fragment.devstack.pnpm_release.TARBALLS[0..i].all({ o => o.platform != t.platform && o.integrity != t.integrity }) // {} is pinned once
+    }
+    // the registry's own form, as `npm view <package> dist.integrity` prints it
+    assert integrity_of(b"") == "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg=="
+}
+
+priv fn executable(path: str, text: str) needs { os.All } fails { os.Error } {
+    files.write_text(path, text)?
+    files.set_mode(path, 0o755)?
+}
+
+/// A tarball that is not the pinned one is refused before its binary is
+/// read; the one pinned is unpacked and takes its name only once its
+/// binary answers as the pin. Method: a small tarball shaped as the
+/// registry's, pinned under a test platform, installed with its own
+/// integrity and with another; then its binary swapped.
+test "a tarball whose integrity differs is refused unread" {
+    provide { os.Host } {
+        let tools = fragment.devstack.scratch("pnpm-integrity")?
+        let pnpm = "#!/bin/sh\necho ${fragment.devstack.pnpm_release.PNPM_VERSION}\n"
+        let bytes = fragment.devstack.tarball([("package/package.json", 0o644, "{}"), (BINARY_ENTRY.clone(), 0o755, pnpm)])?
+        let other = integrity_of(b"another tarball")
+        let wrong = fragment.devstack.pnpm_release.Tarball { platform: "test-x64", integrity: other.clone() }
+        match (try install(bytes, wrong, tools)) {
+            .Err(.IntegrityMismatch { expected, actual, .. }) => {
+                assert (expected, actual) == (other, integrity_of(bytes))
+            }
+            .Err(e) => base.broken<()>("a mismatch is refused, got $e"),
+            .Ok(at) => base.broken<()>("a mismatch is refused, got $at"),
+        }
+        assert !files.exists(paths.join(tools, wrong.dir_name())) && !files.exists(paths.join(tools, ".partial-pnpm")) // nothing was written
+
+        let right = fragment.devstack.pnpm_release.Tarball { platform: "test-x64", integrity: integrity_of(bytes) }
+        let home = install(bytes, right, tools)?
+        assert home == paths.join(tools, "pnpm-${fragment.devstack.pnpm_release.PNPM_VERSION}-test-x64")
+        assert !files.exists(paths.join(tools, ".partial-pnpm")) // the staging directory is gone
+        assert installed(home)?.bin == paths.join(home, "pnpm")
+        // a binary that answers otherwise (a pnpm of the machine's own) is not the pin
+        executable(paths.join(home, "pnpm"), "#!/bin/sh\necho 10.0.0\n")?
+        assert ((try installed(home)) is .Err(.Corrupt { .. }))
+        files.remove_dir_all(tools)?
+    }
+}
+
+/// A tarball of the pinned integrity whose binary is missing, or no
+/// file, or answers another version, never takes the directory's name.
+test "a tarball without its binary is refused" {
+    provide { os.Host } {
+        let tools = fragment.devstack.scratch("pnpm-no-binary")?
+        let missing = fragment.devstack.tarball([("package/package.json", 0o644, "{}")])?
+        let other = fragment.devstack.tarball([(BINARY_ENTRY.clone(), 0o755, "#!/bin/sh\necho 11.0.0\n")])?
+        for bytes in [missing, other] {
+            let t = fragment.devstack.pnpm_release.Tarball { platform: "test-x64", integrity: integrity_of(bytes) }
+            assert ((try install(bytes, t, tools)) is .Err(.Unpack { .. }))
+            assert !files.exists(paths.join(tools, t.dir_name()))
+        }
+        files.remove_dir_all(tools)?
+    }
+}
+
+/// A checkout, a Node whose directory leads PATH, and a pnpm that
+/// records each install (its arguments, the PATH it ran with, and its
+/// XDG_CACHE_HOME) and does what `act` says: `ok`, `fail`, or `rewrite`
+/// (the lockfile).
+priv struct Bench {
+    dir: str,
+    root: str,
+    tools: str,
+    node: fragment.devstack.node.Node,
+    pnpm: Pnpm,
+}
+
+priv fn Bench.new(name: str) -> Bench needs { os.All } fails { base.Oops, os.Error } {
+    let dir = fragment.devstack.scratch("pnpm-$name")?
+    let root = paths.join(dir, "repo")
+    files.create_dir_all(root)?
+    for (file, text) in [("package.json", "{}"), ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"), ("pnpm-workspace.yaml", "allowBuilds: {}\n")] {
+        files.write_text(paths.join(root, file), text)?
+    }
+    let bin = paths.join(dir, "node/bin")
+    files.create_dir_all(bin)?
+    let node = fragment.devstack.node.Node { node: paths.join(bin, "node"), bin: bin.clone(), npm_cli: paths.join(dir, "npm-cli.js") }
+    let pnpm = Pnpm { bin: paths.join(dir, "pnpm") }
+    let log = paths.join(dir, "log")
+    let act = paths.join(dir, "act")
+    files.write_text(act, "ok")?
+    executable(
+        pnpm.bin,
+        "#!/bin/sh\necho \"$$* | $${PATH%%:*} | $${XDG_CACHE_HOME-per user}\" >> $log\nmkdir -p node_modules/.pnpm\ncase $$(cat $act) in\n  fail) exit 3 ;;\n  rewrite) echo changed >> pnpm-lock.yaml ;;\nesac\n",
+    )?
+    Bench { tools: paths.join(dir, "tools"), dir, root, node, pnpm }
+}
+
+priv fn Bench.act(me: Bench, what: str) needs { os.All } fails { os.Error } {
+    files.write_text(paths.join(me.dir, "act"), what)?
+}
+
+priv fn Bench.installs(me: Bench) -> Vec<str> needs { os.All } {
+    std.text.lines((try files.read_to_string(paths.join(me.dir, "log"))).ok() ?? "")
+}
+
+priv fn Bench.ensure(me: Bench) needs { os.All } fails { PnpmError } {
+    install_modules(me.node, me.pnpm, me.root, me.tools, paths.join(me.dir, "cache"))?
+}
+
+/// Valid: a checkout with no node_modules is installed once, by the
+/// pinned pnpm with the lockfile frozen, the pinned Node first on its
+/// PATH, and pnpm's caches its own per user, not the checkout's; a
+/// replay finds the stamp and installs nothing. Restart: a
+/// node_modules npm made (its flat packages) is emptied and installed
+/// whole, and a changed input (pnpm's settings) installs again. Method:
+/// a pnpm that logs each run.
+test "node modules is installed once per inputs and whole" {
+    provide { os.Host } {
+        let b = Bench.new("install")?
+        let npm_left = paths.join(b.root, "node_modules/undici")
+        files.create_dir_all(npm_left)?
+        files.write_text(paths.join(b.root, "node_modules/.fragment-npm-ci"), "node v24\n")?
+        b.ensure()?
+        let ran = "${std.text.join(seq.map(INSTALL_ARGS, { a => a.clone() }), " ")} | ${b.node.bin} | per user"
+        assert b.installs() == [ran.clone()]
+        assert !files.exists(npm_left) // npm's packages are gone
+        assert current_stamp(b.root) == .Some(stamp(b.root)?)
+        assert files.is_dir(paths.join(b.root, "node_modules/.pnpm"))
+
+        b.ensure()?
+        assert b.installs().len() == 1 // a stamp that matches installs nothing
+
+        files.write_text(paths.join(b.root, "pnpm-workspace.yaml"), "allowBuilds:\n  esbuild: true\n")?
+        b.ensure()?
+        assert b.installs() == [ran.clone(), ran]
+        files.remove_dir_all(b.dir)?
+    }
+}
+
+/// Invalid: a pnpm that fails, or that rewrites the lockfile, leaves no
+/// stamp, so the next run installs again. Method: the logging pnpm,
+/// told to fail, then to rewrite.
+test "a failed or rewriting install leaves no stamp" {
+    provide { os.Host } {
+        let b = Bench.new("refused")?
+        b.act("fail")?
+        assert ((try b.ensure()) is .Err(.Install { detail }) && detail.contains("failed"))
+        assert current_stamp(b.root) == .None
+        b.act("rewrite")?
+        assert ((try b.ensure()) is .Err(.Install { detail }) && detail.contains("rewrote pnpm-lock.yaml"))
+        assert current_stamp(b.root) == .None
+        assert b.installs().len() == 2 // each run installed
+        files.remove_dir_all(b.dir)?
+    }
+}

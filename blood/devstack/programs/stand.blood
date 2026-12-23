@@ -1,0 +1,258 @@
+/// Every fake at once, each on a free port of its own, and their levers read
+/// from standard input: a line is a JSON list, its first the lever's name, and
+/// each is answered by one line of JSON. `devstack/port/compare.py` runs it
+/// beside the same program over the Rust crate (`devstack/port/rust`) and
+/// compares what both answer, byte for byte. Its argument is a file holding
+/// the org key's PEM.
+namespace fragment.devstack.programs.stand
+
+/// A lever call's arguments.
+struct Said { v: Vec<std.json.Value> }
+
+fn Said.x(me: Said, i: u64) -> str {
+    if i < me.v.len() && me.v[i].as_str() is .Some(s) { s.clone() } else { "" }
+}
+
+fn Said.n(me: Said, i: u64) -> i64 {
+    if i < me.v.len() && me.v[i].as_i64() is .Some(n) { n } else { 0 }
+}
+
+fn Said.at(me: Said, i: u64) -> std.json.Value {
+    if i < me.v.len() { me.v[i].clone() } else { std.json.Value.Null }
+}
+
+priv fn Said.words(me: Said, i: u64) -> Vec<str> {
+    seq.map(js.items(me.at(i)), { v => v.as_str() ?? "" })
+}
+
+priv fn done(r: Result<(), base.Oops>) -> std.json.Value {
+    match r {
+        .Ok(_) => js.text("ok"),
+        .Err(e) => js.obj([("error", js.text("$e"))]),
+    }
+}
+
+fn ok() -> std.json.Value {
+    js.text("ok")
+}
+
+priv fn maybe<T: Clone>(v: Option<T>, says: |T| -> std.json.Value) -> std.json.Value {
+    match v {
+        .Some(t) => says(t),
+        .None => std.json.Value.Null,
+    }
+}
+
+pub fn main() {
+    provide { task.Host } {
+        let key = std.os.args()[0].clone()
+        runs(key)
+        os.exit<()>(0)
+    }
+}
+
+/// The next line of standard input, or nothing at its end.
+priv fn line_of(mut held: Vec<u8>) -> Option<str> needs { os.All } {
+    let buf = Vec.zeroed_u8(64 * 1024)
+    loop {
+        let lf = std.bytes.find_byte(held, 0, held.len(), '\n')
+        if lf < held.len() {
+            let line = std.text.from_utf8_lossy(held[0..lf])
+            held = seq.after(held, lf + 1)
+            return .Some(line)
+        }
+        let n = base.sure((try std.os.Libc.read(0, mut buf)), "standard input")
+        if n <= 0 {
+            return .None
+        }
+        held.push_bytes(buf[0..n.to_u64()])
+    }
+}
+
+priv fn runs(key: str) needs { task.All } {
+    let pem = os.sure((try files.read_to_string(key)), "the org key")
+    let w = os.sure((try fragment.fakes.workos.WorkOs.start("client_1", "sk_test_1")), "workos")
+    let s = os.sure((try fragment.fakes.stripe.Stripe.start(0, "sk_test_1")), "stripe")
+    let o = os.sure((try fragment.fakes.openrouter.OpenRouter.start()), "openrouter")
+    let a = os.sure((try fragment.fakes.workers_ai.WorkersAi.start(0)), "workers ai")
+    let t = os.sure((try fragment.fakes.telegram.Telegram.start("123:abc")), "telegram")
+    let k = os.sure((try fragment.fakes.slack.Slack.start("xoxb-1")), "slack")
+    let c = os.sure((try fragment.fakes.codestorage.CodeStorage.start(fragment.fakes.codestorage.Options { org_key_pem: .Some(pem), page_size: 3, host_routes: true })), "code storage")
+    let m = os.sure((try fragment.fakes.mail.Mailer.start(0, false)), "mail")
+    let p = os.sure((try fragment.fakes.push.PushService.start()), "push")
+    let d = os.sure((try fragment.fakes.oidc.Oidc.start("client-1", "secret-1")), "oidc")
+    let b = os.sure((try fragment.fakes.observability.Observability.start("acc1", "key1")), "observability")
+    let u = os.sure((try fragment.fakes.upstream.Upstream.start()), "upstream")
+    for (name, url) in [("workos", w.url.clone()), ("stripe", s.url.clone()), ("openrouter", o.url.clone()), ("workersai", a.url.clone()), ("telegram", t.url.clone()), ("slack", k.url.clone()), ("codestorage", c.url.clone()), ("mail", m.url.clone()), ("push", p.url.clone()), ("oidc", d.url.clone()), ("observability", b.url.clone()), ("upstream", u.url.clone())] {
+        os.line("$name $url")
+    }
+    os.line("ready")
+    scope {
+        let served = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        served.push_linear(fork { w.serves() })
+        served.push_linear(fork { s.serves() })
+        served.push_linear(fork { o.serves() })
+        served.push_linear(fork { a.serves() })
+        served.push_linear(fork { t.serves() })
+        served.push_linear(fork { k.serves() })
+        served.push_linear(fork { c.serves() })
+        served.push_linear(fork { m.serves() })
+        served.push_linear(fork { p.serves() })
+        served.push_linear(fork { d.serves() })
+        served.push_linear(fork { b.serves() })
+        served.push_linear(fork { u.serves() })
+        let held: Vec<u8> = []
+        while line_of(mut held) is .Some(line) {
+            let v = Said { v: js.items(js.parse(line) ?? std.json.Value.Null).clone() }
+            let out = match v.x(0) {
+                "complete" => done(try s.complete(v.x(1))),
+                "status" => done(try s.set_status(v.x(1), v.x(2))),
+                "quantity" => done(try s.set_quantity(v.x(1), v.x(2), v.n(3).to_u64())),
+                "trial_end" => done(try s.set_trial_end(v.x(1), v.n(2))),
+                "cancel_at_end" => done(try s.set_cancel_at_end(v.x(1), v.n(2) == 1)),
+                "endpoint" => {
+                    s.set_endpoint(v.x(1), v.x(2))
+                    ok()
+                }
+                "signed" => {
+                    let (body, sig) = s.signed_event(v.x(1), v.at(2), .Some(v.n(3)))
+                    js.list([js.text(std.text.from_utf8_lossy(body)), js.text(sig)])
+                }
+                "delivered" => js.list(seq.map(s.delivered(), { e => js.list([js.text(e.0), js.text(e.1), js.of(e.2)]) })),
+                "user" => js.text(w.user(v.x(1)).id),
+                "connect" => {
+                    w.connect(v.x(1), v.x(2), v.n(3) == 1)
+                    ok()
+                }
+                "add_account" => js.text(w.add_account(v.x(1), v.x(2), v.x(3), v.x(4))),
+                "grant" => {
+                    w.grant(v.x(1), v.x(2), ["a", "b"])
+                    ok()
+                }
+                "workos_fail" => {
+                    w.fail_next(v.x(1))
+                    ok()
+                }
+                "oauths" => js.list([w.connection_oauth(), w.installing_connection_oauth(), w.basic_connection_oauth(), w.slack_connection_oauth(), w.one_access_connection_oauth(), o.oauth()]),
+                "token" => js.text(c.token(v.x(1), v.words(2))),
+                "seed" => {
+                    let bin: Vec<u8> = [0, 159, 146, 150]
+                    c.seed_repo(v.x(1), [("a.txt", bytes("one\n")), ("dir/b.txt", bytes("two\n")), ("dir/c.bin", bin), ("z/é.txt", bytes("héllo"))])
+                    maybe(c.branch(v.x(1), "main"), { sha => js.text(sha) })
+                }
+                "commit" => js.text(c.external_commit(v.x(1), v.x(2), [("a.txt", Option.Some(bytes("three\n"))), ("dir/b.txt", Option<Vec<u8>>.None)], v.x(3))),
+                "describe" => {
+                    c.describe(v.x(1), v.x(2), v.x(3))
+                    ok()
+                }
+                "keep_blobs" => {
+                    c.keep_blobs()
+                    ok()
+                }
+                "enable_search" => {
+                    c.enable_search(v.x(1))
+                    ok()
+                }
+                "stage" => {
+                    c.seed_stage(v.x(1), bytes(v.x(2)))
+                    ok()
+                }
+                "person" => {
+                    k.person(v.x(1), v.x(2))
+                    ok()
+                }
+                "channel" => {
+                    k.channel(v.x(1), v.x(2), js.items(v.at(3)).clone())
+                    ok()
+                }
+                "slack" => js.list([js.list(k.sent()), js.list(k.reactions())]),
+                "file" => {
+                    t.file(v.x(1), v.x(2), bytes(v.x(3)))
+                    ok()
+                }
+                "too_big" => {
+                    t.too_big(v.x(1))
+                    ok()
+                }
+                "telegram" => js.list([js.list(t.sent()), js.list(t.actions()), js.list(t.answers()), t.commands() ?? std.json.Value.Null, t.allowed() ?? std.json.Value.Null, maybe(t.webhook(), { h => js.list([js.text(h.0), js.text(h.1)]) }), js.list(t.unbuttoned())]),
+                "updates" => js.list([fragment.fakes.telegram.Telegram.message(5, 7, "Ann", "hi"), fragment.fakes.telegram.Telegram.edited(6, 7, "Ann", 3, "ho"), fragment.fakes.telegram.Telegram.tap(8, 7, "Ann", 3, "d"), fragment.fakes.telegram.Telegram.media(9, 7, "Ann", js.obj([("photo", js.list([]))]), .Some("cap"))]),
+                "subscribe" => {
+                    let r = p.subscribe(v.x(1), v.n(2).to_u8())
+                    js.list([js.text(r.p256dh), js.text(r.auth)])
+                }
+                "pushed" => js.list([js.list(p.received(v.x(1))), js.list(seq.map(p.refused(), { r => js.text(r) })), js.list(p.notified())]),
+                "push_fail" => {
+                    p.fail(v.x(1), v.n(2).to_u32())
+                    ok()
+                }
+                "forget" => {
+                    p.forget(v.x(1))
+                    ok()
+                }
+                "say" => {
+                    a.say_next([v.x(1)])
+                    ok()
+                }
+                "break" => {
+                    a.break_next()
+                    ok()
+                }
+                "ai_fail" => {
+                    a.fail_next([v.n(1).to_u16()])
+                    ok()
+                }
+                "decide" => {
+                    a.decide_next([v.at(1)])
+                    ok()
+                }
+                "transcripts" => {
+                    a.transcripts(v.n(1) == 1)
+                    ok()
+                }
+                "accept" => {
+                    a.accept_key(v.x(1))
+                    ok()
+                }
+                "chats" => js.list(a.chats()),
+                "keys" => js.list(seq.map(o.keys(), { key => js.text(key) })),
+                "log" => {
+                    b.log(v.n(1), v.at(2))
+                    ok()
+                }
+                "logs_fail" => {
+                    b.fail_next(v.n(1).to_u16(), v.x(2))
+                    ok()
+                }
+                "asked" => js.list(b.asked()),
+                "seen" => js.list(u.seen()),
+                "mail_fail" => {
+                    m.fail_next(v.x(1))
+                    ok()
+                }
+                "oidc_user" => js.text(d.user(v.x(1)).id),
+                other => code_storage(v, c) ?? stripe(v, s) ?? workos(v, w) ?? workers_ai(v, a) ?? oidc(v, d) ?? telegram(v, t) ?? openrouter(v, o) ?? observability(v, b) ?? shapes(v) ?? js.obj([("unknown", js.text(other))]),
+            }
+            os.line(out.encode())
+        }
+        os.exit<()>(0)
+        Vec.drain_with(move served, { move one => std.tasks.Task.join_ok(move one) })
+    }
+    w.free()
+    s.free()
+    o.free()
+    a.free()
+    t.free()
+    k.free()
+    c.free()
+    m.free()
+    p.free()
+    d.free()
+    b.free()
+    u.free()
+}
+
+fn bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(s)
+    out
+}

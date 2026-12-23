@@ -1,0 +1,859 @@
+/// The note a turn carries after a cut one (docs/computers.md, Durability, P5):
+/// the first turn an agent runs in a chat after one of its turns there was
+/// ended as lost (a restart cut it; P1, one life per turn, never runs it
+/// again) is told so, with what that turn was asked, the steps and replies
+/// the journal recorded of it, and to check what was done before doing any
+/// of it again.
+///
+/// Built from the chat's journal alone: `work` (the turns, their steps and
+/// cards) and `chat` (what was asked, what was replied), which never go
+/// back in time, so a note is the same in every life and after any rollback
+/// or loss of `/data`. Pure: records in, a note out; the driver reads the
+/// records (driver.rs, `note_for`), and runtimes are handed the text
+/// (`TurnStart::note`).
+///
+/// The rule: the agent's turn before this one in this chat ended as lost.
+/// "Before" is the journal's order: the latest of the agent's `turn.start`
+/// records before this turn's own (its claim), passing over a refusal's,
+/// which never ran. At the turn after, the turn before is this one, so the
+/// note is said once. A cut turn's continuation is told of it by its id,
+/// and is claimed before anything said after it (engine.rs, `settling`), so
+/// the turn after it is told nothing. A turn before it with no end in the
+/// journal (its end never landed) is told nothing: only a recorded loss is
+/// a cut.
+///
+/// A call the cut turn asked for (`turn.call`, recorded before it ran) that
+/// no step of its response ended never reported back: it may or may not
+/// have run, and the note names it first among what to check.
+namespace fragment.bridge.note
+
+/// One step a cut turn had recorded.
+@derive(Eq)
+pub struct CutStep {
+    pub tool: str,
+    pub args: str,
+    pub ok: bool,
+}
+
+/// A call a cut turn asked for and never heard the end of.
+@derive(Eq)
+pub struct CutCall {
+    pub tool: str,
+    pub args: str,
+}
+
+/// A card a cut turn had shown, and how it closed (`None`: never closed).
+@derive(Eq)
+pub struct CutCard {
+    pub text: str,
+    pub closed: Option<str>,
+}
+
+/// A turn of the agent's that a restart cut, as its chat's `work` recorded
+/// it.
+@derive(Eq)
+pub struct Cut {
+    pub turn: str,
+    /// The record that started it: what it was asked.
+    pub cause: fragment.bridge.records.Cause,
+    /// When its claim was recorded (the platform's `at`, ms): its replies
+    /// on `chat` come after.
+    pub started_at: i64,
+    /// Its steps in order, at most `NOTE_STEPS_MAX`, and how many it had.
+    pub steps: Vec<CutStep>,
+    pub steps_total: u64,
+    /// The calls it asked for with no step ending them, in order, at most
+    /// `NOTE_STEPS_MAX`, and how many it had.
+    pub unended: Vec<CutCall>,
+    pub unended_total: u64,
+    /// Its cards in order, at most `NOTE_CARDS_MAX`.
+    pub cards: Vec<CutCard>,
+}
+
+/// What the journal before a turn's claim says of the agent's turn before
+/// it in the chat.
+@derive(Eq)
+pub enum Before {
+    /// No turn of the agent's in the records read: read further back.
+    Unread,
+    /// Its turn before this one did not end as lost (or there was none
+    /// before the first record: `previous` is told the records start there).
+    Kept,
+    /// Its turn before this one was cut by a restart.
+    Cut(Cut),
+}
+
+priv fn field(b: std.json.Value, k: str) -> str {
+    (js.at(b, k).as_str() ?? "")
+}
+
+/// The agent's own record of `kind` (posted as it, naming it where the
+/// record names an agent). Its bridge posts its journal signed as the
+/// agent; app code may publish under the agent's name (whoever called it),
+/// but its records are no one's (`Record::by`), so never the agent's journal.
+priv fn own(r: fragment.bridge.records.Record, agent: str, kind: str) -> Option<std.json.Value> {
+    (if (r.by(agent) && js.at(r.body, "kind") == js.of(kind)) { .Some(r.body.clone()) } else { .None })
+}
+
+/// Whether a record is a room's (docs/chat-records.md, "A message heard in
+/// a room"): a turn's claim or a message naming one. A room's talk is its
+/// own conversation's, never the chat's: the chat's own walks (`previous`,
+/// `behind`, `exchanges`, `recap`) pass it over.
+priv fn in_room(b: std.json.Value) -> bool {
+    (b.get_view("room") is .Some(r) && !r.is_null())
+}
+
+/// Whether a `turn.end` is a refusal: the turn never ran.
+priv fn refused(end: std.json.Value) -> bool {
+    js.at(end, "outcome") == js.text("error") && fragment.bridge.engine.refusal(field(end, "error"))
+}
+
+/// The agent's turn before a claim, from `work`: a run of the chat's `work`
+/// records ending just before the claim, oldest first (the claim itself and
+/// anything after it left out). `from_start`: the run begins at the
+/// channel's first record, so a turn found nowhere in it means none.
+/// `agent` is the agent's identity.
+pub fn previous(work: [fragment.bridge.records.Record], agent: str, from_start: bool) -> Before {
+    // newest first: a turn's end comes after its start, so it is met first
+    let ends: Vec<(str, std.json.Value)> = []
+    for (i, r) in seq.reversed(seq.numbered(work)) {
+        if own(r, agent, "turn.end") is .Some(end) {
+            ends.push((field(end, "turn"), end))
+            continue
+        }
+        let .Some(start) = own(r, agent, "turn.start") else { continue }
+        if js.at(start, "agent") != js.of(agent) || in_room(start) {
+            continue
+        }
+        let turn = field(start, "turn")
+        let end = ends.find({ pair => let (t, _) = pair; t == turn }).map({ move pair => let (_, e) = pair; e })
+        match end {
+            .Some(e) if refused(e) => continue,
+            .Some(e) if js.at(e, "outcome") == js.text("error") && field(e, "error") == fragment.bridge.engine.LOST => {
+                return cut(work[i..], agent, turn, start, r.at).map_or(Before.Kept, Before.Cut)
+            }
+            _ => return Before.Kept,
+        }
+    }
+    if from_start {
+        Before.Kept
+    } else {
+        Before.Unread
+    }
+}
+
+/// Whether a runtime last handed `seen` in a chat (crate::seen; `None`: no
+/// marker) missed a turn of the agent's there that ran, from `work` read
+/// back from a turn's claim (`from_start`: from the channel's first
+/// record): walking back over the agent's turns, one that ran comes before
+/// `seen`'s. A refusal never reached a runtime, and is passed over; a stop
+/// may have (its words are on `chat`), and counts. At the records' start,
+/// it missed none: a chat it never took a turn in, or a `/new` it was
+/// handed, is behind nothing. `None`: the records read say nothing yet.
+pub fn behind(work: [fragment.bridge.records.Record], agent: str, seen: Option<str>, from_start: bool) -> Option<bool> {
+    // newest first: a turn's end comes after its start, so it is met first
+    let ends: Vec<(str, std.json.Value)> = []
+    for r in seq.reversed(work) {
+        if own(r, agent, "turn.end") is .Some(end) {
+            ends.push((field(end, "turn"), end))
+            continue
+        }
+        let .Some(start) = own(r, agent, "turn.start").filter({ s => js.at(s, "agent") == js.of(agent) && !in_room(s) }) else { continue }
+        let turn = field(start, "turn")
+        if seen == .Some("$turn") {
+            return .Some(false)
+        }
+        if !(ends.find({ pair => let (t, _) = pair; t == "$turn" }) is .Some((_, e)) && refused(e)) {
+            return .Some(true)
+        }
+    }
+    (if from_start { .Some(false) } else { .None })
+}
+
+/// The cut turn `turn` as the records from its start on hold it.
+priv fn cut(from: [fragment.bridge.records.Record], agent: str, turn: str, start: std.json.Value, started_at: i64) -> Option<Cut> {
+    let cause: fragment.bridge.records.Cause = (try js.read<fragment.bridge.records.Cause>(js.at(start, "cause").clone())).ok()?
+    let mine = own_of(from, agent, turn)
+    let steps: Vec<CutStep> = mine
+        .filter({ b => js.at(b, "kind") == js.text("turn.step") })
+        .map({ b => CutStep { tool: field(b, "tool"), args: field(b, "args"), ok: js.at(b, "ok") != js.of(false) } })
+    let steps_total = steps.len()
+    // Each step ends a call it pairs with, among the calls of the response
+    // it ran in (Hermes runs a response's calls before it asks the model
+    // again; a step naming no response, an older image's, among all the
+    // turn's): by its id, else, for one its runtime renamed after saying it
+    // (Hermes de-duplicates a session's ids, `_d<n>`, splits composite ones
+    // and rewrites some providers'), by its tool and arguments. One step to
+    // one call, the first still open; a call no step pairs with is unended.
+    let calls: Vec<std.json.Value> = mine.filter({ b => js.at(b, "kind") == js.text("turn.call") })
+    let ends: Vec<std.json.Value> = mine.filter({ b => js.at(b, "kind") == js.text("turn.step") })
+    let open: Vec<bool> = Vec.filled<bool>(calls.len(), true)
+    let paired: Vec<bool> = Vec.filled<bool>(ends.len(), false)
+    for by_id in [true, false] {
+        for e in 0..ends.len() {
+            for i in 0..calls.len() {
+                if !paired[e] && open[i] && of_its_response(calls[i], ends[e]) && pairs(calls[i], ends[e], by_id) {
+                    open[i] = false
+                    paired[e] = true
+                }
+            }
+        }
+    }
+    let unended: Vec<CutCall> = []
+    for i in 0..calls.len() {
+        if open[i] {
+            unended.push(CutCall { tool: field(calls[i], "tool"), args: field(calls[i], "args") })
+        }
+    }
+    let unended_total = unended.len()
+    let shown = seq.first_of(mine.filter({ b => js.at(b, "kind") == js.text("turn.prompt") }), fragment.bridge.limits.NOTE_CARDS_MAX)
+    let cards: Vec<CutCard> = shown.map({ b => CutCard { text: field(b, "text"), closed: closed(mine, field(b, "prompt")) } })
+    .Some(Cut {
+        turn: turn.clone(),
+        cause,
+        started_at,
+        steps: seq.first_of(steps, fragment.bridge.limits.NOTE_STEPS_MAX),
+        steps_total,
+        unended: seq.first_of(unended, fragment.bridge.limits.NOTE_STEPS_MAX),
+        unended_total,
+        cards,
+    })
+}
+
+/// The bodies of the agent's own records of `turn`, in order.
+priv fn own_of(from: [fragment.bridge.records.Record], agent: str, turn: str) -> Vec<std.json.Value> {
+    seq.filter_map(from, { r => if r.by(agent) && js.at(r.body, "turn") == js.of(turn) { .Some(r.body.clone()) } else { .None } })
+}
+
+/// Whether the call `c` is of the response the step `end` ran in, or the
+/// step names none.
+priv fn of_its_response(c: std.json.Value, end: std.json.Value) -> bool {
+    match end.get_view("response") {
+        .Some(r) => js.at(c, "response") == js.of(r),
+        .None => true,
+    }
+}
+
+/// `cut`'s two rules: by the call's id, else by its tool and arguments.
+priv fn pairs(c: std.json.Value, end: std.json.Value, by_id: bool) -> bool {
+    if by_id {
+        js.at(end, "tool_call_id") is .Str { .. } && js.at(c, "tool_call_id") == js.at(end, "tool_call_id")
+    } else {
+        js.at(c, "tool") == js.at(end, "tool") && js.at(c, "args") == js.at(end, "args")
+    }
+}
+
+/// How the card `prompt` closed, by the turn's own records.
+priv fn closed(mine: [std.json.Value], prompt: str) -> Option<str> {
+    let c = seq.find(mine, { b => js.at(b, "kind") == js.text("turn.prompt.closed") && js.at(b, "prompt") == js.of(prompt) })?
+    let outcome = field(c, "outcome")
+    .Some(if outcome == "answered" { "answered: ${field(c, "option")}" } else { outcome })
+}
+
+/// What a cause record asked: a message's text (or what it carried), or a
+/// routine's.
+pub fn asked(cause: fragment.bridge.records.Record) -> Option<str> {
+    if cause.channel == fragment.bridge.records.CHAT {
+        match fragment.bridge.records.said(cause.body) {
+            .Message(m) if !base.trim(m.text).is_empty() => .Some(m.text.clone()),
+            .Message(m) if !m.attachments.is_empty() => .Some("(${m.attachments.len()} attached files)"),
+            _ => .None,
+        }
+    } else if cause.channel == fragment.bridge.records.TASKS {
+        match fragment.bridge.records.task(cause.body) {
+            .Routine { text, .. } => match cause.schedule {
+                .Some(id) => .Some("your routine (#$id): $text"),
+                .None => .Some("your routine: $text"),
+            },
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+/// What the agent had replied in `turn`, from `chat` records, in order.
+pub fn replies(chat: [fragment.bridge.records.Record], agent: str, turn: str) -> Vec<str> {
+    seq.filter_map(seq.keep(chat, { r => r.by(agent) && js.at(r.body, "turn") == js.of(turn) }), { r => match fragment.bridge.records.said(r.body) {
+            .Message(m) if !base.trim(m.text).is_empty() => .Some(m.text.clone()),
+            .Message(m) if !m.attachments.is_empty() => .Some("(${m.attachments.len()} files)"),
+            _ => .None,
+        }
+        })
+}
+
+/// One line of the note, quoted and on one line.
+priv fn quoted(text: str, max: u64) -> str {
+    let one_line: str = std.text.join(base.words(text), " ")
+    "“${fragment.bridge.records.cut(one_line, max)}”"
+}
+
+/// The note, bounded (`NOTE_MAX_BYTES`): what it is and what to do first,
+/// then what the cut turn was asked, its steps and cards, and what it had
+/// replied.
+pub fn text(cut: Cut, asked: Option<str>, replies: [str]) -> str {
+    let lines: Vec<str> = [
+        ("Your previous turn in this chat was cut short: your computer restarted before it finished. Check what it already did before you do any of it again; the message below is new."),
+    ]
+    if asked.clone().filter({ a => !base.trim(a).is_empty() }) is .Some(a) {
+        lines.push("It was answering: ${quoted(a, fragment.bridge.limits.NOTE_ASKED_MAX_CHARS)}")
+    }
+    lines.append_cloned(seq.some(unended(cut)))
+    lines.append_cloned(seq.some(steps(cut)))
+    for c in cut.cards {
+        let closed = (c.closed ?? "unanswered")
+        lines.push("It asked: ${quoted(c.text, fragment.bridge.limits.NOTE_CARD_MAX_CHARS)} ($closed)")
+    }
+    lines.append_cloned(replied(replies))
+    let note = fragment.bridge.records.cut_bytes(std.text.join(lines, "\n"), fragment.bridge.limits.NOTE_MAX_BYTES)
+    assert note.len() <= fragment.bridge.limits.NOTE_MAX_BYTES // a note is bounded
+    note
+}
+
+/// The turn `turn` of the agent's, as `work` holds it from its start on;
+/// `None` when its start is not among the records, or names no cause.
+pub fn turn(work: [fragment.bridge.records.Record], agent: str, turn: str) -> Option<Cut> {
+    let i = work.find_index({ r => (own(r, agent, "turn.start") is .Some(b) && js.at(b, "turn") == js.of(turn)) })?
+    cut(work[i..], agent, turn, work[i].body, work[i].at)
+}
+
+/// Whether the agent's turn `turn`, as `work` holds it, waited on its
+/// person: a card it showed that never closed, or a question it asked in
+/// words (`turn.asked`). What a life's own state says of a turn it ran
+/// (`asking`, `Phase::Waiting`), read from the journal for one another
+/// life ran after the `/data` this life restored (its claim answered 409),
+/// read once its lost end is this life's (`Effect::ReadCut`), so a restart
+/// continues neither (engine.rs, `continued`). A question in words counts
+/// answered or not: an answer that life heard is a message this life reads
+/// again and no life claimed, so it runs as its own turn. A card closed
+/// for a late answer (`answerSeq`, cards.rs) was open as that life left
+/// it: still waiting, the answer's fresh turn its next.
+pub fn waited(work: [fragment.bridge.records.Record], agent: str, turn: str) -> bool {
+    let mine = own_of(work, agent, turn)
+    mine.any({ b => js.at(b, "kind") == js.text("turn.asked") || (js.at(b, "kind") == js.text("turn.prompt") && !closed_live(mine, js.at(b, "prompt"))) })
+}
+
+/// Whether the card `prompt` closed while its turn ran, by its records.
+priv fn closed_live(mine: [std.json.Value], prompt: std.json.Value) -> bool {
+    seq.find(mine, { b => js.at(b, "kind") == js.text("turn.prompt.closed") && js.at(b, "prompt") == js.of(prompt) && b.get_view("answerSeq").is_none() }).is_some()
+}
+
+/// What a fresh turn from a late answer to its card is told (cards.rs),
+/// bounded (`NOTE_MAX_BYTES`): that the card's turn ended before the
+/// answer and is not resumed, and to check what it did before doing any of
+/// it again; who asked it what (`by`: their name; the request cut to
+/// `NOTE_LATE_ASKED_MAX_CHARS`, said so); its steps; its last replies.
+/// Context, not the person's words: Relay hands it as the inbound's
+/// read-only `context`, as it hands `text`.
+pub fn late(cut: Cut, by: str, asked: Option<str>, replies: [str]) -> str {
+    let lines: Vec<str> = [
+        ("The message below answers a question your earlier turn in this chat asked. That turn ended before the answer came and is not resumed: this is a new turn. Check what it already did before you do any of it again, and don't ask the question again."),
+    ]
+    match asked.clone().filter({ a => !base.trim(a).is_empty() }) {
+        .Some(a) => {
+            let one_line = std.text.join(base.words(a), " ")
+            let more = std.text.char_count(one_line) > fragment.bridge.limits.NOTE_LATE_ASKED_MAX_CHARS
+            lines.push("It was answering $by: ${quoted(a, fragment.bridge.limits.NOTE_LATE_ASKED_MAX_CHARS)}${if more { " (the rest is cut)" } else { "" }}")
+        }
+        .None => lines.push("It was answering $by; what they asked is not in this chat's record."),
+    }
+    lines.append_cloned(seq.some(unended(cut)))
+    lines.append_cloned(seq.some(steps(cut)))
+    lines.append_cloned(replied(replies))
+    let note = fragment.bridge.records.cut_bytes(std.text.join(lines, "\n"), fragment.bridge.limits.NOTE_MAX_BYTES)
+    assert note.len() <= fragment.bridge.limits.NOTE_MAX_BYTES // a note is bounded
+    note
+}
+
+/// A turn's steps on one line: at most `NOTE_STEPS_MAX`, the rest counted.
+priv fn steps(cut: Cut) -> Option<str> {
+    (if (!cut.steps.is_empty()) { .Some("Its steps, as recorded: ${step_list(cut.steps, cut.steps_total)}") } else { .None })
+}
+
+/// Steps, each its tool, its arguments and how it ended, `; `-joined, and
+/// how many more of `total` there were.
+priv fn step_list(steps: [CutStep], total: u64) -> str {
+    let said: Vec<str> = seq.map(steps, { s =>
+            let args = std.text.join(base.words(s.args), " ")
+            let args = if args.is_empty() { "" } else { " ${fragment.bridge.records.cut(args, fragment.bridge.limits.NOTE_ARGS_MAX_CHARS)}" }
+            let tool = if base.trim(s.tool).is_empty() { "a step" } else { fragment.bridge.records.cut(s.tool, fragment.bridge.limits.NOTE_TOOL_MAX_CHARS) }
+            "$tool$args (${if s.ok { "ok" } else { "failed" }})"
+        })
+    if total > steps.len() {
+        said.push("and ${total - steps.len()} more")
+    }
+    std.text.join(said, "; ")
+}
+
+/// A door as a person calls it: its id, its first letter a capital
+/// (`slack`: Slack).
+priv fn door(via: str) -> str {
+    let first = base.first_chars(via, 1)
+    "${std.text.upper(first)}${via[first.len()..]}"
+}
+
+/// The DM's audience does not cover the chat's own readers. Use the
+/// same room rule if the latest membership is shared or unavailable.
+pub const SHARED_CHAT: str = "Treat this Fragment chat as a room others share. Even a DM from your owner is recorded here, including your work and reply. Read your team-rooms skill first. Do not look up or share private information here. Ask the owner to use a private chat in Fragment."
+
+/// Delivery for this turn, independent of the runtime's session type.
+pub fn owner_dm(via: str) -> str {
+    "This turn is a private ${door(via)} DM with your paired owner. Slack delivers your reply to the owner alone, even if the session is labeled group."
+}
+
+/// Who asks a turn in a room, as its runtime calls them: their name (as a
+/// recap names a sayer, `sayer`: no one outside reads as the agent or its
+/// owner), the door and the room (`Maple · Slack · #deploys`).
+pub fn speaker(name: str, via: str, room: fragment.bridge.records.Room) -> str {
+    "${sayer(name)} · ${door(via)} · ${room.name}"
+}
+
+/// What a turn in a room is told before its message (docs/chat-records.md,
+/// "A message heard in a room"), first: where it is, that everyone there
+/// reads what the agent says, and whether its asker (`name`) is its owner.
+/// One line, at most `PLACE_LINE_MAX_BYTES`: a queued turn keeps it in the
+/// state (`Turn::place`). It names the `team-rooms` skill, which says what
+/// it means: an index of skills shows each one's description cut short
+/// (Hermes': 60 characters), so the note is what sends the agent to it.
+pub fn place(name: str, owner: bool, via: str, room: fragment.bridge.records.Room) -> str {
+    let whose = if owner { "your owner" } else { "not your owner" }
+    let line = "You are in ${door(via)} ${room.name}, a room others share: everyone in it reads what you say there. ${sayer(name)} is $whose. Read your team-rooms skill before you answer."
+    assert line.len() <= fragment.bridge.limits.PLACE_LINE_MAX_BYTES && !line.contains("\n") // where a turn is, one short line: {}
+    line
+}
+
+/// Then what was said in its room just before, oldest first, if anything:
+/// held in memory alone (`Turn::before`), never in the state. With `place`,
+/// at most `PLACE_NOTE_MAX_BYTES`.
+pub fn said_before(room: fragment.bridge.records.Room) -> Option<str> {
+    if room.context.is_empty() {
+        return .None
+    }
+    let note = "Said there just before, oldest first:"
+    // a line each, so no words read as a line of their own
+    for l in room.context {
+        let text = std.text.join(base.words(l.text), " ")
+        note.push("\n> ${sayer(l.name)}: $text")
+    }
+    assert note.len() + 1 + fragment.bridge.limits.PLACE_LINE_MAX_BYTES <= fragment.bridge.limits.PLACE_NOTE_MAX_BYTES // a room's note is bounded: {}
+    .Some(note)
+}
+
+/// How long ago a turn's message was said, in plain words, when it is
+/// handed at least `MESSAGE_AGE_TOLD_MS` after it (an outage, a restart, a
+/// sleep, a backlog), so its agent can judge whether it is still wanted;
+/// `None` sooner, for a time unknown (`said_at` 0), or for a routine or a
+/// command (`exempt`: a routine's message says its hour). A continuation
+/// (`continues`) is told the age of what its cut turn was answering.
+pub fn age(said_at: i64, now: u64, exempt: bool, continues: bool) -> Option<str> {
+    let late = (try (try ints.i64(now)).ok()?.checked_sub(said_at)).ok()?
+    if said_at <= 0 || exempt || late < (try ints.i64(fragment.bridge.limits.MESSAGE_AGE_TOLD_MS)).ok()? {
+        return .None
+    }
+    let minutes = late / 60_000
+    let ago = match minutes {
+        n if n < 120 => "$minutes minutes",
+        n if n >= 120 && n < 2880 => "${minutes / 60} hours",
+        _ => "${minutes / 1440} days",
+    }
+    let what = if continues { "What that turn was answering was sent about $ago ago." } else { "This message was sent about $ago ago, and is only reaching you now." }
+    let line = "$what If it may no longer be wanted, check before acting on it."
+    assert line.len() <= fragment.bridge.limits.AGE_NOTE_MAX_BYTES // an age is one short line: {line}
+    .Some(line)
+}
+
+/// What an agent is told at its next turn after a read finds its
+/// computer's disk filling (docs/bridge.md, "An agent is told to make
+/// room"): the room left before its save may no longer restore, in plain
+/// words, and to make room before anything else, with the skill that does
+/// it safely. At most `DISK_NOTE_MAX_BYTES`.
+pub fn disk(room: u64) -> str {
+    let gb: u64 = 1_000_000_000
+    let mb: u64 = 1_000_000
+    let state = if room == 0 {
+        ("Your computer is full: it may not start again from its save after it sleeps.")
+    } else {
+        // as its owner's notice says it (fragment_core's `notice::size`):
+        // GB to the nearest tenth, under one in whole MB, at least 1
+        let left = if room >= gb {
+            let tenths = room.saturating_mul(10).saturating_add(gb / 2) / gb
+            "${tenths / 10}.${tenths % 10} GB"
+        } else {
+            "${std.num.max(((room + mb / 2) / mb), 1)} MB"
+        }
+        "Your computer is almost full: only $left of room is left before it can no longer start again from its save."
+    }
+    let line = "$state Before anything else, load the disk-space-finite skill and make room: move big files you are not using to storage, then tell your owner what you moved."
+    assert line.len() <= fragment.bridge.limits.DISK_NOTE_MAX_BYTES // a disk's note is one short line: {line}
+    line
+}
+
+/// The calls a turn asked for and never heard the end of, on one line:
+/// each may or may not have run (the computer stopped while it ran, or
+/// before), at most `NOTE_STEPS_MAX`, the rest counted.
+priv fn unended(cut: Cut) -> Option<str> {
+    if cut.unended.is_empty() {
+        return .None
+    }
+    let calls: Vec<str> = cut
+        .unended
+        .map({ c =>
+            let args = std.text.join(base.words(c.args), " ")
+            let args = if args.is_empty() { "" } else { " ${fragment.bridge.records.cut(args, fragment.bridge.limits.NOTE_ARGS_MAX_CHARS)}" }
+            let tool = if base.trim(c.tool).is_empty() { "a tool" } else { fragment.bridge.records.cut(c.tool, fragment.bridge.limits.NOTE_TOOL_MAX_CHARS) }
+            "$tool$args"
+        })
+    if cut.unended_total > cut.unended.len() {
+        calls.push("and ${cut.unended_total - cut.unended.len()} more")
+    }
+    .Some("It had started these and never heard back, so each may or may not have run, perhaps partly; check before running any again: ${std.text.join(calls, "; ")}")
+}
+
+/// A turn's last `NOTE_REPLIES_MAX` replies, a line each.
+priv fn replied(replies: [str]) -> Vec<str> {
+    let shown = std.num.min(replies.len(), fragment.bridge.limits.NOTE_REPLIES_MAX)
+    seq.map(replies[replies.len() - shown..], { r => "It had replied: ${quoted(r, fragment.bridge.limits.NOTE_REPLY_MAX_CHARS)}" })
+}
+
+/// Whose words a `chat` record `principal` posted are, to the agent `me`
+/// that `owner` owns: its own, but for a message it relays from its owner
+/// (docs/chat-records.md, "A relayed message"), which are its owner's.
+pub fn own_words(principal: str, body: std.json.Value, me: str, owner: str) -> bool {
+    principal == me && !(fragment.bridge.records.relayed(body) is .Some(r) && !(r.for_ != owner))
+}
+
+/// Whether `r` is the agent's owner's `/new` naming it: its runtime's
+/// conversation in the chat begins again there. `new` is every runtime's
+/// (relay/menu.rs, claude.rs, script.rs). One naming no agent was the
+/// lead's then, whichever agent leads now: `restarted` asks the journal.
+priv fn begins_again(r: fragment.bridge.records.Record, me: str, owner: str) -> bool {
+    r.by(owner) && (fragment.bridge.records.said(r.body) is .Command(c) && c.name == "new" && c.to.any({ t => t == me }))
+}
+
+/// The seq of the newest of `chat` (this chat's records read back, oldest
+/// first) that is its owner's `/new` the agent ran: a turn of its on
+/// `work` it started, not refused. Its runtime's conversation in the chat
+/// began again there.
+pub fn restarted(chat: [fragment.bridge.records.Record], work: [fragment.bridge.records.Record], me: str, owner: str, frag: str) -> Option<u64> {
+    let starts = seq.filter_map(work, { r => own(r, me, "turn.start") })
+    let ends = seq.filter_map(work, { r => own(r, me, "turn.end") })
+    for r in seq.reversed(chat) {
+        if r.channel == fragment.bridge.records.CHAT && r.by(owner) && (fragment.bridge.records.said(r.body) is .Command(c) && c.name == "new") && ran(starts, ends, me, frag, r.seq) {
+            return .Some(r.seq)
+        }
+    }
+    .None
+}
+
+/// Whether one of the agent's turns (`starts`, their `ends`) was started by
+/// the message `at` of the chat, and not refused.
+priv fn ran(starts: [std.json.Value], ends: [std.json.Value], me: str, frag: str, at: u64) -> bool {
+    seq.find(starts, { b =>
+        let cause = js.at(b, "cause")
+        js.at(b, "agent") == js.of(me) && js.at(cause, "fragment") == js.of(frag) && js.at(cause, "channel") == js.of(fragment.bridge.records.CHAT) && js.at(cause, "seq") == js.of(at)
+            && seq.find(ends, { e => js.at(e, "turn") == js.at(b, "turn") && refused(e) }).is_none()
+    }).is_some()
+}
+
+/// Whether `c` breaks a line where it is shown (beside `\n`): a carriage
+/// return, a vertical tab, a form feed, a next line, or Unicode's line and
+/// paragraph separators.
+pub fn breaks_line(c: std.text.Char) -> bool {
+    (c is '\r' | 0xB | 0xC | 0x85 | 0x2028 | 0x2029)
+}
+
+/// Whether `c` shows nothing: a control character, or a format one (a
+/// soft hyphen, a zero-width space or joiner, a direction mark or
+/// override, a variation selector, a byte-order mark, a tag, a filler).
+priv fn unseen(c: std.text.Char) -> bool {
+    base.is_control(c)
+        || ((c == 0xAD || c == 0x34F || c == 0x61C || c == 0x115F || c == 0x1160 || c == 0x17B4 || c == 0x17B5 || c >= 0x180B && c <= 0x180F || c >= 0x200B && c <= 0x200F || c >= 0x202A && c <= 0x202E || c >= 0x2060 && c <= 0x206F || c == 0x3164 || c >= 0xFE00 && c <= 0xFE0F || c == 0xFEFF || c == 0xFFA0 || c >= 0xFFF0 && c <= 0xFFFB || c >= 0xE0000 && c <= 0xE0FFF))
+}
+
+/// A message's words as the note tells them: its text, then its files by
+/// name; `None` for a record that is no message, or one that says nothing.
+priv fn message(r: fragment.bridge.records.Record) -> Option<str> {
+    let .Message(m) = fragment.bridge.records.said(r.body) else { return .None }
+    let the_files: Option<str> = if m.attachments.is_empty() { .None } else { .Some("[files: ${std.text.join(m.attachments.map({ a => fragment.bridge.records.cut(std.text.join(base.words(a.name), " "), fragment.bridge.limits.RECAP_NAME_MAX_CHARS) }), ", ")}]") }
+    let text = base.trim(m.text)
+    if text.is_empty() {
+        return the_files
+    }
+    match the_files {
+        .None => .Some(text),
+        .Some(f) => .Some("$text $f"),
+    }
+}
+
+/// What a runtime that forgot a chat is told of it (`recap`): from `chat`
+/// records read back (oldest first, each before the turn's own message),
+/// the messages said by `until` (the platform's ms; the turn's claim, when
+/// no message of this chat started it), a person's or an agent's, since
+/// the agent joined (`since`) and after its owner's newest `/new` naming
+/// it, oldest first. With whether the records reach back to where that
+/// begins.
+///
+/// "Forgot": a rollback or a loss of `/data` sends the bridge's cursors
+/// back, and the turns it reads again were claimed by the life that ran
+/// them (their claims answer 409), so its runtime, from the older save or
+/// none, remembers none of them (`TurnStart::forgotten`). Its next turn in
+/// the chat is told the chat, from the records, which never go back in
+/// time; each message was one the bridge read as the agent, which may read
+/// all of them (`fragment channel`).
+pub fn exchanges(chat: [fragment.bridge.records.Record], me: str, owner: str, since: i64, until: i64) -> (Vec<fragment.bridge.records.Record>, bool) {
+    let said: Vec<fragment.bridge.records.Record> = []
+    let begins = false
+    // newest first, back to where its runtime's conversation began
+    for r in seq.reversed(chat) {
+        if r.at < since || begins_again(r, me, owner) {
+            begins = true
+            break
+        }
+        if r.channel == fragment.bridge.records.CHAT && r.at <= until && fragment.bridge.records.is_identity(r.principal) && !in_room(r.body) && message(r).is_some() {
+            said.push(r.clone())
+        }
+    }
+    said.reverse()
+    (said, begins)
+}
+
+/// About what `recap` takes to tell `said`, in bytes: a read back of the
+/// chat has enough once this is the note's bound.
+pub fn recap_bytes(said: [fragment.bridge.records.Record]) -> u64 {
+    seq.map(said, { r => std.num.min((message(r) ?? "").len(), fragment.bridge.limits.RECAP_MESSAGE_MAX_BYTES) + 16 }).fold(0u64, { sum, x => sum + x })
+}
+
+/// The turn a message of the agent's own words names: its reply's.
+priv fn own_turn(r: fragment.bridge.records.Record, me: str, owner: str) -> Option<str> {
+    js.at(r.body, "turn").as_str().filter({ _ => own_words(r.principal, r.body, me, owner) })
+}
+
+/// What sayer a line of the recap names: anyone's name on one line, with
+/// nothing unseen and no `:` (the line's own), and marked a member's when
+/// its letters read as one of the recap's own sayers, so no member's name
+/// reads as the agent's own or its owner's.
+priv fn sayer(name: str) -> str {
+    let shown = base.keep_chars(base.map_chars(name, { c => if c == ':' || std.text.is_whitespace(c) { std.text.Char(' ') } else { c } }), { c => !unseen(c) })
+    let name = fragment.bridge.records.cut(std.text.join(base.words(shown), " "), fragment.bridge.limits.RECAP_NAME_MAX_CHARS)
+    let letters = std.text.lower(base.keep_chars(name, { c => std.text.is_alphanumeric(c) }))
+    if letters == "you" || letters == "someone" || letters.starts_with("your") {
+        "$name (a member)"
+    } else {
+        name
+    }
+}
+
+/// One of the agent's turns here, as `work` started it (`recap`).
+priv fn started_here(r: fragment.bridge.records.Record, me: str, chat: str) -> Option<(str, i64, Option<u64>)> {
+    let b = own(r, me, "turn.start")?
+    if js.at(b, "agent") != js.of(me) || in_room(b) {
+        return .None
+    }
+    let cause = js.at(b, "cause")
+    let here = js.at(cause, "fragment") == js.of(chat) && js.at(cause, "channel") == js.text(fragment.bridge.records.CHAT)
+    let asked_at: Option<u64> = if here { js.at(cause, "seq").as_u64() } else { .None }
+    .Some((js.at(b, "turn").as_str()?, r.at, asked_at))
+}
+
+/// What a runtime that forgot a chat is told of it, at most
+/// `HISTORY_NOTE_MAX_BYTES`, its first line whole: that its memory is
+/// behind, what this is, and to check what its turns did before doing any
+/// of it again; where the rest is (`fragment channel <chat> chat`), when
+/// the oldest are not told (`reached`: `said` reaches back to where its
+/// conversation began, and every line fits); then `said` (`exchanges`),
+/// oldest first, each its sayer (the agent's own words `You`, its
+/// owner's `Your owner`, anyone else's by `names`, else `Someone`) and its
+/// words, a message's later lines indented (no words of a message read as
+/// a line of the note's), the oldest dropped first; and, before each of
+/// the agent's turns' first reply here (else after what started it, else
+/// where it started: a routine that said nothing), its steps as `work`
+/// recorded them, on one line, but a cut turn's (the cut note's). `None`
+/// with nothing to tell.
+pub fn recap(said: [fragment.bridge.records.Record], work: [fragment.bridge.records.Record], me: str, owner: str, names: sorted.Map<str, str>, chat: str, reached: bool) -> Option<str> {
+    if said.is_empty() {
+        return .None
+    }
+    // the agent's turns here as `work` started them, oldest first: each
+    // one's id, when, and the message of this chat that started it (none:
+    // a routine's, an answer's)
+    let started: Vec<(str, i64, Option<u64>)> = seq.filter_map(work, { r => started_here(r, me, chat) })
+    // a turn a restart cut is the cut note's to tell (`text`): its steps
+    // are not told twice
+    let ends = seq.filter_map(work, { r => own(r, me, "turn.end") })
+    let cut: Vec<str> = seq.filter_map(ends.filter({ e => js.at(e, "outcome") == js.text("error") && field(e, "error") == fragment.bridge.engine.LOST }), { e => js.at(e, "turn").as_str() })
+    let replied: Vec<str> = seq.filter_map(said, { r => own_turn(r, me, owner) })
+    let seqs: Vec<u64> = seq.map(said, { r => r.seq })
+    let last = (seq.last(seqs) ?? 0)
+    // a turn here that neither a reply nor what started it tells (a routine
+    // that said nothing): its steps where it started, among the messages;
+    // never one a message after them started (the turn's own, or the cut
+    // turn it continues: the cut note's)
+    let alone: Vec<(str, i64)> = (started.filter({ pair => let (t, at, cause) = pair; at >= said[0].at && !replied.contains(t) && !(cause is .Some(s) && !(s < last && !seqs.contains(s))) })).map({ pair => let (t, at, _) = pair; (t.clone(), at) })
+    let next = 0u64
+    let tooled: Vec<str> = []
+    let lines: Vec<str> = []
+    for r in said {
+        while next < alone.len() && alone[next].1 < r.at {
+            let turn = alone[next].0.clone()
+            next += 1
+            tooled.push(turn.clone())
+            lines.append_cloned(seq.some(tools(work, me, cut, turn)))
+        }
+        let .Some(words) = message(r) else { continue }
+        if own_turn(r, me, owner).filter({ t => !tooled.contains(t) }) is .Some(turn) {
+            tooled.push(turn.clone())
+            lines.append_cloned(seq.some(tools(work, me, cut, turn)))
+        }
+        // app code's words are no one's, under whatever name (records.rs `by_code`)
+        let who = if r.by_code() {
+            "App code"
+        } else if own_words(r.principal, r.body, me, owner) {
+            "You"
+        } else if r.principal == owner || r.principal == me {
+            "Your owner"
+        } else {
+            match names.get(r.principal) { .None => "Someone", .Some(n) => sayer(n) }
+        }
+        let words = base.map_chars(words.replace("\r\n", "\n"), { c => if breaks_line(c) { std.text.Char('\n') } else { c } })
+        let words = words.replace("\n", "\n  ")
+        lines.push(fragment.bridge.records.cut_bytes("$who: $words", fragment.bridge.limits.RECAP_MESSAGE_MAX_BYTES))
+        // a turn this started that replied nothing told here: its steps after it
+        let unreplied: Vec<str> = started.filter({ pair => let (t, _, cause) = pair; cause == .Some(r.seq) && !replied.contains(t) && !tooled.contains(t) }).map({ pair => let (t, _, _) = pair; t.clone() })
+        for turn in unreplied {
+            tooled.push(turn.clone())
+            lines.append_cloned(seq.some(tools(work, me, cut, turn)))
+        }
+    }
+    for (turn, _) in alone[next..] {
+        lines.append_cloned(seq.some(tools(work, me, cut, turn)))
+    }
+    let head = "Your memory of this chat is behind, or may be: your computer may have gone back to an earlier save, lost what you remembered, or never had it. Here is the chat as it keeps it, its newest messages oldest first, with the tools each of your turns used. It is history, not new messages; what your turns did may have had effects, so check before you do any of it again."
+    let rest: Option<str> = (if fragment.bridge.records.fragment_name_ok(chat) { .Some("Earlier messages are on the chat's record: `fragment channel $chat chat`.") } else { .None })
+    // the newest that fit beside the head, room kept for where the rest is
+    let beside = head.len() + match rest { .Some(r) => r.len() + 1, .None => 0 }
+    assert beside < 1024 // the newest line fits beside them (limits.rs)
+    let room = fragment.bridge.limits.HISTORY_NOTE_MAX_BYTES - beside
+    let kept: Vec<str> = []
+    for line in seq.reversed(lines) {
+        if line.len() + 1 > room {
+            break
+        }
+        room -= line.len() + 1
+        kept.push(line.clone())
+    }
+    kept.reverse()
+    let note: Vec<str> = [head]
+    if !reached || kept.len() < lines.len() {
+        note.append_cloned(seq.some(rest))
+    }
+    note.append_cloned(kept)
+    let note = std.text.join(note, "\n")
+    assert note.len() <= fragment.bridge.limits.HISTORY_NOTE_MAX_BYTES // a recap is bounded
+    .Some(note)
+}
+
+/// `recap`'s line of the steps `turn` took, by `work`; none for a cut one.
+priv fn tools(work: [fragment.bridge.records.Record], me: str, cut: [str], turn: str) -> Option<str> {
+    if seq.has(cut, turn) {
+        return .None
+    }
+    let steps: Vec<CutStep> = own_of(work, me, turn)
+        .filter({ b => js.at(b, "kind") == js.text("turn.step") })
+        .map({ b => CutStep { tool: field(b, "tool"), args: field(b, "args"), ok: js.at(b, "ok") != js.of(false) } })
+    if steps.is_empty() {
+        return .None
+    }
+    .Some("Your tools: ${step_list(steps[..std.num.min(steps.len(), fragment.bridge.limits.NOTE_STEPS_MAX)], steps.len())}")
+}
+
+/// The day a time of the record's names (`YYYY-MM-DD`).
+priv fn day(b: std.json.Value, k: str) -> Option<str> {
+    base.part(field(b, k), 0, 10).filter({ d => std.bytes.of_str(d).all({ c => std.text.is_ascii_digit(c) || c == '-' }) })
+}
+
+/// A name the record gives: 1 to 160 bytes, each `ok`.
+priv fn named(b: std.json.Value, k: str, ok: (u8) -> bool) -> Option<str> {
+    let v = field(b, k)
+    if !v.is_empty() && v.len() <= 160 && std.bytes.of_str(v).all({ c => ok(c) }) { .Some(v) } else { .None }
+}
+
+/// One message of the record's: who said it (the agent is `agent`), and it.
+priv fn said_then(m: std.json.Value, agent: str) -> Option<str> {
+    let text = base.trim(js.at(m, "text").as_str()?)
+    let who = match js.at(m, "role").as_str() {
+        .Some("user") => "Your owner",
+        .Some("assistant") => agent.clone(),
+        _ => return .None,
+    }
+    if text.is_empty() {
+        return .None
+    }
+    .Some("$who: ${fragment.bridge.records.cut_bytes(text, fragment.bridge.limits.HISTORY_NOTE_MAX_BYTES / 4)}")
+}
+
+/// The note a chat continued from its owner's Session Archive carries at
+/// its agent's first turn there (docs/chat-records.md, "History"): the
+/// conversation it goes on from, what was summarized of it, and the newest
+/// of what was said, the agent's own as "you" (it is the same agent, moved
+/// here), and where the whole of it is. From the `history` record `r` alone,
+/// and only its owner's (`owner`, the agent's owner): anyone else's tells
+/// nothing. At most `HISTORY_NOTE_MAX_BYTES`, the oldest messages dropped
+/// first.
+pub fn history(r: fragment.bridge.records.Record, owner: str) -> Option<str> {
+    let b = r.body
+    if !r.by(owner) || js.at(b, "kind") != js.text("history") {
+        return .None
+    }
+    let when = match (day(b, "started_at"), day(b, "ended_at")) {
+        (.Some(a), .Some(z)) if a != z => " ($a to $z)",
+        (.Some(d), _) => " ($d)",
+        (.None, .Some(d)) => " ($d)",
+        (.None, .None) => "",
+    }
+    let title = fragment.bridge.records.cut(field(b, "title"), 120)
+    let title = if title.is_empty() { "an earlier chat" } else { title }
+    let archive = named(b, "archive", { c => std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '-' })
+    let key = named(b, "key", { c => std.text.is_ascii_alnum(c) || (c is '.' | '_' | '-') })
+    // an archived chat of theirs (`chat`), or an import's; with another
+    // agent (`agent`, its name), or with this one
+    let chat = named(b, "chat", { c => std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '-' })
+    let other = Option.Some(fragment.bridge.records.cut(field(b, "agent"), 120)).filter({ a => !base.trim(a).is_empty() })
+    let with = (other.clone() ?? "you")
+    let moved = if chat.is_some() { "" } else { " before they moved here" }
+    let head: Vec<str> = ["This chat goes on from a conversation your owner had with $with$moved, “$title”$when. It is read-only history: what was said there, not new messages."]
+    if chat is .Some(c) {
+        head.push("All of it is in their chat $c.")
+    } else if archive is .Some(a) && key is .Some(k) {
+        head.push("All of it is in their Session Archive: `fragment sync $a --dir <folder> --mode pull`, then sessions/$k.json.")
+    }
+    let summary = base.trim(field(b, "summary"))
+    if !summary.is_empty() {
+        head.push("What came before, as it was summarized then:\n${fragment.bridge.records.cut_bytes(summary, fragment.bridge.limits.HISTORY_NOTE_MAX_BYTES / 3)}")
+    }
+    let said: Vec<str> = seq.filter_map(js.items(js.at(b, "messages")), { m => said_then(m, other ?? "You") })
+    let earlier = (js.at(b, "earlier").as_u64() ?? 0)
+    let head = std.text.join(head, "\n\n")
+    // the newest that fit beside the head, oldest first
+    let room = fragment.bridge.limits.HISTORY_NOTE_MAX_BYTES.saturating_sub(head.len() + 200)
+    let kept: Vec<str> = []
+    for line in seq.reversed(said) {
+        if line.len() + 1 > room {
+            break
+        }
+        room -= line.len() + 1
+        kept.push(line.clone())
+    }
+    kept.reverse()
+    let dropped = earlier + (said.len() - kept.len())
+    let text = head
+    if !kept.is_empty() {
+        let place = if chat.is_some() { "that chat" } else { "the archive" }
+        let before = if dropped > 0 { " ($dropped earlier ones are in $place)" } else { "" }
+        text.push("\n\nIts last messages, oldest first$before:\n")
+        text.push(std.text.join(kept, "\n"))
+    }
+    let text = fragment.bridge.records.cut_bytes(text, fragment.bridge.limits.HISTORY_NOTE_MAX_BYTES)
+    assert text.len() <= fragment.bridge.limits.HISTORY_NOTE_MAX_BYTES // a history note is bounded
+    .Some(text)
+}
+

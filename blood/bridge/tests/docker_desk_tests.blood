@@ -1,0 +1,554 @@
+/// The Docker tests (`docker_tests` says what they are): its desktop and browser, as the tests look at them.
+namespace fragment.bridge.tests.docker
+
+/// What the agent's desktop looks like from inside the container, as the
+/// hermes user: the pointer's position and the windows' titles, read from
+/// the X server the profile publishes (`<profile>/bot-desktop/env`).
+fn desk(c: Container, profile: str) -> std.json.Value needs { bridge.All } {
+    let script: str = r#"import ctypes, json, os, re, subprocess, sys
+env = dict(l.split("=", 1) for l in open(sys.argv[1]).read().splitlines() if "=" in l)
+os.environ.update(env)
+x = ctypes.cdll.LoadLibrary("libX11.so.6")
+x.XOpenDisplay.restype, x.XOpenDisplay.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+x.XDefaultRootWindow.restype, x.XDefaultRootWindow.argtypes = ctypes.c_ulong, [ctypes.c_void_p]
+x.XQueryPointer.argtypes = [ctypes.c_void_p, ctypes.c_ulong] + [ctypes.c_void_p] * 7
+d = x.XOpenDisplay(env["DISPLAY"].encode())
+root = x.XDefaultRootWindow(d)
+v = [ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_uint()]
+x.XQueryPointer(d, root, *[ctypes.byref(a) for a in v])
+ids = re.findall(r"0x[0-9a-f]+", subprocess.run(["xprop", "-root", "_NET_CLIENT_LIST"], capture_output=True, text=True).stdout)
+names = [subprocess.run(["xprop", "-id", w, "_NET_WM_NAME"], capture_output=True, text=True).stdout.split("=", 1)[-1].strip().strip('"') for w in ids]
+print(json.dumps({"pointer": [v[2].value, v[3].value], "windows": names}))
+"#
+    let env = "/data/hermes/profiles/$profile/bot-desktop/env"
+    let out = c.exec_out(["/command/s6-setuidgid", "hermes", "/opt/hermes/.venv/bin/python", "-c", script.clone(), env.clone()])
+    last_json(out)
+}
+
+/// The JSON of `out`'s last line, or null.
+priv fn last_json(out: str) -> std.json.Value {
+    js.parse(seq.last(base.trimmed(out).lines()) ?? "null") catch { _ => .Null }
+}
+
+/// Waits until the pointer on `profile`'s desktop is at `at` (looked at every
+/// 200 ms, for at most 15 s), as a viewer's move puts it there: through the
+/// screen's socket, the bridge and Xvnc, which a loaded runner slows. How
+/// long it took.
+fn pointer_at(c: Container, profile: str, at: [i64; 2], what: str) -> u64 needs { bridge.All } {
+    let t = clock.now()
+    // bounded: 15 s
+    loop {
+        let seen = js.at(desk(c, profile), "pointer")
+        if seen == js.list([js.of(at[0]), js.of(at[1])]) {
+            return clock.now() - t
+        }
+        holds(c, clock.now() - t < os.secs(15), "$what: the pointer is at ${std.json.encode(seen)}, not [${at[0]}, ${at[1]}]")
+        let _ = task.sleep(os.ms(200))
+    }
+}
+
+/// How long a move that must not land is given to land before its absence
+/// counts: three times what a move that did land took, and at least a
+/// second, so a slower runner gives it longer.
+fn settle(took: u64) -> u64 {
+    std.num.max((took * 3), os.secs(1))
+}
+
+/// Where the window titled `title` is on the agent's desktop, `[x, y, w,
+/// h]`, as its X server has it (`xwininfo`, as the hermes user).
+fn window(c: Container, profile: str, title: str) -> Option<[u64; 4]> needs { bridge.All } {
+    let env = "/data/hermes/profiles/$profile/bot-desktop/env"
+    // By its UTF-8 name (_NET_WM_NAME): browser_exec marks the tab it
+    // drives (`🐴 Example Domain - Chromium`), a name WM_NAME, which
+    // xwininfo prints, cannot carry
+    let script = "set -a; . $env; for w in $(xprop -root _NET_CLIENT_LIST | grep -o '0x[0-9a-f]*'); do case \"$(xprop -id $$w _NET_WM_NAME)\" in *\"$1\"*) xwininfo -id $$w; break;; esac; done"
+    let info = c.exec_out(["/command/s6-setuidgid", "hermes", "bash", "-c", script.clone(), "window", title.clone()])
+    // `Absolute upper-left X:  10`, `… Y:  10`, `Width: 1004`, `Height: 748`
+    let at: Vec<u64> = seq.filter_map(["Absolute upper-left X:", "Absolute upper-left Y:", "Width:", "Height:"], { name => field(info, name) })
+    if at.len() < 4 {
+        return .None
+    }
+    .Some([at[0], at[1], at[2], at[3]])
+}
+
+/// The number `name` has in what `xwininfo` said.
+priv fn field(info: str, name: str) -> Option<u64> {
+    for l in info.lines() {
+        if (try base.trimmed(l).strip_prefix(name)) is .Ok(v) {
+            return nums.read_u64(base.trimmed(v))
+        }
+    }
+    .None
+}
+
+/// The share of `rect`'s pixels in `frame` (`width` wide) that are
+/// example.com's background (`#eee`, or `#222` in a dark scheme): the page
+/// drawn where its window is, as a viewer sees it.
+fn page_shown(frame: [u32], width: u64, rect: [u64; 4]) -> f64 {
+    let x = rect[0]
+    let y = rect[1]
+    let w = rect[2]
+    let h = rect[3]
+    let page = 0u64
+    let whole = 0u64
+    for row in y..y + h {
+        for col in x..std.num.min(x + w, width) {
+            let at = row * width + col
+            if at < frame.len() {
+                whole += 1
+                if frame[at] == 0x00ee_eeee || frame[at] == 0x0022_2222 {
+                    page += 1
+                }
+            }
+        }
+    }
+    page.to_f64() / std.num.max(whole, 1).to_f64()
+}
+
+/// The command line of the browser's Chromium (its first process).
+fn chromium(c: Container) -> str needs { bridge.All } {
+    c.exec_out(["sh", "-c", "for p in $(pgrep -f -- '/(chrome(-headless-shell)?|chromium) ' | head -1); do tr '\\0' ' ' < /proc/$$p/cmdline; done"])
+}
+
+/// The desktop browser on `profile`'s own browser profile, as Hermes'
+/// browser_exec finds it to attach (`browser_launcher.running_instance`:
+/// the profile's live Chromium and the DevTools endpoint it answers on):
+/// `{pid, port, argv}`, or null.
+fn desktop_browser(c: Container, profile: str) -> std.json.Value needs { bridge.All } {
+    let script: str = r#"import json, os, sys
+import psutil
+os.chdir('/opt/hermes'); sys.path.insert(0, '/opt/hermes')
+from tools.bot_desktop import browser
+from tools.browser_launcher import running_instance
+found = running_instance(str(browser.profile_dir()))
+print(json.dumps({'pid': found[2], 'port': found[0], 'argv': psutil.Process(found[2]).cmdline()} if found else None))
+"#
+    let (code, out) = c.exec_code(["/command/s6-setuidgid", "hermes", "env", "HERMES_HOME=/data/hermes/profiles/$profile", "/opt/hermes/.venv/bin/python", "-c", script.clone()])
+    holds(c, code == 0, "the desktop browser's identity: $out")
+    base.sure((try js.parse(seq.last(base.trimmed(out).lines()) ?? "null")), "the browser identity is JSON")
+}
+
+/// Whether `pid` in `c` is still running (neither gone nor a zombie waiting
+/// for its parent to reap it).
+fn pid_running(c: Container, pid: u64) -> bool needs { bridge.All } {
+    let (code, stat) = c.exec_code(["cat", "/proc/$pid/stat"])
+    code == 0 && base.rsplit_once(stat, ") ") is .Some((_, rest)) && !rest.starts_with("Z") && !rest.starts_with("X") && !rest.starts_with("x")
+}
+
+/// Waits up to 20 s for `profile`'s desktop browser (`pid`) to finish
+/// exiting after a direct `hermes computer-use screen stop`. Production's
+/// idle stop closes Chromium first and waits for its process to exit
+/// (`desktop::close_browser`); a direct `screen stop` pulls Xvnc out from
+/// under Chromium, which closes its DevTools port a moment before its
+/// process exits, and Hermes' `browser_launcher._alive` checks the process
+/// itself (`proc.poll() is None`), so a browse in that gap reuses the dead
+/// endpoint (FIN-1033).
+fn wait_for_browser_exit(c: Container, profile: str, pid: u64) needs { bridge.All } {
+    let t = clock.now()
+    // bounded: Chromium leaves with its display
+    while (pid_running(c, pid) || !desktop_browser(c, profile).is_null()) && (clock.now() - t) < os.secs(20) {
+        let _ = task.sleep(os.ms(200))
+    }
+    holds(c, !pid_running(c, pid) && desktop_browser(c, profile).is_null(), "desktop stop closes its Chromium (pid $pid)")
+}
+
+/// Run the Browser icon through the desktop's own launcher and environment.
+fn open_browser_icon(c: Container, profile: str) needs { bridge.All } {
+    let script: str = r#"import ctypes, os, sys, time
+os.chdir('/opt/hermes'); sys.path.insert(0, '/opt/hermes')
+from tools.bot_desktop import browser, runtime
+from tools.browser_launcher import running_instance
+panel = runtime.state_dir() / 'xdg/xfce4/panel'
+number = (panel / '.hermes-browser-launcher').read_text().strip()
+os.environ.update(runtime.published_env())
+# Xfce has GIO's launcher library, without the optional `gio` CLI.
+gio = ctypes.CDLL('libgio-2.0.so.0')
+gio.g_desktop_app_info_new_from_filename.argtypes = [ctypes.c_char_p]
+gio.g_desktop_app_info_new_from_filename.restype = ctypes.c_void_p
+gio.g_app_info_launch.argtypes = [ctypes.c_void_p] * 4
+gio.g_app_info_launch.restype = ctypes.c_int
+icon = gio.g_desktop_app_info_new_from_filename(str(panel / f'launcher-{number}/hermes.desktop').encode())
+assert icon and gio.g_app_info_launch(icon, None, None, None), 'the desktop entry launches'
+for _ in range(200):
+    if running_instance(str(browser.profile_dir())) is not None:
+        break
+    time.sleep(.1)
+else:
+    raise AssertionError('the Browser icon did not start Chromium within 20s')
+"#
+    let (code, out) = c.exec_code(["/command/s6-setuidgid", "hermes", "env", "HERMES_HOME=/data/hermes/profiles/$profile", "/opt/hermes/.venv/bin/python", "-c", script.clone()])
+    holds(c, code == 0, "the desktop's Browser icon: $out")
+}
+
+/// Waits until `viewer`'s frame shows the browser's page where its window
+/// is (within 30 s): where it is, `[x, y, w, h]`.
+fn browser_shown(c: Container, mut viewer: fragment.bridge.tests.support.rfb.Viewer, what: str) -> [u64; 4] needs { bridge.All } {
+    let t = clock.now()
+    loop {
+        let at = window(c, "juniper--k3x9", "Example Domain")
+        let frame = framed(c, mut viewer, what)
+        let page = 0.0
+        if at is .Some(rect) {
+            page = page_shown(frame, viewer.width.to_u64(), rect)
+            if page > 0.4 {
+                return rect
+            }
+        }
+        if clock.now() - t >= os.secs(30) {
+            let shown = at is .Some(_)
+            lost(c, "$what: the browser never showed in the viewer's frame: its window there: $shown, the page ${base.fixed(page, 2)} of it; the desktop ${std.json.encode(desk(c, "juniper--k3x9"))}; chromium ${chromium(c)} ${last_lines(c.logs(), 60)}")
+        }
+        let _ = task.sleep(os.ms(500))
+    }
+}
+
+/// The viewer's next frame.
+fn framed(c: Container, mut viewer: fragment.bridge.tests.support.rfb.Viewer, what: str) -> Vec<u32> needs { bridge.All } {
+    match move (try viewer.frame()) {
+        .Ok(f) => f,
+        .Err(e) => {
+            lost(c, "$what: the viewer's frame: $e")
+            []
+        }
+    }
+}
+
+/// A viewer of `agent`'s screen, as `id`, its greeting within `wait`.
+fn viewing(c: Container, at: fragment.bridge.net.Base, id: str, agent: str, wait: u64, what: str) -> fragment.bridge.tests.support.rfb.Viewer needs { bridge.All } {
+    match move (try fragment.bridge.tests.support.rfb.Viewer.open(at, id, agent, wait)) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let launcher = c.exec_out(["cat", "/data/hermes/profiles/$agent/bot-desktop/launcher.log"])
+            let log = c.logs()
+            c.drop()
+            fragment.bridge.tests.support.broken("$what: $e\n${last_lines(log, 80)}\nlauncher: $launcher")
+        }
+    }
+}
+
+/// The control socket of `agent`'s screen, as `id`.
+fn controlling(at: fragment.bridge.net.Base, id: str, agent: str) -> fragment.bridge.tests.support.rfb.Control needs { bridge.All } {
+    base.sure((try fragment.bridge.tests.support.rfb.Control.open(at, id, agent)), "the control socket")
+}
+
+/// What a control socket says next.
+fn heard(it: fragment.bridge.tests.support.rfb.Control) -> std.json.Value needs { bridge.All } {
+    base.sure((try it.next()), "the control socket speaks")
+}
+
+/// Where the screens of `c` answer.
+fn screens_at(c: Container) -> fragment.bridge.net.Base needs { bridge.All } {
+    base.sure((try fragment.bridge.net.Base.parse("http://127.0.0.1:${c.port(6080)}")), "it is there")
+}
+
+/// A server of a test's own: each connection a task of its own. The test
+/// forks its work, and `ends` it (Rust's end with their test's runtime).
+struct Serving {
+    port: u16,
+    priv listener: net.Listener,
+    priv over: chan.Watch<bool>,
+    priv arrived: chan.Queue<net.Stream>,
+}
+
+fn Serving.start() -> Serving needs { bridge.All } {
+    let any = base.sure((try std.sys.SocketAddr.parse("0.0.0.0:0")), "an address")
+    let listener = base.sure((try net.listen(any)), "it listens")
+    let port = base.sure((try listener.port()), "its port")
+    Serving { port, listener: move listener, over: chan.Watch.new(false), arrived: chan.Queue.new<net.Stream>(0) }
+}
+
+/// `one` says what each connection is told, until `ends`.
+priv fn Serving.serves(me: Serving, one: |net.Stream| -> () from {}) needs { bridge.All } {
+    scope {
+        let open = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // bounded by the test
+        loop {
+            match move fragment.bridge.tests.support.next_of(me.listener, me.over) {
+                .Some(s) => match me.arrived.try_send(move s) {
+                    .Ok(_) => open.push_linear(fork { me.attends(one) }),
+                    .Err(.Closed { item }) => item.close(),
+                    .Err(.Full { item }) => item.close(),
+                },
+                .None => break,
+            }
+        }
+        std.tasks.scope_token().cancel()
+        open.drain_with({ move t => std.tasks.Task.join_ok(move t) })
+    }
+}
+
+priv fn Serving.attends(me: Serving, one: |net.Stream| -> ()) needs { bridge.All } {
+    match move me.arrived.recv() {
+        .Some(s) => {
+            one(s)
+            s.close()
+        }
+        .None => {}
+    }
+}
+
+fn Serving.ends(me: Serving) {
+    let _ = me.over.set(true)
+}
+
+fn Serving.free(move me: Serving) needs { bridge.All } {
+    let Serving { listener, over, arrived, .. } = move me
+    listener.close()
+    over.free()
+    arrived.free_with({ move s => s.close() })
+}
+
+/// A request's head on `s`, or none when it ends before.
+priv fn head_of(s: net.Stream) -> Option<Vec<u8>> needs { bridge.All } {
+    let head: Vec<u8> = []
+    let b = [0u8; 4096]
+    // bounded: a request's head is at most 64 KiB
+    while !seq.windows(head, 4).any({ w => w == b"\r\n\r\n" }) && head.len() < 65_536 {
+        match (try s.read(mut b)) {
+            .Ok(0) | .Err(_) => return .None,
+            .Ok(n) => head.append_cloned(b[..n].to_vec()),
+        }
+    }
+    .Some(head)
+}
+
+/// A host server that sends one body of `bytes` at about `per_s` bytes a
+/// second, to every request: a slow download for the computer.
+fn slow_download(it: Serving, bytes: u64, per_s: u64) needs { bridge.All } {
+    it.serves({ s =>
+        let head = [0u8; 4096]
+        let _ = (try s.read(mut head))
+        let _ = (try s.write_all(std.bytes.of_str("HTTP/1.1 200 OK\r\ncontent-length: $bytes\r\nconnection: close\r\n\r\n")))
+        let chunk = seq.repeat(7u8, per_s / 10)
+        // bounded: the body, a tenth of a second's worth at a time
+        for _ in 0..bytes / chunk.len() {
+            if (try s.write_all(chunk)).is_err() || !task.sleep(os.ms(100)) {
+                break
+            }
+        }
+    })
+}
+
+/// An HTTP server that answers every request `{}` and keeps each one's
+/// request line and headers: what a vendor's API would be sent.
+struct Recorder {
+    it: Serving,
+    priv kept: chan.Lock<Vec<str>>,
+}
+
+fn Recorder.start() -> Recorder needs { bridge.All } {
+    Recorder { it: Serving.start(), kept: chan.Lock.new<Vec<str>>([]) }
+}
+
+/// Its server, until its `it.ends`: its test forks it.
+fn Recorder.serves(me: Recorder) needs { bridge.All } {
+    me.it.serves({ s =>
+        if head_of(s) is .Some(head) {
+            let kept = me.kept.lent()
+            kept.push(std.text.from_utf8_lossy(head))
+            me.kept.back(move kept)
+            let _ = (try s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"))
+        }
+    })
+}
+
+/// What it was asked so far.
+fn Recorder.seen(me: Recorder) -> Vec<str> {
+    let kept = me.kept.lent()
+    let all = kept.clone()
+    me.kept.back(move kept)
+    all
+}
+
+fn Recorder.free(move me: Recorder) needs { bridge.All } {
+    let Recorder { it, kept } = move me
+    it.free()
+    kept.free_with({ move s => { let _ = s } })
+}
+
+/// The container's memory now, in MiB: its cgroup's anonymous memory (what
+/// its processes hold, without the page cache).
+fn anon_mib(c: Container) -> u64 needs { bridge.All } {
+    let stat = c.exec_out(["cat", "/sys/fs/cgroup/memory.stat"])
+    for l in stat.lines() {
+        if (try l.strip_prefix("anon ")) is .Ok(v) {
+            return (nums.read_u64(base.trimmed(v)) ?? 0) / 1_048_576
+        }
+    }
+    0
+}
+
+/// A page server on the computer (127.0.0.1:8770): `/set?v=<v>` sets the
+/// cookie `fresh=<v>` (an hour), and `/get` names the cookie it was sent in
+/// its title.
+const COOKIE_SERVER: str = r#"from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path.startswith('/set?v='):
+            v = self.path.split('=', 1)[1]
+            body, cookie = f'<title>set {v}</title>set'.encode(), f'fresh={v}; Max-Age=3600; Path=/'
+        else:
+            body, cookie = f"<title>cookie {self.headers.get('cookie') or 'none'}</title>".encode(), None
+        self.send_response(200)
+        if cookie:
+            self.send_header('set-cookie', cookie)
+        self.send_header('content-type', 'text/html'); self.send_header('content-length', str(len(body))); self.end_headers(); self.wfile.write(body)
+ThreadingHTTPServer(('127.0.0.1', 8770), H).serve_forever()
+"#
+
+fn gone(c: Container, profile: str, what: str) needs { bridge.All } {
+    let t = clock.now()
+    // bounded: its idle bound, a look every 3.75 s, and Hermes' own stop
+    while desktop_up(c, profile) && (clock.now() - t) < os.secs(90) {
+        let _ = task.sleep(os.secs(1))
+    }
+    holds(c, !desktop_up(c, profile), "$what: the unwatched desktop stops")
+    holds(c, desktop_browser(c, profile).is_null(), "$what: and its browser with it")
+}
+
+/// Waits (at most 60 s) until `profile`'s desktop browser has written its
+/// cookie `name` to its profile on disk, read without its lock
+/// (`immutable`), as a running Chromium holds it.
+fn cookie_on_disk(c: Container, profile: str, name: str) needs { bridge.All } {
+    let jar = "/data/work/$profile/browser-profile/Default"
+    let count = "for f in $jar/Network/Cookies $jar/Cookies; do [ -f \"$$f\" ] && sqlite3 \"file:$$f?immutable=1\" \"select count(*) from cookies where name = '$name'\"; done"
+    let t = clock.now()
+    // bounded: two of Chromium's commits
+    loop {
+        let found = c.exec_out(["/command/s6-setuidgid", "hermes", "sh", "-c", count.clone()])
+        if found.lines().any({ l => (nums.read_u32(base.trimmed(l)) ?? 0) > 0 }) {
+            return
+        }
+        holds(c, clock.now() - t < os.secs(60), "$name never reached $jar's cookies: ${base.quoted(found)}")
+        let _ = task.sleep(os.secs(1))
+    }
+}
+
+/// Hermes' own reading of `profile`'s Bot Desktop lease, as its
+/// computer_use reads it before every action: `{holder, viewer_id, epoch,
+/// refused}`, `refused` being what `assert_agent_may_act` raised (its
+/// `human_has_control`), or null.
+fn hermes_lease(c: Container, profile: str) -> std.json.Value needs { bridge.All } {
+    let script: str = r#"import json, os, sys
+os.chdir('/opt/hermes'); sys.path.insert(0, '/opt/hermes')
+from tools.bot_desktop import lease
+home = sys.argv[1]
+l = lease.get(home)
+try:
+    lease.assert_agent_may_act(home); refused = None
+except lease.HumanHasControl as e:
+    refused = str(e)
+print(json.dumps({"holder": l.holder, "viewer_id": l.viewer_id, "epoch": l.epoch, "refused": refused}))
+"#
+    let home = "/data/hermes/profiles/$profile"
+    let out = c.exec_out(["env", "HERMES_HOME=/data/hermes", "/command/s6-setuidgid", "hermes", "/opt/hermes/.venv/bin/python", "-c", script.clone(), home.clone()])
+    last_json(out)
+}
+
+/// Whether `profile`'s desktop is up: its launcher's published environment.
+fn desktop_up(c: Container, profile: str) -> bool needs { bridge.All } {
+    c.exec(["test", "-e", "/data/hermes/profiles/$profile/bot-desktop/env"])
+}
+
+/// The environment of `profile`'s desktop session (its panel's, which opens
+/// its terminals and links), read as hermes: a process's environment is its
+/// own user's to read.
+fn desktop_session(c: Container, profile: str) -> std.json.Value needs { bridge.All } {
+    // bounded: 90 s for the desktop to start
+    desktop_session_within(c, profile, os.secs(90))
+}
+
+fn desktop_session_within(c: Container, profile: str, wait: u64) -> std.json.Value needs { bridge.All } {
+    let session_env: str = r#"import json, os, sys
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")[0].decode(errors="replace")
+        env = dict(e.split("=", 1) for e in open(f"/proc/{pid}/environ", "rb").read().decode(errors="replace").split("\0") if "=" in e)
+    except Exception:
+        continue
+    if cmd.endswith("xfce4-panel") and env.get("HERMES_BD_PROFILE") == sys.argv[1]:
+        print(json.dumps(env))
+        break
+"#
+    let t = clock.now()
+    // bounded by `wait`
+    loop {
+        let out = c.exec_out(["/command/s6-setuidgid", "hermes", "/opt/hermes/.venv/bin/python", "-c", session_env.clone(), profile.clone()])
+        if (try js.parse(base.trimmed(out))) is .Ok(env) {
+            return env
+        }
+        if clock.now() - t >= wait {
+            lost(c, "no panel on $profile's desktop: $out\n${panel_told(c, profile)}")
+        }
+        let _ = task.sleep(os.ms(500))
+    }
+}
+
+/// What a desktop with no panel has instead, for a failure to show.
+priv fn panel_told(c: Container, profile: str) -> str needs { bridge.All } {
+    let env = c.exec_out(["/command/s6-setuidgid", "hermes", "sh", "-c", "for p in $(pgrep -x xfce4-panel); do tr '\\0' '\\n' < /proc/$$p/environ | grep -E '^(HOME|HERMES_BD_PROFILE|PATH)='; done"])
+    let ran = c.exec_out(["ps", "-eo", "pid,user,args"])
+    let launched = c.exec_out(["sh", "-c", "tail -40 /data/hermes/profiles/$profile/bot-desktop/launcher.log"])
+    "the panel's environment:\n$env\nprocesses:\n$ran\nits launcher:\n$launched"
+}
+
+/// `cmd` run by `sh` as hermes in a desktop session's environment, as a
+/// terminal there runs it: its exit code and what it printed.
+fn in_session(c: Container, session: std.json.Value, cmd: str) -> (i32, str) needs { bridge.All } {
+    let run: str = r#"import json, subprocess, sys
+env = json.loads(sys.argv[1])
+sys.exit(subprocess.run([env.get("SHELL", "/bin/sh"), "-c", sys.argv[2]], env=env, cwd=env["HOME"]).returncode)
+"#
+    c.exec_code(["/command/s6-setuidgid", "hermes", "/opt/hermes/.venv/bin/python", "-c", run.clone(), std.json.encode(session), cmd.clone()])
+}
+
+/// The pages open in the browser holding `user_data_dir` (by its real path:
+/// a profile names its jar through a link), its tabs' URLs read over its
+/// DevTools port, and its process: none if none holds it.
+fn browser_pages(c: Container, user_data_dir: str) -> Option<(u32, Vec<str>)> needs { bridge.All } {
+    let pages: str = r#"import json, os, sys, urllib.request
+import psutil
+jar = os.path.realpath(sys.argv[1])
+for p in psutil.process_iter(["pid", "cmdline"]):
+    argv = p.info["cmdline"] or []
+    held = next((a.split("=", 1)[1] for a in argv if a.startswith("--user-data-dir=")), None)
+    if held and os.path.realpath(held) == jar and not any(a.startswith("--type=") for a in argv):
+        # Hermes' launches ask for DevTools port 0; Chromium names its port here
+        try:
+            port = open(os.path.join(jar, "DevToolsActivePort")).readline().strip()
+        except OSError:
+            port = None
+        if port:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            pages = json.load(opener.open(f"http://127.0.0.1:{port}/json/list", timeout=5))
+            print(json.dumps({"pid": p.info["pid"], "urls": [t["url"] for t in pages if t.get("type") == "page"]}))
+            break
+"#
+    let out = c.exec_out(["/command/s6-setuidgid", "hermes", "/opt/hermes/.venv/bin/python", "-c", pages.clone(), user_data_dir.clone()])
+    let v = (try js.parse(base.trimmed(out))).ok()?
+    let pid = js.at(v, "pid").as_u64()?
+    .Some((pid.to_u32(), seq.filter_map(js.array(js.at(v, "urls"))?, { u => u.as_str() })))
+}
+
+/// The process of the browser holding `jar` once it shows `url`.
+fn showing(c: Container, profile: str, jar: str, url: str) -> u32 needs { bridge.All } {
+    let t = clock.now()
+    // bounded: 60 s for the browser to start and show it
+    loop {
+        if browser_pages(c, jar) is .Some((pid, urls)) {
+            if urls.any({ u => u == url }) {
+                return pid
+            }
+        }
+        if clock.now() - t >= os.secs(60) {
+            let open = match browser_pages(c, jar) {
+                .Some((pid, urls)) => "$pid: ${base.quoted_all(urls)}",
+                .None => "none",
+            }
+            let jars = c.exec_out(["sh", "-c", "ps -eo args | grep -o -- '--user-data-dir=[^ ]*' | sort | uniq -c"])
+            lost(c, "$url never showed in its browser: $open; windows ${std.json.encode(js.at(desk(c, profile), "windows"))}; browsers' jars:\n$jars")
+        }
+        let _ = task.sleep(os.ms(500))
+    }
+}

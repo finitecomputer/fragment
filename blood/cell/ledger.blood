@@ -1,0 +1,1668 @@
+/// The `Ledger` cell (docs/ledger.md): one Durable Object per payer,
+/// named by a person's identity (an npub) or `org:<id>` (an org's,
+/// decision 66: `fragment_core::ledger::org`), running the usage ledger's
+/// state machine (`fragment_core::ledger`) over its own SQLite. The caller
+/// decides who pays a row and asks that payer's ledger, which keys on
+/// nothing else (docs/cloudflare-v1.md, decision 36).
+///
+/// The head (plan, seat, balance) is kept whole as one
+/// JSON row, small and bounded; what grows with use (references, batches,
+/// commands, each fragment's spend by month, caps) is in tables, read and
+/// written through `SqlStore`. Each route that may change them is one
+/// `transactionSync` over both: the core decides before it writes, so a
+/// refusal changes nothing but the month it rolled to, and a store that
+/// failed rolls the whole route back. A route whose core function only
+/// reads them (`read`: the gate's questions and the statuses) writes
+/// nothing, its head included, once a call has made the ledger (F14). Its
+/// alarm runs `sweep` at the head's `next_sweep_ms`.
+///
+/// Nothing is held before a paid call (decision 62): a head or an entry
+/// the releases before kept (holds, reservations) loads, its holds
+/// forgiven uncharged (`fragment_core::ledger`). The `entries.held`
+/// column stays (a schema changes only by a new step), written 0. A batch
+/// is priced with this release's configured book (`Config::book`): every
+/// call into a ledger is its own release's, so it keeps none (decision
+/// 62).
+///
+/// Inner routes (platform code only, through `ask`): each is a POST of a
+/// `Route`'s request (the core's types, or proto's), answered with its
+/// `Route::Answer`; a refusal is `ErrorBody` with the typed `Refused`
+/// beside it, so a caller can tell a read-only owner from a guest.
+///
+/// **The gate** (`may`; docs/ledger.md, "The gate"): before a spend starts
+/// (a paid call, a write), its payer's ledger is asked whether it may, at
+/// most once a minute in each isolate (`fragment_core::ledger::gate`), and
+/// for at most `GATE_WAIT_MS`. Only a refusal stops it: a ledger that does
+/// not answer lets it start (decision 62).
+///
+/// **Wiped** (docs/api.md, Operators): a wipe of its person empties it in
+/// one step and leaves one row that says so (`wiped`). From then every
+/// route is refused as `Refused::Wiped` (404), which a caller reads as a
+/// refusal, not an outage: a meter batch still in the queue is acknowledged
+/// and kept nowhere, so nothing makes the ledger again.
+namespace fragment.cell.ledger
+
+/// The payer a ledger call is for (`Payer::name`); only platform code sets
+/// it, and the ledger keeps the first it is told and refuses another.
+pub const PAYER_HEADER: str = "x-fragment-payer"
+/// The configured default plan's command id: applied once, as a new
+/// person's ledger is made.
+priv const DEFAULT_PLAN_ID: str = "plan:default"
+/// Test fleets: references a test hook lists at most.
+priv const TEST_ENTRIES_MAX: i64 = 500
+/// Test fleets: the longest a slowed ledger waits before each answer
+/// (`TestHook::Slow`).
+priv const TEST_SLOW_MAX_MS: u64 = 30_000
+/// The grants a test fails at once, at most (`fail-grants`).
+priv const TEST_FAIL_GRANTS_MAX: u32 = 10
+/// The meta key of a capped ledger's paid calls (`TestHook::PaidCalls`).
+priv const PAID_CALLS_MAX: str = "test_paid_calls_max"
+/// How long a gate waits on a ledger it has no fresh answer from: a few
+/// times a Durable Object call's usual round trip (tens of ms within a
+/// location, a few hundred across the world, and a cold start), so a slow
+/// or far ledger costs a call at most this, once a minute, and one that
+/// does not answer lets the call through (decision 62).
+priv const GATE_WAIT_MS: u64 = 1_500
+/// How long an ask beside a paid call waits on a ledger (`may_beside`):
+/// longer than `GATE_WAIT_MS`, a slow ledger's answer still kept for the
+/// next call; within the 30 s a Worker keeps a request's `waitUntil` work
+/// alive after its answer. The gate marks its question asked as long
+/// (`gate::ASKING_MS`, this value).
+priv const BESIDE_WAIT_MS: u64 = fragment.core.ledger.gate.ASKING_MS.unsigned_abs()
+// an ask beside a call outlasts a call's own wait
+priv const HOLDS_1: () = { assert GATE_WAIT_MS < BESIDE_WAIT_MS }
+
+/// What each person's ledger last answered this isolate's gate (`may`).
+pub fn GATE() -> worker.RefCell<fragment.core.ledger.gate.Gate> needs { worker.Host } {
+    worker.local("fragment.cell.ledger.GATE", { => fragment.core.ledger.gate.Gate.new() })
+}
+
+// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
+pub struct LedgerCell {
+    priv state: worker.State,
+    priv raw: worker.JsValue,
+    priv env: worker.Env,
+    /// What its person was last told (`told`; `Ledger::told_key`), as kept
+    /// in its meta: read once an activation, so a call compares in memory.
+    priv told: worker.RefCell<Option<str>>,
+    /// What the last transaction left the ledger saying (`settled`), for
+    /// `told`: kept beside, not in, what `transact` answers, so its
+    /// closures' types (one for each caller) carry none of it.
+    priv left: worker.RefCell<Option<str>>,
+    /// The isolate's settings (config.rs: built once per isolate).
+    priv cfg: fragment.cell.config.Config,
+    /// When this activation last set the alarm for (the ledger's clock):
+    /// a call that needs it no later leaves it.
+    priv armed: worker.RefCell<Option<i64>>,
+    /// Its person was wiped (`wiped`'s row, read as it starts).
+    priv wiped: worker.RefCell<bool>,
+    /// Test fleets: how long it waits before each answer but a lever's
+    /// (`TestHook::Slow`; this activation's alone).
+    priv slow_ms: worker.RefCell<u64>,
+    /// Test fleets: the next grants to fail before they are taken.
+    priv fail_grants: worker.RefCell<u32>,
+    /// Its schema as it started (schema.rs): ready, or refused.
+    priv schema: fragment.cell.schema.Schema,
+}
+
+pub fn LedgerCell.new(state: worker.State, env: worker.Env) -> LedgerCell needs { worker.Host } {
+    let raw = state.raw()
+    let sql = state.storage().sql()
+    let schema = fragment.cell.schema.Schema.start(raw, sql.clone(), fragment.core.migrate.LEDGER, "${state.id()}")
+    let wiped = schema.wiped(sql)
+    let cfg = fragment.cell.config.Config.from_env(env)
+    LedgerCell { state, raw, env, told: worker.RefCell.new(.None), left: worker.RefCell.new(.None), cfg, armed: worker.RefCell.new(.None), wiped: worker.RefCell.new(wiped), slow_ms: worker.RefCell.new(0), fail_grants: worker.RefCell.new(0), schema }
+}
+
+pub fn LedgerCell.fetch(me: LedgerCell, req: worker.Request) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    if fragment.cell.routed.refused(req, me.cfg.deploy_id)? is .Some(refused) {
+        return refused
+    }
+    if fragment.cell.routed.probed(req, me.schema)? is .Some(probed) {
+        return probed
+    }
+    match (try me.route(req)) {
+        .Ok(answer) => answer,
+        .Err(.Refused(why)) => refusal(why, why.message())?,
+        .Err(.Saying(why, message)) => refusal(why, message)?,
+        .Err(.Cell(e)) => e.response()?,
+    }
+}
+
+pub fn LedgerCell.alarm(me: LedgerCell) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    // a wiped ledger has nothing to sweep (its alarm went with it)
+    if me.schema.refused_alarm(me.state, .None)? || me.wiped.get() {
+        return worker.Response.ok("")?
+    }
+    if (try me.swept()) is .Err(e) {
+        worker.console_error(shape.text(js.obj([("event", js.text("ledger.sweep-failed")), ("error", shape.of(e.code))])))
+        // tried again within the minute, never spinning
+        let at = fragment.cell.js.now_ms() + 60_000
+        me.state.storage().set_alarm(worker.ScheduledTime.new(worker.Date.at(at)))?
+    }
+    worker.Response.ok("")?
+}
+
+/// A refusal as its caller reads it: the platform's error body, and the
+/// core's typed reason beside it.
+priv fn refusal(why: fragment.core.ledger.Refused, move message: str) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let body = js.obj([("error", shape.of(why.code())), ("message", shape.of(message)), ("refused", shape.of(why))])
+    worker.Response.from_json(body)?.with_status(why.code().status())
+}
+
+/// A route's answer, as JSON, once (no `Value` between), through the one
+/// response builder every type shares (`json_answer`).
+priv fn reply<T: shape.Serde>(answer: T) -> worker.Response needs { worker.Host } fails { Failed } {
+    fragment.cell.json_response.json_answer(answer) catch { e => fail Failed.from_cell_error(e) }
+}
+
+/// How a route failed: the ledger refused (typed), or the cell did.
+priv enum Failed {
+    Refused(fragment.core.ledger.Refused),
+    /// A refusal that says more than its reason's message (a test fleet's
+    /// paid-calls cap).
+    Saying(fragment.core.ledger.Refused, str),
+    Cell(fragment.cell.error.CellError),
+}
+
+pub fn Failed.from_cell_error(e: fragment.cell.error.CellError) -> Failed {
+    Failed.Cell(e.clone())
+}
+
+pub fn Failed.from_oops(e: base.Oops) -> Failed {
+    Failed.Cell(e.cell())
+}
+
+/// One of the ledger's routes: the request a caller sends and the answer
+/// it gets back. Both ends compile against the same types.
+pub trait Route<A> {
+    fn path(_c: Self) -> str
+}
+
+/// An answer that says only that it was done (or allowed): `{}`.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Done {}
+
+/// May this spend start (docs/ledger.md, "The gate")? The whole question
+/// when the payer owns the fragment (or there is none); when another
+/// person owns it, that owner's ledger answers `FragmentOpen` too.
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct MaySpend {
+    pub spend: fragment.core.ledger.Spend,
+    pub fragment: Option<str>,
+    pub by_owner: bool,
+}
+
+/// Is a fragment this ledger's person owns open to spenders other than
+/// its owner (under its cap) this month?
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct FragmentOpen {
+    pub fragment: str,
+}
+
+/// The ledger now.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Status {}
+
+/// What the ledger tells its person (FIN-458; `GET /api/notices`): their
+/// standing short of `Ok` for want of credit, in words (`Ledger::said`).
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct NoticesOf {}
+
+/// An org's ledger now.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct OrgStatus {}
+
+/// A month's uses (`uses::read`): `month`'s, else this one's.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct UsesOf {
+    pub month: Option<fragment.core.ledger.Month>,
+}
+
+/// Fleets with levers only (`FRAGMENT_TEST_SECRET`; cell/src/levers.rs):
+/// move this ledger's clock (`clock {offsetMs}`: its now, and the times of
+/// the rows it hears, so a lane's spends and its cap's checks share a
+/// month), run its sweep now
+/// (`sweep`), list the references under a prefix (`entries {prefix}`),
+/// read what moved its balance (`totals`), read the price book its head
+/// holds as of its last call (`book`, answering `{book}`), or cap its paid
+/// calls/// (`paid-calls {max?}`, answering `{max, used}`; with no `max` the cap
+/// stays as it is, 0 where there was none: `used` is every model call,
+/// operator key's call and AI step it has charged, by their references,
+/// and once it reaches `max` its gate refuses them as a ledger at zero
+/// does; the hosted e2e's people are capped so), or
+/// set its seat at an order of the lever's (`legacy-seat {seat, seq}`,
+/// answering its status), as an operator's `seat` command did before it
+/// went (2026-10-16): a ledger such a command left ahead of the
+/// registry's order; or make it answer every other route `ms` late
+/// (`slow {ms}`, at most `TEST_SLOW_MAX_MS`, 0 to end it: a slow or far
+/// ledger, which no paid call waits on past the gate's wait), or make the
+/// gate of its isolate (and, through the router's lever, the router's)
+/// forget what it heard (`forget-gate`), or say what the router's gate
+/// heard for this person within the window (`gate-heard`: answered by the
+/// router, the ledger not asked; locally one isolate runs them all), or
+/// fail its next `times` grants
+/// before it takes them (`fail-grants {times}`, at most
+/// `TEST_FAIL_GRANTS_MAX`, 0 to end it: a ledger not reached once the
+/// router recorded an org's grant, which its retry completes), or say the
+/// rows its SQLite has written since this activation began, as SQLite
+/// counts them (`total_changes()`: its head, tables, meta and alarm alike),
+/// whether it holds a head yet and whether its alarm is set (`writes`,
+/// answering `{rows, head, alarm}`: a read changes none), or delete its
+/// alarm and forget it set one (`lose-alarm`: as a sweep that failed, its
+/// retry unset too, leaves it).
+/// Read as its fields (`TestHookFields`), not as serde's internally tagged
+/// reading, which buffers each to find its `op`: about 17 KB of the cell's Wasm.
+pub enum TestHook {
+    Clock { offset_ms: i64 },
+    Sweep,
+    Entries { prefix: str },
+    Book,
+    Totals,
+    PaidCalls { max: Option<u64> },
+    LegacySeat { seat: fragment.proto.ledger.SeatState, seq: u64 },
+    /// The steps its schema holds (schema.rs `view`).
+    Schema,
+    Slow {
+        ms: u64,
+    },
+    ForgetGate,
+    GateHeard,
+    FailGrants {
+        times: u32,
+    },
+    Writes,
+    LoseAlarm,
+}
+
+/// A `TestHook` as it is read: every op's fields, flat, and the lever's
+/// `identity`, whose ledger it is (levers.rs, which reads both at once).
+/// A field it does not name is passed over, as the tagged reading did.
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct TestHookFields {
+    @shape.Serde(omit_empty: true)
+    pub identity: Option<str>,
+    priv op: js.Tag<TestOp>,
+    @shape.Serde(omit_empty: true)
+    priv offset_ms: Option<i64>,
+    @shape.Serde(omit_empty: true)
+    priv prefix: Option<str>,
+    @shape.Serde(omit_empty: true)
+    priv max: Option<u64>,
+    @shape.Serde(omit_empty: true)
+    priv seat: Option<fragment.proto.ledger.SeatState>,
+    @shape.Serde(omit_empty: true)
+    priv seq: Option<u64>,
+    @shape.Serde(omit_empty: true)
+    priv ms: Option<u64>,
+    @shape.Serde(omit_empty: true)
+    priv times: Option<u32>,
+}
+
+/// A hook's `op`: read as an identifier, a string alone, as the tagged
+/// reading read its tag (a derived enum also takes `{"<op>": null}`).
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "kebab-case")
+@shape.Serde(rename_all: "kebab-case")
+priv enum TestOp {
+    Clock,
+    Sweep,
+    Entries,
+    Book,
+    Totals,
+    PaidCalls,
+    LegacySeat,
+    Schema,
+    Slow,
+    ForgetGate,
+    GateHeard,
+    FailGrants,
+    Writes,
+    LoseAlarm,
+}
+
+impl shape.Serde for TestHook {
+    fn write_json(x: Self, mut w: shape.Writer) {
+        let f = TestHookFields { identity: .None, op: js.Tag { it: x.op() }, offset_ms: .None, prefix: .None, max: .None, seat: .None, seq: .None, ms: .None, times: .None }
+        match x {
+            .Clock { offset_ms } => { f.offset_ms = .Some(offset_ms) }
+            .Entries { prefix } => { f.prefix = .Some(prefix.clone()) }
+            // `None` is written, a null
+            .PaidCalls { max } => {
+                PaidCallsHook { op: x.op(), max }.write_json(mut w)
+                return
+            }
+            .LegacySeat { seat, seq } => {
+                f.seat = .Some(seat)
+                f.seq = .Some(seq)
+            }
+            .Slow { ms } => { f.ms = .Some(ms) }
+            .FailGrants { times } => { f.times = .Some(times) }
+            _ => {}
+        }
+        f.write_json(mut w)
+    }
+    fn read_json(mut r: shape.Reader) -> Self {
+        let f: TestHookFields = shape.Serde.read_json(mut r)
+        TestHook.try_from(move f) catch { e => {
+            r.refuse(e.says)
+            TestHook.Sweep
+        } }
+    }
+}
+
+/// `TestHook.PaidCalls` as it is written.
+@derive(shape.Serde)
+priv struct PaidCallsHook {
+    priv op: TestOp,
+    priv max: Option<u64>,
+}
+
+impl std.Json for TestHook {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("op", x.op())
+        match x {
+            .Clock { offset_ms } => o.field("offsetMs", offset_ms),
+            .Entries { prefix } => o.field("prefix", prefix),
+            .PaidCalls { max } => o.field("max", max),
+            .LegacySeat { seat, seq } => {
+                o.field("seat", seat)
+                o.field("seq", seq)
+            }
+            .Slow { ms } => o.field("ms", ms),
+            .FailGrants { times } => o.field("times", times),
+            _ => {}
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        TestHook.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f: TestHookFields = std.Json.from_json_at(bytes, mut at, depth)?
+        TestHook.try_from(move f) catch { e => fail js.refused(start, e.says) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a test hook")
+    }
+}
+
+priv fn TestHook.op(x: TestHook) -> TestOp {
+    match x {
+        .Clock { .. } => .Clock,
+        .Sweep => .Sweep,
+        .Entries { .. } => .Entries,
+        .Book => .Book,
+        .Totals => .Totals,
+        .PaidCalls { .. } => .PaidCalls,
+        .LegacySeat { .. } => .LegacySeat,
+        .Schema => .Schema,
+        .Slow { .. } => .Slow,
+        .ForgetGate => .ForgetGate,
+        .GateHeard => .GateHeard,
+        .FailGrants { .. } => .FailGrants,
+        .Writes => .Writes,
+        .LoseAlarm => .LoseAlarm,
+    }
+}
+
+pub fn TestHook.try_from(move f: TestHookFields) -> TestHook fails { base.Oops } {
+    match f.op.it {
+        .Clock => TestHook.Clock { offset_ms: need(f.offset_ms, "offsetMs")? },
+        .Sweep => TestHook.Sweep,
+        .Entries => TestHook.Entries { prefix: need(f.prefix, "prefix")? },
+        .Book => TestHook.Book,
+        .Totals => TestHook.Totals,
+        .PaidCalls => TestHook.PaidCalls { max: f.max },
+        .LegacySeat => TestHook.LegacySeat { seat: need(f.seat, "seat")?, seq: need(f.seq, "seq")? },
+        .Schema => TestHook.Schema,
+        .Slow => TestHook.Slow { ms: need(f.ms, "ms")? },
+        .ForgetGate => TestHook.ForgetGate,
+        .GateHeard => TestHook.GateHeard,
+        .FailGrants => TestHook.FailGrants { times: need(f.times, "times")? },
+        .Writes => TestHook.Writes,
+        .LoseAlarm => TestHook.LoseAlarm,
+    }
+}
+
+priv fn need<T>(move v: Option<T>, name: str) -> T fails { base.Oops } {
+    v ?? fail base.oops("missing field `$name`")
+}
+
+pub const fragment.core.ledger.Meter.PATH: str = "/meter"
+impl Route<fragment.core.ledger.Metered> for fragment.core.ledger.Meter {
+    fn path(_c: Self) -> str { fragment.core.ledger.Meter.PATH }
+}
+
+pub const MaySpend.PATH: str = "/may-spend"
+impl Route<Done> for MaySpend {
+    fn path(_c: Self) -> str { MaySpend.PATH }
+}
+
+pub const FragmentOpen.PATH: str = "/fragment-open"
+impl Route<Done> for FragmentOpen {
+    fn path(_c: Self) -> str { FragmentOpen.PATH }
+}
+
+pub const fragment.proto.ledger.GrantCredit.PATH: str = "/grant"
+impl Route<Done> for fragment.proto.ledger.GrantCredit {
+    fn path(_c: Self) -> str { fragment.proto.ledger.GrantCredit.PATH }
+}
+
+pub const fragment.proto.ledger.SetPlan.PATH: str = "/plan"
+impl Route<Done> for fragment.proto.ledger.SetPlan {
+    fn path(_c: Self) -> str { fragment.proto.ledger.SetPlan.PATH }
+}
+
+pub const fragment.proto.ledger.SetSeat.PATH: str = "/seat"
+impl Route<Done> for fragment.proto.ledger.SetSeat {
+    fn path(_c: Self) -> str { fragment.proto.ledger.SetSeat.PATH }
+}
+
+pub const fragment.proto.ledger.SetOverdraft.PATH: str = "/overdraft"
+impl Route<Done> for fragment.proto.ledger.SetOverdraft {
+    fn path(_c: Self) -> str { fragment.proto.ledger.SetOverdraft.PATH }
+}
+
+pub const fragment.proto.ledger.SetFragmentCap.PATH: str = "/cap"
+impl Route<Done> for fragment.proto.ledger.SetFragmentCap {
+    fn path(_c: Self) -> str { fragment.proto.ledger.SetFragmentCap.PATH }
+}
+
+/// Internal answer of `LedgerCell`'s `NoticesOf` (`/notices`): the ledger's
+/// notices, whether the person's ledger is currently a guest (`permit::guest`),
+/// and durable freshness watermarks (`credit_at`, `spending_at`) so escalated
+/// or recurred notices arrive unread even across transient failures.
+@derive(std.Json, shape.Serde)
+pub struct LedgerNotices {
+    pub notices: fragment.proto.notice.NoticeList,
+    pub guest: bool,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub credit_at: Option<i64>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub spending_at: Option<i64>,
+}
+
+pub const NoticesOf.PATH: str = "/notices"
+impl Route<LedgerNotices> for NoticesOf {
+    fn path(_c: Self) -> str { NoticesOf.PATH }
+}
+
+pub const Status.PATH: str = "/status"
+impl Route<fragment.proto.ledger.LedgerStatus> for Status {
+    fn path(_c: Self) -> str { Status.PATH }
+}
+
+pub const OrgStatus.PATH: str = "/org-status"
+impl Route<fragment.proto.ledger.OrgLedgerStatus> for OrgStatus {
+    fn path(_c: Self) -> str { OrgStatus.PATH }
+}
+
+pub const fragment.proto.ledger.OrgBudget.PATH: str = "/org-budget"
+impl Route<Done> for fragment.proto.ledger.OrgBudget {
+    fn path(_c: Self) -> str { fragment.proto.ledger.OrgBudget.PATH }
+}
+
+pub const fragment.core.ledger.uses.Used.PATH: str = "/used"
+impl Route<Done> for fragment.core.ledger.uses.Used {
+    fn path(_c: Self) -> str { fragment.core.ledger.uses.Used.PATH }
+}
+
+pub const fragment.core.ledger.uses.TakeUses.PATH: str = "/take-uses"
+impl Route<Done> for fragment.core.ledger.uses.TakeUses {
+    fn path(_c: Self) -> str { fragment.core.ledger.uses.TakeUses.PATH }
+}
+
+pub const UsesOf.PATH: str = "/uses"
+impl Route<fragment.proto.ledger.LedgerUses> for UsesOf {
+    fn path(_c: Self) -> str { UsesOf.PATH }
+}
+
+pub const TestHook.PATH: str = "/test"
+impl Route<std.json.Value> for TestHook {
+    fn path(_c: Self) -> str { TestHook.PATH }
+}
+
+priv fn decode<R: shape.Serde>(path: str, body: [u8]) -> R fails { fragment.cell.error.CellError } {
+    shape.decode_bytes<R>(body) catch { e => fail fragment.cell.error.CellError.invalid("$path: ${js.says(e)}") }
+}
+
+/// What grows with use, in this cell's tables (`fragment_core::ledger::Store`).
+/// The trait answers values, not results, so a statement that fails marks
+/// the store at fault: the route sees it before anything commits and rolls
+/// the whole transaction back. A row that does not read as the core wrote
+/// it is corruption, a fault too.
+priv struct SqlStore {
+    priv sql: worker.SqlStorage,
+    priv fault: worker.RefCell<Option<str>>,
+}
+
+priv fn SqlStore.new(sql: worker.SqlStorage) -> SqlStore needs { worker.Host } {
+    SqlStore { sql, fault: worker.RefCell.new(.None) }
+}
+
+priv fn SqlStore.r#fail(me: SqlStore, move why: str) needs { worker.Host } {
+    me.fault.with({ mut fault => if fault.is_none() { fault = .Some(why.clone()) } })
+}
+
+/// The first fault, as the route's failure.
+priv fn SqlStore.checked(me: SqlStore) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.fault.get() {
+        .None => {},
+        .Some(why) => fail fragment.cell.error.CellError.host("the ledger's store: $why"),
+    }
+}
+
+priv fn SqlStore.rows<T: shape.Serde>(me: SqlStore, q: str, move binds: Vec<worker.SqlStorageValue>) -> Vec<T> needs { worker.Host } {
+    match ((try me.sql.exec(q, binds)).and_then({ move c => try c.to_array<T>() })) {
+        .Ok(rows) => rows,
+        .Err(e) => {
+            me.r#fail("$q: $e")
+            []
+        }
+    }
+}
+
+priv fn SqlStore.exec(me: SqlStore, q: str, move binds: Vec<worker.SqlStorageValue>) needs { worker.Host } {
+    if (try me.sql.exec(q, binds)) is .Err(e) {
+        me.r#fail("$q: $e")
+    }
+}
+
+priv fn SqlStore.count(me: SqlStore, q: str, move binds: Vec<worker.SqlStorageValue>) -> u64 needs { worker.Host } {
+    let n = me.rows<N>(q, binds).get_view(0).map_or(0, { move r => r.n })
+    (ints.u64(n) catch { _ => {
+        me.r#fail("$q: a negative count")
+        0
+} })
+}
+
+/// A JSON column as the core's type: one that does not read is corruption.
+priv fn SqlStore.read<T: shape.Serde>(me: SqlStore, what: str, text: str) -> Option<T> needs { worker.Host } {
+    match (try fragment.cell.json_text<T>(text)) {
+        .Ok(v) => .Some(v),
+        .Err(e) => {
+            me.r#fail("$what does not read as the ledger wrote it: $e")
+            .None
+        }
+    }
+}
+
+priv fn SqlStore.text<T: shape.Serde>(value: T) -> str {
+    shape.text(value)
+}
+
+@derive(std.Json, shape.Serde)
+priv struct N {
+    priv n: i64,
+}
+
+// A change to the uses (`LedgerCell::tally`): what it could not keep, and
+// whether the hour's spend passed a step of its notice.
+// `TallyOp`: (mut SqlStore, i64) -> Result<(u32, bool), fragment.core.ledger.Refused> from {}
+
+@derive(std.Json, shape.Serde)
+priv struct UseLine {
+    priv provider: str,
+    priv agent: str,
+    priv calls: i64,
+    priv micros: i64,
+}
+
+/// The uses table and, in `meta`, the hand-overs taken
+/// (`uses_taken:<id>`), as the core's tally (`fragment_core::ledger::uses`).
+priv layer Uses(store: SqlStore): fragment.core.ledger.uses.Tally needs { worker.Host } {
+    fn rows(month: fragment.core.ledger.Month) -> u64 {
+        store.count("SELECT COUNT(*) AS n FROM uses WHERE month = ?", [.Integer(month.v0.to_i64())])
+    }
+
+    fn holds(month: fragment.core.ledger.Month, agent: str, provider: str) -> bool {
+        store.count("SELECT COUNT(*) AS n FROM uses WHERE month = ? AND agent = ? AND provider = ?", [.Integer(month.v0.to_i64()), agent.bound(), provider.bound()]) > 0
+    }
+
+    fn add(month: fragment.core.ledger.Month, agent: str, provider: str, calls: u64, micros: i64) {
+        store.exec(
+            "INSERT INTO uses (month, agent, provider, calls, micros) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (month, agent, provider) DO UPDATE SET calls = calls + excluded.calls, micros = micros + excluded.micros",
+            [.Integer(month.v0.to_i64()), agent.bound(), provider.bound(), .Integer(calls.to_i64()), .Integer(micros)],
+        )
+    }
+
+    fn forget_before(month: fragment.core.ledger.Month) {
+        store.exec("DELETE FROM uses WHERE month < ?", [.Integer(month.v0.to_i64())])
+    }
+
+    fn taken(id: str) -> Option<str> {
+        let rows: Vec<Json> = store.rows("SELECT value FROM meta WHERE key = ?", ["uses_taken:$id".bound()])
+        seq.first(rows).map({ move r => r.value })
+    }
+
+    fn put_taken(id: str, digest: str) {
+        store.exec("INSERT INTO meta (key, value) VALUES (?, ?)", ["uses_taken:$id".bound(), digest.bound()])
+    }
+
+    fn add_spend(slot: i64, micros: i64) {
+        store.exec("INSERT INTO spend_slots (slot, micros) VALUES (?, ?) ON CONFLICT (slot) DO UPDATE SET micros = micros + excluded.micros", [.Integer(slot), .Integer(micros)])
+    }
+
+    fn spent_since(slot: i64) -> i64 {
+        // at most `uses::SPEND_SLOTS` rows: older ones are forgotten as each is counted
+        let rows: Vec<Spent> = store.rows("SELECT COALESCE(SUM(micros), 0) AS micros FROM spend_slots WHERE slot >= ?", [.Integer(slot)])
+        rows.get_view(0).map_or(0, { move r => r.micros })
+    }
+
+    fn spent_slots(slot: i64) -> Vec<(i64, i64)> {
+        // at most an hour's rows: older ones are forgotten as each is counted
+        let rows: Vec<Slot> = store.rows("SELECT slot, micros FROM spend_slots WHERE slot >= ? ORDER BY slot", [.Integer(slot)])
+        rows.map({ r => (r.slot, r.micros) })
+    }
+
+    fn forget_spend_before(slot: i64) {
+        store.exec("DELETE FROM spend_slots WHERE slot < ?", [.Integer(slot)])
+    }
+
+    fn month(month: fragment.core.ledger.Month) -> Vec<fragment.proto.ledger.ProviderUse> {
+        // bounded by `uses::ROWS_MAX` and its computers' hand-overs
+        let rows: Vec<UseLine> = store.rows("SELECT provider, agent, calls, micros FROM uses WHERE month = ? ORDER BY provider, agent", [.Integer(month.v0.to_i64())])
+        rows.map({ r => fragment.proto.ledger.ProviderUse { provider: r.provider.clone(), agent: r.agent.clone(), calls: ints.u64(r.calls) ?? 0, micros: r.micros } })
+    }
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Json {
+    priv value: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Spent {
+    priv micros: i64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Slot {
+    priv slot: i64,
+    priv micros: i64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct SpendRow {
+    priv fragment: str,
+    priv micros: i64,
+}
+
+/// The core's store (`fragment_core::ledger::Store`): `provide { Kept(store) } { ledger.grant(c, now)? }`.
+priv layer Kept(store: SqlStore): fragment.core.ledger.Store needs { worker.Host } {
+    fn entry(reference: str) -> Option<fragment.core.ledger.Entry> {
+        let rows: Vec<Json> = store.rows("SELECT entry AS value FROM entries WHERE ref = ?", [reference.bound()])
+        let entry = store.read<fragment.core.ledger.Entry>("an entry", seq.first(rows)?.value)?
+        if entry is .Row { row, .. } {
+            assert row.reference == reference // an entry is kept under its own reference
+        }
+        .Some(entry)
+    }
+
+    fn put_entry(reference: str, entry: fragment.core.ledger.Entry) {
+        // `held` is a column of the releases before decision 62: nothing is held now
+        store.exec(
+            "INSERT INTO entries (ref, at_ms, held, entry) VALUES (?, ?, 0, ?)
+             ON CONFLICT (ref) DO UPDATE SET at_ms = excluded.at_ms, held = 0, entry = excluded.entry",
+            [reference.bound(), .Integer(entry.at_ms()), SqlStore.text(entry).bound()],
+        )
+    }
+
+    fn batch(id: str) -> Option<fragment.core.ledger.BatchRecord> {
+        let row = seq.first(store.rows<BatchRow>("SELECT digest, answer, at_ms FROM batches WHERE id = ?", [id.bound()]))?
+        .Some(fragment.core.ledger.BatchRecord { digest: row.digest, answer: store.read<fragment.core.ledger.Metered>("a batch's answer", row.answer)?, at_ms: row.at_ms })
+    }
+
+    fn put_batch(id: str, record: fragment.core.ledger.BatchRecord) {
+        store.exec(
+            "INSERT INTO batches (id, digest, answer, at_ms) VALUES (?, ?, ?, ?)",
+            [id.bound(), record.digest.bound(), SqlStore.text(record.answer).bound(), .Integer(record.at_ms)],
+        )
+    }
+
+    fn command(id: str) -> Option<fragment.core.ledger.CommandRecord> {
+        let row = seq.first(store.rows<CommandRow>("SELECT command, at_ms FROM commands WHERE id = ?", [id.bound()]))?
+        .Some(fragment.core.ledger.CommandRecord { command: store.read<fragment.core.ledger.Command>("a command", row.command)?, at_ms: row.at_ms })
+    }
+
+    fn put_command(id: str, record: fragment.core.ledger.CommandRecord) {
+        store.exec(
+            "INSERT INTO commands (id, command, at_ms) VALUES (?, ?, ?)",
+            [id.bound(), SqlStore.text(record.command).bound(), .Integer(record.at_ms)],
+        )
+    }
+
+    fn spent(month: fragment.core.ledger.Month, fragment: str) -> i64 {
+        let rows: Vec<SpendRow> = store.rows("SELECT fragment, micros FROM spend WHERE month = ? AND fragment = ?", [.Integer(month.v0.to_i64()), fragment.bound()])
+        rows.get_view(0).map_or(0, { move r => r.micros })
+    }
+
+    fn add_spent(month: fragment.core.ledger.Month, fragment: str, micros: i64) {
+        assert micros > 0 // only a charge adds to a fragment's spend
+        store.exec(
+            "INSERT INTO spend (month, fragment, micros) VALUES (?, ?, ?)
+             ON CONFLICT (month, fragment) DO UPDATE SET micros = micros + excluded.micros",
+            [.Integer(month.v0.to_i64()), fragment.bound(), .Integer(micros)],
+        )
+    }
+
+    fn spends(month: fragment.core.ledger.Month, limit: u64) -> Vec<(str, i64)> {
+        let rows: Vec<SpendRow> = store.rows(
+            "SELECT fragment, micros FROM spend WHERE month = ? ORDER BY micros DESC, fragment LIMIT ?",
+            [.Integer(month.v0.to_i64()), .Integer(limit.to_i64())],
+        )
+        rows.map({ r => (r.fragment.clone(), r.micros) })
+    }
+
+    fn month_spent(month: fragment.core.ledger.Month) -> i64 {
+        // bounded by the payer's fragments: one row each a month
+        let rows: Vec<MonthSpentRow> = store.rows("SELECT COALESCE(SUM(micros), 0) AS micros FROM spend WHERE month = ?", [.Integer(month.v0.to_i64())])
+        rows.get_view(0).map_or(0, { move r => r.micros })
+    }
+
+    fn cap(fragment: str) -> Option<i64> {
+        seq.first(store.rows<CapRow>("SELECT micros FROM caps WHERE fragment = ?", [fragment.bound()])).map({ move r => r.micros })
+    }
+
+    fn set_cap(fragment: str, micros: Option<i64>) {
+        match micros {
+            .Some(m) => store.exec(
+                "INSERT INTO caps (fragment, micros) VALUES (?, ?) ON CONFLICT (fragment) DO UPDATE SET micros = excluded.micros",
+                [fragment.bound(), .Integer(m)],
+            ),
+            .None => store.exec("DELETE FROM caps WHERE fragment = ?", [fragment.bound()]),
+        }
+    }
+
+    fn prune(before_ms: i64, before_month: fragment.core.ledger.Month) -> u64 {
+        let before = worker.SqlStorageValue.Integer(before_ms)
+        let forgotten = store.count(
+            "SELECT (SELECT COUNT(*) FROM entries WHERE at_ms < ?) + (SELECT COUNT(*) FROM batches WHERE at_ms < ?) AS n",
+            [before.clone(), before.clone()],
+        )
+        store.exec("DELETE FROM entries WHERE at_ms < ?", [before.clone()])
+        store.exec("DELETE FROM batches WHERE at_ms < ?", [before])
+        store.exec("DELETE FROM spend WHERE month < ?", [.Integer(before_month.v0.to_i64())])
+        forgotten
+    }
+}
+
+/// The core's calls on this store, for the closures of `mutate`, `read` and
+/// `tally`, which cannot wire a layer: Rust's `l.grant(s, &c, now)` is
+/// `s.grant(mut l, c, now)`.
+priv fn SqlStore.grant(s: SqlStore, mut l: fragment.core.ledger.Ledger, c: fragment.proto.ledger.GrantCredit, now: i64) needs { worker.Host } fails { fragment.core.ledger.Refused } {
+    provide { Kept(s) } { l.grant(c, now)? }
+}
+
+priv fn SqlStore.set_plan(s: SqlStore, mut l: fragment.core.ledger.Ledger, c: fragment.proto.ledger.SetPlan, now: i64) needs { worker.Host } fails { fragment.core.ledger.Refused } {
+    provide { Kept(s) } { l.set_plan(c, now)? }
+}
+
+priv fn SqlStore.set_seat(s: SqlStore, mut l: fragment.core.ledger.Ledger, c: fragment.proto.ledger.SetSeat, now: i64) needs { worker.Host } fails { fragment.core.ledger.Refused } {
+    provide { Kept(s) } { l.set_seat(c, now)? }
+}
+
+priv fn SqlStore.set_overdraft(s: SqlStore, mut l: fragment.core.ledger.Ledger, c: fragment.proto.ledger.SetOverdraft, now: i64) needs { worker.Host } fails { fragment.core.ledger.Refused } {
+    provide { Kept(s) } { l.set_overdraft(c, now)? }
+}
+
+priv fn SqlStore.set_cap(s: SqlStore, mut l: fragment.core.ledger.Ledger, c: fragment.proto.ledger.SetFragmentCap, now: i64) needs { worker.Host } fails { fragment.core.ledger.Refused } {
+    provide { Kept(s) } { l.set_cap(c, now)? }
+}
+
+priv fn SqlStore.set_budget(s: SqlStore, mut l: fragment.core.ledger.Ledger, c: fragment.proto.ledger.OrgBudget, now: i64) needs { worker.Host } fails { fragment.core.ledger.Refused } {
+    provide { Kept(s) } { l.set_budget(c, now)? }
+}
+
+priv fn SqlStore.meter(s: SqlStore, mut l: fragment.core.ledger.Ledger, payer: fragment.core.ledger.org.Payer, m: fragment.core.ledger.Meter, now: i64, book: fragment.core.price.book.PriceBook) -> fragment.core.ledger.Metered needs { worker.Host } fails { fragment.core.ledger.Refused } {
+    provide { Kept(s) } { l.meter(payer, m, now, book)? }
+}
+
+priv fn SqlStore.sweep(s: SqlStore, mut l: fragment.core.ledger.Ledger, now: i64) -> fragment.core.ledger.Swept needs { worker.Host } {
+    provide { Kept(s) } { l.sweep(now) }
+}
+
+priv fn SqlStore.may_spend(s: SqlStore, l: fragment.core.ledger.Ledger, spend: fragment.core.ledger.Spend, of: Option<str>, by_owner: bool, now: i64) needs { worker.Host } fails { fragment.core.ledger.Refused } {
+    provide { Kept(s) } { l.may_spend(spend, of, by_owner, now)? }
+}
+
+priv fn SqlStore.fragment_open(s: SqlStore, l: fragment.core.ledger.Ledger, of: str, now: i64) needs { worker.Host } fails { fragment.core.ledger.Refused } {
+    provide { Kept(s) } { l.fragment_open(of, now)? }
+}
+
+priv fn SqlStore.status(s: SqlStore, l: fragment.core.ledger.Ledger, now: i64, book: fragment.core.price.book.PriceBook) -> fragment.proto.ledger.LedgerStatus needs { worker.Host } {
+    provide { Kept(s) } { l.status(now, book) }
+}
+
+priv fn SqlStore.org_status(s: SqlStore, l: fragment.core.ledger.Ledger, org: str, now: i64, book: fragment.core.price.book.PriceBook) -> fragment.proto.ledger.OrgLedgerStatus needs { worker.Host } fails { fragment.core.ledger.Refused } {
+    provide { Kept(s) } { l.org_status(org, now, book)? }
+}
+
+/// A seat set at a lever's order, and the ledger as it then stands.
+priv fn SqlStore.seated(s: SqlStore, mut l: fragment.core.ledger.Ledger, c: fragment.proto.ledger.SetSeat, now: i64, book: fragment.core.price.book.PriceBook) -> fragment.proto.ledger.LedgerStatus needs { worker.Host } fails { fragment.core.ledger.Refused } {
+    s.set_seat(mut l, c, now)?
+    s.status(l, now, book)
+}
+
+priv fn SqlStore.sweep_uses(s: SqlStore, now: i64) needs { worker.Host } {
+    provide { Uses(s) } { fragment.core.ledger.uses.sweep(now) }
+}
+
+/// A call's uses counted, then its charges in the hour's spend.
+priv fn SqlStore.counted(s: SqlStore, u: fragment.core.ledger.uses.Used, now: i64) -> (u32, bool) needs { worker.Host } fails { fragment.core.ledger.Refused } {
+    provide { Uses(s) } {
+        let full = fragment.core.ledger.uses.count(u, now)?
+        (full, fragment.core.ledger.uses.spend(u, now))
+    }
+}
+
+/// A computer's hand-over taken: nothing is lost by one, nor is it a spend.
+priv fn SqlStore.handed_over(s: SqlStore, o: fragment.core.ledger.uses.TakeUses, now: i64) -> (u32, bool) needs { worker.Host } fails { fragment.core.ledger.Refused } {
+    provide { Uses(s) } { fragment.core.ledger.uses.take(o, now)? }
+    (0, false)
+}
+
+@derive(std.Json, shape.Serde)
+priv struct BatchRow {
+    priv digest: str,
+    priv answer: str,
+    priv at_ms: i64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct CommandRow {
+    priv command: str,
+    priv at_ms: i64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct MonthSpentRow {
+    priv micros: i64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct CapRow {
+    priv micros: i64,
+}
+
+/// What this cell keeps of its ledger: an org's terms when it is an org's,
+/// and its head as last written, bound as an org's then
+/// (`Ledger::bind_org`); no head until a call has written one (`head`).
+priv fn stored(store: SqlStore) -> (Option<fragment.core.ledger.org.OrgTerms>, Option<fragment.core.ledger.Ledger>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // an org's terms are never in its head (an older release's sweep
+    // rewrites the head it reads): that it is an org's is its name, kept
+    // as its first call named it, and its budget a row of its own
+    let payer: Vec<Json> = store.rows("SELECT value FROM meta WHERE key = 'payer'", [])
+    let budget: Vec<Json> = store.rows("SELECT value FROM meta WHERE key = 'org_budget'", [])
+    let rows: Vec<Json> = store.rows("SELECT ledger AS value FROM head WHERE id = 1", [])
+    store.checked()?
+    let org: Option<fragment.core.ledger.org.OrgTerms> = match payer.get_view(0).and_then({ move p => fragment.core.ledger.org.Payer.parse(p.value) }) {
+        .Some(.Org(_)) => {
+            let budget = match budget.get_view(0) {
+                .Some(b) => nums.read_i64(b.value) ?? fail fragment.cell.error.CellError.host("the org's budget row: invalid digit found in string"),
+                .None => 0,
+            }
+            .Some(fragment.core.ledger.org.OrgTerms.of(budget))
+        }
+        _ => .None,
+    }
+    let .Some(row) = seq.first(rows) else { return (org, .None) }
+    let ledger: fragment.core.ledger.Ledger = fragment.cell.json_text<fragment.core.ledger.Ledger>(row.value) catch { e => fail fragment.cell.error.CellError.host("the ledger's head does not read as it was written: $e") }
+    if org is .Some(terms) {
+        ledger.bind_org(terms)
+    }
+    ledger.assert_valid()
+    (org, .Some(ledger))
+}
+
+/// The head as this cell keeps it (`stored`), or a new one: an org's, with
+/// no credit (`Ledger::new_org`), or a person's, a guest with no credit
+/// (`Ledger::new`), then the deployment's default plan for new people
+/// (decision 25: `FRAGMENT_DEFAULT_PLAN`).
+priv fn head(store: SqlStore, cfg: fragment.cell.config.Config, now_ms: i64) -> fragment.core.ledger.Ledger needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (org, ledger) = stored(store)?
+    if ledger is .Some(ledger) {
+        return ledger
+    }
+    if org.is_some() {
+        return fragment.core.ledger.Ledger.new_org(now_ms)
+    }
+    let ledger = fragment.core.ledger.Ledger.new(now_ms)
+    if cfg.default_plan != fragment.proto.ledger.Plan.Guest {
+        let set = fragment.proto.ledger.SetPlan { id: DEFAULT_PLAN_ID.clone(), plan: cfg.default_plan }
+        provide { Kept(store) } {
+            ledger.set_plan(set, now_ms) catch { why => fail fragment.cell.error.CellError.host("a new ledger refused its default plan: ${why.message()}") }
+        }
+    }
+    ledger
+}
+
+/// The last hour's spend at the ledger's `now`, and when its notice ends on
+/// the clock a page counts it down on: the epoch's, a test fleet's offset
+/// (`offset_ms`, moving the ledger's now) taken off.
+priv fn spending(store: SqlStore, now: i64, offset: i64) -> (i64, Option<i64>) needs { worker.Host } {
+    provide { Uses(store) } {
+        (fragment.core.ledger.uses.spent_hour(now), fragment.core.ledger.uses.spent_until(now).map({ move at => at - offset }))
+    }
+}
+
+/// How every transaction ends, the same for each (`transact`'s closures,
+/// one for each caller, carry none of it): the head written back, the
+/// store's fault if any, what it leaves the ledger saying kept in `left`
+/// (`told`; packs sold here or not), and when the next sweep is due.
+priv fn settled(store: SqlStore, ledger: fragment.core.ledger.Ledger, now: i64, offset: i64, cfg: fragment.cell.config.Config, left: worker.RefCell<Option<str>>) -> i64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    save(store, ledger)
+    store.checked()?
+    left.set(.Some(ledger.told_key(now, (try cfg.stripe()).is_ok(), spending(store, now, offset))))
+    ledger.next_sweep_ms(now)
+}
+
+/// Writes the head back, and an org's budget in its own row, which no
+/// head's rewrite touches.
+priv fn save(store: SqlStore, ledger: fragment.core.ledger.Ledger) needs { worker.Host } {
+    if ledger.org_terms() is .Some(terms) {
+        store.exec(
+            "INSERT INTO meta (key, value) VALUES ('org_budget', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            ["${terms.budget()}".bound()],
+        )
+    }
+    store.exec(
+        "INSERT INTO head (id, ledger) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET ledger = excluded.ledger",
+        [shape.text(ledger).bound()],
+    )
+}
+
+priv fn LedgerCell.sql(me: LedgerCell) -> worker.SqlStorage needs { worker.Host } {
+    me.state.storage().sql()
+}
+
+priv fn LedgerCell.meta(me: LedgerCell, key: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let held = me.sql().exec("SELECT value FROM meta WHERE key = ?", [key.bound()]) catch { e => fail e.cell() }
+    let rows: Vec<Json> = held.to_array() catch { e => fail e.cell() }
+    seq.first(rows).map({ move r => r.value })
+}
+
+priv fn LedgerCell.set_meta(me: LedgerCell, key: str, value: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.sql().exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [key.bound(), value.bound()]) catch { e => fail e.cell() }
+
+}
+
+/// The clock's offset a test fleet set (`TestHook::Clock`); none elsewhere.
+priv fn LedgerCell.offset_ms(me: LedgerCell) -> i64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !me.cfg.test_hooks {
+        return 0
+    }
+    (me.meta("clock_offset")?.and_then({ move v => nums.read_i64(v) }) ?? 0)
+}
+
+/// Runs `op` on its uses (`fragment_core::ledger::uses`) in one
+/// transaction, at the ledger's now, apart from the head: a count
+/// neither reads nor writes it, nor the alarm, so it never changes what
+/// the gate answers. A store that failed rolls it back. One copy for
+/// both its routes (`op` boxed), as the cell's Wasm is held to a budget.
+priv fn LedgerCell.tally(me: LedgerCell, op: (SqlStore, i64) -> Result<(u32, bool), fragment.core.ledger.Refused> from {}) -> (u32, bool) needs { worker.Host } fails { Failed } {
+    let offset = me.offset_ms() catch { e => fail Failed.from_cell_error(e) }
+    let now = fragment.cell.js.now_ms() + offset
+    let sql = me.sql()
+    let answer = fragment.cell.js.transaction_sync(me.raw, { => try tallied(sql, now, op) }) catch { e => fail Failed.from_cell_error(e) }
+    match answer {
+        .Ok(told) => told,
+        .Err(why) => fail Failed.Refused(why),
+    }
+}
+
+/// `tally`'s transaction: a store at fault rolls it back.
+priv fn tallied(sql: worker.SqlStorage, now: i64, op: (SqlStore, i64) -> Result<(u32, bool), fragment.core.ledger.Refused> from {}) -> Result<(u32, bool), fragment.core.ledger.Refused> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let store = SqlStore.new(sql)
+    let answer = op(store, now)
+    store.checked()?
+    answer
+}
+
+/// Runs `op` on the head and the store in one transaction, at the
+/// ledger's now: the head is written back whatever `op` answers (a
+/// refusal changed nothing but the month it rolled to), and a store
+/// that failed rolls everything back. Answers `op`'s
+/// answer and when the next sweep is due (the ledger's clock); the
+/// what it leaves the ledger saying is in `left`.
+priv fn LedgerCell.transact<T>(me: LedgerCell, op: (mut fragment.core.ledger.Ledger, SqlStore, i64) -> Result<T, fragment.core.ledger.Refused> from {}) -> (Result<T, fragment.core.ledger.Refused>, i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let offset = me.offset_ms()?
+    let now = fragment.cell.js.now_ms() + offset
+    let sql = me.sql()
+    fragment.cell.js.transaction_sync(me.raw, { => try transacted<T>(sql, me.cfg, me.left, now, offset, op) })?
+}
+
+/// `transact`'s transaction: what fails here rolls all of it back.
+priv fn transacted<T>(sql: worker.SqlStorage, cfg: fragment.cell.config.Config, left: worker.RefCell<Option<str>>, now: i64, offset: i64, op: (mut fragment.core.ledger.Ledger, SqlStore, i64) -> Result<T, fragment.core.ledger.Refused> from {}) -> (Result<T, fragment.core.ledger.Refused>, i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let store = SqlStore.new(sql)
+    let ledger = head(store, cfg, now)?
+    let answer = op(mut ledger, store, now)
+    let next = settled(store, ledger, now, offset, cfg, left)?
+    (answer, next)
+}
+
+/// `transact`, then the alarm set for the next sweep when it is due
+/// sooner than this activation last set it, and its person told when
+/// what their ledger says changed (`told`).
+priv fn LedgerCell.mutate<T>(me: LedgerCell, op: (mut fragment.core.ledger.Ledger, SqlStore, i64) -> Result<T, fragment.core.ledger.Refused> from {}) -> T needs { worker.Host } fails { Failed } {
+    let (answer, next) = me.transact<T>(op) catch { e => fail Failed.from_cell_error(e) }
+    if !(me.armed.get() is .Some(armed) && !(next < armed)) {
+        me.arm(next) catch { e => fail Failed.from_cell_error(e) }
+    }
+    me.told()
+    match answer {
+        .Ok(told) => told,
+        .Err(why) => fail Failed.Refused(why),
+    }
+}
+
+/// A route whose core function only reads (it takes `&Ledger` and
+/// `&impl Store`, as `may_spend`, `fragment_open`, `status` and
+/// `org_status` do): `op` answers from the head as last written and the
+/// store, at the ledger's now, in one synchronous step (no other call
+/// runs between), and nothing is written: not the head, which `op`
+/// cannot change, nor the alarm, which the write that made the head
+/// set and each sweep sets again, unless it was lost (`alarm_kept`)
+/// (F14). Its person is told when what the ledger says changed by the
+/// clock alone (`told`, which writes only then), as after a mutation.
+/// A ledger no call has written yet is made by its first (`head`: a
+/// person's default plan is a command it keeps), so that call is a
+/// mutation, writing it.
+priv fn LedgerCell.read<T>(me: LedgerCell, op: (fragment.core.ledger.Ledger, SqlStore, i64) -> Result<T, fragment.core.ledger.Refused> from {}) -> T needs { worker.Host } fails { Failed } {
+    let offset = me.offset_ms() catch { e => fail Failed.from_cell_error(e) }
+    let now = fragment.cell.js.now_ms() + offset
+    let store = SqlStore.new(me.sql())
+    let .Some(ledger) = (stored(store) catch { e => fail Failed.from_cell_error(e) }).1 else {
+        return me.mutate<T>({ mut l, s, now => op(l, s, now) })?
+    }
+    let answer = op(ledger, store, now)
+    store.checked() catch { e => fail Failed.from_cell_error(e) }
+    me.left.set(.Some(ledger.told_key(now, (try me.cfg.stripe()).is_ok(), spending(store, now, offset))))
+    if me.armed.get().is_none() {
+        me.alarm_kept(ledger.next_sweep_ms(now)) catch { e => fail Failed.from_cell_error(e) }
+    }
+    me.told()
+    match answer {
+        .Ok(told) => told,
+        .Err(why) => fail Failed.Refused(why),
+    }
+}
+
+/// An activation's first read keeps the alarm: the one set is read,
+/// not written, or, when none is (a sweep that failed, its retry unset
+/// too), `next` is set, as a mutation would set it. The sweep rolls
+/// each month even when nothing else changes the ledger, and a month's
+/// included credit pays a debt as it arrives.
+priv fn LedgerCell.alarm_kept(me: LedgerCell, next: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let set = me.state.storage().get_alarm() catch { e => fail e.cell() }
+    match set {
+        .Some(real) => {
+            let offset = me.offset_ms()?
+            me.armed.set(.Some(real + offset))
+        }
+        .None => me.arm(next)?,
+    }
+
+}
+
+/// Its person's pages told (`changed`) when what the ledger says (its
+/// notices, `Ledger::told_key`) is not what it last told them (FIN-458,
+/// `GET /api/notices`): its standing, or anything else its notices say,
+/// a seat's Buy credit. Kept in its meta, so a change by the
+/// clock alone (a month's credit, its sweep) is told too, and told once.
+/// An org's ledger tells no one; none told yet is news too (`said::news`).
+/// Told after the answer (`wait_until`), never on its path: a gate's ask
+/// waits on no page. Best effort: a page not told reads it next time.
+priv fn LedgerCell.told(me: LedgerCell) needs { worker.Host } {
+    let .Some(said) = me.left.replace(.None) else { return }
+    if me.told.get() is .Some(told) && told == said {
+        return
+    }
+    let .Ok(.Some(payer)) = try me.meta("payer") else { return }
+    let .Some(.Person(person)) = fragment.core.ledger.org.Payer.parse(payer) else { return }
+    let prev = base.flat((try me.meta("told")).ok())
+    if !fragment.core.ledger.said.news(prev, said) {
+        me.told.set(.Some(said))
+        return
+    }
+    // Persist freshness watermarks before `told` (and cache `self.told` only
+    // after all writes succeed) so a failed watermark write always retries.
+    // Compare against `wall_now` because `spending`'s `until.at` is in wall time.
+    let wall_now = fragment.cell.js.now_ms()
+    let (credit_fresh, spending_fresh) = fragment.core.ledger.said.ledger_fresh_notices(prev, said, wall_now)
+    if credit_fresh && (try me.set_meta("credit_at", "$wall_now")).is_err() {
+        return
+    }
+    if spending_fresh && (try me.set_meta("spending_at", "$wall_now")).is_err() {
+        return
+    }
+    if (try me.set_meta("told", said)).is_err() {
+        return
+    }
+    me.told.set(.Some(said))
+    fragment.cell.principal.tell_later(.Ledger(me.state), me.env, [person], "ledger.told-failed")
+}
+
+/// Sets the alarm for `at` on the ledger's clock.
+priv fn LedgerCell.arm(me: LedgerCell, at: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let real = at - me.offset_ms()?
+    me.state.storage().set_alarm(worker.ScheduledTime.new(worker.Date.at(std.num.max(real, fragment.cell.js.now_ms() + 1_000)))) catch { e => fail e.cell() }
+    me.armed.set(.Some(at))
+
+}
+
+/// The alarm's work: the sweep, then the next.
+priv fn LedgerCell.swept(me: LedgerCell) -> fragment.core.ledger.Swept needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.meta("payer")?.is_none() {
+        // a ledger no one has called has nothing to sweep
+        return fragment.core.ledger.Swept { forgotten: 0 }
+    }
+    let (swept, next) = me.transact<fragment.core.ledger.Swept>({ mut l, s, now =>
+        s.sweep_uses(now)
+        .Ok(s.sweep(mut l, now))
+    })?
+    let swept = base.sure(swept, "a sweep refuses nothing")
+    me.arm(next)?
+    me.told()
+    swept
+}
+
+priv fn LedgerCell.route(me: LedgerCell, req: worker.Request) -> worker.Response needs { worker.Host } fails { Failed } {
+    // a wipe ends a ledger that refuses its schema too, and a wiped
+    // ledger answers as one, refused or not (schema.rs)
+    if (try req.path().strip_prefix("/wipe/")).ok() is .Some(route) {
+        // only a wipe's orchestrator sets the header (routed.rs `marker`)
+        if (req.headers().get(fragment.cell.wipe.WIPE_HEADER) catch { e => fail Failed.from_oops(e) }).is_none() {
+            fail Failed.from_cell_error(fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route /wipe/$route"))
+        }
+        return reply(me.wipe(route) catch { e => fail Failed.from_cell_error(e) })?
+    }
+    if me.wiped.get() {
+        fail Failed.Refused(fragment.core.ledger.Refused.Wiped)
+    }
+    me.schema.ready() catch { e => fail Failed.from_cell_error(e) }
+    let payer = ((req.headers().get(PAYER_HEADER) catch { e => fail Failed.from_oops(e) }).filter({ p => fragment.core.ledger.org.Payer.parse(p).is_some() }) ?? fail Failed.from_cell_error(fragment.cell.error.CellError.host("a ledger call names its payer")))
+    let named = me.meta("payer") catch { e => fail Failed.from_cell_error(e) }
+    match named {
+        .None => me.set_meta("payer", payer) catch { e => fail Failed.from_cell_error(e) },
+        .Some(p) => {
+            if p != payer { fail Failed.from_cell_error(fragment.cell.error.CellError.host("this ledger is $p's, not $payer's")) }
+        }
+    }
+    if req.method() != worker.Method.Post {
+        fail Failed.from_cell_error(fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route ${req.method().as_str()} ${req.path()}"))
+    }
+    let path = req.path()
+    let slow = me.slow_ms.get()
+    if slow > 0 && path != TestHook.PATH {
+        worker.Delay.from(std.time.millis(slow.to_i64()))
+    }
+    let body = req.bytes() catch { e => fail Failed.from_oops(e) }
+    // a wipe that ran while this waited (its body, `slow`) is seen here:
+    // each route's transaction follows with no await between, so none
+    // writes rows back into a ledger its wipe emptied
+    if me.wiped.get() {
+        fail Failed.Refused(fragment.core.ledger.Refused.Wiped)
+    }
+    match path {
+        at if at == fragment.core.ledger.Meter.PATH => {
+            let m: fragment.core.ledger.Meter = decode<fragment.core.ledger.Meter>(fragment.core.ledger.Meter.PATH, body) catch { e => fail Failed.from_cell_error(e) }
+            // a clock a test fleet moved (`TestHook::Clock`) reads the
+            // rows' times on it too, so a row's month is its clock's
+            let offset = me.offset_ms() catch { e => fail Failed.from_cell_error(e) }
+            for row in mut m.rows {
+                row.at_ms = row.at_ms.saturating_add(offset)
+            }
+            let book = me.cfg.book
+            // whose rows they are: a $200 seat's own computer is the one
+            // its awake time is covered on (`core::covers`)
+            let payer = base.must(fragment.core.ledger.org.Payer.parse(payer), "the payer header parsed above")
+            reply(me.mutate<fragment.core.ledger.Metered>({ mut l, s, now => try s.meter(mut l, payer, m, now, book) })?)?
+        }
+        at if at == MaySpend.PATH => {
+            let q: MaySpend = decode<MaySpend>(MaySpend.PATH, body) catch { e => fail Failed.from_cell_error(e) }
+            if me.cfg.test_hooks && (q.spend is .AgentTurn | .AiStep) {
+                me.paid_calls()?
+            }
+            reply(done(me.read<()>({ l, s, now => try s.may_spend(l, q.spend, q.fragment, q.by_owner, now) })?))?
+        }
+        at if at == FragmentOpen.PATH => {
+            let q: FragmentOpen = decode<FragmentOpen>(FragmentOpen.PATH, body) catch { e => fail Failed.from_cell_error(e) }
+            reply(done(me.read<()>({ l, s, now => try s.fragment_open(l, q.fragment, now) })?))?
+        }
+        at if at == fragment.proto.ledger.GrantCredit.PATH => {
+            let c: fragment.proto.ledger.GrantCredit = decode<fragment.proto.ledger.GrantCredit>(fragment.proto.ledger.GrantCredit.PATH, body) catch { e => fail Failed.from_cell_error(e) }
+            if me.fail_grants.get() > 0 {
+                me.fail_grants.set(me.fail_grants.get() - 1)
+                fail Failed.from_cell_error(fragment.cell.error.CellError.host("a test's failed grant (`fail-grants`): nothing taken"))
+            }
+            reply(done(me.mutate<()>({ mut l, s, now => try s.grant(mut l, c, now) })?))?
+        }
+        at if at == fragment.proto.ledger.SetPlan.PATH => {
+            let c: fragment.proto.ledger.SetPlan = decode<fragment.proto.ledger.SetPlan>(fragment.proto.ledger.SetPlan.PATH, body) catch { e => fail Failed.from_cell_error(e) }
+            reply(done(me.mutate<()>({ mut l, s, now => try s.set_plan(mut l, c, now) })?))?
+        }
+        at if at == fragment.proto.ledger.SetSeat.PATH => {
+            let c: fragment.proto.ledger.SetSeat = decode<fragment.proto.ledger.SetSeat>(fragment.proto.ledger.SetSeat.PATH, body) catch { e => fail Failed.from_cell_error(e) }
+            reply(done(me.mutate<()>({ mut l, s, now => try s.set_seat(mut l, c, now) })?))?
+        }
+        at if at == fragment.proto.ledger.SetOverdraft.PATH => {
+            let c: fragment.proto.ledger.SetOverdraft = decode<fragment.proto.ledger.SetOverdraft>(fragment.proto.ledger.SetOverdraft.PATH, body) catch { e => fail Failed.from_cell_error(e) }
+            reply(done(me.mutate<()>({ mut l, s, now => try s.set_overdraft(mut l, c, now) })?))?
+        }
+        at if at == fragment.proto.ledger.SetFragmentCap.PATH => {
+            let c: fragment.proto.ledger.SetFragmentCap = decode<fragment.proto.ledger.SetFragmentCap>(fragment.proto.ledger.SetFragmentCap.PATH, body) catch { e => fail Failed.from_cell_error(e) }
+            reply(done(me.mutate<()>({ mut l, s, now => try s.set_cap(mut l, c, now) })?))?
+        }
+        at if at == Status.PATH => {
+            let Status {} = decode<Status>(Status.PATH, body) catch { e => fail Failed.from_cell_error(e) }
+            let book = me.cfg.book
+            reply(me.read<fragment.proto.ledger.LedgerStatus>({ l, s, now => if l.is_org() { .Err(fragment.core.ledger.Refused.PersonsOnly) } else { .Ok(s.status(l, now, book)) } })?)?
+        }
+        at if at == NoticesOf.PATH => {
+            // read alone, outside any transaction, as nothing is written:
+            // the head as last written (its body, `{}`, says nothing). A
+            // ledger no call has written yet has none to tell (its
+            // standing ok, or a guest's), and an org's tells no one.
+            let offset = me.offset_ms() catch { e => fail Failed.from_cell_error(e) }
+            let now = fragment.cell.js.now_ms() + offset
+            let cursor = me.sql().exec("SELECT ledger AS value FROM head WHERE id = 1", []) catch { e => fail Failed.from_oops(e) }
+            let rows: Vec<Json> = cursor.to_array() catch { e => fail Failed.from_oops(e) }
+            let (notices, guest): (Vec<fragment.proto.notice.Notice>, bool) = match (fragment.core.ledger.org.Payer.parse(payer), seq.first(rows)) {
+                (.Some(.Person(_)), .Some(row)) => {
+                    let ledger: fragment.core.ledger.Ledger = fragment.cell.json_text<fragment.core.ledger.Ledger>(row.value) catch { e => fail Failed.from_cell_error(fragment.cell.error.CellError.host("the ledger's head does not read as it was written: $e")) }
+                    let guest = ledger.is_guest(now)
+                    let notices = ledger.said(now, (try me.cfg.stripe()).is_ok(), spending(SqlStore.new(me.sql()), now, offset))
+                    (notices, guest)
+                }
+                _ => ([], me.cfg.default_plan == fragment.proto.ledger.Plan.Guest),
+            }
+            let credit_at = base.flat((try me.meta("credit_at")).ok()).and_then({ move s => nums.read_i64(s) })
+            let spending_at = base.flat((try me.meta("spending_at")).ok()).and_then({ move s => nums.read_i64(s) })
+            reply(LedgerNotices { notices: fragment.proto.notice.NoticeList { notices, changelog: .None }, guest, credit_at, spending_at })?
+        }
+        at if at == OrgStatus.PATH => {
+            let OrgStatus {} = decode<OrgStatus>(OrgStatus.PATH, body) catch { e => fail Failed.from_cell_error(e) }
+            let .Some(.Org(org)) = fragment.core.ledger.org.Payer.parse(payer) else { fail Failed.Refused(fragment.core.ledger.Refused.OrgsOnly) }
+            let book = me.cfg.book
+            reply(me.read<fragment.proto.ledger.OrgLedgerStatus>({ l, s, now => try s.org_status(l, org, now, book) })?)?
+        }
+        at if at == fragment.proto.ledger.OrgBudget.PATH => {
+            let c: fragment.proto.ledger.OrgBudget = decode<fragment.proto.ledger.OrgBudget>(fragment.proto.ledger.OrgBudget.PATH, body) catch { e => fail Failed.from_cell_error(e) }
+            reply(done(me.mutate<()>({ mut l, s, now => try s.set_budget(mut l, c, now) })?))?
+        }
+        // what its person's agents used (docs/ledger.md, "Usage"): a
+        // person's alone, apart from the head and the gate
+        at if (at == fragment.core.ledger.uses.Used.PATH || at == fragment.core.ledger.uses.TakeUses.PATH) && (fragment.core.ledger.org.Payer.parse(payer) is .Some(.Org(_))) => fail Failed.Refused(fragment.core.ledger.Refused.PersonsOnly),
+        at if at == fragment.core.ledger.uses.Used.PATH => {
+            let u: fragment.core.ledger.uses.Used = decode<fragment.core.ledger.uses.Used>(fragment.core.ledger.uses.Used.PATH, body) catch { e => fail Failed.from_cell_error(e) }
+            // a clock a test fleet moved reads the call's time on it too
+            let moved = me.offset_ms() catch { e => fail Failed.from_cell_error(e) }
+            u.at_ms = u.at_ms.saturating_add(moved)
+            let agent = u.agent.clone()
+            // counted, and its charges in the hour's spend, in one go
+            let (full, stepped) = me.tally({ s, now => try s.counted(u, now) })?
+            if full > 0 {
+                worker.console_error(shape.text(js.obj([("event", js.text("ledger.uses-full")), ("agent", shape.of(agent)), ("lost", shape.of(full))])))
+            }
+            // its spend passed a step of its notice, or is past one, whose
+            // end it may have moved: its person's pages told what changed
+            // (`told` tells nothing that did not)
+            let offset = me.offset_ms() catch { e => fail Failed.from_cell_error(e) }
+            let now = fragment.cell.js.now_ms() + offset
+            let store = SqlStore.new(me.sql())
+            let spent = spending(store, now, offset)
+            if stepped || spent.0 >= fragment.core.ledger.said.SPENDING_MICROS {
+                if ((stored(store) catch { e => fail Failed.from_cell_error(e) }).1) is .Some(ledger) {
+                    me.left.set(.Some(ledger.told_key(now, (try me.cfg.stripe()).is_ok(), spent)))
+                    me.told()
+                }
+            }
+            reply(Done {})?
+        }
+        at if at == fragment.core.ledger.uses.TakeUses.PATH => {
+            let o: fragment.core.ledger.uses.TakeUses = decode<fragment.core.ledger.uses.TakeUses>(fragment.core.ledger.uses.TakeUses.PATH, body) catch { e => fail Failed.from_cell_error(e) }
+            let _ = me.tally({ s, now => try s.handed_over(o, now) })?
+            reply(Done {})?
+        }
+        at if at == UsesOf.PATH => {
+            let q: UsesOf = decode<UsesOf>(UsesOf.PATH, body) catch { e => fail Failed.from_cell_error(e) }
+            let offset = me.offset_ms() catch { e => fail Failed.from_cell_error(e) }
+            let now = fragment.cell.js.now_ms() + offset
+            let store = SqlStore.new(me.sql())
+            let answer = provide { Uses(store) } { fragment.core.ledger.uses.read(q.month ?? fragment.core.ledger.Month.of(now), now) }
+            store.checked() catch { e => fail Failed.from_cell_error(e) }
+            reply(answer)?
+        }
+        at if at == TestHook.PATH && me.cfg.test_hooks => me.test_hook(decode<TestHook>(TestHook.PATH, body) catch { e => fail Failed.from_cell_error(e) })?,
+        p => fail Failed.from_cell_error(fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $p")),
+    }
+}
+
+/// Whether it holds anything (`wipe`).
+priv fn LedgerCell.held(me: LedgerCell) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cursor = me
+        .sql()
+        .exec(
+            "SELECT (SELECT COUNT(*) FROM meta) + (SELECT COUNT(*) FROM head) + (SELECT COUNT(*) FROM entries) + (SELECT COUNT(*) FROM batches)
+                   + (SELECT COUNT(*) FROM commands) + (SELECT COUNT(*) FROM spend) + (SELECT COUNT(*) FROM caps) + (SELECT COUNT(*) FROM uses) AS n",
+            [],
+        ) catch { e => fail e.cell() }
+    let rows: Vec<std.json.Value> = cursor.to_array() catch { e => fail e.cell() }
+    let n = rows.get_view(0).and_then({ move r => js.at(r, "n").as_i64() }) ?? fail fragment.cell.error.CellError.host("COUNT answered no row")
+    n > 0
+}
+
+/// A wipe's calls (docs/api.md, Operators; the router's cell/src/wipe.rs):
+/// `view` → `{wiped, held}`, whether it holds anything; `end` →
+/// `{wiped, held}`: every table dropped and made again empty, with the
+/// row that says it was wiped, in one step (no await), and its alarm
+/// deleted. Again, it changes nothing.
+priv fn LedgerCell.wipe(me: LedgerCell, route: str) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match route {
+        "view" => js.obj([("wiped", shape.of(me.wiped.get())), ("held", shape.of(me.held()?))]),
+        "end" => {
+            let had = me.held()?
+            // one step, no await: emptied and marked, or neither
+            let sql = me.sql()
+            fragment.cell.schema.remake(sql.clone(), fragment.core.migrate.LEDGER)?
+            if !me.wiped.get() {
+                sql.exec("INSERT INTO wiped (at) VALUES (?)", [.Integer(fragment.cell.js.now_ms())]) catch { e => fail e.cell() }
+            }
+            me.wiped.set(true)
+            let left = me.held()?
+            assert !left // a wiped ledger holds nothing
+            me.state.storage().delete_alarm() catch { e => fail e.cell() }
+            me.armed.set(.None)
+            js.obj([("wiped", js.yes(true)), ("held", shape.of(had))])
+        }
+        other => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no wipe route $other"),
+    }
+}
+
+/// Fleets with levers: a capped ledger's paid calls used, every model
+/// call, operator key's call and AI step it has charged (an entry under
+/// `aig:`, `key:` or `step:`, a reservation of the releases before
+/// among them).
+priv fn LedgerCell.paid_calls_used(me: LedgerCell) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cursor = me.sql().exec("SELECT COUNT(*) AS n FROM entries WHERE substr(ref, 1, 4) IN ('aig:', 'key:') OR substr(ref, 1, 5) = 'step:'", []) catch { e => fail e.cell() }
+    let rows: Vec<std.json.Value> = cursor.to_array() catch { e => fail e.cell() }
+    (rows.get_view(0).and_then({ move r => js.at(r, "n").as_u64() }) ?? 0)
+}
+
+/// Fleets with levers: a ledger whose paid calls are capped
+/// (`TestHook::PaidCalls`) refuses one more at its gate once it has
+/// charged `max`, as a ledger at zero refuses it (an isolate trusts the
+/// gate's answer for up to a minute, so the cap is approximate by what
+/// starts in that window).
+priv fn LedgerCell.paid_calls(me: LedgerCell) needs { worker.Host } fails { Failed } {
+    assert me.cfg.test_hooks // only a fleet with levers caps paid calls
+    let .Some(max) = (me.meta(PAID_CALLS_MAX) catch { e => fail Failed.from_cell_error(e) }).and_then({ move v => nums.read_u64(v) }) else { return }
+    let used = me.paid_calls_used() catch { e => fail Failed.from_cell_error(e) }
+    if used >= max {
+        let message = "this test person's $max paid calls are used up (the hosted e2e's cap)"
+        fail Failed.Saying(fragment.core.ledger.Refused.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit }, message)
+    }
+
+}
+
+priv fn LedgerCell.test_hook(me: LedgerCell, hook: TestHook) -> worker.Response needs { worker.Host } fails { Failed } {
+    assert me.cfg.test_hooks // test hooks answer on test fleets only
+    match hook {
+        .Schema => reply(fragment.cell.schema.view(me.sql(), fragment.core.migrate.LEDGER) catch { e => fail Failed.from_cell_error(e) })?,
+        .Slow { ms } => {
+            me.slow_ms.set(std.num.min(ms, TEST_SLOW_MAX_MS))
+            reply(js.obj([("slowMs", shape.of(me.slow_ms.get()))]))?
+        }
+        .ForgetGate => {
+            forget_gate()
+            reply(js.obj([("forgot", js.yes(true))]))?
+        }
+        // the router answers it, never forwarding it here (levers.rs)
+        .GateHeard => fail Failed.from_cell_error(fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "gate-heard is the router's lever")),
+        .FailGrants { times } => {
+            me.fail_grants.set(std.num.min(times, TEST_FAIL_GRANTS_MAX))
+            reply(js.obj([("failGrants", shape.of(me.fail_grants.get()))]))?
+        }
+        .PaidCalls { max } => {
+            let max = match max {
+                .Some(max) => max,
+                .None => ((me.meta(PAID_CALLS_MAX) catch { e => fail Failed.from_cell_error(e) }).and_then({ move v => nums.read_u64(v) }) ?? 0),
+            }
+            me.set_meta(PAID_CALLS_MAX, "$max") catch { e => fail Failed.from_cell_error(e) }
+            reply(js.obj([("max", shape.of(max)), ("used", shape.of(me.paid_calls_used() catch { e => fail Failed.from_cell_error(e) }))]))?
+        }
+        .Clock { offset_ms } => {
+            me.set_meta("clock_offset", "$offset_ms") catch { e => fail Failed.from_cell_error(e) }
+            let book = me.cfg.book
+            let status = me.mutate<fragment.proto.ledger.LedgerStatus>({ mut l, s, now => .Ok(s.status(l, now, book)) })?
+            // the alarm follows the clock
+            me.armed.set(.None)
+            reply(js.obj([("offsetMs", shape.of(offset_ms)), ("month", shape.of(status.month))]))?
+        }
+        .Sweep => reply(me.swept() catch { e => fail Failed.from_cell_error(e) })?,
+        .Entries { prefix } => {
+            // a prefix compared whole: a Durable Object's SQLite refuses LIKE patterns past a few dozen bytes
+            let binds = [worker.SqlStorageValue.Integer(prefix.len().to_i64()), prefix.bound(), worker.SqlStorageValue.Integer(TEST_ENTRIES_MAX)]
+            let cursor = me.sql().exec("SELECT ref, entry FROM entries WHERE substr(ref, 1, ?) = ? ORDER BY ref LIMIT ?", binds) catch { e => fail Failed.from_oops(e) }
+            let rows: Vec<TestHookRow> = cursor.to_array() catch { e => fail Failed.from_oops(e) }
+            let entries: Vec<std.json.Value> = (rows
+                .map({ r =>
+                    let entry: std.json.Value = base.sure((try js.parse(r.entry)), "an entry is JSON the ledger wrote")
+                    js.obj([("ref", shape.of(r.r#ref)), ("entry", shape.of(entry))])
+                }))
+            reply(js.obj([("entries", shape.of(entries))]))?
+        }
+        .Totals => reply(me.mutate<fragment.core.ledger.Totals>({ mut l, _, _ => .Ok(l.totals()) })?)?,
+        .Writes => {
+            let cursor = me.sql().exec("SELECT total_changes() AS rows, (SELECT COUNT(*) FROM head) AS head", []) catch { e => fail Failed.from_oops(e) }
+            let rows: Vec<std.json.Value> = cursor.to_array() catch { e => fail Failed.from_oops(e) }
+            let row = (rows.get_view(0) ?? fail Failed.from_cell_error(fragment.cell.error.CellError.host("total_changes() answered no row")))
+            let alarm = (me.state.storage().get_alarm() catch { e => fail Failed.from_oops(e) }).is_some()
+            reply(js.obj([("rows", shape.of(js.at(row, "rows"))), ("head", shape.of(js.at(row, "head") == shape.of(1i64))), ("alarm", shape.of(alarm))]))?
+        }
+        .LoseAlarm => {
+            me.state.storage().delete_alarm() catch { e => fail Failed.from_oops(e) }
+            me.armed.set(.None)
+            reply(js.obj([("lost", js.yes(true))]))?
+        }
+        // the book it charges with: its release's (it keeps none)
+        .Book => reply(js.obj([("book", shape.of(me.cfg.book))]))?,
+        .LegacySeat { seat, seq } => {
+            let c = fragment.proto.ledger.SetSeat { id: "legacy-seat:$seq", seat, seq }
+            let book = me.cfg.book
+            let status = me.mutate<fragment.proto.ledger.LedgerStatus>({ mut l, s, now => try s.seated(mut l, c, now, book) })?
+            reply(status)?
+        }
+    }
+}
+
+priv fn done(answer: ()) -> Done {
+    let () = answer
+    Done {}
+}
+
+@derive(std.Json, shape.Serde)
+priv struct TestHookRow {
+    priv ref: str,
+    priv entry: str,
+}
+
+/// A ledger's refusal as its caller reads it: the platform's code and
+/// message, and the core's typed reason when the ledger gave one (a cell
+/// failure has none).
+pub struct LedgerError {
+    pub code: fragment.proto.ErrorCode,
+    pub message: str,
+    pub refused: Option<fragment.core.ledger.Refused>,
+}
+
+impl fragment.cell.error.ToCell for LedgerError {
+    fn cell(e: Self) -> fragment.cell.error.CellError {
+        fragment.cell.error.CellError.new(e.code, e.message)
+    }
+}
+
+pub fn LedgerError.from_refused(why: fragment.core.ledger.Refused) -> LedgerError {
+    LedgerError { code: why.code(), message: why.message(), refused: .Some(why) }
+}
+
+pub fn LedgerError.from_cell_error(e: fragment.cell.error.CellError) -> LedgerError {
+    LedgerError { code: e.code, message: e.message().clone(), refused: .None }
+}
+
+pub fn LedgerError.from_oops(e: base.Oops) -> LedgerError {
+    LedgerError.from_cell_error(e.cell())
+}
+
+/// Asks `payer`'s ledger one of its routes (from a fragment, the router,
+/// or the queue's consumer). Not reaching it is `ledger_unavailable`'s
+/// stand-in, a host failure (5xx), which a gate may treat as passing (a
+/// write, a wake); a paid call never does (`retried`, then refused).
+pub fn ask<A: shape.Serde, R: Route<A> + shape.Serde>(env: worker.Env, payer: str, request: R) -> A needs { worker.Host } fails { LedgerError } {
+    let path = fragment.cell.ledger.Route.path(request)
+    let bytes = asked(env, payer, path, shape.text(request))?
+    shape.decode_bytes<A>(bytes) catch { e => fail LedgerError.from_cell_error(fragment.cell.error.CellError.host("the ledger's answer to $path: ${js.says(e)}")) }
+}
+
+/// `ask`'s round trip, one copy for every route (the cell's Wasm is held
+/// to a budget, and a copy per route type costs it): route `path`'s
+/// answer, as bytes, or its refusal.
+pub fn asked(env: worker.Env, payer: str, path: str, move body: str) -> Vec<u8> needs { worker.Host } fails { LedgerError } {
+    assert fragment.core.ledger.org.Payer.parse(payer).is_some() // a ledger is a payer's, named as `Payer::name` names it
+    let headers = worker.Headers.new()
+    headers.set(PAYER_HEADER, payer) catch { e => fail LedgerError.from_oops(e) }
+    headers.set("content-type", "application/json") catch { e => fail LedgerError.from_oops(e) }
+    let init = worker.RequestInit.new()
+    init.with_method(worker.Method.Post)
+    init.with_headers(headers)
+    init.with_body(.Some(worker.JsValue.from_str(body)))
+    let req = worker.Request.new_with_init("https://ledger.internal$path", init) catch { e => fail LedgerError.from_oops(e) }
+    let resp = fragment.cell.routed.send(env, "LEDGER", payer, req) catch { e => fail LedgerError.from_cell_error(e) }
+    let status = resp.status_code()
+    let bytes = resp.bytes() catch { e => fail LedgerError.from_oops(e) }
+    if status == 200 {
+        return bytes
+    }
+    match (try shape.decode_bytes<Refusal>(bytes)) {
+        .Ok(r) => fail LedgerError { code: r.error, message: r.message, refused: r.refused },
+        .Err(_) => fail LedgerError.from_cell_error(fragment.cell.error.CellError.host("the ledger answered $status")),
+    }
+}
+
+/// A refusal's body: `ErrorBody` and, from the ledger, its reason.
+@derive(std.Json, shape.Serde)
+priv struct Refusal {
+    priv error: fragment.proto.ErrorCode,
+    priv message: str,
+    priv refused: Option<fragment.core.ledger.Refused>,
+}
+
+/// The gate (docs/ledger.md, "The gate"): whether `person`'s ledger lets a
+/// spend start, a `MaySpend` of theirs or a `FragmentOpen` of a fragment
+/// they own. Its answer as this isolate heard it within the minute
+/// (`fragment_core::ledger::gate`), or asked now, once, for at most
+/// `GATE_WAIT_MS`. Only the ledger's refusal stops the spend: one that does
+/// not answer in time, or answers otherwise (an outage, a deploy going
+/// out), lets it start, says so in the log, and is asked again next time
+/// (decision 62: billing never stops an agent).
+pub fn may<R: Route<Done> + shape.Serde>(env: worker.Env, person: str, question: R) needs { worker.Host } fails { LedgerError } {
+    gated(env, person, fragment.cell.ledger.Route.path(question), shape.text(question), GATE_WAIT_MS)?
+}
+
+/// A model call's gate, off its path (`fragment_core::ledger::gate::Step`):
+/// what this isolate heard of `question` within the window answers at
+/// once; a question last heard refused, longer ago, is asked first, as
+/// `may` asks; anything else lets the call start at once, and `question`
+/// is asked beside it (`after`), its answer kept for the next call. The
+/// ask beside holds nothing of the call's: a refusal it hears never stops
+/// or undoes a call already started.
+pub fn may_beside<R: Route<Done> + shape.Serde>(env: worker.Env, person: str, question: R, after: fragment.cell.later.Background) needs { worker.Host } fails { LedgerError } {
+    let (path, body) = (fragment.cell.ledger.Route.path(question), shape.text(question))
+    match GATE().with({ mut it => it.step(gate_key(person, path, body), fragment.cell.js.now_ms()) }) {
+        .Go => {},
+        .Refuse(why) => fail LedgerError.from_refused(why),
+        .AskFirst => gated(env, person, path, body, GATE_WAIT_MS)?,
+        .GoAndAsk => {
+            // its answer is kept by `gated`; a refusal is the next call's
+            after.later(.Asked { env, person: person.clone(), path, body })
+        }
+    }
+}
+
+/// `may_beside`'s question, asked past the answer (`later.Work.Asked`).
+pub fn asked_beside(env: worker.Env, person: str, path: str, move body: str) needs { worker.Host } {
+    let _ = try gated(env, person, path, body, BESIDE_WAIT_MS)
+}
+
+/// A gate question's key in the isolate's cache.
+priv fn gate_key(person: str, path: str, body: str) -> str {
+    "$person $path $body"
+}
+
+/// What this isolate's gate heard for `person` within the window
+/// (`gate-heard`): whether it holds a refusal, and an allowance.
+pub fn gate_heard(person: str) -> std.json.Value needs { worker.Host } {
+    let heard = GATE().with({ mut it => it.heard_for(person, fragment.cell.js.now_ms()) })
+    js.obj([("refused", shape.of(heard.any({ a => a.is_err() }))), ("allowed", shape.of(heard.any({ a => a.is_ok() })))])
+}
+
+/// `may`, one copy for both questions: route `path` with `body`, the
+/// ledger waited on for at most `wait_ms`.
+priv fn gated(env: worker.Env, person: str, path: str, move body: str, wait_ms: u64) needs { worker.Host } fails { LedgerError } {
+    let key = gate_key(person, path, body)
+    let now = fragment.cell.js.now_ms()
+    match GATE().with({ mut it => it.fresh(key, now) }) {
+        .Some(.Ok(_)) => return,
+        .Some(.Err(why)) => fail LedgerError.from_refused(why),
+        .None => {}
+    }
+    // what the ledger said, and its refusal as it said it (its message)
+    let (heard, said): (Option<Result<(), fragment.core.ledger.Refused>>, Option<LedgerError>) = match worker.select({ => try asked(env, person, path, body.clone()) }, { => worker.Delay.from(std.time.millis(wait_ms.to_i64())) }) {
+        // the routes answer `{}` when they allow it
+        .Left(.Ok(_)) => (.Some(.Ok(())), .None),
+        .Left(.Err(e)) => if e.refused is .Some(why) {
+            (.Some(.Err(why.clone())), .Some(e.clone()))
+        } else {
+            worker.console_error(shape.text(js.obj([("event", js.text("ledger.gate-unknown")), ("path", shape.of(path)), ("error", shape.of(e.code))])))
+            (.None, .None)
+        }
+        .Right(_) => {
+            worker.console_error(shape.text(js.obj([
+                ("event", js.text("ledger.gate-unknown")),
+                ("path", shape.of(path)),
+                ("message", shape.of("no answer in $wait_ms ms")),
+            ])))
+            (.None, .None)
+        }
+    }
+    GATE().with({ mut it => it.heard(key, heard, now)? }) catch { why => fail (said ?? LedgerError.from_refused(why)) }
+}
+
+/// Forgets every answer this isolate's gate heard (a test fleet's
+/// `forget-standing` lever).
+pub fn forget_gate() needs { worker.Host } {
+    GATE().with({ mut it => it.forget() })
+}

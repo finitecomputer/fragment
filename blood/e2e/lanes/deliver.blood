@@ -1,0 +1,892 @@
+/// Deliveries and AI (slice F): web push from mutations and jobs through
+/// the delivery queue to a push service that checks VAPID and decrypts as
+/// a browser would; subscriptions that are gone, retries, the dead-letter
+/// report; and AI as a job's steps: text through the model
+/// route, and images and videos on its transport (all the Workers AI
+/// fake, a lower rung at the vendor boundary), generated images and videos
+/// stored as files, and the calories template's text step. What each paid
+/// step costs is the ledger section's; a video's charge is checked here.
+namespace fragment.e2e.lanes.deliver
+
+priv const MEDIA_APP: [u8; 1940] = EMBED_MEDIA_MJS
+priv const MEDIA_JSON: [u8; 453] = EMBED_MEDIA_JSON
+/// How long the slow push receiver takes to answer: well past the 2 s a
+/// delivery beside it in the batch must land within.
+priv const SLOW_RECEIVER: u64 = os.secs(4)
+
+/// The image model's calls, in order.
+priv fn images(s: fragment.e2e.Suite) -> Vec<fragment.fakes.workers_ai.AiCall> fails { base.Oops } {
+    s.ai()?.calls().filter({ c => c.model == fragment.core.media.IMAGE_MODEL })
+}
+
+priv fn events(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> str needs { e2e.All } {
+    ((try api.signed(keys, "GET", "/api/f/$name/events?since=0", .None)).map({ move r => r.text }).ok() ?? "")
+}
+
+priv fn push_site(api: fragment.e2e.api.Api, name: str, view: str, path: str, body: Option<std.json.Value>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call {
+        method: if body.is_some() { "POST" } else { "GET" },
+        url: "${api.site_url(name, path)}?view=$view",
+        body: body.clone().map({ move b => std.bytes.of_str("${std.json.encode(b)}") }),
+        content_type: .Some("application/json"),
+        ..fragment.e2e.api.Call.default()
+    })?
+}
+
+priv fn push_subscribe(api: fragment.e2e.api.Api, name: str, view: str, s: fragment.e2e.Suite, id: str, who: str, seed: u8) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let sub = s.push()?.subscribe(id, seed)
+    push_site(api, name, view, "__push-sub", .Some(js.obj([
+        ("who", js.of(who)),
+        ("endpoint", js.of(sub.endpoint)),
+        ("p256dh", js.of(sub.p256dh)),
+        ("auth", js.of(sub.auth)),
+    ])))?
+}
+
+priv fn push_sentinel(s: fragment.e2e.Suite, who: str) -> bool needs { e2e.All } fails { base.Oops } {
+    s.push()?.received(who).any({ p => js.at(p, "title") == js.text("sentinel") })
+}
+
+priv fn push_pushed(title: str) -> std.json.Value {
+    js.obj([("title", js.of(title)), ("body", js.text("from a mutation"))])
+}
+
+/// `{:?}` of when something landed, in the clock's nanoseconds.
+priv fn after_said(d: Option<u64>) -> str {
+    match d {
+        .Some(ns) => "Some(${base.quoted_time(std.time.nanos(ns))})",
+        .None => "None",
+    }
+}
+
+priv fn pushes_are(who: str, s: fragment.e2e.Suite) -> bool fails { base.Oops } {
+    s.push()?.received(who) == [push_pushed("hello"), push_pushed("sentinel")]
+}
+
+// the outbox: a record or a push whose queue send fails is still
+// delivered, since it was written down with what caused it
+priv fn push_fail_queue(api: fragment.e2e.api.Api, name: str, times: u32) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("fail-deliveries")), ("times", js.of(times))])))?
+}
+
+// an outage is one event: the second failed send finds the first row
+// still waiting (one lookup a drain), and says nothing more
+priv fn push_deferred(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> u64 needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/f/$name/events?tail=200", .None)).map({ move r => std.text.count(r.text, "\"delivery.deferred\"") }).ok() ?? 0)
+}
+
+// a push subscription ends with its subscriber's standing: a member
+// removed, then everyone who is no member once it is members only
+priv fn push_queued(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, wait: u64, id: str, who: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.op(owner, name, "announce", id, js.obj([("who", js.of(who)), ("title", js.text("standing"))]))?
+    js.at(js.at(fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait), "output"), "queued").clone()
+}
+
+pub fn push(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("push", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let owner = api.person()?
+    let name = s.named(api, owner, "push")?
+    let c = s.create(api, owner, name)?
+    fragment.e2e.lanes.app.ship(s, c, MEDIA_APP, MEDIA_JSON)?
+    let view = "${(js.at(c, "viewToken").as_str() ?? "")}"
+    let wait = os.secs(30)
+
+    let r = push_site(api, name, view, "__push-key", .None)?
+    s.ok("the fragment has a VAPID key for browsers", r.status == 200 && (js.at(r.body, "key").as_str() is .Some(k) && k.len() == 87), r)
+    let again = push_site(api, name, view, "__push-key", .None)?
+    s.ok("and keeps it", js.at(again.body, "key") == js.at(r.body, "key"), again)
+    let r = push_site(api, name, view, "__sw.js", .None)?
+    s.ok("the service worker is served", r.status == 200 && r.header("content-type").starts_with("text/javascript") && r.text.contains("showNotification"), r)
+    let r = push_subscribe(api, name, view, s, "a", "team", 3)?
+    s.ok("a page subscribes, tagged with a who", r.status == 200 && js.at(r.body, "who") == js.text("team"), r)
+    push_subscribe(api, name, view, s, "b", "solo", 5)?
+    let r = push_site(api, name, view, "__push-sub", .Some(js.obj([
+        ("who", js.text("x")),
+        ("endpoint", js.of("${s.push()?.url}/push/z")),
+        ("p256dh", js.text("nope")),
+        ("auth", js.text("nope")),
+    ])))?
+    s.ok("a subscription with bad keys is refused", r.status == 400, r)
+    let sub = s.push()?.subscribe(s.name("push-for-someone"), 9)
+    let r = push_site(api, name, view, "__push-sub", .Some(js.obj([
+        ("who", js.text("npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6")),
+        ("endpoint", js.of(sub.endpoint)),
+        ("p256dh", js.of(sub.p256dh)),
+        ("auth", js.of(sub.auth)),
+    ])))?
+    s.ok("a who that names an identity is that identity's own: a link holder subscribes for no one (403)", r.status == 403, r)
+
+    // a mutation pushes to everyone, once it commits, once
+    let r = api.op(owner, name, "notify_all", "n1", js.obj([("title", js.text("hello"))]))?
+    s.ok("a mutation's push is queued as it commits", r.status == 200, r)
+    let both = s.eventually(wait, { => s.push()?.received("a").len() == 1 && s.push()?.received("b").len() == 1 })
+    s.ok(
+        "both browsers get it, signed and decrypted",
+        both && js.of(s.push()?.received("a")[0]) == js.obj([("title", js.text("hello")), ("body", js.text("from a mutation"))]) && s.push()?.refused().is_empty(),
+        "${e2e.debug(s.push()?.received("a"))} ${e2e.debug(s.push()?.received("b"))} refused ${e2e.debug(s.push()?.refused())}",
+    )
+    // the replay, then a sentinel push through the same queue: once the
+    // sentinel has landed, a second push of the replay would have too
+    let r = api.op(owner, name, "notify_all", "n1", js.obj([("title", js.text("hello"))]))?
+    api.op(owner, name, "notify_all", "n1-sentinel", js.obj([("title", js.text("sentinel"))]))?
+    let landed = s.eventually(wait, { => push_sentinel(s, "a")? && push_sentinel(s, "b")? })
+    s.ok(
+        "a replay pushes nothing again",
+        js.at(r.body, "replayed") == js.yes(true) && landed && pushes_are("a", s)? && pushes_are("b", s)?,
+        "${e2e.debug(s.push()?.received("a"))} ${e2e.debug(s.push()?.received("b"))}",
+    )
+
+    // a job pushes to one tag
+    let (a0, b0) = (s.push()?.received("a").len(), s.push()?.received("b").len())
+    let r = api.op(owner, name, "announce", "j1", js.obj([("who", js.text("team")), ("title", js.text("team only"))]))?
+    let run = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    s.ok("a job's push step answers how many it queued", js.at(js.at(run, "output"), "queued") == js.of(1i64), run)
+    s.ok("only that tag gets it", s.eventually(wait, { => s.push()?.received("a").len() == a0 + 1 }) && s.push()?.received("b").len() == b0, "")
+
+    // a subscription that is gone is dropped; a failing one is retried
+    s.push()?.forget("b")
+    api.op(owner, name, "notify_all", "n2", js.obj([("title", js.text("second"))]))?
+    let dropped = s.eventually(wait, { => events(api, owner, name).contains("push.gone") })
+    s.ok("a push service's 410 drops the subscription", dropped, "")
+    let r = api.op(owner, name, "announce", "j2", js.obj([("who", js.text("*")), ("title", js.text("after the drop"))]))?
+    let run = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    s.ok("then only the live subscription is pushed to", js.at(js.at(run, "output"), "queued") == js.of(1i64), run)
+    // that push lands first (its run may finish before it does): the next
+    // count is the flaky push's alone
+    s.eventually(wait, { => s.push()?.received("a").any({ p => js.at(p, "title") == js.text("after the drop") }) })
+    s.push()?.fail("a", 2)
+    let before = s.push()?.received("a").len()
+    api.op(owner, name, "notify_all", "n3", js.obj([("title", js.text("flaky"))]))?
+    let landed = s.eventually(os.secs(60), { => s.push()?.received("a").len() == before + 1 })
+    s.ok("a push service's 503 is retried until it lands", landed && (seq.last(s.push()?.received("a")) is .Some(p) && js.at(p, "title") == js.text("flaky")), "${e2e.debug(s.push()?.received("a"))}")
+
+    let r = api.signed(owner, "POST", "/api/f/$name/subscriptions", .Some(js.obj([("channel", js.text("news")), ("url", js.of("${s.push()?.url}/notify"))])))?
+    s.ok("a member subscribes a URL to a channel", r.status == 200, r)
+    let r = push_fail_queue(api, name, 1)?
+    s.ok("(the test fleet fails the next queue send)", r.status == 200, r)
+    api.op(owner, name, "headline", "h1", js.obj([("text", js.text("past a failed queue"))]))?
+    let arrived = s.eventually(wait, { => s.push()?.notified().any({ f => js.at(f, "type") == js.text("record") && js.at(js.at(js.at(f, "record"), "body"), "text") == js.text("past a failed queue") }) })
+    let deferred = events(api, owner, name).contains("delivery.deferred")
+    s.ok("a record whose queue send failed still reaches its subscriber, from the outbox", arrived && deferred, "deferred: $deferred")
+    let before = s.push()?.received("a").len()
+    push_fail_queue(api, name, 1)?
+    api.op(owner, name, "notify_all", "n4", js.obj([("title", js.text("past a failed queue"))]))?
+    let pushed = s.eventually(wait, { => s.push()?.received("a").len() == before + 1 })
+    s.ok("a push whose queue send failed still reaches the browser", pushed && seq.last(s.push()?.received("a")) == .Some(js.obj([("title", js.text("past a failed queue")), ("body", js.text("from a mutation"))])), "${e2e.debug(s.push()?.received("a"))}")
+    let before = push_deferred(api, owner, name)
+    push_fail_queue(api, name, 2)?
+    api.op(owner, name, "headline", "o1", js.obj([("text", js.text("outage one"))]))?
+    api.op(owner, name, "headline", "o2", js.obj([("text", js.text("outage two"))]))?
+    let both = s.eventually(wait, { =>
+        let frames = s.push()?.notified()
+        frames.any({ f => js.at(js.at(js.at(f, "record"), "body"), "text") == js.text("outage one") }) && frames.any({ f => js.at(js.at(js.at(f, "record"), "body"), "text") == js.text("outage two") })
+    })
+    let after = push_deferred(api, owner, name)
+    s.ok("two deliveries that wait through one outage say so once", both && after == before + 1, "arrived $both; deferred events $before then $after")
+
+    // a batch goes out together: a receiver that takes 4 seconds to
+    // answer holds up only its own delivery, and one queued behind it in
+    // the same batch lands at once
+    push_subscribe(api, name, view, s, "slow", "race", 11)?
+    push_subscribe(api, name, view, s, "fast", "race", 13)?
+    s.push()?.slow("slow", SLOW_RECEIVER)
+    let r = api.op(owner, name, "notify_all", "race", js.obj([("title", js.text("side by side"))]))?
+    let queued = clock.now()
+    let fast = s.eventually(os.secs(12), { => !s.push()?.landed("fast").is_empty() })
+    let fast_after = s.push()?.landed("fast").get_view(0).map({ move t => t.saturating_sub(queued) })
+    os.line("      the fast delivery landed ${after_said(fast_after)} after the push was queued")
+    s.ok(
+        "a delivery in the same batch as one that takes 4 seconds still lands within 2 seconds",
+        r.status == 200 && fast && (fast_after is .Some(d) && d < os.secs(2)),
+        "$r; the fast one landed after ${after_said(fast_after)}",
+    )
+    let slow = s.eventually(os.secs(30), { => !s.push()?.landed("slow").is_empty() })
+    let slow_after = s.push()?.landed("slow").get_view(0).map({ move t => t.saturating_sub(queued) })
+    s.ok(
+        "and the slow one lands once it answers, once",
+        slow && (slow_after is .Some(d) && d >= SLOW_RECEIVER) && s.push()?.received("slow") == [js.obj([("title", js.text("side by side")), ("body", js.text("from a mutation"))])],
+        "the slow one landed after ${after_said(slow_after)}: ${e2e.debug(s.push()?.received("slow"))}",
+    )
+
+    let r = push_site(api, name, view, "__push-unsub", .Some(js.obj([("endpoint", js.of("${s.push()?.url}/push/a"))])))?
+    s.ok("a page unsubscribes by its endpoint", r.status == 200 && js.at(r.body, "removed") == js.of(1i64), r)
+
+    // out of retries: the dead-letter queue reports to the fragment
+    push_subscribe(api, name, view, s, "c", "doomed", 7)?
+    s.push()?.fail("c", 1000)
+    api.op(owner, name, "announce", "j3", js.obj([("who", js.text("doomed")), ("title", js.text("never"))]))?
+    let failed = s.eventually(os.secs(120), { => events(api, owner, name).contains("delivery.failed") })
+    s.ok("a delivery out of retries is reported in the event log", failed, "")
+
+    let member = api.person()?
+    api.share(name, member.pubkey_hex(), "viewer")?
+    let cookie = "fragment_site=${fragment.e2e.lanes.signin.site_cookie(api, api.sign_in(fragment.e2e.api.Api.email_of(member))?, name)?}"
+    let sub = s.push()?.subscribe(s.name("push-member"), 15)
+    let r = api.call(fragment.e2e.api.Call {
+        method: "POST",
+        url: api.site_url(name, "__push-sub"),
+        body: .Some(std.bytes.of_str("${e2e.said(js.obj([
+            ("who", js.text("member")),
+            ("endpoint", js.of(sub.endpoint)),
+            ("p256dh", js.of(sub.p256dh)),
+            ("auth", js.of(sub.auth)),
+        ]))}")),
+        content_type: .Some("application/json"),
+        cookie: .Some(cookie),
+        ..fragment.e2e.api.Call.default()
+    })?
+    let before = push_queued(api, owner, name, wait, "m1", "member")?
+    let gone = api.signed(owner, "DELETE", "/api/f/$name/members/${fragment.core.npub.encode(member.pubkey_hex())}", .None)?
+    let after = push_queued(api, owner, name, wait, "m2", "member")?
+    s.ok(
+        "a member's page subscribes to pushes; removed, their subscription goes with them: a push to their tag reaches no one",
+        r.status == 200 && before == js.of(1i64) && gone.status == 200 && after == js.of(0i64),
+        js.obj([("sub", js.of(r.body)), ("before", js.of(before)), ("removed", js.of(gone.status)), ("after", js.of(after))]),
+    )
+    let before = push_queued(api, owner, name, wait, "r1", "race")?
+    let private = api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    let after = push_queued(api, owner, name, wait, "r2", "race")?
+    s.ok(
+        "made members only, the link holders' push subscriptions go: a push to their tag reaches no one",
+        before == js.of(2i64) && private.status == 200 && after == js.of(0i64),
+        js.obj([("before", js.of(before)), ("private", js.of(private.status)), ("after", js.of(after))]),
+    )
+
+}
+
+priv fn ai_run(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, wait: u64, id: str, op: str, input: std.json.Value) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.op(owner, name, op, id, input.clone())?
+    fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+}
+
+// a run with no charge (no call made, or none charged) names no cost
+priv fn ai_cost(r: std.json.Value) -> i64 {
+    (js.at(r, "costMicros").as_i64() ?? 0)
+}
+
+pub fn ai(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("ai", [fragment.e2e.needs.Need.Fakes]) {
+        return
+    }
+    let owner = api.person()?
+    let name = s.named(api, owner, "ai")?
+    let c = s.create(api, owner, name)?
+    fragment.e2e.lanes.app.ship(s, c, MEDIA_APP, MEDIA_JSON)?
+    let repo = "${(js.at(c, "repo").as_str() ?? "")}"
+    let wait = os.secs(40)
+    // tools, drafts, and streams held open (ai_tools.rs)
+    fragment.e2e.lanes.ai_tools.text_tools(mut s, api, wait)?
+
+    let r = ai_run(api, owner, name, wait, "t1", "summarize", js.obj([("text", js.text("the meeting notes"))]))?
+    s.ok(
+        "a job's text step answers the model's text, on the model its tier names",
+        js.at(js.at(r, "output"), "text") == js.text("echo: the meeting notes") && js.at(js.at(r, "output"), "model") == js.text("@cf/zai-org/glm-5.3") && js.at(js.at(r, "output"), "tier") == js.text("medium"),
+        r,
+    )
+    let call = seq.last(s.ai()?.calls())
+    s.ok(
+        "the model route sent its input bounded: the job's reasoning effort as given (high is one GLM takes), its tokens capped",
+        (call is .Some(c) && c.model == "@cf/zai-org/glm-5.3" && js.at(c.body, "reasoning_effort") == js.text("high") && js.at(c.body, "max_tokens") == js.of(16_384i64) && c.body.get_view("model").is_none()),
+        called(call),
+    )
+    let r = ai_run(api, owner, name, wait, "t-high", "summarize_high", js.obj([("text", js.text("the high tier"))]))?
+    s.ok("a step naming no route of the deployment's (high) is refused, naming its routes", js.at(r, "status") == js.text("held") && (js.at(r, "error").as_str() is .Some(e) && e.contains("model names one of this deployment's routes: cheap, medium, ${fragment.e2e.THIRD_ROUTE}")), r)
+
+    let r = ai_run(api, owner, name, wait, "i1", "draw", js.obj([("prompt", js.text("a lighthouse")), ("path", js.text("art/lighthouse.jpg"))]))?
+    s.ok(
+        "an image step writes the model's JPEG to main",
+        js.at(js.at(r, "output"), "path") == js.text("art/lighthouse.jpg") && js.at(js.at(r, "output"), "mediaType") == js.text("image/jpeg") && s.file_at(repo, "main", "art/lighthouse.jpg")? == .Some(fragment.fakes.workers_ai.image_bytes("a lighthouse")),
+        r,
+    )
+    let call = seq.last(images(s)?)
+    s.ok(
+        "drawn by FLUX.1 [schnell] on the model route's transport: the catalog's input (4 steps unless named), the payer by an opaque id",
+        (call is .Some(c) && js.of(c.body) == js.obj([("prompt", js.text("a lighthouse")), ("steps", js.of(4i64))]) && (js.at(c.metadata, "user_id").as_str() is .Some(u) && u.len() == 16)),
+        called(call),
+    )
+    let mid = fragment.fakes.workers_ai.image_bytes("a mid harbour")
+    let r = ai_run(api, owner, name, wait, "i-mid", "draw", js.obj([("prompt", js.text("a mid harbour")), ("path", js.text("art/harbour.jpg")), ("steps", js.of(8i64))]))?
+    s.ok(
+        "a 300 KiB image, past an app's write limit and under a blob's size, is kept in git (bug 1), drawn at the steps the job named",
+        js.at(r, "status") == js.text("succeeded") && s.file_at(repo, "main", "art/harbour.jpg")? == .Some(mid) && (seq.last(images(s)?) is .Some(c) && js.at(c.body, "steps") == js.of(8i64)),
+        r,
+    )
+    let big = fragment.fakes.workers_ai.image_bytes("a large mural")
+    let r = ai_run(api, owner, name, wait, "i2", "draw", js.obj([("prompt", js.text("a large mural")), ("path", js.text("art/mural.jpg"))]))?
+    let pointer = fragment.core.blob.parse((s.file_at(repo, "main", "art/mural.jpg")? ?? []))
+    s.ok(
+        "a large image is a blob, its pointer in git",
+        js.at(r, "status") == js.text("succeeded") && (pointer is .Some(p) && p.sha256 == fragment.core.blob.sha256_hex(big) && p.size == big.len()),
+        r,
+    )
+    let r = api.signed(owner, "GET", "/api/f/$name/file?path=art/mural.jpg", .None)?
+    s.ok("and its bytes are served", r.status == 200 && r.bytes == big, "${r.status} ${r.bytes.len()} bytes")
+
+    // refused before any call: nothing is reserved, nothing reaches the model
+    let drawn = images(s)?.len()
+    let png = ai_run(api, owner, name, wait, "i-png", "draw", js.obj([("prompt", js.text("a lighthouse")), ("path", js.text("art/lighthouse.png"))]))?
+    let model = ai_run(api, owner, name, wait, "i-model", "draw", js.obj([
+        ("prompt", js.text("a lighthouse")),
+        ("path", js.text("art/l.jpg")),
+        ("model", js.text("google/gemini-3.1-flash-lite-image")),
+    ]))?
+    let steps = ai_run(api, owner, name, wait, "i-steps", "draw", js.obj([("prompt", js.text("a lighthouse")), ("path", js.text("art/l.jpg")), ("steps", js.of(9i64))]))?
+    s.ok(
+        "an image to a path no JPEG's (bug 5), naming a model, or past 8 steps is refused, saying why, before any call",
+        js.at(png, "status") == js.text("held") && (js.at(png, "error").as_str() is .Some(e) && e.contains("ends in .jpg or .jpeg"))
+            && js.at(model, "status") == js.text("held") && (js.at(model, "error").as_str() is .Some(e) && e.contains("unknown field `model`"))
+            && js.at(steps, "status") == js.text("held") && (js.at(steps, "error").as_str() is .Some(e) && e.contains("steps is 1 to 8"))
+            && images(s)?.len() == drawn && [png.clone(), model.clone(), steps.clone()].all({ r => ai_cost(r) == 0 }),
+        js.list([js.of(png), js.of(model), js.of(steps)]),
+    )
+
+    videos(mut s, api, owner, name, repo, wait)?
+
+    s.ai()?.fail_next([503])
+    let calls = s.ai()?.calls().len()
+    let r = ai_run(api, owner, name, wait, "t2", "summarize", js.obj([("text", js.text("again"))]))?
+    let tried: Vec<str> = seq.map(s.ai()?.calls()[calls..], { c => c.model.clone() })
+    s.ok(
+        "a text step whose model answers 503 is answered by the fallback model, once, and costs the fallback's call",
+        js.at(js.at(r, "output"), "text") == js.text("echo: again") && js.at(js.at(r, "output"), "model") == js.text("@cf/thinkingmachines/inkling-2-small") && tried == ["@cf/zai-org/glm-5.3", "@cf/thinkingmachines/inkling-2-small"] && ai_cost(r) > 0,
+        js.obj([("run", js.of(r)), ("tried", js.of(tried))]),
+    )
+    s.ai()?.fail_next([503])
+    let r = ai_run(api, owner, name, wait, "i3", "draw", js.obj([("prompt", js.text("a harbour at dusk")), ("path", js.text("art/dusk.jpg"))]))?
+    s.ok("the image model's 503 is retried", js.at(r, "status") == js.text("succeeded") && s.file_at(repo, "main", "art/dusk.jpg")? == .Some(fragment.fakes.workers_ai.image_bytes("a harbour at dusk")), r)
+    s.ai()?.fail_next([400])
+    let r = ai_run(api, owner, name, wait, "i4", "draw", js.obj([("prompt", js.text("refused")), ("path", js.text("art/none.jpg"))]))?
+    s.ok("its refusal holds the run, saying so, and charges nothing", js.at(r, "status") == js.text("held") && (js.at(r, "error").as_str() is .Some(e) && e.contains("the model answered 400")) && ai_cost(r) == 0, r)
+    let said = fragment.e2e.lanes.ledger.logged(s, "ledger.unknown-usage")
+    let r = ai_run(api, owner, name, wait, "i5", "draw", js.obj([("prompt", js.text("a png")), ("path", js.text("art/junk.jpg"))]))?
+    let loud = s.eventually(wait, { => fragment.e2e.lanes.ledger.logged(s, "ledger.unknown-usage") > said })
+    s.ok(
+        "an answer that is no JPEG is refused, saying why, and nothing is written; what it drew is unknown, so it is charged nothing, said aloud",
+        js.at(r, "status") == js.text("held") && (js.at(r, "error").as_str() is .Some(e) && e.contains("not a JPEG")) && s.file_at(repo, "main", "art/junk.jpg")?.is_none() && ai_cost(r) == 0 && loud,
+        r,
+    )
+    decisions(mut s, api, owner, name, wait)?
+    calories(mut s, api, wait)?
+}
+
+priv fn videos_run(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, wait: u64, id: str, input: std.json.Value) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.op(owner, name, "film", id, input.clone())?
+    fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+}
+
+priv fn videos_made(s: fragment.e2e.Suite) -> Vec<fragment.fakes.workers_ai.AiCall> needs { e2e.All } fails { base.Oops } {
+    s.ai()?.calls().filter({ c => c.model == fragment.core.media.VIDEO_MODEL })
+}
+
+/// A call as the fake took it, for a failure's detail.
+priv fn called(call: Option<fragment.fakes.workers_ai.AiCall>) -> std.json.Value {
+    match call {
+        .Some(c) => js.obj([("model", js.of(c.model)), ("body", c.body.clone()), ("metadata", c.metadata.clone()), ("authorized", js.yes(c.authorization.is_some()))]),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn videos_cost(r: std.json.Value) -> i64 {
+    (js.at(r, "costMicros").as_i64() ?? 0)
+}
+
+priv fn videos_price(resolution: str, ms: u64) -> i64 {
+    match (try fragment.core.price.book.PriceBook.defaults().price(fragment.core.price.usage.Usage.Tokens { model: "alibaba/hh1-t2v@$resolution", input: 0, cached_input: 0, cache_write: 0, output: ms })) {
+        .Ok(p) => p.charge,
+        .Err(_) => -1,
+    }
+}
+
+// the ledger's charges of one run's steps (one a step, whatever attempt made it)
+priv fn videos_paid(api: fragment.e2e.api.Api, owner_id: str, name: str, r: std.json.Value) -> Vec<std.json.Value> needs { e2e.All } {
+    let marker = "/run/${std.json.encode(js.at(r, "id"))}/step/"
+    (fragment.e2e.lanes.ledger.entries(api, owner_id, "step:$name@").filter({ e => (js.at(e, "ref").as_str() is .Some(r) && r.contains(marker)) }))
+}
+
+/// Videos (docs/api.md, AI): HappyHorse 1.0 from Cloudflare's model
+/// catalog, on the model route's transport (the Workers AI fake, which
+/// answers its URL and serves its MP4), in meatproxy's shape, written to
+/// `main` as an image is, and charged its seconds at its resolution's price
+/// once its call answers, by one receipt whatever retries.
+priv fn videos(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, repo: str, wait: u64) needs { e2e.All } fails { base.Oops } {
+    let owner_id = api.identity(owner)?
+
+    let waves = fragment.fakes.workers_ai.video_bytes("waves", 6)
+    let r = videos_run(api, owner, name, wait, "v1", js.obj([("prompt", js.text("waves")), ("path", js.text("video/waves.mp4"))]))?
+    let pointer = fragment.core.blob.parse((s.file_at(repo, "main", "video/waves.mp4")? ?? []))
+    // its version (FIN-340): the commit that wrote it, main's tip
+    let output = js.at(r, "output").clone()
+    let commit = "${(js.at(output, "commit").as_str() ?? "")}"
+    let _ = js.drop(mut output, "commit")
+    s.ok(
+        "a video step in meatproxy's shape (a prompt, a path, six seconds) writes the model's MP4 to main as a blob, its pointer in git, and answers its path, size, hash, version, type and length",
+        js.at(r, "status") == js.text("succeeded")
+            && js.of(output) == js.obj([
+                ("path", js.text("video/waves.mp4")),
+                ("size", js.of(waves.len())),
+                ("sha256", js.of(fragment.core.blob.sha256_hex(waves))),
+                ("mediaType", js.text("video/mp4")),
+                ("lengthMs", js.of(6_000i64)),
+            ])
+            && s.head(repo, "main")? == .Some(commit)
+            && (pointer is .Some(p) && p.sha256 == fragment.core.blob.sha256_hex(waves) && p.size == waves.len()),
+        r,
+    )
+    let served = api.signed(owner, "GET", "/api/f/$name/file?path=video/waves.mp4", .None)?
+    s.ok("and its bytes are served", served.status == 200 && served.bytes == waves, "${served.status} ${served.bytes.len()} bytes")
+    let call = seq.last(videos_made(s)?)
+    s.ok(
+        "made by HappyHorse 1.0 on the model route's transport: the catalog's input (720P and 16:9 unless named, no watermark), the payer by an opaque id",
+        (call is .Some(c) && js.of(c.body) == js.obj([
+            ("prompt", js.text("waves")),
+            ("duration", js.of(6i64)),
+            ("resolution", js.text("720P")),
+            ("ratio", js.text("16:9")),
+            ("watermark", js.yes(false)),
+        ]) && (js.at(c.metadata, "user_id").as_str() is .Some(u) && u.len() == 16)),
+        called(call),
+    )
+    s.eventually(wait, { => !videos_paid(api, owner_id, name, r).is_empty() })
+    let receipts = videos_paid(api, owner_id, name, r)
+    s.ok(
+        "charged its six seconds at 720P's price a second ($0.14), once, by its step's receipt",
+        videos_cost(r) == videos_price("720P", 6_000) && receipts.len() == 1 && fragment.e2e.lanes.ledger.charged(receipts[0]) == .Some(videos_cost(r)),
+        js.obj([("run", js.of(r)), ("receipts", js.of(receipts)), ("price", js.of(videos_price("720P", 6_000)))]),
+    )
+
+    let boat = fragment.fakes.workers_ai.video_bytes("a small boat", 6)
+    let r = videos_run(api, owner, name, wait, "v-1080", js.obj([
+        ("prompt", js.text("a small boat")),
+        ("path", js.text("video/boat.mp4")),
+        ("resolution", js.text("1080p")),
+        ("aspect_ratio", js.text("9:16")),
+    ]))?
+    s.ok(
+        "a small video at 1080p and 9:16 is kept in git, made at what the job named, and charged at 1080P's price ($0.28 a second)",
+        js.at(r, "status") == js.text("succeeded")
+            && s.file_at(repo, "main", "video/boat.mp4")? == .Some(boat)
+            && (seq.last(videos_made(s)?) is .Some(c) && js.at(c.body, "resolution") == js.text("1080P") && js.at(c.body, "ratio") == js.text("9:16"))
+            && videos_cost(r) == videos_price("1080P", 6_000),
+        r,
+    )
+
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("fail-after-paid")), ("times", js.of(1i64))])))?
+    let before = videos_made(s)?.len()
+    let r = videos_run(api, owner, name, wait, "v-retry", js.obj([("prompt", js.text("a tide")), ("path", js.text("video/tide.mp4"))]))?
+    s.eventually(wait, { => !videos_paid(api, owner_id, name, r).is_empty() })
+    let receipts = videos_paid(api, owner_id, name, r)
+    s.ok(
+        "a step that fails after its paid call is tried again, reads the video at the URL it kept, and never makes it again nor charges it again",
+        js.at(r, "status") == js.text("succeeded")
+            && videos_made(s)?.len() == before + 1
+            && s.file_at(repo, "main", "video/tide.mp4")?.is_some()
+            && receipts.len() == 1
+            && videos_cost(r) == videos_price("720P", 6_000),
+        js.obj([("run", js.of(r)), ("made", js.of(videos_made(s)?.len() - before)), ("receipts", js.of(receipts))]),
+    )
+
+    // an answer lost before its try heard it (a restart, a broken try) is
+    // never asked for again in its attempt; a replay asks once more
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("lose-video-answers")), ("times", js.of(1i64))])))?
+    let (before, said) = (videos_made(s)?.len(), fragment.e2e.lanes.ledger.logged(s, "ledger.unknown-usage"))
+    let lost = videos_run(api, owner, name, wait, "v-lost", js.obj([("prompt", js.text("a lost reel")), ("path", js.text("video/lost.mp4"))]))?
+    let loud = s.eventually(wait, { => fragment.e2e.lanes.ledger.logged(s, "ledger.unknown-usage") > said })
+    s.ok(
+        "a step whose video's answer was lost is tried again without asking the model again: it is held, saying to replay, nothing written, charged nothing, said aloud",
+        js.at(lost, "status") == js.text("held")
+            && (js.at(lost, "error").as_str() is .Some(e) && e.contains("never came back") && e.contains("replay"))
+            && videos_made(s)?.len() == before + 1
+            && videos_cost(lost) == 0
+            && videos_paid(api, owner_id, name, lost).is_empty()
+            && loud
+            && s.file_at(repo, "main", "video/lost.mp4")?.is_none(),
+        js.obj([("run", js.of(lost)), ("made", js.of(videos_made(s)?.len() - before))]),
+    )
+    let id = (js.at(lost, "id").as_i64() ?? 0)
+    api.signed(owner, "POST", "/api/f/$name/replay", .Some(js.obj([("run", js.of(id))])))?
+    let again = fragment.e2e.lanes.jobs.settle(api, owner, name, id, ["succeeded"], wait)
+    s.eventually(wait, { => !videos_paid(api, owner_id, name, again).is_empty() })
+    let receipts = videos_paid(api, owner_id, name, again)
+    s.ok(
+        "its replay asks the model once more, writes the video, and is charged for it once",
+        js.at(again, "status") == js.text("succeeded")
+            && videos_made(s)?.len() == before + 2
+            && s.file_at(repo, "main", "video/lost.mp4")?.is_some()
+            && receipts.len() == 1
+            && videos_cost(again) == videos_price("720P", 6_000),
+        js.obj([("run", js.of(again)), ("made", js.of(videos_made(s)?.len() - before)), ("receipts", js.of(receipts))]),
+    )
+
+    s.ai()?.fail_next([503])
+    let before = videos_made(s)?.len()
+    let r = videos_run(api, owner, name, wait, "v-503", js.obj([("prompt", js.text("a storm")), ("path", js.text("video/storm.mp4"))]))?
+    s.ok("the video model's 503 is retried", js.at(r, "status") == js.text("succeeded") && videos_made(s)?.len() == before + 2 && videos_cost(r) == videos_price("720P", 6_000), r)
+
+    // refused before any call: nothing is charged, nothing reaches the model
+    let before = videos_made(s)?.len()
+    let old = videos_run(api, owner, name, wait, "v-768", js.obj([("prompt", js.text("waves")), ("path", js.text("video/w.mp4")), ("resolution", js.text("768p"))]))?
+    let short = videos_run(api, owner, name, wait, "v-short", js.obj([("prompt", js.text("waves")), ("path", js.text("video/w.mp4")), ("duration", js.of(2i64))]))?
+    let mov = videos_run(api, owner, name, wait, "v-mov", js.obj([("prompt", js.text("waves")), ("path", js.text("video/w.mov"))]))?
+    let model = videos_run(api, owner, name, wait, "v-model", js.obj([("prompt", js.text("waves")), ("path", js.text("video/w.mp4")), ("model", js.text("minimax/hailuo-3-max"))]))?
+    s.ok(
+        "a video at the old model's 768p, under 3 seconds, to a path no MP4's, or naming a model is refused, saying why, before any call",
+        (js.at(old, "error").as_str() is .Some(e) && e.contains("720p or 1080p"))
+            && (js.at(short, "error").as_str() is .Some(e) && e.contains("3 to 15 seconds"))
+            && (js.at(mov, "error").as_str() is .Some(e) && e.contains("ends in .mp4"))
+            && (js.at(model, "error").as_str() is .Some(e) && e.contains("unknown field `model`"))
+            && [old.clone(), short.clone(), mov.clone(), model.clone()].all({ r => js.at(r, "status") == js.text("held") && videos_cost(r) == 0 })
+            && videos_made(s)?.len() == before,
+        js.list([js.of(old), js.of(short), js.of(mov), js.of(model)]),
+    )
+
+    let said = fragment.e2e.lanes.ledger.logged(s, "ledger.unknown-usage")
+    let r = videos_run(api, owner, name, wait, "v-failed", js.obj([("prompt", js.text("it fails")), ("path", js.text("video/failed.mp4"))]))?
+    let loud = s.eventually(wait, { => fragment.e2e.lanes.ledger.logged(s, "ledger.unknown-usage") > said })
+    s.ok(
+        "a video that did not complete is refused, saying why, nothing written, and charged nothing, said aloud",
+        js.at(r, "status") == js.text("held") && (js.at(r, "error").as_str() is .Some(e) && e.contains("no completed video")) && videos_cost(r) == 0 && loud && s.file_at(repo, "main", "video/failed.mp4")?.is_none(),
+        r,
+    )
+    let gone = videos_run(api, owner, name, wait, "v-gone", js.obj([("prompt", js.text("gone")), ("path", js.text("video/gone.mp4"))]))?
+    let png = videos_run(api, owner, name, wait, "v-png", js.obj([("prompt", js.text("a png")), ("path", js.text("video/png.mp4"))]))?
+    s.ok(
+        "a completed video gone from its URL, or that is no MP4, is refused, saying why, nothing written; the catalog billed it, so it is charged",
+        js.at(gone, "status") == js.text("held") && (js.at(gone, "error").as_str() is .Some(e) && e.contains("gone from its URL"))
+            && js.at(png, "status") == js.text("held") && (js.at(png, "error").as_str() is .Some(e) && e.contains("not an MP4"))
+            && [gone.clone(), png.clone()].all({ r => videos_cost(r) == videos_price("720P", 6_000) })
+            && s.file_at(repo, "main", "video/gone.mp4")?.is_none() && s.file_at(repo, "main", "video/png.mp4")?.is_none(),
+        js.list([js.of(gone), js.of(png)]),
+    )
+
+}
+
+priv fn decisions_run(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, wait: u64, id: str, input: std.json.Value) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.op(owner, name, "decide", id, input.clone())?
+    fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+}
+
+priv fn decisions_price(m: fragment.core.decide.Model, input: u64) -> i64 {
+    match (try fragment.core.price.book.PriceBook.defaults().price(fragment.core.price.usage.Usage.Tokens { model: m.id().clone(), input, cached_input: 0, cache_write: 0, output: 0 })) {
+        .Ok(p) => p.charge,
+        .Err(_) => -1,
+    }
+}
+
+priv fn decisions_cost(r: std.json.Value) -> i64 {
+    (js.at(r, "costMicros").as_i64() ?? 0)
+}
+
+// the ledger's charges of one run's steps (one a step, whatever attempt made it)
+priv fn decisions_paid(api: fragment.e2e.api.Api, owner_id: str, name: str, r: std.json.Value) -> Vec<std.json.Value> needs { e2e.All } {
+    let marker = "/run/${std.json.encode(js.at(r, "id"))}/step/"
+    (fragment.e2e.lanes.ledger.entries(api, owner_id, "step:$name@").filter({ e => (js.at(e, "ref").as_str() is .Some(r) && r.contains(marker)) }))
+}
+
+priv fn decisions_b64(bytes: [u8]) -> str {
+    base64.encode(bytes)
+}
+
+priv fn decisions_with(opts: std.json.Value, extra: std.json.Value) -> std.json.Value {
+    let v = opts.clone()
+    if v.is_object() {
+        for (key, x) in js.members(extra) { js.put(mut v, key, x.clone()) }
+    }
+    v
+}
+
+// media: the fragment's own blobs, as a page uploads them
+priv fn decisions_upload(api: fragment.e2e.api.Api, name: str, owner: fragment.nip98.Keys, bytes: [u8], kind: str) -> str needs { e2e.All } fails { base.Oops } {
+    let sha = fragment.core.blob.sha256_hex(bytes)
+    let url = "${api.base}/api/f/$name/blobs/$sha"
+    let r = api.call(fragment.e2e.api.Call { method: "PUT", url, body: .Some(bytes.to_vec()), content_type: .Some(kind.clone()), keys: .Some(owner.clone()), ..fragment.e2e.api.Call.default() })?
+    if !(r.status == 200) { fail base.oops("a blob's upload: $r") }
+    sha
+}
+
+/// Typed decisions (docs/api.md, AI): the Clef family by name, its media
+/// the fragment's own blobs (as a page's `fragment.blob(file)` and a chat's
+/// attachments name them) or small and inline, each refused before any
+/// vendor call when it is outside the contract, and billed for input
+/// tokens alone, once, whatever retries. Vendor-boundary
+/// fixtures prove the transport, the media and the money, not a real
+/// model's accuracy: that is the hosted lane's.
+priv fn decisions(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, wait: u64) needs { e2e.All } fails { base.Oops } {
+    s.ai()?.clear_script()
+    let owner_id = api.identity(owner)?
+    let opts = js.obj([
+        ("input", js.text("tallow potato chips")),
+        ("questions", js.obj([
+            ("aisle", js.obj([
+                ("type", js.text("choice")),
+                ("instructions", js.text("Choose the aisle for the finished product")),
+                ("options", js.obj([
+                    ("snacks", js.text("Chips and crackers")),
+                    ("produce", js.text("Fresh fruit and vegetables")),
+                    ("grocery", js.text("Shelf-stable foods")),
+                    ("frozen", js.text("Frozen foods")),
+                ])),
+            ])),
+            ("snack", js.obj([("type", js.text("predicate")), ("instructions", js.text("Is it a snack?"))])),
+            ("urgency", js.obj([
+                ("type", js.text("score")),
+                ("instructions", js.text("How soon?")),
+                ("levels", js.list([js.text("Later"), js.text("Now")])),
+            ])),
+        ])),
+    ])
+    for (i, (item, aisle)) in seq.numbered([("tallow potato chips", "snacks"), ("kale chips", "snacks"), ("potato", "produce"), ("peanut butter", "grocery"), ("ice cream", "frozen")]) {
+        let ps = js.obj([
+            ("snacks", std.json.Value.from_f64(0.0)),
+            ("produce", std.json.Value.from_f64(0.0)),
+            ("grocery", std.json.Value.from_f64(0.0)),
+            ("frozen", std.json.Value.from_f64(0.0)),
+        ])
+        js.put(mut ps, aisle, std.json.Value.from_f64(1.0))
+        s.ai()?.decide_next([js.obj([
+            ("model", js.text("clef-flash")),
+            ("answers", js.obj([
+                ("aisle", js.obj([
+                    ("type", js.text("choice")),
+                    ("choice", js.of(aisle)),
+                    ("probabilities", js.of(ps)),
+                    ("confidence", std.json.Value.from_f64(1.0)),
+                ])),
+                ("snack", js.obj([("type", js.text("noul")), ("noul", std.json.Value.from_f64(0.9))])),
+                ("urgency", js.obj([
+                    ("type", js.text("score")),
+                    ("score", std.json.Value.from_f64(0.25)),
+                    ("legend", js.obj([("0", js.text("Later")), ("1", js.text("Now"))])),
+                    ("probabilities", js.obj([("0", std.json.Value.from_f64(0.75)), ("1", std.json.Value.from_f64(0.25))])),
+                    ("confidence", std.json.Value.from_f64(0.5)),
+                ])),
+            ])),
+            ("usage", js.obj([("input_tokens", js.of(300i64)), ("output_tokens", js.of(40i64))])),
+        ])])
+        let r = decisions_run(api, owner, name, wait, "decision-$i", decisions_with(opts, js.obj([("input", js.of(item))])))?
+        s.ok(
+            "ai.decide passes the fixture's $item → $aisle, with typed probabilities, on clef-flash unless named, billed for its input alone",
+            js.at(r, "status") == js.text("succeeded") && js.at(js.at(r, "output"), "model") == js.of(fragment.core.decide.Model.ClefFlash.id()) && js.at(js.at(js.at(js.at(r, "output"), "answers"), "aisle"), "choice") == js.of(aisle)
+                && js.at(js.at(js.at(js.at(r, "output"), "answers"), "snack"), "probability") == js.of(0.9f64) && js.at(js.at(js.at(js.at(r, "output"), "answers"), "urgency"), "score") == js.of(0.25f64)
+                && decisions_cost(r) == decisions_price(fragment.core.decide.Model.ClefFlash, 300),
+            r,
+        )
+    }
+    let call = seq.last(s.ai()?.calls())
+    s.ok(
+        "a decision is System One's input on the model route's transport: the provider's names, the payer by an opaque id, no key",
+        (call is .Some(c) && c.model == fragment.core.decide.Model.ClefFlash.id() && js.at(c.body, "model") == js.text("clef-flash") && js.at(c.body, "state") == js.text("ice cream")
+            && js.at(js.at(js.at(c.body, "questions"), "snack"), "type") == js.text("noul") && js.at(js.at(js.at(c.body, "questions"), "aisle"), "criteria") == js.at(js.at(js.at(opts, "questions"), "aisle"), "options")
+            && (js.at(c.metadata, "user_id").as_str() is .Some(u) && u.len() == 16) && c.authorization.is_none()),
+        called(call),
+    )
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 500, cached: 0, completion: 0 }])
+    let r = decisions_run(api, owner, name, wait, "decision-clef", decisions_with(opts, js.obj([("model", js.text("clef"))])))?
+    let call = seq.last(s.ai()?.calls())
+    s.ok(
+        "`model: clef` runs Clef, its selector its own, at its price",
+        js.at(r, "status") == js.text("succeeded") && js.at(js.at(r, "output"), "model") == js.of(fragment.core.decide.Model.Clef.id()) && decisions_cost(r) == decisions_price(fragment.core.decide.Model.Clef, 500)
+            && (call is .Some(c) && c.model == fragment.core.decide.Model.Clef.id() && js.at(c.body, "model") == js.text("clef")),
+        js.obj([
+            ("run", js.of(r)),
+            ("call", js.of(call.map({ move c => js.obj([("model", js.of(c.model)), ("selector", js.of(js.at(c.body, "model")))]) }))),
+        ]),
+    )
+
+    let photo: [u8] = b"\x89PNG\r\n\x1a\na-photo-of-tallow-chips"
+    let memo = fragment.fakes.workers_ai.spoken_wav("buy more chips", 2)
+    let clip: [u8] = b"\x00\x00\x00\x18ftypmp42a-clip-of-the-snack-aisle"
+    let (photo_sha, memo_sha, clip_sha) = (decisions_upload(api, name, owner, photo, "image/png")?, decisions_upload(api, name, owner, memo, "audio/wav")?, decisions_upload(api, name, owner, clip, "video/mp4")?)
+    let big = decisions_upload(api, name, owner, seq.repeat(0x89u8, fragment.core.decide.Kind.Image.max_bytes() + 1), "image/png")?
+    // posted, as a chat's attachments are: a record naming a blob keeps it
+    // (one nothing names goes after the e2e's grace of seconds)
+    let attachments: Vec<std.json.Value> = seq.map([photo_sha.clone(), memo_sha.clone(), clip_sha.clone(), big.clone()], { sha => js.obj([("sha256", js.of(sha))]) })
+    let r = api.signed(owner, "POST", "/api/f/$name/channels/uploads", .Some(js.obj([("id", js.text("uploads-1")), ("body", js.obj([("attachments", js.of(attachments))]))])))?
+    if !(r.status == 200) { fail base.oops("the uploads' record: $r") }
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 1_300, cached: 0, completion: 0 }])
+    // a chat's attachment, as its record carries it
+    let attachment = js.obj([
+        ("sha256", js.of(photo_sha)),
+        ("size", js.of(photo.len())),
+        ("type", js.text("image/png")),
+        ("name", js.text("chips.png")),
+    ])
+    let r = decisions_run(api, owner, name, wait, "decision-photo", decisions_with(opts, js.obj([("input", js.text("a photo someone uploaded")), ("media", js.list([js.of(attachment)]))])))?
+    let call = seq.last(s.ai()?.calls())
+    s.ok(
+        "a photo people uploaded (a blob, named as a chat's attachment is) is decided about on clef-flash: its bytes reach the model as a data: URL, its tokens billed as input",
+        js.at(r, "status") == js.text("succeeded") && decisions_cost(r) == decisions_price(fragment.core.decide.Model.ClefFlash, 1_300)
+            && (call is .Some(c) && c.model == fragment.core.decide.Model.ClefFlash.id() && js.at(c.body, "images") == js.list([js.of("data:image/png;base64,${decisions_b64(photo)}")]) && c.body.get_view("audio").is_none()),
+        js.obj([("run", js.of(r)), ("images", js.of(call.map({ move c => js.at(c.body, "images").clone() })))]),
+    )
+    let inline = "data:image/png;base64,${decisions_b64(photo)}"
+    let r = decisions_run(api, owner, name, wait, "decision-inline", decisions_with(opts, js.obj([("model", js.text("clef")), ("media", js.list([js.obj([("data", js.of(inline))])]))])))?
+    let call = seq.last(s.ai()?.calls())
+    s.ok(
+        "a small image inline goes as it came, to Clef too",
+        js.at(r, "status") == js.text("succeeded") && (call is .Some(c) && c.model == fragment.core.decide.Model.Clef.id() && js.at(c.body, "images") == js.list([js.of(inline)])),
+        js.obj([("run", js.of(r))]),
+    )
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 2_000, cached: 0, completion: 0 }])
+    let media = js.list([js.obj([("sha256", js.of(memo_sha)), ("type", js.text("audio/wav"))]), js.obj([("sha256", js.of(clip_sha)), ("type", js.text("video/mp4"))])])
+    let r = decisions_run(api, owner, name, wait, "decision-omni", decisions_with(opts, js.obj([("model", js.text("clef-omni")), ("input", js.text("a voice note and a clip")), ("media", js.of(media))])))?
+    let call = seq.last(s.ai()?.calls())
+    s.ok(
+        "a voice note and a video clip are heard and watched on clef-omni, each in its own field, billed at its price",
+        js.at(r, "status") == js.text("succeeded") && js.at(js.at(r, "output"), "model") == js.of(fragment.core.decide.Model.ClefOmni.id()) && decisions_cost(r) == decisions_price(fragment.core.decide.Model.ClefOmni, 2_000)
+            && (call is .Some(c) && c.model == fragment.core.decide.Model.ClefOmni.id() && js.at(c.body, "model") == js.text("clef-omni")
+                && js.at(c.body, "audio") == js.list([js.of("data:audio/wav;base64,${decisions_b64(memo)}")]) && js.at(c.body, "videos") == js.list([js.of("data:video/mp4;base64,${decisions_b64(clip)}")])),
+        js.obj([("run", js.of(r))]),
+    )
+
+    // refused before any vendor call, saying why
+    let calls = s.ai()?.calls().len()
+    let refusals = [
+        ("audio on clef-flash", decisions_with(opts, js.obj([("media", js.list([js.obj([("sha256", js.of(memo_sha)), ("type", js.text("audio/wav"))])]))])), "clef-omni alone"),
+        ("a video on clef", decisions_with(opts, js.obj([
+            ("model", js.text("clef")),
+            ("media", js.list([js.obj([("sha256", js.of(clip_sha)), ("type", js.text("video/mp4"))])])),
+        ])), "clef-omni alone"),
+        ("an image past 4 MiB", decisions_with(opts, js.obj([("media", js.list([js.obj([("sha256", js.of(big)), ("type", js.text("image/png"))])]))])), "image is at most 4 MiB"),
+        ("five media items", decisions_with(opts, js.obj([("media", js.of(seq.repeat(js.obj([("sha256", js.of(photo_sha)), ("type", js.text("image/png"))]), 5)))])), "at most 4 media items"),
+        ("a blob the fragment does not hold", decisions_with(opts, js.obj([
+            ("media", js.list([js.obj([("sha256", js.of(fragment.core.blob.sha256_hex(b"never uploaded"))), ("type", js.text("image/png"))])])),
+        ])), "does not hold"),
+        ("a browser's voice memo type, which Clef does not hear", decisions_with(opts, js.obj([
+            ("model", js.text("clef-omni")),
+            ("media", js.list([js.obj([("sha256", js.of(memo_sha)), ("type", js.text("audio/webm"))])])),
+        ])), "media is one of"),
+        ("a remote URL", decisions_with(opts, js.obj([("media", js.list([js.obj([("url", js.text("https://example.com/chips.png"))])]))])), "media is a list of blobs"),
+        ("a model no Clef's", decisions_with(opts, js.obj([("model", js.text("cheap"))])), "model is one of clef-flash, clef, clef-omni"),
+        ("a question of no type it takes", js.obj([
+            ("input", js.text("chips")),
+            ("questions", js.obj([("x", js.obj([("type", js.text("rank")), ("instructions", js.text("Rank it"))]))])),
+        ]), "question is {type"),
+        ("no questions", js.obj([("input", js.text("chips")), ("questions", js.obj([]))]), "1 to 64 questions"),
+        ("a choice of one", js.obj([
+            ("input", js.text("chips")),
+            ("questions", js.obj([
+                ("x", js.obj([
+                    ("type", js.text("choice")),
+                    ("instructions", js.text("Aisle?")),
+                    ("options", js.obj([("only", js.text("One"))])),
+                ])),
+            ])),
+        ]), "2 to 255"),
+        ("text past clef-flash's 16 KiB", decisions_with(opts, js.obj([("input", js.of(std.text.repeat("x", fragment.core.decide.Model.ClefFlash.request_max_bytes())))])), "at most 16384 bytes on clef-flash"),
+    ]
+    for i in 0..refusals.len() { let (what, input, why) = refusals[i];
+        let r = decisions_run(api, owner, name, wait, "decision-invalid-$i", input)?
+        s.ok(
+            "$what is refused, saying why, before any vendor call",
+            js.at(r, "status") == js.text("held") && (js.at(r, "error").as_str() is .Some(e) && e.contains(why)) && decisions_cost(r) == 0 && decisions_paid(api, owner_id, name, r).is_empty() && s.ai()?.calls().len() == calls,
+            js.obj([("run", js.of(r)), ("calls", js.of(s.ai()?.calls().len() - calls))]),
+        )
+    }
+
+    let r = api.op(owner, name, "decide_inline", "decision-inline-big", js.obj([("bytes", js.of(200i64 * 1024))]))?
+    let r = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    s.ok(
+        "inline media past a job's 256 KiB (a larger file is a blob) is refused, saying why, before any vendor call",
+        js.at(r, "status") == js.text("held") && (js.at(r, "error").as_str() is .Some(e) && e.contains("inline media is at most 256 KiB")) && decisions_cost(r) == 0 && decisions_paid(api, owner_id, name, r).is_empty() && s.ai()?.calls().len() == calls,
+        r,
+    )
+
+    // a step retried after its paid call answered is billed once: its kept answer, its media unread again
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("fail-after-paid")), ("times", js.of(1i64))])))?
+    let calls = s.ai()?.calls().len()
+    let r = decisions_run(api, owner, name, wait, "decision-retry-paid", decisions_with(opts, js.obj([("media", js.list([js.obj([("sha256", js.of(photo_sha)), ("type", js.text("image/png"))])]))])))?
+    s.eventually(wait, { => !decisions_paid(api, owner_id, name, r).is_empty() })
+    let receipts = decisions_paid(api, owner_id, name, r)
+    s.ok(
+        "a decision about a photo that failed after its paid call retries from its kept answer: one vendor call, one charge",
+        js.at(r, "status") == js.text("succeeded") && s.ai()?.calls().len() == calls + 1 && receipts.len() == 1 && (fragment.e2e.lanes.ledger.charged(receipts[0]) is .Some(c) && js.at(r, "costMicros") == js.of(c)),
+        js.obj([("run", js.of(r)), ("paid", js.of(receipts))]),
+    )
+    s.ai()?.fail_next([503])
+    let calls = s.ai()?.calls().len()
+    let r = decisions_run(api, owner, name, wait, "decision-503", decisions_with(opts, js.obj([("model", js.text("clef-omni"))])))?
+    s.ok(
+        "a decision model's 503 retries on the same model",
+        js.at(r, "status") == js.text("succeeded") && s.ai()?.calls().len() == calls + 2 && s.ai()?.calls()[calls..].all({ c => c.model == fragment.core.decide.Model.ClefOmni.id() }),
+        r,
+    )
+    s.ai()?.fail_next([400])
+    let r = decisions_run(api, owner, name, wait, "decision-400", opts.clone())?
+    s.ok("a decision model's permanent refusal is charged nothing", js.at(r, "status") == js.text("held") && decisions_cost(r) == 0 && decisions_paid(api, owner_id, name, r).is_empty(), r)
+
+    // missing usage is charged nothing, said aloud; a malformed answer is
+    // kept as a rejection: a replay never buys it again
+    s.ai()?.decide_next([js.obj([("answers", js.obj([]))])])
+    let (calls, said) = (s.ai()?.calls().len(), fragment.e2e.lanes.ledger.logged(s, "ledger.unknown-usage"))
+    let held = decisions_run(api, owner, name, wait, "decision-malformed", opts.clone())?
+    let loud = s.eventually(wait, { => fragment.e2e.lanes.ledger.logged(s, "ledger.unknown-usage") > said })
+    let receipts = decisions_paid(api, owner_id, name, held)
+    s.ok(
+        "a malformed paid decision is held, and its missing usage is charged nothing, said aloud (ledger.unknown-usage)",
+        js.at(held, "status") == js.text("held") && decisions_cost(held) == 0 && receipts.is_empty() && loud,
+        js.obj([("run", js.of(held)), ("entries", js.of(receipts))]),
+    )
+    api.signed(owner, "POST", "/api/f/$name/replay", .Some(js.obj([("run", js.of(js.at(held, "id")))])))?
+    let again = fragment.e2e.lanes.jobs.settle(api, owner, name, (js.at(held, "id").as_i64() ?? 0), ["held"], wait)
+    s.ok(
+        "replaying a malformed paid decision reuses its rejection and never calls again",
+        js.at(again, "status") == js.text("held") && js.at(again, "error") == js.at(held, "error") && s.ai()?.calls().len() == calls + 1,
+        again,
+    )
+
+}
+
+priv fn calories_replies(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    let r = (try api.signed(owner, "GET", "/api/f/$name/channels/replies?after=0", .None))
+    (r.ok().and_then({ move r => js.array(js.at(r.body, "records")) }) ?? std.Default.default())
+}
+
+priv fn calories_today(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } {
+    ((try api.op(owner, name, "today", "q", js.obj([]))).map({ move r => js.at(r.body, "result").clone() }).ok() ?? std.json.Value.Null)
+}
+
+priv fn calories_post(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, id: str, text: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "POST", "/api/f/$name/channels/ask", .Some(js.obj([("id", js.of(id)), ("body", js.obj([("text", js.of(text))]))])))?
+}
+
+/// The calories template, with no agent (Paul, 2026-10-07): a signed-in
+/// person's plain words on `ask` start its `heard` job, whose text step
+/// names the items; each is logged as theirs, and the answer is theirs on
+/// `replies`. Words that name no food (the fake's echo is no JSON) log
+/// nothing, and say so.
+priv fn calories(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, wait: u64) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let owner_id = api.identity(owner)?
+    let name = s.named(api, owner, "calories")?
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("calories"))]))?
+    if !(made.status == 200) { fail base.oops("calories from its template: $made") }
+    s.ai()?.say_next([r#"{"items": [{"food": "2 eggs", "calories": 140}, {"food": "toast", "calories": 80}]}"#])
+    calories_post(api, owner, name, "a1", "2 eggs and toast")?
+    let landed = s.eventually(wait, { => !calories_replies(api, owner, name).is_empty() })
+    let (day, said) = (calories_today(api, owner, name), calories_replies(api, owner, name))
+    s.ok(
+        "calories: a signed-in person's plain words are read by a text step, each item logged as theirs, and answered for them on replies",
+        landed && js.at(day, "total") == js.of(220i64) && js.array(js.at(day, "entries")).map({ move x => x.len() }) == .Some(2) && js.at(said[0], "body") == js.obj([("for", js.of(owner_id)), ("text", js.text("Logged 2 eggs (140 kcal), toast (80 kcal)."))]),
+        js.obj([("today", js.of(day)), ("replies", js.of(said))]),
+    )
+    calories_post(api, owner, name, "a2", "hello there")?
+    let landed = s.eventually(wait, { => calories_replies(api, owner, name).len() == 2 })
+    let (day, said) = (calories_today(api, owner, name), calories_replies(api, owner, name))
+    s.ok(
+        "and words that name no food log nothing, saying so",
+        landed && js.at(day, "total") == js.of(220i64) && (js.at(js.at(said[1], "body"), "text").as_str() is .Some(t) && t.starts_with("I couldn't tell")),
+        js.obj([("today", js.of(day)), ("replies", js.of(said))]),
+    )
+    let r = api.op(owner, name, "summarize", "s1", js.obj([]))?
+    let run = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    let said = calories_replies(api, owner, name)
+    s.ok(
+        "its summary of the caller's day is a text step over their entries, answered for them",
+        js.at(run, "status") == js.text("succeeded") && said.len() == 3 && js.at(js.at(said[2], "body"), "for") == js.of(owner_id)
+            && (js.at(js.at(said[2], "body"), "text").as_str() is .Some(t) && t.contains("2 eggs (140 kcal), toast (80 kcal); 220 kcal in all")),
+        js.obj([("run", js.of(run)), ("replies", js.of(said))]),
+    )
+
+}

@@ -1,0 +1,145 @@
+namespace fragment.devstack
+
+priv fn detached(stack: Stack) needs { task.All } fails { base.Oops } {
+    let detaching = "setsid sh -c 'sleep 60 & echo $$!; wait' & wait"
+    let (node, chrome) = scripted_node(stack, detaching)?
+    node.crash(stack)
+    gone(chrome)
+    let (node, chrome) = scripted_node(stack, detaching)?
+    node.free(stack)
+    gone(chrome)
+}
+
+/// Goal (FIN-457): what a node started in a session of its own, as
+/// miniflare starts Chrome, and that one's children die with the node
+/// when it is killed (crashed, or dropped on an error): its group's
+/// SIGKILL alone left them running, handed to init. Linux's setsid(1)
+/// does the detaching here, as @puppeteer/browsers does it there.
+test "a nodes detached descendants die with it" {
+    // Linux alone: setsid(1) is its
+    if !(std.os.target() is .Linux) {
+        return
+    }
+    provide { task.Host } {
+        staged({ stack => try detached(stack) })
+    }
+}
+
+priv fn listed(stack: Stack, pid: i32) -> bool needs { task.All } {
+    let live = stack.live.lent()
+    let there = live.groups.any({ k => k.pid == pid })
+    stack.live.back(move live)
+    there
+}
+
+priv fn signalled(stack: Stack) needs { task.All } fails { base.Oops } {
+    // stop: its member ignores the SIGINT that ends its leader
+    let (node, member) = scripted_node(stack, "(trap '' INT; exec sleep 60) & echo $$!; exec sleep 60")?
+    let leader = node.kid.pid
+    let there = listed(stack, leader)
+    node.stop(stack)?
+    assert there
+    gone(member)
+    assert !listed(stack, leader) // struck from the live groups
+    // wait: its leader exits at once, its member still running
+    let (node, member) = scripted_node(stack, "sleep 60 & echo $$!")?
+    let leader = node.kid.pid
+    let status = node.wait(stack)?
+    assert status.success()
+    gone(member)
+    assert !listed(stack, leader)
+
+    // waiting without reaping: it stays a child to reap, its exit kept
+    let ended = proc.Command.new("sh").args(["-c", "exit 3"]).process_group(0).start_kid(.Inherit, .Inherit, .Inherit) catch { e => fail base.oops("$e") }
+    assert exited_unreaped(ended, -1)
+    assert exited_unreaped(ended, 0) // asked again: still unreaped
+    assert reaped(ended).code() == .Some(3)
+    // (the Rust asked a reaped child's id again, and was refused; here a
+    // `Kid` is what is asked, and its keeper lets it go as it reaps it)
+    // running: not yet exited
+    let running = proc.Command.new("sleep").arg("60").process_group(0).start_kid(.Inherit, .Inherit, .Inherit) catch { e => fail base.oops("$e") }
+    assert !exited_unreaped(running, 0)
+    kill_group(running)?
+    assert exited_unreaped(running, -1)
+    let _ = reaped(running)
+}
+
+/// Goal (#768): a node's process group is signalled only while its
+/// leader is a child not yet reaped, so its group id is still the
+/// node's: `stop` and `wait` wait for wrangler without reaping it,
+/// SIGKILL its group (a process that outlives it, as workerd may),
+/// strike the group from the live ones, and only then reap it. A
+/// reaped leader's group is refused, unsignalled.
+test "a nodes group is signalled only while its leader is unreaped" {
+    provide { task.Host } {
+        staged({ stack => try signalled(stack) })
+    }
+}
+
+/// A node started again on its port gets a log of its own, numbered
+/// after the last, and the earlier boot's log keeps what it holds.
+test "each boot on a port gets its own log" {
+    provide { os.Host } {
+        let dir = paths.join(os.temp_dir(), "devstack-boot-log-${random_hex(6)}")
+        let (first, file) = boot_log(dir, 4321)?
+        let wrote = try file.write_all(b"the first boot's last words\n")
+        file.close()
+        wrote?
+        let (second, file) = boot_log(dir, 4321)?
+        file.close()
+        let (other, file) = boot_log(dir, 4322)?
+        file.close()
+        assert first == paths.join(dir, "node-4321-1.log")
+        assert second == paths.join(dir, "node-4321-2.log")
+        assert other == paths.join(dir, "node-4322-1.log")
+        assert files.read_to_string(first)? == "the first boot's last words\n"
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// wrangler runs as `<node> <wrangler.js>`, never through its
+/// `#!/usr/bin/env node`, with the pinned Node first on its PATH and
+/// every cache it and miniflare keep under the repo's target/cache.
+test "wrangler runs on the pinned node with repo caches" {
+    provide { os.Host } {
+        // a script stands in for the pinned Node (proc keeps what a command
+        // holds to itself): it says how it was started
+        let root = scratch("wrangler")?
+        let bin = paths.join(paths.join(root, TOOLS_DIR), "node-test/bin")
+        files.create_dir_all(bin)?
+        let node = fragment.devstack.node.Node { node: paths.join(bin, "node"), bin: bin.clone(), npm_cli: paths.join(root, "npm-cli.js") }
+        files.write_text(node.node, "#!/bin/sh\necho \"$$0\"\necho \"$$#\"\necho \"$$1\"\necho \"$$PATH\"\necho \"$$XDG_CACHE_HOME\"\necho \"$$WRANGLER_CACHE_DIR\"\necho \"$$WRANGLER_SEND_METRICS\"\n")?
+        files.set_mode(node.node, 0o755)?
+        let tools = Tools { node, wrangler: paths.join(root, "node_modules/wrangler/bin/wrangler.js"), cache: paths.join(root, CACHE_DIR) }
+        let said = std.text.lines(heard(tools.wrangler()?)?)
+        assert said[0] == paths.join(bin, "node")
+        assert said[1] == "1"
+        assert said[2] == paths.join(root, "node_modules/wrangler/bin/wrangler.js")
+        assert std.text.split(said[3], ":")[0] == bin
+        assert said[4] == paths.join(root, "target/cache")
+        assert said[5] == paths.join(root, "target/cache/wrangler")
+        assert said[6] == "false"
+        files.remove_dir_all(root)?
+    }
+}
+
+/// The port wrangler says it is ready on, once its line is whole; none
+/// before it, from a line cut short, or for a port 0.
+test "wrangler is ready on the port it says" {
+    assert ready_port("x\n[wrangler:info] Ready on http://127.0.0.1:35523\n[wrangler:info] GET / 200") == .Some(35523)
+    for unready in ["", "Starting local server...", "Ready on http://127.0.0.1:355", "Ready on http://127.0.0.1:0\n", "Ready on http://localhost:35523\n"] {
+        assert ready_port(unready) == .None // {unready:?}
+    }
+}
+
+/// A build that failed, as wrangler says it (run 41655792118's words,
+/// its colors kept), for one error or several; not a start's lines, nor
+/// the words without a count.
+test "a failed build is heard from wranglers own words" {
+    let ci = "\x1b[31m\u{2718} \x1b[41;31m[\x1b[41;97mERROR\x1b[41;31m]\x1b[0m \x1b[1mBuild failed with 1 error:\x1b[0m\n\n  \x1b[31m\u{2718} \x1b[41;31m[\x1b[41;97mERROR\x1b[41;31m]\x1b[0m \x1b[1mCould not resolve \"./backup-reads.mjs\"\x1b[0m\n"
+    assert build_failed(ci)
+    assert build_failed("x\nBuild failed with 2 errors:\n")
+    for fine in ["", "[wrangler:info] Ready on http://127.0.0.1:35523\n", "Build failed with", "Build failed with errors", "Build failed with 1"] {
+        assert !build_failed(fine) // {fine:?}
+    }
+}

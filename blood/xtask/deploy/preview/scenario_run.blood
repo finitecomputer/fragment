@@ -1,0 +1,245 @@
+/// A scenario's command: its frozen tools, the steps over a preview, and the
+/// disposable runs that have no preview.
+namespace fragment.xtask.deploy.preview.scenario
+
+/// The sources whose change means the frozen tools are out of date.
+priv const PROTOCOL: [str; 11] = [
+    "crates/e2e/src/hosted/scenario.rs",
+    "crates/e2e/src/main.rs",
+    "crates/e2e/src/hosted.rs",
+    "crates/e2e/src/hosted/sweep.rs",
+    "crates/e2e/src/api.rs",
+    "crates/e2e/src/browser.rs",
+    "crates/devstack/src/scenario.rs",
+    "crates/core/src/levers.rs",
+    "crates/proto/src/lib.rs",
+    "cli/src/main.rs",
+    "xtask/src/deploy/preview/scenario.rs",
+]
+
+// Freeze the tool pair for a warm run. Invoking Cargo here on every retake
+// waits for even unrelated builds holding the checkout's target lock.
+fn tools(root: str, refresh: bool) needs { task.All } fails { base.Oops } {
+    let dir = paths.join(root, "target/scenario-tools")
+    sh.create_dir_all(dir)?
+    let guard = files.Open { create: true, read: true, write: true, mode: 0o600, ..files.how() }.open(paths.join(dir, "build.lock")) catch { e => fail base.oops("$e") }
+    let done = try frozen(root, dir, refresh, guard)
+    guard.close()
+    done?
+}
+
+priv fn frozen(root: str, dir: str, refresh: bool, guard: files.File) needs { task.All } fails { base.Oops } {
+    guard.lock() catch { e => fail base.oops("$e") }
+    let bins = ["fragment", "fragment-e2e"]
+    let stamp = paths.join(dir, "runner")
+    // Cargo replaces xtask during unrelated test builds. Refresh the
+    // protocol when its implementation changes, never on a binary mtime.
+    let sources: Vec<u8> = []
+    for file in PROTOCOL {
+        sources.push_bytes(sh.read(paths.join(root, file))?)
+    }
+    let version = fragment.core.blob.sha256_hex(sources)
+    if !refresh && (try sh.read_text(stamp)) is .Ok(kept) && kept == version && bins.all({ name => files.is_file(paths.join(dir, name)) }) {
+        return
+    }
+    fragment.xtask.run(fragment.devstack.outside_cargo("cargo").current_dir(root).env_remove("CLOUDFLARE_API_TOKEN").args([
+        "build",
+        "--quiet",
+        "--locked",
+        "--target-dir",
+        "target",
+        "-p",
+        "fragment-e2e",
+        "-p",
+        "fragment-cli",
+    ]))?
+    for bin in bins {
+        let tmp = paths.join(dir, fragment.devstack.random_hex(8))
+        files.hard_link(paths.join(paths.join(root, "target/debug"), bin), tmp) catch { e => fail base.oops("$e") }
+        sh.rename(tmp, paths.join(dir, bin))?
+        if files.exists(tmp) {
+            sh.remove_file(tmp)?
+        }
+    }
+    fragment.xtask.deploy.preview.write(stamp, std.bytes.of_str(version))?
+}
+
+fn execute(mut env: fragment.xtask.deploy.preview.Environment, args: Args) -> std.json.Value needs { task.All } fails { base.Oops } {
+    if args.run is .Some(id) {
+        env.state.require_run(id)?
+    }
+    let active = env.state.active.clone()
+    match args.action {
+        "status" => return js.obj([
+            ("version", js.of(1u64)),
+            ("branch", js.text(env.state.branch)),
+            ("release", js.text(env.state.release)),
+            ("attached", js.yes(env.state.attached)),
+            ("active", js.of(active)),
+            ("pending", js.of(env.state.pending)),
+        ]),
+        "paths" => {
+            let id = current(active)?
+            return paths_of(env, id, manifest(env, id)?)?
+        }
+        _ => {}
+    }
+    if env.state.retiring { fail base.oops("teardown in progress. Retry teardown --branch ${env.state.branch}") }
+    if args.capture is .Some(path) && files.exists(path) { fail base.oops("capture already exists: $path") }
+    let cleaning = args.action is "clean" | "down"
+    if args.action == "clean" && env.state.pending.is_empty() {
+        return js.obj([("pending", js.list([]))])
+    }
+    let world: Option<World> = if args.action == "run" || (args.action == "up" && active.is_none()) {
+        if args.world { .Some(World { roles: args.roles.clone() ?? ["owner"], paid: args.paid ?? 0 }) } else { .None }
+    } else if !cleaning {
+        active_world(env, current(active)?, args)?
+    } else {
+        .None
+    }
+    let before = env.state.source.clone()
+    if args.action == "sync" || (!env.state.attached && env.state.active.is_none() && args.action is "up" | "run") {
+        env.sync(env.state.profile ?? fragment.xtask.build.Profile.Dev)?
+    } else if !cleaning {
+        env.verify()?
+        if !env.state.attached && args.action is "up" | "run" | "reset" {
+            let same = env.state.deploying.is_none() && env.state.source == fragment.xtask.deploy.preview.source(env.state.root)?
+            if !same { fail base.oops("local code changed. Use scenario sync --run ${current(active)?}") }
+        }
+    }
+    let here = fragment.devstack.repo_root()
+    tools(here, before != env.state.source && env.state.root == sh.canonicalize(here)?)?
+    clean(mut env)?
+    match args.action {
+        "clean" => return js.obj([("pending", js.of(env.state.pending))]),
+        "down" => {
+            env.state.pending.push(current(active)?)
+            env.state.active = .None
+            env.save()?
+            clean(mut env)?
+            return js.obj([("removed", js.text(current(active)?)), ("branch", js.text(env.state.branch)), ("deployment", js.text("retained"))])
+        }
+        "run" | "reset" | "up" if args.action != "up" || active.is_none() => return replaced(mut env, args, world)?,
+        "skill" => invoke_with(env, "skill", current(active)?, .None, .Some(args.clone()))?,
+        "open" => match args.capture {
+            .Some(_) => capture(env, current(active)?, args)?,
+            .None => invoke_with(env, "open", current(active)?, .None, .Some(args.clone()))?,
+        },
+        "up" | "sync" => invoke(env, "check", current(active)?)?,
+        _ => fail base.oops(USAGE),
+    }
+    manifest(env, current(active)?)?
+}
+
+priv fn current(active: Option<str>) -> str fails { base.Oops } {
+    active.clone() ?? fail base.oops("no active run. Use scenario up calendar or up world")
+}
+
+/// A run provisioned, published unless it is disposable, and what it leaves
+/// unfinished cleaned up.
+priv fn replaced(mut env: fragment.xtask.deploy.preview.Environment, args: Args, world: Option<World>) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let disposable = args.action == "run"
+    let result = try provision(mut env, args, world)
+    // The previous active run stays published until the replacement
+    // and its receipt have both succeeded.
+    if result is .Ok((id, _)) && !disposable {
+        env.state.publish(id)
+        env.save()?
+    }
+    if (try clean(mut env)) is .Err(error) {
+        if result is .Err(cause) { fail base.within(error, "scenario failed ($cause) and cleanup is incomplete") }
+        fail error
+    }
+    let (_, evidence) = result?
+    if disposable {
+        js.put(mut evidence, "cleaned", js.yes(true))
+    }
+    evidence
+}
+
+// Local and self-hosted runs never acquire the preview lease or read its
+// config. Remove only the unique directory we created, including on error.
+fn disposable(root: str, target: str, asked: str) needs { task.All } fails { base.Oops } {
+    let program = sh.canonicalize(asked)?
+    let bin = paths.join(root, "target/scenario-tools")
+    let built = fragment.devstack.built.release(paths.join(root, "cell/build")) catch { e => fail base.oops("$e") }
+    let source = built.made_from ?? fail base.oops("use a commit-pinned release for a disposable node")
+    if !(source.len() == 40 && std.bytes.of_str(source).all({ b => std.text.is_ascii_hexdigit(b) })) { fail base.oops("invalid release commit") }
+    os.warn("Replaying cell/build from $source. Unbuilt worktree edits are excluded.")
+    tools(root, false)?
+    let e2e = paths.join(bin, "fragment-e2e")
+    if target == "box" {
+        let adapter = os.env("FRAGMENT_BOX_LAB") ?? fail base.oops("set FRAGMENT_BOX_LAB to the disposable guest launcher")
+        let lab = proc.Command.new(sh.canonicalize(adapter)?)
+        // Let the VM supervisor own the whole lifetime including signals.
+        fail base.oops("${configured(lab, bin, source).arg(e2e).arg(program).exec()}")
+    }
+    let dir = paths.join(root, "target/scenario-${fragment.devstack.random_hex(12)}")
+    let stack = fragment.devstack.Stack.new()
+    let ended = try watched(stack, dir, target, configured(proc.Command.new(e2e), bin, source).arg("scenario-once").arg(target).arg(dir).arg(program))
+    stack.free()
+    os.line(sh.pretty(ended?))
+}
+
+priv fn configured(move command: proc.Command, bin: str, source: str) -> proc.Command {
+    command
+        .env("FRAGMENT_BIN", paths.join(bin, "fragment"))
+        .env("FRAGMENT_SCENARIO_SOURCE", source)
+        .env_remove("FRAGMENT_E2E_RUNTIME")
+        .env_remove("CLOUDFLARE_API_TOKEN")
+        .env_remove("FRAGMENT_E2E_CODESTORE")
+}
+
+/// The run in its directory, which goes with it: when it ends, and when a
+/// signal ends this process.
+priv fn watched(stack: fragment.devstack.Stack, dir: str, target: str, command: proc.Command) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let ends = fragment.devstack.signals.on_termination(stack)?
+    let got = scope {
+        let watching = fork { ends.run(stack, { _ => {
+            let _ = try sh.remove_dir_all(dir)
+            .Ok(())
+        } }) }
+        let got = try once(stack, dir, target, command)
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move watching)
+        got
+    }
+    ends.free()
+    got?
+}
+
+priv fn once(stack: fragment.devstack.Stack, dir: str, target: str, command: proc.Command) -> std.json.Value needs { task.All } fails { base.Oops } {
+    files.create_dir_mode(dir, 0o700) catch { e => fail base.oops("$e") }
+    let result = try receipt_of(dir, target, command)
+    fragment.devstack.signals.wait_if_terminating(stack)
+    sh.remove_dir_all(dir)?
+    result?
+}
+
+priv fn receipt_of(dir: str, target: str, command: proc.Command) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let status = sh.status(command.clone().stdout(.To { fd: 2 }))?
+    if !status.success() { fail base.oops("disposable $target run failed with $status") }
+    let m = read_facts(paths.join(dir, "scenario.json"))?
+    if !(js.at(m, "target") == js.text(target) && js.is_true(m, "disposable")) { fail base.oops("wrong node receipt") }
+    js.put(mut m, "cleaned", js.yes(true))
+    m
+}
+
+pub fn run(words: [str]) needs { task.All } fails { base.Oops } {
+    if words.len > 0 && words[0] == "--help" {
+        os.line(USAGE)
+        return
+    }
+    let args = parse(words)?
+    if args.target is .Some(target) && target is "box" | "local" {
+        return disposable(sh.canonicalize(fragment.devstack.repo_root())?, target, args.program ?? fail base.oops(USAGE))?
+    }
+    let made = args.action is "up" | "run"
+    let result = fragment.xtask.deploy.preview.with_environment(args.options, made, { root => {
+        if !(args.world || files.is_dir(paths.join(root, "templates/calendar"))) {
+            return .Err(base.oops("this checkout lacks Calendar. Use a worktree containing the template or attach its deployed release"))
+        }
+        .Ok(())
+    } }, { mut env => try execute(mut env, args) })?
+    os.line(sh.pretty(result))
+}

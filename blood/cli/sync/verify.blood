@@ -1,0 +1,186 @@
+/// The full-content audit: the folder against the repo, every file fetched.
+namespace fragment.cli.sync.verify
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PageState {
+    Different,
+    Saved,
+    Indexed,
+}
+
+pub fn PageState.message(me: PageState) -> str {
+    match me {
+        .Different => "local contents differ from main. Review before publishing",
+        .Saved => "saved on main, search not confirmed for this version. Check index_status for pending or skipped pages",
+        .Indexed => "main and the search source match. Search for the changed fact to confirm it was included",
+    }
+}
+
+pub fn PageState.exit_code(me: PageState) -> i32 {
+    match me {
+        .Indexed => 0,
+        .Different => 3,
+        .Saved => 6,
+    }
+}
+
+/// A page's bytes on main and the actual search source, independent of
+/// the checkout journal and of unrelated pages still being indexed.
+pub fn verify_page(client: fragment.cli.api.Client, name: str, path: str, file: str) -> PageState needs { fcli.All } fails { fcli.Error } {
+    let bytes = files.read(file) catch { e => fail fcli.own(e).context("reading $file") }
+    // Read main last. If another writer overtakes the index lookup, the
+    // previous revision in search alone can never confirm the new main.
+    let indexed = indexed_page(client, name, path, bytes)?
+    let main = client.get("/api/f/$name/file?path=${fragment.cli.api.encode_q(path)}")?
+    if !main.ok() {
+        if is_missing_main_file(main, path) {
+            return PageState.Different
+        }
+        fail fcli.own(main.refusal())
+    }
+    if is_release_fallback(main) {
+        return PageState.Different
+    }
+    if main.body != bytes { PageState.Different } else if indexed { PageState.Indexed } else { PageState.Saved }
+}
+
+/// `cell/src/plane.rs::release_response` stamps template fallback files
+/// (not present on the fragment's own `main`) with `x-fragment-ref: release:...`.
+priv fn is_release_fallback(resp: fragment.cli.api.Resp) -> bool {
+    (resp.fragment_ref is .Some(r) && base.trim(r).starts_with("release:"))
+}
+
+/// Distinguishes a confirmed missing file on `main` (`no file <path> at main`
+/// or `no main pin yet`) from missing-fragment, permission, proxy, or
+/// transport errors.
+priv fn is_missing_main_file(resp: fragment.cli.api.Resp, path: str) -> bool {
+    if resp.status != 404 {
+        return false
+    }
+    let err = js.decode_bytes<fragment.proto.ErrorBody>(resp.body) catch { _ => return false }
+    err.error == fragment.proto.ErrorCode.NotFound
+        && (err.message == "no file $path at main" || err.message == "no main pin yet")
+}
+
+priv fn indexed_page(client: fragment.cli.api.Client, name: str, path: str, bytes: [u8]) -> bool needs { fcli.All } fails { fcli.Error } {
+    // The Brain template keys a revision by format and sha256 of the
+    // original bytes. A new format needs explicit verification too.
+    let revision = "brain-index-2:${fragment.core.blob.sha256_hex(bytes)}"
+    // Sources are ordered. Seek to the prefix just before this path,
+    // following the cursor only while another page can still contain it.
+    let after = less_last(path)
+    loop {
+        let page: Page = client.call_as(client.get("/api/f/$name/search/sources?after=${fragment.cli.api.encode_q(after)}")?)?
+        for row in page.sources {
+            if row.source >= path {
+                return row.source == path && row.revision == revision && row.chunks > 0
+            }
+        }
+        let next = page.next ?? return false
+        if !(next > after) { fail fcli.oops("search returned a stalled cursor") }
+        if next >= path {
+            return false
+        }
+        after = next
+    }
+}
+
+/// `s` without its last character.
+priv fn less_last(s: str) -> str {
+    let at = 0
+    for (i, _) in s.char_indices() {
+        at = i
+    }
+    s[..at].clone()
+}
+
+@derive(std.Json)
+priv struct Page {
+    priv sources: Vec<Source>,
+    priv next: Option<str>,
+}
+
+@derive(std.Json)
+priv struct Source {
+    priv source: str,
+    priv revision: str,
+    priv chunks: u64,
+}
+
+@derive(Default, std.Json)
+pub struct Checkouts {
+    pub changed: Vec<str>,
+    pub skipped: Vec<str>,
+}
+
+priv fn changed(dir: str) -> bool needs { fcli.All } fails { fcli.Error } {
+    fragment.cli.sync.refuse.refuse_place(dir, fcli.home_dir()) catch { e => fail fcli.oops("$e") }
+    let bytes = files.read(fragment.cli.sync.journal.state_path(dir)) catch { e => fail fcli.own(e) }
+    let state = fragment.cli.sync.journal.decode(bytes)?
+    let local = fragment.cli.sync.scan.scan_checkout(dir, state, .Some(bytes), fragment.cli.sync.scan.Reader.Recovery) catch { e => fail fcli.own(e) }
+    !local.matches_journal()
+}
+
+/// One explicit recovery pass over a chosen workspace, including checkouts
+/// from before this CLI. Journal drift is a lead, never proof about main.
+pub fn changed_checkouts(root: str) -> Checkouts needs { fcli.All } {
+    let result = Checkouts.default()
+    let walk = fragment.cli.ignore.How { rules: false, ..fragment.cli.ignore.how() }.walk(root)
+    while walk.next({ e => e.depth == 0 || e.file_name() != ".git" }) is .Some(got) {
+        let entry = match got {
+            .Ok(entry) => entry,
+            .Err(e) => {
+                result.skipped.push("$e")
+                continue
+            }
+        }
+        if entry.file_name() != "state.json" || !entry.is_file() {
+            continue
+        }
+        let dir = paths.parent(paths.parent(entry.path) ?? continue) ?? continue
+        if !paths.same(entry.path, fragment.cli.sync.journal.state_path(dir)) {
+            continue
+        }
+        match (try changed(dir)) {
+            .Ok(true) => result.changed.push(dir.clone()),
+            .Ok(false) => {}
+            .Err(e) => result.skipped.push("${base.quoted(dir)}: $e"),
+        }
+    }
+    result.changed.sort()
+    result
+}
+
+/// Full-content audit: local truth vs the repo listing + fetched bytes
+/// (no shortcuts — every remote file is fetched and hashed).
+pub fn verify(client: fragment.cli.api.Client, name: str, dir: str) -> fragment.cli.sync.report.Report needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    let name = fragment.cli.sync.pass.full_name(client, name)?
+    let state = fragment.cli.sync.journal.load_state(dir, name) catch { e => fail fragment.cli.sync.SyncError.Io("$e") }
+    let fragment.cli.sync.scan.Scan { files: local, stats, refused, .. } = fragment.cli.sync.scan.scan_local(dir, .Some(state), fragment.cli.sync.scan.Reader.Audit) catch { e => fail fragment.cli.sync.SyncError.Io("$e") }
+    let storage = fragment.cli.codestorage.CodeStorage.connect(client, name, fragment.cli.codestorage.Wants.Read) catch { e => fail fragment.cli.sync.SyncError.Cs(e) }
+    let drift = fragment.cli.sync.report.Report { scan: stats, mode: "verify", ..std.Default.default() }
+    let listing = fragment.cli.sync.listing.list_main(storage)?
+    drift.refused = seq.map(refused, { not => "$not" })
+    for not in listing.refused {
+        drift.refused.push("$not")
+    }
+    for (p, _) in listing.files.entries() {
+        match local.get_view(p) {
+            .None => drift.conflicts.push("$p: in the repo, missing locally"),
+            .Some(lf) => {
+                let bytes = storage.read_file(p.as_str(), listing.rev()) catch { e => fail fragment.cli.sync.SyncError.Cs(e) }
+                if fragment.cli.blobs.content_sha(bytes) != lf.sha256 {
+                    drift.conflicts.push("$p: content differs from the repo")
+                }
+            }
+        }
+    }
+    for p in local.keys() {
+        if !listing.files.contains(p) {
+            drift.conflicts.push("$p: not in the repo")
+        }
+    }
+    drift
+}
+

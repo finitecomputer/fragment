@@ -1,0 +1,68 @@
+namespace fragment.xtask.wire.typescript
+
+priv fn parsed(text: str) -> std.json.Value {
+    base.sure(try js.parse(text), "a JSON literal")
+}
+
+/// The TypeScript of a schema given as its JSON.
+priv fn ts(schema: str) -> str {
+    render(parsed(schema), 0).text
+}
+
+/// Goal: each shape the document uses reads as the TypeScript a reader
+/// expects. Valid: scalars, nullables, arrays, references, literals,
+/// unions and objects, optional unless required.
+test "each shape the document uses is its typescript" {
+    assert ts(r##"{"type": "string"}"##) == "string"
+    assert ts(r##"{"type": "integer", "format": "int64"}"##) == "number"
+    assert ts(r##"{"type": ["string", "null"]}"##) == "string | null"
+    assert ts(r##"{"type": "array", "items": {"$ref": "#/components/schemas/Row"}}"##) == "Row[]"
+    assert ts(r##"{"type": "array", "items": {"type": ["string", "null"]}}"##) == "(string | null)[]"
+    assert ts(r##"{"const": "hello", "type": "string"}"##) == "\"hello\""
+    assert ts(r##"{"enum": ["a", "b"], "type": "string"}"##) == "\"a\" | \"b\""
+    assert ts(r##"{"anyOf": [{"$ref": "#/components/schemas/Role"}, {"type": "null"}]}"##) == "Role | null"
+    assert ts(r##"{"type": "object", "additionalProperties": {"type": "integer"}}"##) == "Record<string, number>"
+    let obj = ts(r##"{"type": "object", "properties": {"a": {"type": "string", "description": "An a."}, "b-c": {"type": "boolean"}}, "required": ["a"]}"##)
+    assert obj == "{\n  /** An a. */\n  a: string;\n  \"b-c\"?: boolean;\n}"
+}
+
+/// Goal: a value a newer platform may add (`x-fragment-open`) is still
+/// read. Valid: an open set of strings takes any string too; a closed
+/// one does not.
+test "an open set of strings takes any other string" {
+    assert ts(r##"{"oneOf": [{"const": "info"}, {"const": "warn"}], "x-fragment-open": true}"##) == "\"info\" | \"warn\" | (string & {})"
+    assert ts(r##"{"enum": ["x"], "x-fragment-open": true}"##) == "\"x\" | (string & {})"
+    assert ts(r##"{"oneOf": [{"const": "info"}, {"const": "warn"}]}"##) == "\"info\" | \"warn\""
+}
+
+/// Goal: what is said beside a reference or a union narrows it, and
+/// nothing unknown is guessed. Valid: a reference with properties is
+/// their intersection. Invalid: a schema the document never uses is
+/// `unknown`, `false` is `never`.
+test "what is said beside narrows and nothing is guessed" {
+    let narrowed = ts(r##"{"$ref": "#/components/schemas/Present", "properties": {"type": {"const": "presence"}}, "required": ["type"]}"##)
+    assert narrowed == "Present & {\n  type: \"presence\";\n}"
+    assert ts(r##"{"not": {"type": "string"}}"##) == "unknown"
+    assert ts(r##"true"##) == "unknown"
+    assert ts(r##"false"##) == "never"
+    let union = ts(r##"{"properties": {"id": {"type": "string"}}, "required": ["id"], "oneOf": [{"properties": {"ok": {"const": true}}}, {"properties": {"ok": {"const": false}}}]}"##)
+    assert union.starts_with("{\n  id: string;\n} & (") // {union}
+}
+
+/// Goal: routes read as their method and path, with what they take and
+/// answer. Replay: the same document renders the same text.
+test "routes name what they take and answer the same each time" {
+    let doc = parsed(r##"{
+        "components": {"schemas": {"Done": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}}},
+        "paths": {"/api/f/{name}/x": {"put": {
+            "operationId": "x.put", "summary": "Puts x.",
+            "parameters": [{"in": "path", "name": "name", "required": true, "schema": {"type": "string"}}, {"in": "query", "name": "at", "schema": {"type": "integer"}}],
+            "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Done"}}}},
+            "responses": {"200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Done"}}}}, "400": {}}
+        }}}
+    }"##)
+    let file = base.sure(try render_file(doc), "a file")
+    assert file.contains("export type Done = {\n  ok: boolean;\n};") // {file}
+    assert file.contains("  /** `x.put`: Puts x. */\n  \"PUT /api/f/{name}/x\": {\n    query: {\n      at?: number;\n    };\n    body: Done;\n    answer: Done;\n  };") // {file}
+    assert file == base.sure(try render_file(doc), "a file")
+}

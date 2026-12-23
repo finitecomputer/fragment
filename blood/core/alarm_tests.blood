@@ -1,0 +1,55 @@
+namespace fragment.core.alarm
+
+/// Goal: a run queued while the pass works starts before its card's
+/// shot, yet a busy fragment's runs never keep its card off for good
+/// (the review of #1467: a run queued every 100 ms, each pass's batch
+/// in flight when the next came). Valid: runs waiting and a card just
+/// due, the card waits; due `max_ms` or longer, it is shot. Invalid
+/// cases wait for nothing: no run waiting, or no card due.
+test "a card waits for queued runs but not for good" {
+    let (now, max) = (100_000i64, 10_000i64)
+    assert card_waits(true, .Some(now - 50), now, max) // a card just due waits for the runs
+    assert !card_waits(true, .Some(now - max), now, max) // one due this long is shot all the same
+    assert !card_waits(false, .Some(now - 50), now, max) // no run waiting: shot now
+    assert !card_waits(true, .None, now, max) // no card due: nothing waits
+    // a pass every 300 ms, runs waiting at each: the card is shot at the
+    // first pass once it has been due `max_ms`
+    let (due, every) = (now, 300i64)
+    let shot = seq.range(0, 1_000).map({ k => due + every * k.to_i64() }).find({ t => !card_waits(true, .Some(due), t, max) })
+    assert (shot is .Some(t) && (((t - due)) >= max && ((t - due)) < max + every)) // shot by {shot:?}
+}
+
+/// Goal: a burst of calls never starves what is due (the review of
+/// #1460: arms every 40 ms each moved a 50 ms alarm out by 40 ms, so
+/// the first queued run waited for the burst's end). Valid: a coming
+/// alarm no later than asked stays; none set, one passed, or one later
+/// than asked is set to what is asked.
+test "a coming alarm is never pushed out" {
+    let now = 1_000i64
+    let min = 50i64
+    assert to_set(.Some(now + 30), now + min, now, min) == .None // the next arm of a burst keeps it
+    assert to_set(.Some(now + 50), now + min, now, min) == .None
+    // a burst: an arm every 40 ms, each asking 50 ms out: an alarm still
+    // to come never moves later
+    let set: Option<i64> = .None
+    for k in 0..10i64 {
+        let t = now + 40 * k
+        let before = set
+        if to_set(set, t + min, t, min) is .Some(at) {
+            set = .Some(at)
+        }
+        if before is .Some(b) && b > t {
+            assert (set is .Some(s) && s <= b) // pushed out at {t}: {before:?} to {set:?}
+        }
+    }
+    assert to_set(.None, now + min, now, min) == .Some(now + min) // none set
+    assert to_set(.Some(now - 1), now + min, now, min) == .Some(now + min) // one passed (firing now)
+    assert to_set(.Some(now), now + min, now, min) == .Some(now + min) // one due this instant is firing
+    assert to_set(.Some(now + 5_000), now + min, now, min) == .Some(now + min) // one later than asked is brought in
+    // its work gone, nothing due soon (#1467's full e2e: the meter's
+    // minute closed early, the next pass a day away): a sooner alarm set
+    // for that work moves out to when work is due
+    let day = 86_400_000
+    assert to_set(.Some(now + 21_700), now + day, now, min) == .Some(now + day) // an idle fragment's alarm a day away
+    assert to_set(.Some(now + 5_000), now + 10_000, now, min) == .Some(now + 10_000) // out to the earliest work due
+}

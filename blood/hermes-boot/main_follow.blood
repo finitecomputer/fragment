@@ -1,0 +1,213 @@
+namespace fragment.hermes_boot
+
+/// A change of the computer's agents while it is awake (agents.rs), carried
+/// out with nothing restarted. `change` is of the agents Hermes runs: each
+/// new one's profile is written, the gateway is asked to serve it
+/// (`rescan-profiles`, as Hermes' own `profile create` asks), and then the
+/// ready file names it, so the bridge hands it no turn before its profile is
+/// whole. One Hermes no longer runs (it left, or names another runtime)
+/// loses its screen; its profile waits for the next boot. The ready file
+/// names `now`, every agent the bridge may run: one that left leaves it, so
+/// the bridge stops at once.
+/// Tracks which Hermes agents still need their credentials/connections files
+/// rewritten after a prior write failed, and adds them into `change.credentials`
+/// so the next poll retries them automatically.
+pub fn retry_failed_connections(mut change: fragment.hermes_boot.agents.Change, now: [fragment.bridge.runtime.Agent], mut failed: sorted.Set<str>) {
+    let hermes_now = fragment.hermes_boot.agents.hermes(now)
+    for f in failed.list() {
+        if !hermes_now.any({ a => a.fragment == f }) {
+            let _ = failed.remove(f)
+        }
+    }
+    for a in hermes_now {
+        if failed.contains(a.fragment)
+            && !change.added.any({ x => x.fragment == a.fragment })
+            && !change.credentials.any({ x => x.fragment == a.fragment })
+        {
+            change.credentials.push(a.clone())
+        }
+    }
+}
+
+pub fn record_credentials_result(mut failed: sorted.Set<str>, fragment: str, ok: bool) {
+    if ok {
+        let _ = failed.remove(fragment)
+    } else {
+        let _ = failed.insert(fragment.clone())
+    }
+}
+
+pub fn follow_agents(app: App, change: fragment.hermes_boot.agents.Change, now: [fragment.bridge.runtime.Agent], mut failed_connections: sorted.Set<str>, route: fragment.hermes_boot.hermes.Route, credential_env: [str], team: [fragment.hermes_boot.hermes.Teammate]) -> (Option<str>, sorted.Set<(str, str)>) needs { bridge.All } {
+    let t = os.Instant.now()
+    let (home, ids) = (app.home.clone(), app.ids)
+    fragment.bridge.log.event("agents.changed", js.obj([("added", js.of(names(change.added))), ("removed", js.of(names(change.removed))), ("credentials", js.of(names(change.credentials))), ("agents", js.of(now.len()))]))
+    for a in change.added {
+        let ok = write_profile(app.api, a, home, ids, route, credential_env, team)
+        if cut() {
+            return (.None, sorted.Set.new())
+        }
+        record_credentials_result(mut failed_connections, a.fragment, ok)
+    }
+    // an agent's credentials changed: its next turn reads them (its `.env`),
+    // and its terminal's next session (its credentials file); and its model,
+    // which is its owner's only while it holds that provider's
+    for a in change.credentials {
+        let ok = write_credentials(a, home, ids)
+        record_credentials_result(mut failed_connections, a.fragment, ok)
+        if !ok {
+            // Lock out new turns and existing shells immediately before waiting
+            // on any platform reads below.
+            let restored = app.restoring.with({ mut r => r.done.clone() })
+            let _ = write_ready(now, restored, failed_connections, home)
+        }
+        let face = try read_face(app.api, a)
+        let _ = write_config(app.api, a, fragment.bridge.runtime.relay.wire.profile_dir(home, a.fragment), ids, route, credential_env, face, team)
+        if cut() {
+            return (.None, sorted.Set.new())
+        }
+        fragment.bridge.log.event("profile.credentials", js.obj([("agent", js.of(a.fragment)), ("providers", js.of(seq.map(a.credentials, { c => c.provider.clone() }))), ("ok", js.of(ok))]))
+    }
+    if !change.added.is_empty() {
+        let asked = os.Instant.now()
+        app.restoring.with({ mut r => r.asked = .Some(asked) })
+        match (try ask_gateway(home, "rescan-profiles")) {
+            // the profiles it serves now ready for Hermes, every agent's
+            // it lists, not only the added ones' (`serve_check`)
+            .Ok(answer) => {
+                served(app, answer, now)
+                fragment.bridge.log.event("agents.served", js.obj([("added", js.at(answer, "added").clone()), ("pending", js.at(answer, "pending").clone()), ("unserved", js.of(fragment.hermes_boot.agents.unserved(change.added, answer))), ("ms", js.of(asked.elapsed_ms()))]))
+            }
+            // every relayed turn resolves its profile as it arrives, and Hermes
+            // rescans every 30 s: the agent is run either way
+            .Err(_) if cut() => return (.None, sorted.Set.new()),
+            .Err(e) => fragment.bridge.log.event("agents.serve_unasked", js.obj([("error", js.of(e.says)), ("ms", js.of(asked.elapsed_ms()))])),
+        }
+    }
+    let restored = app.restoring.with({ mut r => r.done.clone() })
+    let ready = write_ready(now, restored, failed_connections, home)
+    fragment.bridge.log.event("agents.ready", js.obj([("agents", js.of(now.len())), ("ms", js.of(t.elapsed_ms()))]))
+    (ready, restored)
+}
+
+priv fn names(l: [fragment.bridge.runtime.Agent]) -> Vec<str> {
+    seq.map(l, { a => a.fragment.clone() })
+}
+
+/// The managed skills' directory (skills.rs), made if it is missing: the
+/// boot's, readable by all, writable by none of the agents. And the
+/// platform skill's view, as the last install left the managed set.
+pub fn managed_dir() needs { bridge.All } {
+    let dir = fragment.hermes_boot.skills.managed_dir()
+    let made = try {
+        files.create_dir_all(dir)?
+        files.set_mode(dir, 0x1ed)? // 0755
+    }
+    if made is .Err(e) {
+        fragment.bridge.log.event("skills.dir_failed", js.obj([("dir", js.of(dir)), ("error", js.text("$e"))]))
+    }
+    let _ = settle_platform()
+}
+
+/// The platform skill shown to the profiles unless a managed skill takes
+/// its name (skills.rs, `settle_platform`); and beside it, Hermes' bundled
+/// skills and the optional ones the owner switched on.
+pub fn settle_platform() -> Option<bool> needs { bridge.All } {
+    if (try fragment.hermes_boot.skills.settle_bundled(fragment.hermes_boot.skills.managed_dir(), fragment.hermes_boot.skills.MANIFEST, fragment.hermes_boot.skills.BUNDLED_DIR, fragment.hermes_boot.skills.PLATFORM_VIEW)) is .Err(e) {
+        fragment.bridge.log.event("skills.bundled_failed", js.obj([("error", js.text("$e"))]))
+    }
+    let (bundled, optional, chosen, shown, view) = (fragment.hermes_boot.skills.BUNDLED_DIR, fragment.hermes_boot.skills.OPTIONAL_DIR, fragment.hermes_boot.skills.OPTIONAL_CHOSEN, fragment.hermes_boot.skills.OPTIONAL_SHOWN, fragment.hermes_boot.skills.PLATFORM_VIEW)
+    match (try fragment.hermes_boot.skills.settle_optional(fragment.hermes_boot.skills.managed_dir(), fragment.hermes_boot.skills.MANIFEST, bundled, optional, chosen, shown, view)) {
+        .Ok(o) => fragment.bridge.log.event("skills.optional", js.obj([("shown", js.of(o.shown.len())), ("missing", js.of(o.missing)), ("withheld", js.of(o.withheld)), ("failed", js.list(seq.map(o.failed, { f => js.list([js.of(f.0), js.of(f.1)]) })))])),
+        .Err(e) => fragment.bridge.log.event("skills.optional_failed", js.obj([("error", js.text("$e"))])),
+    }
+    let shown = try fragment.hermes_boot.skills.settle_platform(fragment.hermes_boot.skills.managed_dir(), fragment.hermes_boot.skills.MANIFEST, fragment.hermes_boot.skills.PLATFORM_DIR, fragment.hermes_boot.skills.PLATFORM_VIEW)
+    if shown is .Err(e) {
+        fragment.bridge.log.event("skills.platform_failed", js.obj([("view", js.of(fragment.hermes_boot.skills.PLATFORM_VIEW)), ("error", js.text("$e"))]))
+    }
+    shown.ok()
+}
+
+/// One install of the managed skills, in the background (skills.rs), as the
+/// computer's first agent of its owner: none while it has no such agent,
+/// or while the platform holds the computer (`quiet`).
+pub fn spawn_skills(app: App, agents: [fragment.bridge.runtime.Agent], owner: str) -> bool needs { bridge.All } {
+    if app.quiet.paused() {
+        return false
+    }
+    let reader = fragment.hermes_boot.skills.reader(agents, owner) ?? { return false }
+    app.quiet.begin()
+    app.skills_running.store(true, .SeqCst)
+    app.jobs.go(.Skills { reader, owner: owner.clone() })
+    true
+}
+
+/// That install, a round under way until it ends (`did`).
+pub fn skills_round(app: App, reader: fragment.bridge.runtime.Agent, owner: str) needs { bridge.All } {
+    let t = os.Instant.now()
+    let done = try fragment.hermes_boot.skills.install(app.api, reader, owner, fragment.hermes_boot.skills.managed_dir(), fragment.hermes_boot.skills.MANIFEST, fragment.hermes_boot.skills.OPTIONAL_CHOSEN)
+    let found: Option<bool> = match done {
+        .Ok(d) => .Some(d.fragment.is_some()),
+        .Err(_) => .None,
+    }
+    app.skills_found.with({ mut f => f = found })
+    match done {
+        .Ok(d) => {
+            let platform = settle_platform()
+            fragment.bridge.log.event("skills.installed", js.obj([("fragment", js.of(d.fragment)), ("fetched", js.of(d.fetched)), ("removed", js.of(d.removed)), ("refused", js.of(d.refused)), ("skills", js.of(d.skills)), ("optional", js.of(d.optional)), ("platform", js.of(platform)), ("ms", js.of(t.elapsed_ms()))]))
+            // a skill added, changed or gone: the open chats list it at
+            // their next turn (nothing asked when the set is the same).
+            // Never under a hold: its databases are being copied, and a
+            // request after their copy, with its stamp kept, would be
+            // lost at the restore; the stamp left, the next round or
+            // the boot asks.
+            if app.quiet.paused() {
+                fragment.bridge.log.event("prompts.refresh_deferred", js.obj([("why", js.text("skills")), ("because", js.text("held"))]))
+            } else {
+                // a hold begun while it ran: see `Job.RefreshPrompts`
+                let (done, asked) = chan.once<()>()
+                app.jobs.go(.RefreshPrompts { why: "skills", since: .Some(app.quiet.holds()), done: move done })
+                if asked.recv_within(os.ms(END_PREVIOUS_LIFE_MS_MAX)) is .None {
+                    fragment.bridge.log.event("prompts.refresh_failed", js.obj([("why", js.text("skills")), ("error", js.text("still running")), ("ms", js.of(END_PREVIOUS_LIFE_MS_MAX))]))
+                }
+            }
+        }
+        .Err(e) => fragment.bridge.log.event("skills.failed", js.obj([("error", js.text("$e")), ("ms", js.of(t.elapsed_ms()))])),
+    }
+}
+
+/// The pid a file of this boot's names.
+priv fn pid_in(text: str) -> Option<u32> {
+    let n = std.num.parse_u64(base.trimmed(text)) ?? { return .None }
+    nums.to_u32(n)
+}
+
+/// The gateway: the preloaded one is told to go; without one, it is
+/// started now.
+pub fn start_gateway(home: str) -> Option<u32> needs { bridge.All } {
+    let secret = files.read_to_string("$RUN/relay.secret") catch { e => fail_boot("the relay secret: $e") }
+    let env_text = fragment.hermes_boot.hermes.gateway_env(RELAY_LISTEN, GATEWAY_ID, base.trimmed(secret))
+    write_private("$RUN/gateway.env", env_text)
+    chown("$RUN/gateway.env", hermes_ids())
+    let preload = (try files.read_to_string("$RUN/preload.pid")).ok().and_then({ move p => pid_in(p) }).filter({ p => alive(p) })
+    if preload is .Some(pid) {
+        let _ = try files.write_text("$RUN/go", "")
+        fragment.bridge.log.event("boot.gateway", js.obj([("preloaded", js.yes(true)), ("pid", js.of(pid))]))
+        return .Some(pid)
+    }
+    let c = proc.Command.new("/command/s6-setuidgid").args(["hermes", "/opt/hermes/.venv/bin/hermes", "gateway", "run"]).env("HOME", home).env("HERMES_HOME", home).current_dir(home)
+    for line in env_text.lines() {
+        if base.split_once(line, "=") is .Some((k, v)) {
+            c = c.env(k, v)
+        }
+    }
+    match (try c.spawn()) {
+        .Ok(child) => {
+            fragment.bridge.log.event("boot.gateway", js.obj([("preloaded", js.yes(false)), ("pid", js.of(child.id()))]))
+            .Some(child.id())
+        }
+        .Err(e) => {
+            fragment.bridge.log.event("boot.gateway_failed", js.obj([("error", js.text("$e"))]))
+            .None
+        }
+    }
+}

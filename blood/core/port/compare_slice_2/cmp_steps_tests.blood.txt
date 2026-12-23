@@ -1,0 +1,29 @@
+namespace fragment.core.steps
+
+priv fn step_case(a: Vec<str>) -> str {
+    let x = Step.from_parts(a[0], fragment.core.cmp.json(a[1])) catch { e => return "E ${e.says}" }
+    let around = match x {
+        .Fetch(f) => match f.form {
+            .None => "none",
+            .Some(form) => match (try form.around("BB")) { .Ok(ab) => "O ${fragment.core.cmp.hexed(ab.0)} ${fragment.core.cmp.hexed(ab.1)}", .Err(e) => "E ${e.says}" },
+        },
+        _ => "-",
+    }
+    "O ${fragment.core.cmp.s(x)}\n${fragment.core.cmp.s(NextStep { index: 3, step: x.clone() })}\n$around"
+}
+
+priv fn effects_case(a: Vec<str>) -> str {
+    let decls = js.read<sorted.Map<str, fragment.proto.ChannelDecl>>(fragment.core.cmp.json(r#"{"room":{"read":"viewer"},"notes":{"read":"viewer","post":"editor"}}"#)) ?? base.broken("channels")
+    let hosted = if a[0] == "1" { Option<fragment.core.door.Hosted>.Some(fragment.core.door.Hosted { door: "telegram", agent: "juniper--k3x9", owner: "npub1paul" }) } else { Option<fragment.core.door.Hosted>.None }
+    match (try fragment.core.effects.decode(fragment.core.cmp.json(a[1]), decls, hosted)) {
+        .Err(e) => "E ${e.says}",
+        .Ok(es) => "O ${std.text.join(seq.map(es, { e => match e {
+            .Record { channel, kind, body } => "R $channel $kind ${body.encode()}",
+            .File { path, bytes } => "F ${path.as_str()} ${match bytes { .None => "none", .Some(b) => fragment.core.cmp.hexed(b) }}",
+            .Push { who, payload } => "P $who ${payload.encode()}",
+        } }), "\n")}",
+    }
+}
+
+test "cmp step" { provide { os.Host } { assert fragment.core.cmp.differ("step", { a => step_case(a) })? == "" } }
+test "cmp effects" { provide { os.Host } { assert fragment.core.cmp.differ("effects", { a => effects_case(a) })? == "" } }

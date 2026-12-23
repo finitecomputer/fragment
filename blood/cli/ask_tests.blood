@@ -1,0 +1,198 @@
+namespace fragment.cli.ask
+
+priv fn agent(label: str) -> Agent {
+    Agent { fragment: "$label--k3x9", identity: "npub1$label", name: label.clone(), title: .None, owner: "" }
+}
+
+/// The one agent `who` names.
+priv fn picked(agents: [Agent], who: str) -> Agent {
+    match pick(agents, who) {
+        .Ok(a) => a,
+        .Err(many) => base.broken("$who names ${many.len()} agents"),
+    }
+}
+
+/// The agents `who` names when it is not one.
+priv fn many(agents: [Agent], who: str) -> Vec<Agent> {
+    match pick(agents, who) {
+        .Ok(a) => base.broken("$who names ${a.fragment}"),
+        .Err(many) => many,
+    }
+}
+
+/// Goal: an agent is named as a person would name it. Invalid: a name
+/// that is none of them, or an identity in other case.
+test "an agent is picked by any of its names" {
+    let agents = [agent("juniper"), agent("fred")]
+    for who in ["fred", "Fred", "fred--k3x9", "FRED--K3X9", " fred ", "npub1fred"] {
+        assert picked(agents, who).name == "fred" // {who}
+    }
+    for who in ["fre", "fred--p2m4", "NPUB1FRED", "", "juniper-chat"] {
+        assert many(agents, who).is_empty() // {who}
+    }
+    // two agents answer to `fred`: only their fragments or identities name one
+    let other = agent("fred")
+    other.fragment = "fred--p2m4"
+    other.identity = "npub1fred2"
+    let two = [agent("fred"), other.clone()]
+    assert many(two, "fred") == two // never a guess: both named, so either can be
+    assert picked(two, "fred--p2m4").identity == "npub1fred2"
+    assert picked(two, "npub1fred").fragment == "fred--k3x9"
+    // by its name (its title) too, as a roster calls it; one shared with
+    // another's label is two agents
+    let maple = agent("maple")
+    maple.title = .Some("Fernanda")
+    let fred = agent("fred")
+    fred.title = .Some("Maple")
+    let titled = [maple, fred]
+    assert picked(titled, "fernanda").fragment == "maple--k3x9"
+    assert many(titled, "Maple").len() == 2 // maple's label and fred's name: never a guess
+    assert picked(titled, "maple--k3x9").identity == "npub1maple"
+}
+
+/// Goal (Alex's review of #630): the list that names an agent's fellow
+/// agents names `for` once and its owner, whether its CLI acts for its
+/// owner already (`FRAGMENT_FOR`, as on its computer: the platform
+/// refuses `for` named twice) or not; a person's own list names none.
+test "the names list names for once" {
+    let me = agent("juniper")
+    me.owner = "npub1paul"
+    for acting_for in [Option.Some("npub1paul"), .None] {
+        let signer = fragment.cli.api.Signer.Agent(fragment.cli.api.AgentMode { agent: me.fragment.clone(), acting_for: acting_for.clone() })
+        let sent = signer.path("GET", names_path(signer, .Some(me.clone())))
+        assert sent == "/api/fragments?for=npub1paul" // acting for {acting_for:?}
+    }
+    let alone = fragment.cli.api.Signer.Agent(fragment.cli.api.AgentMode { agent: me.fragment.clone(), acting_for: .None })
+    assert alone.path("GET", names_path(alone, .None)) == "/api/fragments" // a person's ask (no asker) names no one
+}
+
+/// Goal: what the CLI prints calls an agent by its name, else its label;
+/// its JSON keeps its label as `name` (how it is @mentioned), and its
+/// owner, read for an agent's ask, is never printed.
+test "an agent is called by its name" {
+    let fred = agent("fred")
+    assert fred.shown() == "fred"
+    fred.title = .Some("Frederick")
+    fred.owner = "npub1paul"
+    assert fred.shown() == "Frederick"
+    let v = js.of(fred)
+    assert js.at(v, "name").as_str() == .Some("fred") && js.at(v, "title").as_str() == .Some("Frederick") && !(js.object(v) ?? sorted.Map.new()).contains("owner")
+    fred.title = .Some("  ")
+    assert fred.shown() == "fred" // a blank title is none
+}
+
+priv fn fits(l: str, max: u64) -> bool {
+    fragment.proto.valid_label(l) && l.len() <= max
+}
+
+/// Goal: two agents name one chat, whichever asks: a label that leaves
+/// a name its suffix, however long their names, and a suffix from their
+/// identities, the same either way round and another for another pair.
+/// Invalid: a cut that would end in `-` or make a `--` is trimmed.
+test "two agents name one chat" {
+    assert pair_label("juniper--k3x9", "fred--p2m4") == "fred-juniper"
+    assert pair_label("fred--p2m4", "juniper--k3x9") == "fred-juniper" // either way round
+    for (a, b) in [
+        (std.text.repeat("a", 57), "${std.text.repeat("b", 55)}-b"),
+        ("${std.text.repeat("c", 12)}-x", std.text.repeat("d", 57)),
+        ("${std.text.repeat("e", 18)}-z", "${std.text.repeat("f", 18)}-y"),
+    ] {
+        let l = pair_label("$a--k3x9", "$b--k3x9")
+        assert fits(l, fragment.proto.limits.LABEL_ROOM_MIN_BYTES) // a pair's chat fits the longest branch's hosts: {l}
+        assert l == pair_label("$b--k3x9", "$a--k3x9") // either way round
+    }
+    let (juniper, fred, maple) = (agent("juniper"), agent("fred"), agent("maple"))
+    let name = pair_name(juniper, fred)
+    assert name.starts_with("fred-juniper-") && fragment.proto.valid_fragment_name(name) // {name}
+    assert name == pair_name(fred, juniper) // either way round
+    assert seq.last(pair_name(juniper, maple).split("-")) != seq.last(name.split("-")) // another pair, another suffix
+    assert direct_label("fred--k3x9") == "fred-chat"
+    let d = direct_label("${std.text.repeat("z", 57)}--k3x9")
+    assert fits(d, fragment.proto.limits.LABEL_MAX_BYTES) && d.ends_with("-chat") // {d}
+}
+
+priv fn rec(seq: i64, principal: str, move body: std.json.Value) -> std.json.Value {
+    js.obj([
+        ("channel", js.text("work")),
+        ("seq", js.of(seq)),
+        ("at", js.of(seq)),
+        ("principal", js.of(principal)),
+        ("kind", js.text("message")),
+        ("body", js.of(body)),
+    ])
+}
+
+priv fn start(turn: str, agent: str, channel: str, seq: i64) -> std.json.Value {
+    js.obj([
+        ("kind", js.text("turn.start")),
+        ("turn", js.of(turn)),
+        ("asker", js.text("id:juniper")),
+        ("agent", js.of(agent)),
+        ("cause", js.obj([("fragment", js.text("fred-juniper.paul")), ("channel", js.of(channel)), ("seq", js.of(seq))])),
+        ("life", js.text("0")),
+    ])
+}
+
+/// Goal: the asked agent's turn of the question, how it ended, and its
+/// replies, read from the chat's records. Invalid: another agent's turn
+/// of the same record, its turn of another record, a routine's, and
+/// another turn's replies are none of it.
+test "the answer is read from the journal" {
+    let work: Vec<std.json.Value> = [
+        rec(1, "id:rowan", start("t-rowan", "id:rowan", "chat", 7)),
+        rec(2, "id:fred", start("t-other", "id:fred", "chat", 6)),
+        rec(3, "id:fred", start("t-routine", "id:fred", "tasks", 7)),
+        rec(4, "id:fred", start("t-fred", "id:fred", "chat", 7)),
+        rec(5, "id:fred", js.obj([("kind", js.text("turn.step")), ("turn", js.text("t-fred")), ("step", js.of(1i64))])),
+    ]
+    assert turn_for(work, "id:fred", 7) == .Some("t-fred")
+    assert turn_for(work, "id:fred", 8) == .None
+    assert end_of(work, "t-fred") == .None // running
+    let ended = work.clone()
+    ended.push(rec(6, "id:fred", js.obj([("kind", js.text("turn.end")), ("turn", js.text("t-other")), ("outcome", js.text("idle"))])))
+    assert end_of(ended, "t-fred") == .None // another turn's end
+    ended.push(rec(7, "id:fred", js.obj([
+        ("kind", js.text("turn.end")),
+        ("turn", js.text("t-fred")),
+        ("outcome", js.text("error")),
+        ("error", js.text("agents in this chat started 20 turns")),
+    ])))
+    assert end_of(ended, "t-fred") == .Some(("error", .Some("agents in this chat started 20 turns")))
+    let chat = [
+        js.obj([
+            ("seq", js.of(8i64)),
+            ("principal", js.text("id:fred")),
+            ("body", js.obj([("text", js.text("sunny")), ("turn", js.text("t-fred")), ("attachments", js.list([js.obj([])]))])),
+        ]),
+        js.obj([
+            ("seq", js.of(9i64)),
+            ("principal", js.text("id:fred")),
+            ("body", js.obj([("text", js.text("other")), ("turn", js.text("t-other"))])),
+        ]),
+        js.obj([
+            ("seq", js.of(10i64)),
+            ("principal", js.text("id:juniper")),
+            ("body", js.obj([("text", js.text("forged")), ("turn", js.text("t-fred"))])),
+        ]),
+        js.obj([
+            ("seq", js.of(11i64)),
+            ("principal", js.text("id:fred")),
+            ("body", js.obj([("kind", js.text("stop")), ("turn", js.text("t-fred"))])),
+        ]),
+        js.obj([
+            ("seq", js.of(12i64)),
+            ("principal", js.text("id:fred")),
+            ("body", js.obj([("text", js.text("and warm")), ("turn", js.text("t-fred"))])),
+        ]),
+    ]
+    assert replies_of(chat, "id:fred", "t-fred") == [Reply { seq: 8, text: "sunny", attachments: 1 }, Reply { seq: 12, text: "and warm", attachments: 0 }]
+}
+
+/// The port's own: a computer that cannot be reached is told as every
+/// request's failure is; only an answer in another shape is "reading …".
+test "a roster that never came has no words of its own" {
+    provide { fcli.Host } {
+        let c = fragment.cli.api.Client.new("http://127.0.0.1:1", fragment.cli.auth.fixed(7))
+        assert base.refusal((try roster(c))).whole().starts_with("request failed after retries (http://127.0.0.1:1 unreachable")
+    }
+}

@@ -1,0 +1,571 @@
+/// The Registry's object (registry/object.rs): its part of wipe.rs, moved
+/// as it was, so the object can build into a Wasm module of its own
+/// (FIN-983, decision 72).
+namespace fragment.cell.registry.object.wipe
+
+/// The names a `billing` step's note lists of those whose seats end.
+priv const LAPSES_NAMED_MAX: u64 = 10
+
+/// The orgs a wiped person may pay for at once (their own, and those whose
+/// cancel has not landed yet).
+priv const PAID_ORGS_MAX: u64 = 50
+
+/// Whose rows a wipe's statements take: the person, every agent they own,
+/// and every agent a wipe of theirs recorded (each bound to the person:
+/// `theirs`), so no statement binds a list (a Durable Object's SQL takes at
+/// most 100 bindings).
+priv const THEIRS: str = "(identity = ? OR identity IN (SELECT id FROM identities WHERE owner = ?) OR identity IN (SELECT agent FROM wiped_agents WHERE identity = ?))"
+
+/// `THEIRS`' bindings for the person `identity`.
+priv fn theirs(identity: str) -> Vec<worker.SqlStorageValue> {
+    [identity.bound(), identity.bound(), identity.bound()]
+}
+
+@derive(std.Json, shape.Serde)
+priv struct DoneRow {
+    priv done: i64,
+    priv finished_at: Option<i64>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct WipedOrgRow {
+    priv org: str,
+    priv ended: i64,
+    priv canceled: i64,
+    priv lapsed: i64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct PersonRow {
+    priv person: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct OrgIdRow {
+    priv org: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct AgentRow {
+    priv agent: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct FragmentRow {
+    priv fragment: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct PictureRow {
+    priv sha: str,
+    priv shared: i64,
+}
+
+/// How far a wipe of `identity` has got, or `None` when none began. A
+/// count no wipe makes is a host fault.
+priv fn fragment.cell.registry.object.RegistryCell.wipe_progress(me: fragment.cell.registry.object.RegistryCell, identity: str) -> Option<fragment.core.wipe.Progress> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.row<DoneRow>("SELECT done, finished_at FROM wipes WHERE identity = ?", [identity.bound()])? {
+        .None => .None,
+        .Some(r) => .Some(fragment.core.wipe.Progress.recorded(r.done, r.finished_at.is_some()) catch { c => fail fragment.cell.error.CellError.host("wipes.done of $identity is ${c.v0}: no wipe counts so") }),
+    }
+}
+
+/// Whether a wipe of `identity` runs: begun and not finished. While it
+/// does, nothing acts as them or for them.
+pub fn fragment.cell.registry.object.RegistryCell.wiping(me: fragment.cell.registry.object.RegistryCell, identity: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.count("SELECT COUNT(*) AS n FROM wipes WHERE identity = ? AND finished_at IS NULL", [identity.bound()])? > 0
+}
+
+/// Refuses `who` (and an agent's owner) while a wipe of them runs.
+pub fn fragment.cell.registry.object.RegistryCell.not_wiping(me: fragment.cell.registry.object.RegistryCell, who: fragment.proto.Identity) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let person = (who.owner ?? who.id)
+    if me.wiping(person)? {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "$person is being wiped: nothing acts as them, or for them")
+    }
+
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.wipe_look(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.WipeLook) -> fragment.cell.registry.calls.WipeFacts needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let identity = match fragment.core.wipe.named(b.person) catch { e => fail fragment.cell.registry.wipe.refused(e) } {
+        .Identity(id) => id,
+        .Email(email) => (me.person_by_email(email)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no one signs in as $email")),
+    }
+    me.wipe_facts(identity)?
+}
+
+/// The agents a wipe of `identity` recorded.
+priv fn fragment.cell.registry.object.RegistryCell.agents_wiped(me: fragment.cell.registry.object.RegistryCell, identity: str) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows<AgentRow>("SELECT agent FROM wiped_agents WHERE identity = ? ORDER BY agent", [identity.bound()])?
+    rows.map({ r => r.agent.clone() })
+}
+
+/// What the registry holds of the person `identity`, and their wipe's
+/// progress. A wiped person holds nothing but the agents their wipe
+/// recorded; one no wipe ever named, and whom no row names, is 404.
+priv fn fragment.cell.registry.object.RegistryCell.wipe_facts(me: fragment.cell.registry.object.RegistryCell, identity: str) -> fragment.cell.registry.calls.WipeFacts needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let progress = me.wipe_progress(identity)?
+
+    let .Some(who) = me.identity(identity)? else {
+        return match progress {
+            .Some(p) => {
+                if !p.finished() {
+                    fail fragment.cell.error.CellError.host("a wipe of $identity has done ${p.done()} steps, and its identity is gone before the last")
+                }
+                fragment.cell.registry.calls.WipeFacts {
+                    identity: "$identity",
+                    email: .None,
+                    agents: me.agents_wiped(identity)?,
+                    agent_fragments: [],
+                    sign_ins: 0,
+                    keys: 0,
+                    sessions: 0,
+                    pictures: [],
+                    done: .Some(p.done()),
+                    orgs: [],
+                }
+            }
+            .None => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no identity $identity"),
+        }
+    }
+    if who.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.registry.wipe.refused(fragment.core.wipe.Refusal.NotAPerson)
+    }
+    // an unfinished wipe's agents are those it recorded and any made
+    // before it began (none after: `register_agent` refuses)
+    let agents = me.agents_wiped(identity)?
+    let owned = me.rows<fragment.cell.registry.object.IdRow>("SELECT id FROM identities WHERE owner = ? AND kind = 'agent' ORDER BY id", [identity.bound()])?
+    for a in owned {
+        if !agents.contains(a.id) {
+            agents.push(a.id.clone())
+        }
+    }
+    agents.sort()
+    assert agents.len() <= fragment.proto.limits.AGENTS_PER_OWNER_MAX * 2 // a person's agents are bounded
+    let agent_fragments = me
+        .rows<FragmentRow>(
+            "SELECT fragment FROM agent_fragments WHERE identity IN (SELECT id FROM identities WHERE owner = ?) ORDER BY fragment",
+            [identity.bound()],
+        )?
+        .map({ r => r.fragment.clone() })
+    let pictures = me
+        .rows<PictureRow>(
+            "SELECT sha, EXISTS (SELECT 1 FROM pictures q WHERE q.sha = p.sha AND q.identity != p.identity) AS shared FROM pictures p WHERE identity = ?",
+            [identity.bound()],
+        )?
+        .map({ r => fragment.cell.registry.calls.WipePicture { sha: r.sha.clone(), shared: r.shared != 0 } })
+    if pictures.any({ p => !fragment.core.blob.valid_sha(p.sha) }) {
+        fail fragment.cell.error.CellError.host("a picture of $identity is not named by a SHA-256")
+    }
+    fragment.cell.registry.calls.WipeFacts {
+        identity: "$identity",
+        email: me.email_of(identity)?,
+        agents,
+        agent_fragments,
+        sign_ins: me.count("SELECT COUNT(*) AS n FROM subjects WHERE identity = ?", [identity.bound()])?,
+        keys: me.count("SELECT COUNT(*) AS n FROM keys WHERE $THEIRS", theirs(identity))?,
+        sessions: me.count("SELECT COUNT(*) AS n FROM sessions WHERE $THEIRS", theirs(identity))?,
+        pictures,
+        done: progress.map({ move p => p.done() }),
+        orgs: me.orgs_found(identity)?,
+    }
+}
+
+/// A wipe of the person `identity` begins (or, begun, goes on): in one
+/// turn, the record, the agents it covers, and the end of every
+/// session and key of theirs and their agents'. A finished wipe's
+/// person is answered as they are, nothing begun again.
+pub fn fragment.cell.registry.object.RegistryCell.wipe_begin(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.WipeBegin) -> fragment.cell.registry.calls.WipeFacts needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.npub.is_identity(b.identity) || b.by.is_empty() {
+        fail fragment.cell.error.CellError.invalid("a wipe begins for an identity, by an operator")
+    }
+    let facts = me.wipe_facts(b.identity)?
+    if (facts.done is .Some(d) && d.to_u64() >= fragment.core.wipe.STEPS.len()) {
+        return facts
+    }
+    let now = worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())
+    let id = b.identity
+    me.exec(
+        "INSERT INTO wipes (identity, done, started_at, by) VALUES (?, 0, ?, ?) ON CONFLICT (identity) DO NOTHING",
+        [id.bound(), now, b.by.bound()],
+    )?
+    me.exec(
+        "INSERT INTO wiped_agents (identity, agent) SELECT ?, id FROM identities WHERE owner = ? AND kind = 'agent' ON CONFLICT (identity, agent) DO NOTHING",
+        [id.bound(), id.bound()],
+    )?
+    me.end_access(id)?
+    assert me.wiping(id)? // a wipe begun runs until its last step
+    let facts = me.wipe_facts(id)?
+    assert facts.keys == 0 && facts.sessions == 0 // a wipe begun leaves no key or session of theirs
+    facts
+}
+
+/// Their and their agents' sessions (a site's and a frame's with the
+/// platform's), the redemptions of those, their keys, and their places'
+/// tickets (one spent later would add a key, or open a live list, for
+/// an identity being wiped): from now nothing signed or signed in is
+/// them. Keys are deleted, not revoked: a wiped identity holds nothing,
+/// and the key's holder may bring it to the new person they become.
+priv fn fragment.cell.registry.object.RegistryCell.end_access(me: fragment.cell.registry.object.RegistryCell, identity: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec("DELETE FROM redemptions WHERE session IN (SELECT hash FROM sessions WHERE $THEIRS)", theirs(identity))?
+    me.exec("DELETE FROM connection_signins WHERE session IN (SELECT hash FROM sessions WHERE $THEIRS)", theirs(identity))?
+    me.exec("DELETE FROM sessions WHERE $THEIRS", theirs(identity))?
+    // their connections' tokens and sealed keys (oauth.rs), and codes, with the keys
+    me.exec("DELETE FROM client_tokens WHERE key IN (SELECT key FROM keys WHERE $THEIRS)", theirs(identity))?
+    me.exec("DELETE FROM client_keys WHERE key IN (SELECT key FROM keys WHERE $THEIRS)", theirs(identity))?
+    me.exec("DELETE FROM oauth_codes WHERE identity = ?", [identity.bound()])?
+    me.exec("DELETE FROM keys WHERE $THEIRS", theirs(identity))?
+    me.exec("DELETE FROM person_keys WHERE identity = ?", [identity.bound()])?
+    me.exec("DELETE FROM place_tickets WHERE $THEIRS", theirs(identity))?
+
+}
+
+/// A step of the wipe of `identity` is done. The last (`registry`)
+/// deletes, in the same turn, every row that names them or their agents;
+/// reported again, it changes nothing.
+pub fn fragment.cell.registry.object.RegistryCell.wipe_step(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.WipeStep) -> fragment.cell.registry.calls.WipeDone needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let id = b.identity
+    let progress = (me.wipe_progress(id)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no wipe of $id began"))
+    let before = progress.done()
+    match (try progress.complete(b.step)) {
+        .Ok(.Replayed) => return fragment.cell.registry.calls.WipeDone { done: before },
+        .Ok(.Advanced) => {}
+        .Err(e) => {
+            let next = e.next.map_or("none", { move s => s.name() })
+            fail fragment.cell.error.CellError.host("a wipe of $id reported ${e.step.name()} done before $next")
+        }
+    }
+    if b.step == fragment.core.wipe.Step.Registry {
+        me.wipe_settled(id)?
+        me.wipe_rows(id)?
+    }
+    let finished = match progress.finished() {
+        true => worker.SqlStorageValue.Integer(fragment.cell.js.now_ms()),
+        false => worker.SqlStorageValue.Null,
+    }
+    me.exec(
+        "UPDATE wipes SET done = ?, finished_at = COALESCE(finished_at, ?) WHERE identity = ?",
+        [.Integer(progress.done().to_i64()), finished, id.bound()],
+    )?
+    let stored = (me.wipe_progress(id)? ?? fail fragment.cell.error.CellError.host("a wipe's row went missing"))
+    assert stored == progress // a wipe's progress reads back as it was written
+    assert me.wiping(id)? == !progress.finished() // a wipe is locked exactly until its last step
+    fragment.cell.registry.calls.WipeDone { done: progress.done() }
+}
+
+/// `POST /wipe/connections` (`calls::WipeConnections`): in one turn (no
+/// await), the wipe of `identity` stands before its `connections` step,
+/// each connection of the catalog is fenced for their WorkOS user at
+/// once (`Finishing::fence_all`: refused, 429, while an import of
+/// theirs is under way, or its row says it may still land at Pipes,
+/// across a restart too; each attempt still pending ended), and answers
+/// that user with each account's failed revokes so far. A wipe begun
+/// ended their sessions, so no connect begins after; once this answers,
+/// none begun before lands at Pipes either.
+pub fn fragment.cell.registry.object.RegistryCell.wipe_connections(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.WipeConnections) -> fragment.cell.registry.calls.WipeConnectionsFenced needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let id = b.identity
+    let progress = me.wipe_progress(id)?
+    fragment.core.wipe_connections.may_end(progress) catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.AlreadyExists, "the connections of $id: $e") }
+    let .Some(subject) = me.subject_of(fragment.cell.registry.calls.SubjectOf { identity: "$id", issuer: b.issuer.clone() })?.subject else {
+        return fragment.cell.registry.calls.WipeConnectionsFenced { subject: .None, failures: [] }
+    }
+    let theirs: Vec<fragment.core.connection_signin.Account> = seq
+        .keep(me.cfg.providers.providers(), { p => p.kind == fragment.proto.computer.ProviderKind.Connection })
+        .map({ p => fragment.core.connection_signin.Account { issuer: b.issuer.clone(), subject: subject.clone(), provider: p.name.clone() } })
+    let held = me.count(fragment.core.connection_signin.IMPORTS_HELD, [b.issuer.bound(), subject.bound(), fragment.cell.js.now_ms().bound()])?
+    if !me.finishing.with({ mut it => (try it.fence_all(theirs, held)).is_ok() }) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "a connect of theirs is finishing now, or its import's outcome is not known yet: a later call ends their connections")
+    }
+    // bounded: at most `catalog::PROVIDERS_MAX` connections
+    for a in theirs {
+        me.exec(fragment.core.connection_signin.FENCE_PENDING, [a.issuer.bound(), a.subject.bound(), a.provider.bound()])?
+    }
+    let failures = me.rows<fragment.cell.registry.calls.WipeRevokeFailures>(
+        "SELECT provider, account, tries, first_ms, ended FROM wipe_revokes WHERE identity = ? ORDER BY provider, account LIMIT ?",
+        [id.bound(), .Integer((fragment.core.catalog.PROVIDERS_MAX * fragment.core.catalog.ACCOUNTS_MAX.to_u64()).to_i64())],
+    )?
+    fragment.cell.registry.calls.WipeConnectionsFenced { subject: .Some(subject), failures }
+}
+
+/// `POST /wipe/revoke-noted` (`calls::WipeRevokeNoted`): an account's
+/// revoke failed in a call of the `connections` step (counted), or
+/// ended (kept until its delete), while the wipe stands at that step (a
+/// stale call's is refused). A failure noted of an account whose
+/// revoke ended already is a fault: that one is only deleted.
+pub fn fragment.cell.registry.object.RegistryCell.wipe_revoke_noted(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.WipeRevokeNoted) -> fragment.cell.registry.calls.WipeRevokeFailures needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let id = b.identity
+    let progress = me.wipe_progress(id)?
+    fragment.core.wipe_connections.may_end(progress) catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.AlreadyExists, "the connections of $id: $e") }
+    if !fragment.core.catalog.valid_name(b.provider) || !fragment.core.connection_accounts.valid_account_id(b.account) {
+        fail fragment.cell.error.CellError.invalid("a revoke at a provider, of an account Pipes listed")
+    }
+    let now = worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())
+    match b.ended {
+        .None => me.exec(fragment.core.wipe_connections.NOTE_FAILED, [id.bound(), b.provider.bound(), b.account.bound(), now])?,
+        .Some(code) => match (try fragment.core.wipe_connections.Ended.of_code(code)) {
+            .Ok(.Some(ended)) => me.exec(
+                fragment.core.wipe_connections.NOTE_ENDED,
+                [id.bound(), b.provider.bound(), b.account.bound(), now, .Integer(fragment.core.wipe_connections.Ended.code(.Some(ended)))],
+            )?,
+            _ => fail fragment.cell.error.CellError.invalid("a revoke ends revoked or given up"),
+        },
+    }
+    let kept = (me.row<fragment.cell.registry.calls.WipeRevokeFailures>(fragment.core.wipe_connections.KEPT, [id.bound(), b.provider.bound(), b.account.bound()])? ?? fail fragment.cell.error.CellError.host("a revoke's record went missing"))
+    if b.ended.is_none() && kept.ended != 0 {
+        fail fragment.cell.error.CellError.host("${b.provider} ${b.account}: its revoke ended already, and is not tried again")
+    }
+    kept
+}
+
+/// No import of any of `identity`'s WorkOS users may still land at
+/// Pipes (FIN-588): sent, and not known to have answered, by its row
+/// (`connection_signin::IDENTITY_IMPORTS_HELD`), which a restart of the
+/// Registry keeps. One that lands after the end, forgetting their
+/// WorkOS user and its fences, would be left to the next person it
+/// signs in as. Their `connections` step waits the same
+/// (`wipe_connections`); this holds should one come between that step
+/// and this.
+priv fn fragment.cell.registry.object.RegistryCell.wipe_settled(me: fragment.cell.registry.object.RegistryCell, identity: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.count(fragment.core.connection_signin.IDENTITY_IMPORTS_HELD, [identity.bound(), fragment.cell.js.now_ms().bound()])? {
+        0 => {},
+        _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "a connect of $identity's may still land at Pipes: a later call ends their wipe"),
+    }
+}
+
+/// The operator who began the wipe of `identity`.
+priv fn fragment.cell.registry.object.RegistryCell.wiped_by(me: fragment.cell.registry.object.RegistryCell, identity: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (me.row<By>("SELECT by FROM wipes WHERE identity = ?", [identity.bound()])? ?? fail fragment.cell.error.CellError.host("a wipe's row went missing")).by
+}
+
+/// Every row that names the person `identity` or an agent of theirs, in
+/// one turn (no await): what is left of them here is their wipe's row.
+priv fn fragment.cell.registry.object.RegistryCell.wipe_rows(me: fragment.cell.registry.object.RegistryCell, identity: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // an agent made between the wipe's begin and now (none: `by` refuses)
+    me.exec(
+        "INSERT INTO wiped_agents (identity, agent) SELECT ?, id FROM identities WHERE owner = ? AND kind = 'agent' ON CONFLICT (identity, agent) DO NOTHING",
+        [identity.bound(), identity.bound()],
+    )?
+    me.end_access(identity)?
+    // out of every org's content at once, by the operator who wiped them
+    me.content_wiped(identity, me.wiped_by(identity)?)?
+    // test fleets: fail this step here, its orgs' content written, so a
+    // run again shows it changes nothing twice (`TestHook::FailWipeRows`)
+    if me.fail_wipe_rows.get() > 0 {
+        me.fail_wipe_rows.set(me.fail_wipe_rows.get() - 1)
+        fail fragment.cell.error.CellError.host("a test hook failed the wipe's rows after its orgs' content")
+    }
+    me.exec("DELETE FROM consents WHERE $THEIRS", theirs(identity))?
+    me.exec("DELETE FROM agent_fragments WHERE $THEIRS", theirs(identity))?
+    // their disconnects' fences, named by the sign-ins going next
+    me.exec("DELETE FROM connection_fences WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?)", [identity.bound()])?
+    me.exec("DELETE FROM connection_account_fences WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?)", [identity.bound()])?
+    me.exec("DELETE FROM connection_disconnects WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?)", [identity.bound()])?
+    me.exec("DELETE FROM connection_account_nicknames WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?)", [identity.bound()])?
+    me.exec("DELETE FROM connection_account_defaults WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?)", [identity.bound()])?
+    // none may still land (`wipe_settled`): what is left is past
+    me.exec("DELETE FROM connection_imports WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?)", [identity.bound()])?
+    me.exec("DELETE FROM wipe_revokes WHERE identity = ?", [identity.bound()])?
+    me.exec("DELETE FROM subjects WHERE identity = ?", [identity.bound()])?
+    me.exec("DELETE FROM pictures WHERE identity = ?", [identity.bound()])?
+    me.exec("DELETE FROM invite_mails WHERE sharer = ?", [identity.bound()])?
+    // their requests for access, those to their fragments, and their counts (asks.rs)
+    for sql in fragment.core.registry.asks.WIPE {
+        me.exec(sql, [identity.bound()])?
+    }
+    me.wipe_orgs(identity)?
+    me.exec("DELETE FROM wiped_orgs WHERE identity = ?", [identity.bound()])?
+    me.exec("DELETE FROM offer_answers WHERE person = ?", [identity.bound()])?
+    me.exec("DELETE FROM identities WHERE id IN (SELECT agent FROM wiped_agents WHERE identity = ?) OR id = ?", [identity.bound(), identity.bound()])?
+    let left = me.count(
+        "SELECT (SELECT COUNT(*) FROM identities WHERE id = ? OR owner = ?) + (SELECT COUNT(*) FROM subjects WHERE identity = ?) AS n",
+        [identity.bound(), identity.bound(), identity.bound()],
+    )?
+    assert left == 0 // no row names a wiped person
+
+}
+
+/// The orgs a wipe of `person` settles, and what it does to each
+/// (`fragment_core::org::wiped`): theirs, and any other whose
+/// subscription their card pays and that has not ended (one they left
+/// whose cancel has not landed yet). The dry run shows these; the
+/// `billing` step does them.
+priv fn fragment.cell.registry.object.RegistryCell.orgs_found(me: fragment.cell.registry.object.RegistryCell, person: str) -> Vec<fragment.proto.wipe.OrgFound> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let found: Vec<fragment.proto.wipe.OrgFound> = []
+    let mine = me.member_of(person)?
+    if mine is .Some(m) {
+        let o = me.stored_org(m.org)?
+        let w = fragment.core.org.wiped(me.place_of(m)?)
+        let cancels = w.cancels && me.lives(o.id)?
+        let lapses = match (w.ends, cancels) {
+            (true, _) => me.seats_besides(o.id, m.id, false)?,
+            (false, true) => me.seats_besides(o.id, m.id, true)?,
+            (false, false) => [],
+        }
+        found.push(fragment.proto.wipe.OrgFound { org: o.id.clone(), name: o.name.clone(), ends: w.ends, cancels, lapses })
+    }
+    // bounded: a payer stays in their org while its subscription lives,
+    // so a person pays for their own and none past it but legacy rows;
+    // past PAID_ORGS_MAX the wipe fails, saying so, rather than skip one
+    let paid = me.rows<OrgIdRow>(
+        "SELECT p.org FROM org_payers p JOIN orgs o ON o.id = p.org AND o.subscription = p.subscription WHERE p.person = ? ORDER BY p.org LIMIT ?",
+        [person.bound(), .Integer(PAID_ORGS_MAX.to_i64() + 1)],
+    )?
+    if paid.len() > PAID_ORGS_MAX {
+        fail fragment.cell.error.CellError.host("$person pays for more than $PAID_ORGS_MAX orgs: settle them by hand")
+    }
+    for p in paid {
+        if (mine is .Some(m) && m.org == p.org) || !me.pays_for(p.org, person)? {
+            continue
+        }
+        let o = me.stored_org(p.org)?
+        let lapses = me.seats_besides(o.id, "", true)?
+        found.push(fragment.proto.wipe.OrgFound { org: o.id.clone(), name: o.name.clone(), ends: false, cancels: true, lapses })
+    }
+    found
+}
+
+/// Whether `org`'s subscription may still bill (none ended).
+priv fn fragment.cell.registry.object.RegistryCell.lives(me: fragment.cell.registry.object.RegistryCell, org: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(sub) = me.org_sub(org)? else { return false }
+    sub.subscription.is_some() && !sub.status.and_then({ move x => fragment.core.org.Status.parse(x) }).map_or(false, { move x => x.is_ended() })
+}
+
+/// The emails (each holder's latest) of `org`'s members holding a seat
+/// (`paid`: a paid one), but the row `besides`. Bounded: an org holds
+/// at most `SEATS_PER_ORG_MAX` seats.
+priv fn fragment.cell.registry.object.RegistryCell.seats_besides(me: fragment.cell.registry.object.RegistryCell, org: str, besides: str, paid: bool) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let paid = if paid { " AND m.comped = 0" } else { "" }
+    let rows = me.rows<Row>(
+        "SELECT COALESCE((SELECT s.email FROM subjects s WHERE s.identity = m.person ORDER BY s.signed_in_at DESC LIMIT 1), m.email) AS email
+             FROM org_members m WHERE m.org = ? AND m.id != ? AND m.person IS NOT NULL AND m.seat IS NOT NULL$paid ORDER BY m.added_at, m.id",
+        [org.bound(), besides.bound()],
+    )?
+    rows.map({ r => r.email.clone() })
+}
+
+/// The `billing` step's one turn: `person`'s place in their org goes
+/// (every row of an org it ends: the others' seats end, their plans
+/// pushed; offers withdrawn), each org's cancel (when it ends, or their
+/// card pays for it) or seats' count is queued, and each is recorded.
+priv fn fragment.cell.registry.object.RegistryCell.settle_orgs(me: fragment.cell.registry.object.RegistryCell, person: str) -> Vec<fragment.proto.wipe.OrgFound> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Staff, me.wiped_by(person)?)?
+    let found = me.orgs_found(person)?
+    let mine = me.member_of(person)?
+    for f in found {
+        let theirs = (mine is .Some(m) && m.org == f.org)
+        assert theirs || (!f.ends && f.cancels) // an org not theirs is settled only to cancel what they pay
+        if f.ends {
+            let held = me.rows<PersonRow>(
+                "SELECT person FROM org_members WHERE org = ? AND person IS NOT NULL AND person != ? AND seat IS NOT NULL",
+                [f.org.bound(), person.bound()],
+            )?
+            me.seat_exec(f.org, "DELETE FROM org_members WHERE org = ?", [f.org.bound()])?
+            // bounded: an org holds at most SEATS_PER_ORG_MAX seats
+            for h in held {
+                me.queue_sync(h.person)?
+            }
+        } else if theirs {
+            me.seat_exec(f.org, "DELETE FROM org_members WHERE person = ?", [person.bound()])?
+        }
+        if f.cancels {
+            let sub = (me.org_sub(f.org)?.and_then({ move s => s.subscription }) ?? fail fragment.cell.error.CellError.host("${f.org} cancels a subscription it lacks"))
+            me.queue_cancel(sub, f.org, if f.ends { fragment.cell.registry.object.seats.WHY_ENDED } else { fragment.cell.registry.object.seats.WHY_PAYER_WIPED })?
+        }
+        // an org ended is dropped once its cancel lands; one they left
+        // has its count pushed; one canceled for them is left as it is
+        if f.ends || !f.cancels {
+            me.queue_quantities(f.org)?
+        }
+        let lapsed = base.sure((try ints.i64(f.lapses.len())), "an org's seats fit an i64")
+        me.exec(
+            "INSERT INTO wiped_orgs (identity, org, ended, canceled, lapsed) VALUES (?, ?, ?, ?, ?) ON CONFLICT (identity, org) DO NOTHING",
+            [person.bound(), f.org.bound(), .Integer((if f.ends { 1 } else { 0 })), .Integer((if f.cancels { 1 } else { 0 })), .Integer(lapsed)],
+        )?
+    }
+    assert me.member_of(person)?.is_none() // a wipe's billing step takes their place
+    found
+}
+
+/// `POST /wipe/billing`: the wipe of `identity`'s `billing` step, as far
+/// as one call goes. Its first call takes their place in one turn
+/// (`settle_orgs`); each call then pushes what each org it recorded
+/// asks of Stripe (the alarm does too), and it is done once none is
+/// left. Called past the step, it is done.
+pub fn fragment.cell.registry.object.RegistryCell.wipe_billing(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.WipeBilling) -> fragment.cell.registry.calls.WipeBilled needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let id = b.identity
+    let progress = (me.wipe_progress(id)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no wipe of $id began"))
+    if progress.has_done(fragment.core.wipe.Step.Billing) {
+        return fragment.cell.registry.calls.WipeBilled { done: true, orgs: 0, note: .None }
+    }
+    if progress.next() != .Some(fragment.core.wipe.Step.Billing) {
+        fail fragment.cell.error.CellError.host("a wipe of $id asked for its billing step before ${progress.next().map_or("none", { move s => s.name() })}")
+    }
+    let now = match me.rows<WipedOrgRow>("SELECT org, ended, canceled, lapsed FROM wiped_orgs WHERE identity = ? ORDER BY org", [id.bound()])?.is_empty() {
+        true => me.seats_changed({ => try me.settle_orgs(id) })?,
+        false => [],
+    }
+    let orgs = me.rows<WipedOrgRow>("SELECT org, ended, canceled, lapsed FROM wiped_orgs WHERE identity = ? ORDER BY org", [id.bound()])?
+    let waiting: Vec<str> = []
+    // bounded: a person settles their org and the few they pay for
+    for r in orgs {
+        let pushed = me.push_queued(r.org)?
+        let canceled = me.run_cancels(.Some(r.org.clone()))?
+        let queued = me.count(
+            "SELECT (SELECT COUNT(*) FROM quantity_syncs WHERE org = ?1) + (SELECT COUNT(*) FROM stripe_cancels WHERE org = ?1) AS n",
+            [r.org.bound()],
+        )?
+        if !pushed || !canceled || queued > 0 {
+            waiting.push(r.org.clone())
+        }
+    }
+    me.arm_syncs()?
+    me.arm_quantities()?
+    let note = billing_note(now, orgs, waiting)
+    fragment.cell.registry.calls.WipeBilled { done: waiting.is_empty(), orgs: orgs.len(), note }
+}
+
+@derive(std.Json, shape.Serde)
+priv struct By {
+    priv by: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Row {
+    priv email: str,
+}
+
+/// The first of `l`, and how many more.
+priv fn names(l: [str]) -> str {
+    let shown = std.text.join(seq.first_of(l, LAPSES_NAMED_MAX), ", ")
+    let more = l.len().saturating_sub(LAPSES_NAMED_MAX)
+    if more > 0 { "$shown and $more more" } else { shown }
+}
+
+/// What a `billing` step says: what it did to each org this call (named,
+/// with whose seats end), or, going on, what it recorded; and what still
+/// waits on Stripe.
+priv fn billing_note(now: [fragment.proto.wipe.OrgFound], recorded: [WipedOrgRow], waiting: [str]) -> Option<str> {
+
+    let said: Vec<str> = seq.map(now, { f => match (f.ends, f.cancels) {
+            (true, _) => {
+                let canceled = if f.cancels { ": its subscription canceled at once, its Stripe customer kept" } else { "" }
+                let lapses = if f.lapses.is_empty() { "" } else { "; the seats of ${names(f.lapses)} end" }
+                "${f.name} ended with them$canceled$lapses"
+            }
+            (false, true) => "${f.name} goes on without them: its subscription, which their card paid, canceled at once${if f.lapses.is_empty() { "" } else { "; the paid seats of ${names(f.lapses)} lapse until its admins buy again" }}",
+            (false, false) => "they left ${f.name}: its seats' count pushed to Stripe",
+        }
+        })
+    if now.is_empty() && !recorded.is_empty() {
+        let ended = seq.keep(recorded, { r => r.ended != 0 }).len()
+        let canceled = seq.keep(recorded, { r => r.canceled != 0 }).len()
+        let lapsed = 0i64
+        for r in recorded {
+            lapsed += r.lapsed
+        }
+        said.push("${recorded.len()} org(s) settled: $ended ended, $canceled subscription(s) canceled, $lapsed other seat(s) ended or lapsed")
+    }
+    if !waiting.is_empty() {
+        said.push("waiting on Stripe for ${std.text.join(waiting.to_vec(), ", ")} (its push or cancel failed this time): the next call tries again")
+    }
+    base.then(!said.is_empty(), { => std.text.join(said, ". ") })
+}

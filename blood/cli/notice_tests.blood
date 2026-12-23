@@ -1,0 +1,20 @@
+namespace fragment.cli.notice
+
+test "only a newer published version on production warns" {
+    let prod = Option.Some("finite.chat")
+    assert newer(prod, .Some("0.15.9"), .Some("0.15.10"))
+    assert newer(prod, .Some("0.15.10"), .Some("0.16.0"))
+    assert newer(prod, .Some("0.99.99"), .Some("1.0.0"))
+    for available in [Option<str>.None, .Some(""), .Some("0.15.10"), .Some("0.15.9"), .Some("0.15.11-rc1"), .Some("v0.16.0"), .Some("bogus"), .Some("0.15.💥")] {
+        assert !newer(prod, .Some("0.15.10"), available) // {available:?}
+    }
+    for own in [Option<str>.None, .Some(""), .Some("dev")] { assert !newer(prod, own, .Some("0.15.10")); }
+    for host in [Option<str>.None, .Some("preview.finite.build"), .Some("localhost"), .Some("finite.chat.attacker.test")] {
+        assert !newer(host, .Some("0.15.9"), .Some("0.15.10"))
+    }
+}
+
+test "the install fetches the advertised release even after a rollback" {
+    let command = install("0.15.1")
+    assert command == "mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/download/v0.15.1/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin"
+}

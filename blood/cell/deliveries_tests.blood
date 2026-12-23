@@ -1,0 +1,19 @@
+/// What of a delivery is reckoned without its runtime: `blood test cell -k "deliveries:"`.
+namespace fragment.cell.deliveries
+
+test "deliveries: a wake names its record in sorted keys" {
+    assert posted("anon:x", "room--ab2c", "chat", 7) == r#"{"agent":"anon:x","channel":"chat","fragment":"room--ab2c","seq":7,"type":"posted"}"#
+}
+
+test "deliveries: an outbox row is a record or a push" {
+    let record = decode(js.parse(r#"{"kind":"record","sub":2,"channel":"chat","seq":9}"#)?)
+    assert record is .Record { sub, channel, seq } && sub == 2 && channel == "chat" && seq == 9
+    let push = decode(js.parse(r#"{"kind":"push","who":"*","body":"{}","after_sub":0,"upto_sub":4}"#)?)
+    assert push is .Push(p) && p.who == "*" && p.payload == "{}" && p.after == 0 && p.upto == 4
+}
+
+test "deliveries: a json body travels as base64" {
+    let d = Delivery.json("room--ab2c", "npub1l", DeliveryKind.Record, "https://example.com/hook", r#"{"a":1}"#, .Some(3))
+    assert d.body == "eyJhIjoxfQ==" && d.headers == [("content-type", "application/json")] && d.sub == .Some(3)
+    assert DeliveryKind.Push.as_str() == "push" && DeliveryKind.Record.as_str() == "record"
+}

@@ -1,0 +1,170 @@
+namespace fragment.proto.live
+
+priv fn raw(text: str) -> str {
+    base.sure(try js.raw(text), "it is JSON")
+}
+
+priv fn decode_in(v: std.json.Value) -> LiveIn fails { base.Oops } {
+    shape.read(v) catch { e => fail base.oops(js.says(e)) }
+}
+
+/// Whether a page's frame is refused, saying `says`.
+priv fn page_refused(v: std.json.Value, says: str) -> bool {
+    base.refusal(try decode_in(v)).says.contains(says)
+}
+
+/// Whether a fragment's frame is refused, saying `says`.
+priv fn frame_refused(v: std.json.Value, says: str) -> bool {
+    js.says(base.refusal(try shape.read<LiveOut>(v))).contains(says)
+}
+
+test "a page sends these frames" {
+    assert (try decode_in(js.obj([("type", js.text("subscribe")), ("channel", js.text("chat")), ("after", shape.of(7i64))]))) == .Ok(LiveIn.Subscribe(Subscribe { channel: "chat", from: Cursor.After(7) }))
+    assert (try decode_in(js.obj([("type", js.text("subscribe")), ("channel", js.text("chat")), ("last", shape.of(100i64))]))) == .Ok(LiveIn.Subscribe(Subscribe { channel: "chat", from: Cursor.Last(100) }))
+    assert (try decode_in(js.obj([("type", js.text("unsubscribe")), ("channel", js.text("chat"))]))) == .Ok(LiveIn.Unsubscribe { channel: "chat" })
+    assert (try decode_in(js.obj([("type", js.text("presence")), ("data", js.obj([("name", js.text("paul"))]))]))) == .Ok(LiveIn.Presence { data: js.obj([("name", js.text("paul"))]) })
+    assert (try decode_in(js.obj([("type", js.text("presence")), ("data", .Null)]))) == .Ok(LiveIn.Presence { data: std.json.Value.Null })
+    assert (try decode_in(js.obj([("type", js.text("presence"))]))) == .Ok(LiveIn.Presence { data: std.json.Value.Null }) // no data clears, as null does
+    assert (try decode_in(js.obj([("type", js.text("ping"))]))) == .Ok(LiveIn.Ping)
+    assert (try decode_in(js.obj([
+            ("type", js.text("query")),
+            ("id", js.text("live-1")),
+            ("op", js.text("list")),
+            ("input", js.obj([("n", shape.of(1i64))])),
+        ]))) == .Ok(LiveIn.Query(Query { id: "live-1", op: "list", input: js.obj([("n", shape.of(1i64))]) }))
+    assert (try decode_in(js.obj([("type", js.text("query")), ("id", js.text("live-1")), ("op", js.text("list"))]))) == .Ok(LiveIn.Query(Query { id: "live-1", op: "list", input: std.json.Value.Null })) // no input is null, as over __op
+}
+
+test "a malformed frame is an error not a default" {
+    assert page_refused(js.obj([("type", js.text("subscribe")), ("after", shape.of(0i64))]), "channel")
+    assert page_refused(js.obj([("type", js.text("subscribe")), ("channel", js.text("chat"))]), "after or last")
+    assert page_refused(js.obj([("type", js.text("subscribe")), ("channel", js.text("chat")), ("after", shape.of(0i64)), ("last", shape.of(5i64))]), "not both")
+    assert page_refused(js.obj([("type", js.text("subscribe")), ("channel", js.text("chat")), ("after", js.text("0"))]), "invalid type")
+    assert page_refused(js.obj([("type", js.text("subscribe")), ("channel", js.text("chat")), ("after", shape.of(0i64)), ("extra", shape.of(1i64))]), "unknown field")
+    assert page_refused(js.obj([("type", js.text("unsubscribe"))]), "channel")
+    assert page_refused(js.obj([("type", js.text("query")), ("op", js.text("list"))]), "missing field `id`")
+    assert page_refused(js.obj([("type", js.text("query")), ("id", js.text("q")), ("input", js.obj([]))]), "missing field `op`")
+    assert page_refused(js.obj([("type", js.text("query")), ("id", js.text("q")), ("op", js.text("list")), ("extra", shape.of(1i64))]), "unknown field")
+    assert page_refused(js.obj([("type", js.text("shout"))]), "unknown variant")
+    assert page_refused(js.obj([("channel", js.text("chat"))]), "type")
+    assert (try shape.decode<LiveIn>("not json")).is_err()
+}
+
+/// The JSON the browser library reads: the field names are the contract.
+test "the fragment sends these frames" {
+    let record = fragment.proto.ChannelRecord { channel: "chat", seq: 3, at: 9, principal: "platform", author: .None, kind: "said", body: shape.text(js.obj([("text", js.text("hi"))])), asker: .None, schedule: .None, mandate: .None }
+    let frames = [
+        (
+            LiveOut.Hello {
+                id: "ab",
+                principal: "anon:x",
+                role: fragment.proto.Role.Public,
+                platform: "https://fragment.club",
+                presence: [Present { id: "cd", principal: "id:y", data: js.obj([("name", js.text("paul"))]) }],
+                limits: .Some(fragment.proto.UploadLimits { upload_max_bytes: 100_000, files_per_message: 8, store_part_bytes: .None }),
+                inbox: .None,
+            },
+            js.obj([
+                ("type", js.text("hello")),
+                ("id", js.text("ab")),
+                ("principal", js.text("anon:x")),
+                ("role", js.text("public")),
+                ("platform", js.text("https://fragment.club")),
+                ("presence", js.list([js.obj([("id", js.text("cd")), ("principal", js.text("id:y")), ("data", js.obj([("name", js.text("paul"))]))])])),
+                ("limits", js.obj([("uploadMaxBytes", shape.of(100_000i64)), ("filesPerMessage", shape.of(8i64))])),
+            ]),
+        ),
+        (
+            LiveOut.Record(record),
+            js.obj([
+                ("type", js.text("record")),
+                ("channel", js.text("chat")),
+                ("seq", shape.of(3i64)),
+                ("at", shape.of(9i64)),
+                ("principal", js.text("platform")),
+                ("kind", js.text("said")),
+                ("body", js.obj([("text", js.text("hi"))])),
+            ]),
+        ),
+        (LiveOut.Subscribed { channel: "chat", next: 3, more: true }, js.obj([("type", js.text("subscribed")), ("channel", js.text("chat")), ("next", shape.of(3i64)), ("more", js.yes(true))])),
+        (
+            LiveOut.Presence(Present { id: "ab", principal: "anon:x", data: js.obj([("name", js.text("paul"))]) }),
+            js.obj([
+                ("type", js.text("presence")),
+                ("id", js.text("ab")),
+                ("principal", js.text("anon:x")),
+                ("data", js.obj([("name", js.text("paul"))])),
+            ]),
+        ),
+        (
+            LiveOut.Presence(Present { id: "ab", principal: "anon:x", data: std.json.Value.Null }),
+            js.obj([("type", js.text("presence")), ("id", js.text("ab")), ("principal", js.text("anon:x")), ("data", .Null)]),
+        ),
+        (LiveOut.Changed { op: "say" }, js.obj([("type", js.text("changed")), ("op", js.text("say"))])),
+        (LiveOut.Result(Answer { id: "live-1", outcome: .Ok(raw(r#"{ "n": 2 }"#)) }), js.obj([("type", js.text("result")), ("id", js.text("live-1")), ("result", js.obj([("n", shape.of(2i64))]))])),
+        (LiveOut.Result(Answer { id: "live-2", outcome: .Ok(raw("null")) }), js.obj([("type", js.text("result")), ("id", js.text("live-2")), ("result", .Null)])),
+        (
+            LiveOut.Result(Answer { id: "live-3", outcome: .Err(fragment.proto.ErrorBody { error: fragment.proto.ErrorCode.Forbidden, message: "this needs the editor role", reason: .None, retry_after_ms: .None }) }),
+            js.obj([
+                ("type", js.text("result")),
+                ("id", js.text("live-3")),
+                ("error", js.text("forbidden")),
+                ("message", js.text("this needs the editor role")),
+                ("status", shape.of(403i64)),
+            ]),
+        ),
+        (LiveOut.Error { message: "no" }, js.obj([("type", js.text("error")), ("message", js.text("no"))])),
+        (LiveOut.Pong, js.obj([("type", js.text("pong"))])),
+    ]
+    for (frame, wire) in frames {
+        assert js.parse(frame.encode())? == wire
+        // the CLI decodes what the cell encodes, from its text
+        let decoded: LiveOut = shape.decode(wire.encode())?
+        assert shape.of(decoded) == wire
+    }
+}
+
+/// An answer is a result or an error, never both or neither, and its
+/// status is its code's.
+test "an answer is a result or an error" {
+    assert frame_refused(js.obj([("type", js.text("result")), ("id", js.text("q"))]), "a result, or an error")
+    assert frame_refused(js.obj([
+        ("type", js.text("result")),
+        ("id", js.text("q")),
+        ("result", shape.of(1i64)),
+        ("error", js.text("forbidden")),
+        ("message", js.text("no")),
+        ("status", shape.of(403i64)),
+    ]), "a result, or an error")
+    assert frame_refused(js.obj([("type", js.text("result")), ("id", js.text("q")), ("error", js.text("forbidden")), ("status", shape.of(403i64))]), "a result, or an error")
+    assert frame_refused(js.obj([
+        ("type", js.text("result")),
+        ("id", js.text("q")),
+        ("error", js.text("forbidden")),
+        ("message", js.text("no")),
+        ("status", shape.of(404i64)),
+    ]), "is not 403's")
+    assert frame_refused(js.obj([
+        ("type", js.text("result")),
+        ("id", js.text("q")),
+        ("error", js.text("shrug")),
+        ("message", js.text("no")),
+        ("status", shape.of(400i64)),
+    ]), "unknown variant")
+}
+
+test "a record frame from a borrowed record is the same text" {
+    let body = shape.text(js.obj([("text", js.text("hi")), ("n", js.list([shape.of(1i64), shape.of(2i64)]))]))
+    let record = fragment.proto.ChannelRecord { channel: "chat", seq: 3, at: 9, principal: "id:ab", author: .None, kind: "said", body, asker: .None, schedule: .None, mandate: .None }
+    let frame = LiveOut.record_frame(record)
+    assert frame == LiveOut.Record(record).encode()
+    assert frame.starts_with(r#"{"type":"record","channel":"chat""#) // {frame}
+}
+
+test "a subscribe encodes one cursor" {
+    let after = LiveIn.Subscribe(Subscribe { channel: "chat", from: Cursor.After(0) })
+    assert js.parse(after.encode())? == js.obj([("type", js.text("subscribe")), ("channel", js.text("chat")), ("after", shape.of(0i64))])
+    let last = LiveIn.Subscribe(Subscribe { channel: "chat", from: Cursor.Last(5) })
+    assert js.parse(last.encode())? == js.obj([("type", js.text("subscribe")), ("channel", js.text("chat")), ("last", shape.of(5i64))])
+    assert js.parse(LiveIn.Ping.encode())? == js.obj([("type", js.text("ping"))])
+}

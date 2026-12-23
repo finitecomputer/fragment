@@ -1,0 +1,309 @@
+/// Brain Gardening: which agent sweeps the captures, how often, and what it
+/// is told.
+namespace brain
+
+/// Default Brain Gardening presets (UTC cron expressions).
+fn cron_of(cadence: str) -> Option<str> {
+    match cadence {
+        "hourly" => .Some("0 * * * *"),
+        "daily" => .Some("0 9 * * *"),
+        "weekly" => .Some("0 9 * * mon"),
+        _ => .None,
+    }
+}
+
+const ID_MAX: u64 = 128
+
+/// As `brain_state` keeps it, under `gardener`.
+@derive(app.Shape) struct Gardener {
+    revision: i64,
+    cadence: str,
+    agent: Option<str>,
+    @app.Shape(rename: "agentIdentity") agent_identity: Option<str>,
+    @app.Shape(rename: "agentOwner") agent_owner: Option<str>,
+    @app.Shape(rename: "digestChat") digest_chat: Option<str>,
+    @app.Shape(rename: "scheduleId") schedule_id: Option<i64>,
+    @app.Shape(rename: "explicitlyDisabled") explicitly_disabled: bool,
+    @app.Shape(rename: "autoEnabled") auto_enabled: bool,
+    @app.Shape(rename: "lastGardenedAt") last_gardened_at: Option<i64>,
+    @app.Shape(rename: "lastSummary") last_summary: Option<str>,
+    @app.Shape(rename: "configuredBy") configured_by: Option<str>,
+    @app.Shape(rename: "configuredAt") configured_at: Option<i64>,
+}
+
+fn maybe_text(v: std.json.Value, key: str) -> Option<str> {
+    let at = js.at(v, key)
+    let s = at.as_str() ?? return .None
+    .Some(s.clone())
+}
+
+/// What an older release kept may lack a field: each has its default.
+fn gardener() -> Gardener needs { app.Host } fails { base.Oops } {
+    let kept = kept("gardener")? ?? ""
+    let v = std.json.Value.parse(kept) catch { _ => std.json.Value.Null }
+    let cadence = maybe_text(v, "cadence") ?? "off"
+    Gardener {
+        revision: std.num.max(whole(js.at(v, "revision")) ?? 0, 0), cadence, agent: maybe_text(v, "agent"), agent_identity: maybe_text(v, "agentIdentity"),
+        agent_owner: maybe_text(v, "agentOwner"), digest_chat: maybe_text(v, "digestChat"), schedule_id: whole(js.at(v, "scheduleId")),
+        explicitly_disabled: js.at(v, "explicitlyDisabled") == js.yes(true), auto_enabled: js.at(v, "autoEnabled") == js.yes(true),
+        last_gardened_at: whole(js.at(v, "lastGardenedAt")), last_summary: maybe_text(v, "lastSummary"),
+        configured_by: maybe_text(v, "configuredBy"), configured_at: whole(js.at(v, "configuredAt")),
+    }
+}
+
+fn keep_gardener(cfg: Gardener) needs { app.Host } fails { base.Oops } { keep("gardener", app.json(cfg))? }
+
+fn low_or_digit(b: u8) -> bool { low(b) || digit(b) }
+
+/// `/^[a-z0-9][a-z0-9-]{0,62}--[a-z0-9]{4,16}$/`: `<label>--<suffix>`.
+fn fragment_name(s: str) -> bool {
+    let suffix = std.text.rskip_bytes(s, s.len(), { b => low_or_digit(b) })
+    let n = s.len() - suffix
+    if n < 4 || n > 16 || suffix < 3 || suffix > 65 || s.byte(suffix - 1) != 45 || s.byte(suffix - 2) != 45 { return false }
+    low_or_digit(s.byte(0)) && std.bytes.of_str(s[..suffix].clone()).all({ b => low_or_digit(b) || b == 45 })
+}
+
+fn no_value(v: std.json.Value) -> bool { v.is_null() || v == js.text("") }
+
+/// The fragment named at `key`, if one is.
+fn fragment_at(input: std.json.Value, key: str) -> Option<str> fails { base.Oops } {
+    let v = js.at(input, key)
+    if no_value(v) { return .None }
+    let name = app.trim(maybe_text(input, key) ?? "")
+    if !fragment_name(name) { fail base.oops("$key must be a full fragment name (<label>--<suffix>) or null") }
+    .Some(name)
+}
+
+fn id_at(input: std.json.Value, key: str) -> Option<str> fails { base.Oops } {
+    let v = js.at(input, key)
+    if no_value(v) { return .None }
+    let s = maybe_text(input, key) ?? fail base.oops("$key must be a single-line identity string or null")
+    if has_controls(s) { fail base.oops("$key must be a single-line identity string or null") }
+    let id = app.trim(s)
+    if id.is_empty() || app.units(id) > ID_MAX { fail base.oops("$key must be 1..=$ID_MAX characters") }
+    .Some(id)
+}
+
+// ---- what it is told ----
+
+fn prompt(brain: str, digest_chat: Option<str>) -> str {
+    let delivery = if digest_chat.is_some() {
+        "After calling ack_captures, post a concise digest of what you synthesized and which wiki pages changed in this chat."
+    } else {
+        "After calling ack_captures, reply with exactly [SILENT] so no message is posted to chat unless an error prevented gardening."
+    }
+    app.joined([
+        "Garden brain $brain",
+        "",
+        "Follow the brain's gardening guide (fragment call $brain guide --input '{}'):",
+        "1. List unsynthesized captures: fragment call $brain pending_captures --input '{\"limit\":50}'. If pending is 0, stop and reply with exactly [SILENT].",
+        "2. Read each new raw file under <wiki>/raw/ (preferring the latest snapshot if supersededBy is set), synthesize durable knowledge into <wiki>/wiki/, update <wiki>/index.md, append one dated summary entry to <wiki>/log.md, and note follow-ups in <wiki>/inventory/. Never edit files in raw/.",
+        "3. Mark swept captures synthesized with a short one-line summary: fragment call $brain ack_captures --input '{\"ids\":[...],\"summary\":\"<concise summary>\"}'.",
+        "4. $delivery",
+    ], "\n")
+}
+
+@derive(app.Shape) struct Routine { kind: str, text: str, @app.Shape(omit_empty: true) chat: Option<str> }
+@derive(app.Shape) struct CheckInput { agent: str, revision: i64 }
+@derive(app.Shape) struct When { fragment: str, op: str, input: CheckInput, field: str }
+@derive(app.Shape) struct Schedule { cron: str, channel: str, record: Routine, when: When }
+
+fn routine(brain: str, digest_chat: Option<str>) -> Routine { Routine { kind: "routine", text: prompt(brain, digest_chat), chat: digest_chat.clone() } }
+
+fn schedule(cfg: Gardener, brain: Option<str>) -> Option<Schedule> {
+    let cron = cron_of(cfg.cadence) ?? return .None
+    let agent = cfg.agent.clone() ?? return .None
+    let name = brain.clone() ?? return .None
+    .Some(Schedule {
+        cron, channel: "tasks", record: routine(name, cfg.digest_chat),
+        when: When { fragment: name, op: "gardener_check", input: CheckInput { agent, revision: cfg.revision }, field: "due" },
+    })
+}
+
+@derive(app.Shape) struct View {
+    revision: i64,
+    cadence: str,
+    cron: Option<str>,
+    agent: Option<str>,
+    @app.Shape(rename: "agentIdentity") agent_identity: Option<str>,
+    @app.Shape(rename: "agentOwner") agent_owner: Option<str>,
+    @app.Shape(rename: "digestChat") digest_chat: Option<str>,
+    @app.Shape(rename: "scheduleId") schedule_id: Option<i64>,
+    @app.Shape(rename: "explicitlyDisabled") explicitly_disabled: bool,
+    @app.Shape(rename: "autoEnabled") auto_enabled: bool,
+    @app.Shape(rename: "lastGardenedAt") last_gardened_at: Option<i64>,
+    @app.Shape(rename: "lastSummary") last_summary: Option<str>,
+    pending: i64,
+    @app.Shape(rename: "totalCaptures") total_captures: i64,
+    @app.Shape(rename: "configuredBy") configured_by: Option<str>,
+    @app.Shape(rename: "configuredAt") configured_at: Option<i64>,
+    schedule: Option<Schedule>,
+    @app.Shape(rename: "manualRecord") manual_record: Option<Routine>,
+}
+
+fn unsynthesized() -> i64 needs { app.Host } fails { base.Oops } { count("SELECT COUNT(*) AS n FROM captures WHERE synthesized_at IS NULL", [])? }
+
+fn view(cfg: Gardener, brain: Option<str>) -> View needs { app.Host } fails { base.Oops } {
+    View {
+        revision: cfg.revision, cadence: cfg.cadence.clone(), cron: cron_of(cfg.cadence), agent: cfg.agent.clone(), agent_identity: cfg.agent_identity.clone(),
+        agent_owner: cfg.agent_owner.clone(), digest_chat: cfg.digest_chat.clone(), schedule_id: cfg.schedule_id, explicitly_disabled: cfg.explicitly_disabled,
+        auto_enabled: cfg.auto_enabled, last_gardened_at: cfg.last_gardened_at, last_summary: cfg.last_summary.clone(),
+        pending: unsynthesized()?, total_captures: count("SELECT COUNT(*) AS n FROM captures", [])?,
+        configured_by: cfg.configured_by.clone(), configured_at: cfg.configured_at, schedule: schedule(cfg, brain),
+        manual_record: match brain { .Some(name) => .Some(routine(name, cfg.digest_chat)), .None => .None },
+    }
+}
+
+/// Gardener status query (viewer): returns the designated Gardener config,
+/// live pending count, last gardened timestamp/summary, and schedule spec.
+fn gardener_status(it: std.json.Value, _: app.Call) -> View needs { app.Host } fails { base.Oops } {
+    let brain = fragment_at(it, "brain")?
+    view(gardener()?, brain)?
+}
+
+@derive(app.Shape) struct Configured {
+    changed: bool,
+    @app.Shape(rename: "previousAgent") previous_agent: Option<str>,
+    @app.Shape(rename: "previousScheduleId") previous_schedule_id: Option<i64>,
+    @app.Shape(flatten: true) view: View,
+}
+
+/// Gardener configuration mutation (editor): updates cadence, designated
+/// agent, digest chat, or scheduleId. Uses monotonic `revision` and optional
+/// `expectedRevision` compare-and-swap so concurrent editors cannot clobber
+/// each other and orphaned schedules from earlier revisions never fire again.
+/// With `auto: true`, enables the default daily quiet Gardener once (e.g.
+/// when the first chute is configured) without overwriting existing config or
+/// an explicit "off" choice; `resetAuto: true` rolls back an incomplete auto
+/// enable without marking the brain explicitly disabled.
+fn gardener_configure(input: std.json.Value, call: app.Call) -> Configured needs { app.Host } fails { base.Oops } {
+    let cfg = gardener()?
+    let brain = fragment_at(input, "brain")?
+    if app.held(input, "expectedRevision") is .Some(expected) {
+        let revision = whole(expected) ?? -1
+        if revision < 0 { fail base.oops("expectedRevision must be a non-negative integer") }
+        if cfg.revision != revision { fail base.oops("conflict: Gardener settings changed (expected revision $revision, current is ${cfg.revision}); reload and try again") }
+    }
+    let next: Option<Gardener> = if js.at(input, "resetAuto") == js.yes(true) {
+        reset(cfg, call)
+    } else if js.at(input, "auto") == js.yes(true) {
+        automatic(cfg, input, call)?
+    } else if schedule_only(input) {
+        .Some(scheduled(cfg, input)?)
+    } else {
+        .Some(configured(cfg, input, call)?)
+    }
+    if next is .Some(to) { keep_gardener(to)? }
+    Configured { changed: next.is_some(), previous_agent: cfg.agent.clone(), previous_schedule_id: cfg.schedule_id, view: view(next ?? cfg.clone(), brain)? }
+}
+
+/// Without an auto enable whose schedule was never installed.
+fn reset(cfg: Gardener, call: app.Call) -> Option<Gardener> needs { app.Host } {
+    if !cfg.auto_enabled || cfg.schedule_id.is_some() { return .None }
+    .Some(Gardener {
+        revision: cfg.revision + 1, cadence: "off", agent: .None, agent_identity: .None, agent_owner: .None, digest_chat: .None, schedule_id: .None,
+        explicitly_disabled: false, auto_enabled: false, configured_by: .Some(call.principal.clone()), configured_at: .Some(app.now()), ..cfg.clone()
+    })
+}
+
+/// The schedule id given, a positive integer.
+fn schedule_id(v: std.json.Value) -> Option<i64> {
+    let id = whole(v) ?? return .None
+    if id >= 1 { .Some(id) } else { .None }
+}
+
+fn automatic(cfg: Gardener, input: std.json.Value, call: app.Call) -> Option<Gardener> needs { app.Host } fails { base.Oops } {
+    if cfg.explicitly_disabled || cfg.cadence != "off" || cfg.agent.is_some() { return .None }
+    let agent = fragment_at(input, "agent")? ?? fail base.oops("auto gardener_configure requires agent")
+    let cadence = if app.held(input, "cadence").is_some() { maybe_text(input, "cadence") ?? "" } else { "daily" }
+    if cron_of(cadence).is_none() { fail base.oops("auto gardener_configure requires cadence hourly, daily, or weekly") }
+    let identity = id_at(input, "agentIdentity")?
+    let owner = id_at(input, "agentOwner")? ?? call.principal.clone()
+    .Some(Gardener {
+        revision: cfg.revision + 1, cadence, agent: .Some(agent), agent_identity: identity, agent_owner: .Some(owner), digest_chat: fragment_at(input, "digestChat")?,
+        schedule_id: schedule_id(js.at(input, "scheduleId")), explicitly_disabled: false, auto_enabled: true, configured_by: .Some(call.principal.clone()),
+        configured_at: .Some(app.now()), ..cfg.clone()
+    })
+}
+
+fn schedule_only(input: std.json.Value) -> bool {
+    app.held(input, "scheduleId").is_some() && ["cadence", "agent", "agentIdentity", "agentOwner", "digestChat"].all({ k => app.held(input, k).is_none() })
+}
+
+fn given_schedule(v: std.json.Value) -> Option<i64> fails { base.Oops } {
+    if v.is_null() { return .None }
+    .Some(schedule_id(v) ?? fail base.oops("scheduleId must be a positive integer or null"))
+}
+
+fn scheduled(cfg: Gardener, input: std.json.Value) -> Gardener fails { base.Oops } {
+    let id = given_schedule(js.at(input, "scheduleId"))?
+    if cfg.cadence == "off" && id.is_some() { fail base.oops("cannot bind a scheduleId while Gardener cadence is off") }
+    Gardener { schedule_id: id, ..cfg.clone() }
+}
+
+fn configured(cfg: Gardener, input: std.json.Value, call: app.Call) -> Gardener needs { app.Host } fails { base.Oops } {
+    let next = cfg.clone()
+    if app.held(input, "cadence").is_some() {
+        next.cadence = maybe_text(input, "cadence") ?? ""
+        if next.cadence != "off" && cron_of(next.cadence).is_none() { fail base.oops("cadence must be off, hourly, daily, or weekly") }
+    }
+    if app.held(input, "agent").is_some() {
+        let agent = fragment_at(input, "agent")?
+        if agent != next.agent {
+            next.agent_owner = if agent.is_some() { .Some(call.principal.clone()) } else { .None }
+            next.agent_identity = .None
+            next.agent = agent
+        }
+    }
+    if app.held(input, "agentIdentity").is_some() { next.agent_identity = id_at(input, "agentIdentity")? }
+    if app.held(input, "agentOwner").is_some() {
+        let owner = id_at(input, "agentOwner")?
+        next.agent_owner = if owner.is_none() && next.agent.is_some() { .Some(call.principal.clone()) } else { owner }
+    }
+    if app.held(input, "digestChat").is_some() { next.digest_chat = fragment_at(input, "digestChat")? }
+    // Any config save starts a fresh revision whose schedule must be installed
+    // and committed before Gardener health reports active.
+    next.schedule_id = given_schedule(js.at(input, "scheduleId"))?
+    let off = next.cadence == "off"
+    if !off && next.agent.is_none() { fail base.oops("enabling the Gardener requires a designated agent") }
+    if off { next.schedule_id = .None }
+    next.explicitly_disabled = off
+    next.auto_enabled = false
+    next.revision = cfg.revision + 1
+    next.configured_by = .Some(call.principal.clone())
+    next.configured_at = .Some(app.now())
+    next
+}
+
+@derive(app.Shape) struct Check {
+    due: bool,
+    pending: i64,
+    active: bool,
+    designated: bool,
+    revision: i64,
+    @app.Shape(rename: "revisionMatches") revision_matches: bool,
+    cadence: str,
+    agent: Option<str>,
+}
+
+/// Pre-fire guard query (editor role, enforced live by permit::decide for
+/// FIN-720): returns `due: true` only when gardening is active, `agent`
+/// matches the brain's single designated Gardener, `revision` matches the
+/// current Gardener configuration revision, and `pending > 0`. A stale
+/// `revision` throws (non-2xx) so neither scheduled ticks nor `force: true`
+/// can ever revive a superseded schedule.
+fn gardener_check(input: std.json.Value, _: app.Call) -> Check needs { app.Host } fails { base.Oops } {
+    let cfg = gardener()?
+    let pending = unsynthesized()?
+    let agent = fragment_at(input, "agent")?
+    let given = js.at(input, "revision")
+    if !given.is_null() {
+        let revision = whole(given) ?? -1
+        if revision < 0 { fail base.oops("revision must be a non-negative integer or null") }
+        if cfg.revision != revision { fail base.oops("stale Gardener schedule revision $revision (current is ${cfg.revision})") }
+    }
+    let active = cfg.cadence != "off"
+    let designated = cfg.agent.is_some() && (agent.is_none() || cfg.agent == agent)
+    if !given.is_null() && (!active || !designated) { fail base.oops("Gardener schedule is no longer active for this agent") }
+    Check { due: active && designated && pending > 0, pending, active, designated, revision: cfg.revision, revision_matches: true, cadence: cfg.cadence.clone(), agent: cfg.agent.clone() }
+}

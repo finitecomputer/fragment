@@ -1,0 +1,588 @@
+/// WebSockets, both sides: `tokio-tungstenite` and `tungstenite` 0.29. One
+/// task may read a socket while others write it, so it is not split.
+namespace wsock
+
+/// `Message`. A ping is answered by whoever reads; both it and the pong are
+/// handed on all the same, as tungstenite does.
+@derive(Eq, Show)
+pub enum Message {
+    Text { text: str },
+    Binary { bytes: Vec<u8> },
+    Ping { bytes: Vec<u8> },
+    Pong { bytes: Vec<u8> },
+    /// The peer's. It is answered by the next read or write; what comes
+    /// after it is the end.
+    Close { code: Option<u16>, reason: str },
+}
+
+/// Why it did not open, or broke.
+@derive(Eq)
+pub enum Error {
+    /// The server answered the upgrade with this status (`Error::Http`);
+    /// `body` is what came of its body with its head.
+    Refused { status: u16, body: Vec<u8> },
+    /// No connection, or none in time.
+    Io { e: http.Error },
+    /// What came is no WebSocket's, or is over the limits; or what was
+    /// asked cannot be. `says` is tungstenite's whole sentence.
+    Protocol { says: str },
+    /// Closed already (`ConnectionClosed`).
+    Closed,
+}
+
+impl Show for Error {
+    fn show(e: Error, mut out: str) {
+        match e {
+            .Refused { status, .. } => out.push("HTTP error: $status ${http.reason(status)}"),
+            .Io { e } => {
+                out.push("IO error: ")
+                out.push(e.says)
+            }
+            .Protocol { says } => out.push(says),
+            .Closed => out.push("Connection closed normally"),
+        }
+    }
+}
+
+/// `WebSocketConfig`: tungstenite's own sizes.
+@derive(Copy)
+pub struct Limits {
+    pub message_bytes: u64 = 67_108_864,
+    pub frame_bytes: u64 = 16_777_216,
+}
+
+/// An open WebSocket.
+pub struct Socket {
+    stream: net.Stream,
+    server: bool,
+    limits: Limits,
+    /// Held only to work, never to wait.
+    side: std.sync.Mutex<Side>,
+    /// The headers of the answer that opened it, for a client.
+    pub headers: http.Headers,
+}
+
+struct Side {
+    state: State,
+    inbox: Inbox,
+    /// Whole frames on their way, from `sent` on.
+    out: Vec<u8>,
+    sent: u64,
+    /// A pong or an end to say with the next read or write.
+    reply: Option<Vec<u8>>,
+    /// A reply the reader sent did not all go (`unflushed_additional`): it
+    /// goes on with it. What a sender left is the next sender's.
+    waiting: bool,
+    /// Its reader has been told the end.
+    over: bool,
+}
+
+/// `WebSocketStream::from_raw_socket(stream, role, config)`, with what had
+/// been read of the stream already.
+pub fn over(move s: net.Stream, server: bool, limits: Limits, early: Vec<u8>) -> Socket {
+    let side = Side { state: .Active, inbox: Inbox.new(early), out: [], sent: 0, reply: .None, waiting: false, over: false }
+    Socket { stream: move s, server, limits, side: std.sync.Mutex.new(side), headers: http.headers() }
+}
+
+/// `connect_async(request)`: to a `ws://` or `wss://` URL, with these
+/// headers besides its own, open by the moment `until`. A redirect is a
+/// refusal. (For `wss` it reads the machine's roots each time.)
+pub fn connect(url: str, headers: http.Headers, limits: Limits, until: u64) -> Socket needs { task.All } fails { Error } {
+    let u = parsed(url)?
+    let host = u.host.strip_prefix("[") ?? u.host
+    let bare = host.strip_suffix("]") ?? host
+    let secure = u.scheme == "wss"
+    let s = net.connect(bare, u.port ?? (if secure { 443 } else { 80 }), until) catch { e => fail io(e) }
+    s.deadline(until)
+    if !secure {
+        return shaken(move s, u, headers, limits)?
+    }
+    let roots = match move (try net.Roots.system([])) {
+        .Ok(r) => move r,
+        .Err(e) => {
+            s.close()
+            fail io(e)
+        }
+    }
+    let went = try (move s).secure(bare, roots)
+    roots.free()
+    match move went {
+        .Ok(safe) => shaken(move safe, u, headers, limits)?,
+        .Err(e) => fail io(e),
+    }
+}
+
+/// `client_async(request, stream)`: over a stream opened already.
+pub fn connect_over(move s: net.Stream, url: str, headers: http.Headers, limits: Limits, until: u64) -> Socket needs { task.All } fails { Error } {
+    match (try parsed(url)) {
+        .Ok(u) => {
+            s.deadline(until)
+            shaken(move s, u, headers, limits)?
+        }
+        .Err(e) => {
+            s.close()
+            fail e
+        }
+    }
+}
+
+priv fn io(e: os.Error) -> Error {
+    .Io { e: http.of(e) }
+}
+
+priv fn parsed(url: str) -> std.url.Url fails { Error } {
+    let u = std.url.parse(url) catch { _ => fail .Protocol { says: "URL error: URL scheme not supported" } }
+    if u.scheme != "ws" && u.scheme != "wss" {
+        fail .Protocol { says: "URL error: URL scheme not supported" }
+    }
+    u
+}
+
+/// The magic of RFC 6455: `derive_accept_key`.
+pub fn accept_key(key: str) -> str {
+    base64.encode(std.crypto.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")))
+}
+
+priv fn random4() -> [u8; 4] needs { task.All } {
+    let b = std.sys.Random.bytes(4) catch { _ => base.broken("no randomness") }
+    [b[0], b[1], b[2], b[3]]
+}
+
+/// The client's side of the handshake.
+priv fn shaken(move s: net.Stream, u: std.url.Url, given: http.Headers, limits: Limits) -> Socket needs { task.All } fails { Error } {
+    let nonce = std.sys.Random.bytes(16) catch { _ => base.broken("no randomness") }
+    let key = given.get("sec-websocket-key") ?? base64.encode(nonce)
+    let wire = http.Wire.new(move s)
+    match move (try offered(mut wire, u, given, key)) {
+        .Ok(answered) => {
+            let (stream, early) = wire.take()
+            wire.free()
+            match move stream {
+                .Some(open) => {
+                    open.deadline(clock.NEVER)
+                    let ws = over(move open, false, limits, early)
+                    ws.headers = answered
+                    ws
+                }
+                .None => fail protocol("Handshake not finished"),
+            }
+        }
+        .Err(e) => {
+            wire.free()
+            fail e
+        }
+    }
+}
+
+priv fn offered(mut wire: http.Wire, u: std.url.Url, given: http.Headers, key: str) -> http.Headers needs { task.All } fails { Error } {
+    let h = http.headers()
+    for (name, value) in [("Host", http.authority(u)), ("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Sec-WebSocket-Version", "13"), ("Sec-WebSocket-Key", key.clone())] {
+        h.add(name, value)
+    }
+    for (name, value) in given.all {
+        h.set(name, value)
+    }
+    if !http.headers_ok(h) {
+        fail .Protocol { says: "HTTP format error: failed to parse header value" }
+    }
+    let ask: Vec<u8> = []
+    ask.push_str("GET ${http.target_of(u)} HTTP/1.1\r\n")
+    for name in ["Host", "Connection", "Upgrade", "Sec-WebSocket-Version", "Sec-WebSocket-Key"] {
+        http.header_line(mut ask, name, h.get(name) ?? "")
+        // (what is left keeps a HeaderMap's order)
+        h.remove(name)
+    }
+    for (name, value) in h.all {
+        let shown = match name {
+            "sec-websocket-protocol" => "Sec-WebSocket-Protocol",
+            "origin" => "Origin",
+            _ => name,
+        }
+        http.header_line(mut ask, shown, value)
+    }
+    ask.push_str("\r\n")
+    wire.write(ask) catch { e => fail .Io { e } }
+    let head = wire.answer("GET", HEADERS) catch { e => fail unshaken(e) }
+    if head.minor == 0 {
+        fail protocol("HTTP version must be 1.1 or higher")
+    }
+    if head.status != 101 {
+        let tail = wire.kept[wire.at..wire.kept.len()].to_vec()
+        fail .Refused { status: head.status, body: tail }
+    }
+    if !(head.headers.get("upgrade") ?? "").eq_ignore_ascii_case("websocket") {
+        fail protocol("No \"Upgrade: websocket\" header")
+    }
+    if !(head.headers.get("connection") ?? "").eq_ignore_ascii_case("upgrade") {
+        fail protocol("No \"Connection: upgrade\" header")
+    }
+    if head.headers.get("sec-websocket-accept") != .Some(accept_key(key)) {
+        fail protocol("Key mismatch in \"Sec-WebSocket-Accept\" header")
+    }
+    let asked = given.get("sec-websocket-protocol")
+    let answered = head.headers.get("sec-websocket-protocol")
+    if asked is .Some(names) && answered is .Some(one) {
+        let known = false
+        for name in names.split(",") {
+            known = known || name.trim() == one
+        }
+        if !known {
+            fail protocol("SubProtocol error: Server sent an invalid subprotocol")
+        }
+    } else if asked.is_some() {
+        fail protocol("SubProtocol error: Server sent no subprotocol")
+    } else if answered.is_some() {
+        fail protocol("SubProtocol error: Server sent a subprotocol but none was requested")
+    }
+    head.headers
+}
+
+/// tungstenite's `MAX_HEADERS`.
+priv const HEADERS: u64 = 124
+
+priv fn unshaken(e: http.Error) -> Error {
+    match e.why {
+        .Closed => if e.says.contains("(os error ") { Error.Io { e: e.clone() } } else { protocol("Handshake not finished") },
+        .TooLarge => .Protocol { says: "Attack attempt detected" },
+        .Malformed => protocol("httparse error: ${match e.says {
+            "invalid HTTP version parsed" => "invalid HTTP version",
+            "invalid HTTP status-code parsed" => "invalid response status",
+            _ => "invalid header name",
+        }}"),
+        _ => .Io { e: e.clone() },
+    }
+}
+
+/// Whether a request asks to become a WebSocket.
+pub fn is_upgrade(r: http.Request) -> bool {
+    r.headers.says("connection", "upgrade") && r.headers.says("upgrade", "websocket")
+}
+
+/// Answers an upgrade with its 101, `more` among its headers, and takes the
+/// connection; none, and nothing sent, when it asks for none.
+pub fn accept(mut call: http.Call, more: http.Headers, limits: Limits) -> Option<Socket> needs { task.All } {
+    if !is_upgrade(call.request) {
+        return .None
+    }
+    let key = call.request.header("sec-websocket-key") ?? return .None
+    let h = http.headers()
+    h.add("connection", "Upgrade")
+    h.add("upgrade", "websocket")
+    h.add("sec-websocket-accept", accept_key(key))
+    for (name, value) in more.all {
+        h.add(name, value)
+    }
+    match move call.take() {
+        .Some(taken) => {
+            let (stream, early) = move taken
+            let head: Vec<u8> = []
+            let _ = http.write_answer(mut head, 101, h, .Some(0), "GET", 1, true, clock.http_date())
+            if (try stream.write_all(head)).is_err() {
+                stream.close()
+                return .None
+            }
+            stream.deadline(clock.NEVER)
+            .Some(over(move stream, true, limits, early))
+        }
+        .None => .None,
+    }
+}
+
+/// `accept_async(stream)`: the server's side of the handshake on a stream
+/// of its own, done by `until`.
+pub fn accept_over(move s: net.Stream, limits: Limits, until: u64) -> Socket needs { task.All } fails { Error } {
+    s.deadline(until)
+    let wire = http.Wire.new(move s)
+    let went = try answered(mut wire)
+    let (stream, _) = wire.take()
+    wire.free()
+    match move stream {
+        .Some(open) => match went {
+            .Ok(_) => {
+                open.deadline(clock.NEVER)
+                over(move open, true, limits, [])
+            }
+            .Err(e) => {
+                open.close()
+                fail e
+            }
+        }
+        .None => fail protocol("Handshake not finished"),
+    }
+}
+
+priv fn answered(mut wire: http.Wire) needs { task.All } fails { Error } {
+    let looked = 0u64
+    let end = loop {
+        if http.head_end(wire.kept[wire.at..wire.kept.len()], looked) is .Some(end) {
+            break end
+        }
+        looked = wire.have()
+        if looked > 65_536 {
+            fail .Protocol { says: "Attack attempt detected" }
+        }
+        let n = wire.more() catch { e => fail unshaken(e) }
+        if n == 0 {
+            fail protocol("Handshake not finished")
+        }
+    }
+    let h = http.read_ask(wire.kept[wire.at..wire.at + end], HEADERS) catch { _ => fail protocol("httparse error: invalid token") }
+    if h.method != "GET" {
+        fail protocol("Unsupported HTTP method used - only GET is allowed")
+    }
+    if h.minor == 0 {
+        fail protocol("HTTP version must be 1.1 or higher")
+    }
+    if wire.have() > end {
+        fail protocol("Junk after client request")
+    }
+    if !h.headers.says("connection", "upgrade") {
+        fail protocol("No \"Connection: upgrade\" header")
+    }
+    if !(h.headers.get("upgrade") ?? "").eq_ignore_ascii_case("websocket") {
+        fail protocol("No \"Upgrade: websocket\" header")
+    }
+    if h.headers.get("sec-websocket-version") != .Some("13") {
+        fail protocol("No \"Sec-WebSocket-Version: 13\" header")
+    }
+    let key = h.headers.get("sec-websocket-key") ?? fail protocol("No \"Sec-WebSocket-Key\" header")
+    wire.used(end)
+    wire.write(std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: ${accept_key(key)}\r\n\r\n")) catch { e => fail .Io { e } }
+}
+
+/// What one look at a socket comes to.
+priv enum Look {
+    Got { message: Message },
+    Ended,
+    Failed { e: Error },
+    /// Nothing yet; and whether something waits to go out.
+    Wait { sending: bool },
+}
+
+/// How far what is on its way went.
+@derive(Copy, Eq)
+priv enum Sent {
+    All,
+    Some,
+    /// All of it, and with it the connection's end (`ConnectionClosed`).
+    End,
+}
+
+/// tungstenite's `flush`, as far as it goes at once.
+priv fn Side.flush(mut d: Side, stream: net.Stream, server: bool, key: [u8; 4]) -> Sent needs { task.All } fails { os.Error } {
+    if d.reply is .Some(frame) {
+        d.push(frame, server, key)
+        d.reply = .None
+    }
+    while d.sent < d.out.len() {
+        match (try stream.try_write(d.out[d.sent..d.out.len()])) {
+            .Ok(n) => d.sent += n,
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    return .Some
+                }
+                fail e
+            }
+        }
+    }
+    d.out = []
+    d.sent = 0
+    if !stream.flushed()? {
+        return .Some
+    }
+    d.waiting = false
+    if server && !d.state.can_read() {
+        d.state = State.Terminated
+        return .End
+    }
+    .All
+}
+
+/// A whole unmasked frame, as this side sends it.
+priv fn Side.push(mut d: Side, frame: Vec<u8>, server: bool, key: [u8; 4]) {
+    if server {
+        d.out.push_bytes(frame)
+        return
+    }
+    let head: u64 = if frame[1] < 126 { 2 } else if frame[1] == 126 { 4 } else { 10 }
+    d.out.push_bytes(framed_masked(frame[0] & 0x0F, frame[head..frame.len()], key))
+}
+
+priv const PIECE: u64 = 65_536
+
+/// tungstenite's `read`, and tokio-tungstenite's `poll_next` around it.
+priv fn Side.look(mut d: Side, stream: net.Stream, server: bool, limits: Limits, key: [u8; 4]) -> Look needs { task.All } {
+    if d.over {
+        return .Ended
+    }
+    let got = d.read(stream, server, limits, key)
+    match got {
+        .Ended => d.over = true,
+        .Failed { .. } => d.over = true,
+        _ => {}
+    }
+    got
+}
+
+priv fn Side.read(mut d: Side, stream: net.Stream, server: bool, limits: Limits, key: [u8; 4]) -> Look needs { task.All } {
+    if d.state is .Terminated {
+        return .Ended
+    }
+    loop {
+        if d.reply.is_some() || d.waiting {
+            match (try d.flush(stream, server, key)) {
+                .Ok(.End) => return .Ended,
+                .Ok(.Some) => d.waiting = true,
+                .Ok(.All) => {}
+                .Err(e) => return .Failed { e: io(e) },
+            }
+        } else if server && !d.state.can_read() {
+            d.state = State.Terminated
+            return .Ended
+        }
+        match (try d.inbox.frame(limits, server)) {
+            .Err(e) => return .Failed { e },
+            .Ok(.Some((first, was_masked, bytes))) => {
+                let state = d.state
+                let h = match (try d.inbox.take(mut state, limits, server, first, was_masked, bytes)) {
+                    .Ok(h) => h,
+                    .Err(e) => return .Failed { e },
+                }
+                d.state = state
+                if h.reply is .Some(frame) {
+                    // a pong gives way to a newer one, an end to nothing
+                    if d.reply is .Some(old) && old[0] & 0x0F == 8 {} else { d.reply = .Some(frame) }
+                }
+                if h.message is .Some(message) {
+                    return .Got { message }
+                }
+            }
+            .Ok(.None) => {
+                let piece = Vec.zeroed_u8(PIECE)
+                match (try stream.try_read(mut piece[0..PIECE])) {
+                    .Ok(0) => {
+                        let was = d.state
+                        d.state = State.Terminated
+                        return if was is .ClosedByPeer || was is .Acknowledged { Look.Ended } else { Look.Failed { e: protocol("Connection reset without closing handshake") } }
+                    }
+                    .Ok(n) => {
+                        if d.inbox.at > 0 {
+                            d.inbox.bytes.drop_front(d.inbox.at)
+                            d.inbox.at = 0
+                        }
+                        d.inbox.bytes.push_bytes(piece[0..n])
+                    }
+                    .Err(e) => {
+                        if e.kind is .WouldBlock {
+                            return .Wait { sending: d.waiting }
+                        }
+                        return if e.kind is .ConnectionReset && !d.state.can_read() { Look.Ended } else { Look.Failed { e: io(e) } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `ws.next()` in a `select`: a message, `.Some(.None)` once it has ended.
+pub fn Socket.poll(s: Socket, mut w: task.Wait) -> Option<Option<Result<Message, Error>>> needs { task.All } {
+    let key = random4()
+    let got = s.side.with({ mut d => d.look(s.stream, s.server, s.limits, key) })
+    match got {
+        .Got { message } => .Some(.Some(.Ok(message))),
+        .Failed { e } => .Some(.Some(.Err(e))),
+        .Ended => .Some(.None),
+        .Wait { sending } => {
+            w.readable(s.stream.raw_fd())
+            if sending {
+                w.writable(s.stream.raw_fd())
+            }
+            .None
+        }
+    }
+}
+
+/// `ws.next().await`: none once it has ended, or this task is cancelled.
+pub fn Socket.recv(s: Socket) -> Option<Result<Message, Error>> needs { task.All } {
+    let until = s.stream.until.load(.Acquire)
+    let got = task.select<Option<Result<Message, Error>>>({ mut w => {
+        let one = s.poll(mut w)
+        if one.is_none() && until != clock.NEVER && w.at(until) {
+            .Some(.Some(.Err(io(os.of(std.os.ETIMEDOUT)))))
+        } else {
+            one
+        }
+    } })
+    got ?? .None
+}
+
+/// `ws.send(message).await`: whole and on its way when it returns.
+pub fn Socket.send(s: Socket, m: Message) needs { task.All } fails { Error } {
+    let frame = match m {
+        .Text { text } => framed(1, std.bytes.of_str(text)),
+        .Binary { bytes } => framed(2, bytes),
+        .Ping { bytes } => framed(9, bytes),
+        .Pong { bytes } => framed(10, bytes),
+        .Close { code, reason } => return s.close(code, reason)?,
+    }
+    s.sends(frame, false)?
+}
+
+/// `ws.close(frame).await`: says so; who reads still hears the answer.
+pub fn Socket.close(s: Socket, code: Option<u16>, reason: str) needs { task.All } fails { Error } {
+    s.sends(framed(8, close_bytes(code, reason)), true)?
+}
+
+priv fn Socket.sends(s: Socket, frame: Vec<u8>, ends: bool) needs { task.All } fails { Error } {
+    let key = random4()
+    let taken = s.side.with({ mut d => try d.accept(frame, s.server, key, ends) })
+    taken?
+    let more = random4()
+    loop {
+        let went = s.side.with({ mut d => try d.flush(s.stream, s.server, more) })
+        match went {
+            .Ok(.Some) => match task.fd_ready(s.stream.raw_fd(), true, s.stream.until.load(.Acquire)) {
+                .Ready => {}
+                .Late => fail io(os.of(std.os.ETIMEDOUT)),
+                .Cancelled => fail io(net.cancelled()),
+            }
+            .Ok(_) => return,
+            .Err(e) => fail io(e),
+        }
+    }
+}
+
+/// Puts a frame on its way, if one may go.
+priv fn Side.accept(mut d: Side, frame: Vec<u8>, server: bool, key: [u8; 4], ends: bool) fails { Error } {
+    if !ends && d.state is .Terminated {
+        fail .Protocol { says: "Trying to work with closed connection" }
+    }
+    if !(d.state is .Active) {
+        if ends {
+            // said already, or answered with the reply that waits
+            return
+        }
+        fail protocol("Sending after closing is not allowed")
+    }
+    if ends {
+        d.state = State.ClosedByUs
+    }
+    d.push(frame, server, key)
+}
+
+/// The moment its writes, and its reads by `recv`, end at (`net.Stream`'s).
+pub fn Socket.deadline(s: Socket, until: u64) {
+    s.stream.deadline(until)
+}
+
+/// `net.Stream.set_nodelay` of what is under it.
+pub fn Socket.set_nodelay(s: Socket, on: bool) needs { task.All } fails { os.Error } {
+    s.stream.set_nodelay(on)?
+}
+
+/// `drop(ws)`: closed, with nothing said.
+pub fn Socket.free(move s: Socket) needs { task.All } {
+    let Socket { stream, side, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move side)
+    stream.close()
+}

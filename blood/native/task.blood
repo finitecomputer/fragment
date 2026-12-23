@@ -1,0 +1,258 @@
+/// Waiting, for one thing or the first of several, and work that outlives
+/// the function that starts it: what `tokio::select!`, `tokio::spawn`,
+/// `sleep` and `timeout` are here. A task is a thread that may block, so an
+/// `async fn` is a plain function. `notes/native.md` has the whole mapping.
+namespace task
+
+/// What waiting takes, and no more: `select`, `sleep`, `chan` and `clock`
+/// ask for this.
+pub bundle Waits = { std.sys.Clock, std.sys.Poll, std.tasks.Tasks }
+
+/// What a function that waits, forks, dials or runs a program needs. All of
+/// it may be used in a forked task.
+pub bundle All = { os.All, Waits, std.sys.Net, std.sys.Dns, std.sys.TlsRoots }
+
+/// What a `main` or a test provides for it.
+pub layer Host = { os.Host, std.tasks.PoolTasks }
+
+/// What a waiting task is woken through: set once, by the first of its
+/// sources that changes.
+struct Cell {
+    woken: std.sync.WaitFlag,
+    /// Its wait is over: a source that still lists it lets it go.
+    over: std.sync.Atomic<bool>,
+    /// What ends its wait in the kernel, when it waits for descriptors too.
+    waker: std.sync.Mutex<Option<std.sys.Waker>>,
+}
+
+/// One round of a wait: `select` hands it to its closure, and each source
+/// asked through it (`inbox.poll(w)`) wakes the task when it changes.
+pub struct Wait {
+    /// None in the first look, which lists the task nowhere.
+    cell: Option<std.sync.Shared<Cell>>,
+    /// The earliest moment asked for (`w.at`), on `clock.now()`'s scale.
+    until: Option<u64>,
+    /// The descriptors asked for, and whether for writing.
+    fds: Vec<(i32, bool)>,
+}
+
+/// Whether that moment has come; if not, the wait ends when it does.
+pub fn Wait.at(mut w: Wait, moment: u64) -> bool needs { Waits } {
+    if clock.now() >= moment {
+        return true
+    }
+    w.until = .Some(std.num.min(w.until ?? moment, moment))
+    false
+}
+
+/// Ends the wait when `fd` can be read (or its peer has gone). Ask after a
+/// read said it would block.
+pub fn Wait.readable(mut w: Wait, fd: i32) {
+    w.fds.push((fd, false))
+}
+
+/// Ends the wait when `fd` can be written.
+pub fn Wait.writable(mut w: Wait, fd: i32) {
+    w.fds.push((fd, true))
+}
+
+/// The tasks waiting for a source to change; it keeps them beside its state,
+/// under one lock.
+pub struct Waiters {
+    all: Vec<std.sync.Shared<Cell>>,
+}
+
+pub fn Waiters.new() -> Waiters {
+    Waiters { all: Vec.new_linear<std.sync.Shared<Cell>>() }
+}
+
+/// Lists the task of `w`, and lets those go that wait no longer.
+pub fn Waiters.add(mut ws: Waiters, w: Wait) {
+    if w.cell is .Some(cell) {
+        let all = std.mem.replace(mut ws.all, Vec.new_linear<std.sync.Shared<Cell>>())
+        Vec.drain_with(move all, { move c => if is_over(c) { let_go(move c) } else { ws.all.push_linear(move c) } })
+        ws.all.push_linear(cell.share())
+    }
+}
+
+/// All of them, to be woken once the source's lock is let go.
+pub fn Waiters.take(mut ws: Waiters) -> Waiters {
+    Waiters { all: std.mem.replace(mut ws.all, Vec.new_linear<std.sync.Shared<Cell>>()) }
+}
+
+pub fn Waiters.wake(move ws: Waiters) {
+    let Waiters { all } = move ws
+    Vec.drain_with(move all, { move c => {
+        c.with({ x => wake_cell(x) })
+        let_go(move c)
+    } })
+}
+
+priv fn is_over(c: std.sync.Shared<Cell>) -> bool {
+    c.with({ x => x.over.load(.Acquire) })
+}
+
+priv fn wake_cell(c: Cell) {
+    c.woken.notify_all()
+    c.waker.with({ mut at => if at is .Some(waker) { waker.wake() } })
+}
+
+priv fn let_go(move c: std.sync.Shared<Cell>) {
+    std.sync.Shared.release_with(move c, { move x => {
+        let Cell { waker, .. } = move x
+        drop_waker(std.sync.Mutex.into_inner(move waker))
+    } })
+}
+
+priv fn drop_waker(move w: Option<std.sys.Waker>) {
+    match move w {
+        .Some(waker) => std.sys.Waker.release(move waker),
+        .None => {}
+    }
+}
+
+/// `tokio::select!`: waits until `poll` answers something, and answers it.
+/// `poll` asks its sources from the first to the last, each time one of them
+/// has changed, so the first one ready wins (`biased`; put a stop first).
+/// None is only this: the task is cancelled, and its function should end.
+pub fn select<T: ?Discard>(poll: |mut Wait| -> Option<T>) -> Option<T> needs { Waits } {
+    loop {
+        if std.tasks.scope_cancelled() {
+            return .None
+        }
+        // a look first, listed nowhere: often something is there already
+        for listed in [false, true] {
+            let w = Wait { cell: if listed { .Some(fresh()) } else { .None }, until: .None, fds: [] }
+            match poll(mut w) {
+                .Some(got) => {
+                    end(move w)
+                    return .Some(move got)
+                }
+                .None => {
+                    if listed {
+                        park(move w)
+                    } else {
+                        end(move w)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn fresh() -> std.sync.Shared<Cell> {
+    std.sync.Shared.new(Cell { woken: std.sync.WaitFlag.new(), over: std.sync.Atomic.new(false), waker: std.sync.Mutex.new(.None) })
+}
+
+priv fn end(move w: Wait) {
+    let Wait { cell, .. } = move w
+    match move cell {
+        .Some(c) => {
+            c.with({ x => x.over.store(true, .Release) })
+            let_go(move c)
+        }
+        .None => {}
+    }
+}
+
+/// Until one of its sources wakes it, its moment comes or its scope is
+/// cancelled.
+priv fn park(move w: Wait) needs { Waits } {
+    let left: Option<u64> = if w.until is .Some(at) { .Some(at.saturating_sub(clock.now())) } else { .None }
+    if w.cell is .Some(cell) {
+        if w.fds.is_empty() {
+            let _ = cell.with({ x => x.woken.wait_cancel(left) })
+        } else {
+            park_in_kernel(cell, w.fds, left)
+        }
+    }
+    end(move w)
+}
+
+/// The same with descriptors to watch: a queue of the kernel's, which its
+/// sources wake as well.
+priv fn park_in_kernel(cell: std.sync.Shared<Cell>, fds: [(i32, bool)], left: Option<u64>) needs { std.sys.Poll } {
+    let queue = std.sys.Poll.open() catch { _ => {
+        // no descriptor to be had: looked at again in a moment
+        let _ = cell.with({ x => x.woken.wait_cancel(.Some(std.num.min(left ?? NO_QUEUE_NS, NO_QUEUE_NS))) })
+        return
+    } }
+    watch_in(cell, mut queue, fds, left)
+    let _ = try std.sys.Poll.close(mut queue)
+}
+
+priv const NO_QUEUE_NS: u64 = 10_000_000
+
+priv fn watch_in(cell: std.sync.Shared<Cell>, mut queue: std.sys.Poller, fds: [(i32, bool)], left: Option<u64>) needs { std.sys.Poll } {
+    if !cell.with({ x => armed(x, mut queue) }) {
+        return
+    }
+    let refused = false
+    for (fd, writing) in fds {
+        // one asked for both ways is registered once
+        if writing && seq.has(fds, (fd, false)) {
+            continue
+        }
+        let interest = std.sys.Interest.of(if writing { .Writable } else { .Readable })
+        if !writing && seq.has(fds, (fd, true)) {
+            interest = interest.with(.Writable)
+        }
+        refused = refused || (try std.sys.Poll.register(mut queue, fd, std.sys.Token { raw: 1 }, interest)).is_err()
+    }
+    // what cannot be watched is always ready: a file, or one closed by now
+    if !refused && !cell.with({ x => x.woken.is_set() }) {
+        let ready: Vec<std.sys.PollEvent> = []
+        let _ = try std.sys.Poll.wait(mut queue, mut ready, left)
+    }
+    cell.with({ x => drop_waker(x.waker.with({ mut at => std.mem.replace(mut at, .None) })) })
+}
+
+/// Whether what wakes `c` now wakes `queue` too.
+priv fn armed(c: Cell, mut queue: std.sys.Poller) -> bool {
+    let waker = queue.waker(std.sys.Token { raw: 0 }) catch { _ => return false }
+    // a closure takes nothing linear with it: the two change places
+    let place: Option<std.sys.Waker> = .Some(move waker)
+    c.waker.with({ mut at => std.mem.swap(mut at, mut place) })
+    drop_waker(move place)
+    true
+}
+
+/// `tokio::time::sleep(d)`, in nanoseconds: false when the task was
+/// cancelled instead, so a loop around it ends on that.
+pub fn sleep(ns: u64) -> bool needs { Waits } {
+    let until = clock.now() + ns
+    select({ mut w => if w.at(until) { .Some(()) } else { .None } }).is_some()
+}
+
+/// How a wait for a descriptor ended.
+@derive(Copy, Eq, Show)
+pub enum Ended {
+    /// Try again: it may read or write now.
+    Ready,
+    Late,
+    Cancelled,
+}
+
+/// Waits until `fd` can be read (or written), until the moment `until`
+/// (`clock.NEVER` for none) at most.
+pub fn fd_ready(fd: i32, writing: bool, until: u64) -> Ended needs { Waits } {
+    any_ready([(fd, writing)], until)
+}
+
+/// The same for the first of several.
+pub fn any_ready(fds: Vec<(i32, bool)>, until: u64) -> Ended needs { Waits } {
+    if std.tasks.scope_cancelled() {
+        return .Cancelled
+    }
+    if clock.now() >= until {
+        return .Late
+    }
+    park(Wait { cell: .Some(fresh()), until: if until == clock.NEVER { .None } else { .Some(until) }, fds: fds.clone() })
+    if std.tasks.scope_cancelled() {
+        .Cancelled
+    } else if clock.now() >= until {
+        .Late
+    } else {
+        .Ready
+    }
+}

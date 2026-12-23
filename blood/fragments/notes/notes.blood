@@ -1,0 +1,189 @@
+/// Notes on a page's paragraphs, as a document's comments are, for any
+/// fragment's app: `notes.with(mut ops)`. It brings one table and four
+/// operations (fragment.json declares them; templates/doc/README.md has the
+/// lines to copy):
+///
+///   notes       (query)    every note, oldest first
+///   annotate    (mutation) a note on a paragraph, or a reply to a thread
+///   resolve     (mutation) resolve a thread, or reopen it
+///   remove_note (mutation) delete a note; a thread's first note takes its replies
+///
+/// A note hangs on a paragraph by its `data-a` id (`anchor`); a reply hangs
+/// on its thread's first note, and a thread is flat (a reply to a reply
+/// joins the same thread). Whoever may call the operations reads the notes
+/// (their role is the fragment.json's: `public` in the template); people and
+/// agents who are signed in write them, and an anonymous visitor may not;
+/// only a note's author or the page's owner resolves or deletes it, and a
+/// delete is real. Every change also goes as a small record to the `notes`
+/// channel (kinds `annotated`, `resolved`, `reopened`, `removed`), for a
+/// page or a follower that wants the stream rather than the list.
+///
+/// An app with an operation of one of these names of its own does not start
+/// (js/app.mjs: "two operations named …"): rename the app's own.
+namespace notes
+
+/// What one page holds. The `notes` answer is the whole list, and an
+/// operation's answer is at most 1 MiB (limits::RESULT_MAX_BYTES), so the
+/// notes' text and quotes are held to a budget of bytes as they are
+/// answered (their JSON), beside the count: with every note at its largest
+/// frame, the answer still fits (asserted below).
+pub const NOTES_MAX: i64 = 1000
+pub const NOTES_TEXT_MAX_BYTES: i64 = 640 * 1024
+pub const TEXT_MAX_CHARS: u64 = 2000
+pub const QUOTE_MAX_CHARS: u64 = 280
+const ANCHOR_MAX_CHARS: u64 = 64
+/// A note's JSON without its text and quote: its keys, a 64-character
+/// anchor, two principals (an npub is 63 characters), its numbers, a comma.
+const NOTE_FRAME_MAX_BYTES: i64 = 384
+const PRINCIPAL_MAX_CHARS: u64 = 64
+const RESULT_MAX_BYTES: i64 = 1024 * 1024
+const ANSWER_FRAME_BYTES: i64 = 64
+priv const HOLDS: () = { assert NOTES_MAX * NOTE_FRAME_MAX_BYTES + NOTES_TEXT_MAX_BYTES + ANSWER_FRAME_BYTES <= RESULT_MAX_BYTES }
+
+const GONE: str = "That note is gone."
+
+pub fn with(mut ops: app.Ops) needs { app.Host } {
+    ops.start({ => try start() })
+    ops.query("notes", { it, call => try all(it, call) })
+    ops.mutation("annotate", { it, call => try annotate(it, call) })
+    ops.mutation("resolve", { it, call => try resolve(it, call) })
+    ops.mutation("remove_note", { it, call => try remove_note(it, call) })
+}
+
+fn start() needs { app.Host } fails { base.Oops } {
+    // AUTOINCREMENT: a deleted note's id is never another's, so a
+    // reply, resolve or delete sent with an old id finds nothing
+    let _ = app.sql("CREATE TABLE IF NOT EXISTS page_notes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        anchor TEXT NOT NULL,
+        quote TEXT NOT NULL DEFAULT '',
+        text TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        author TEXT NOT NULL,
+        agent TEXT,
+        role TEXT NOT NULL,
+        reply_to INTEGER,
+        at INTEGER NOT NULL,
+        resolved INTEGER NOT NULL DEFAULT 0
+      )", [])?
+}
+
+@derive(app.Shape) struct Nothing {}
+@derive(app.Shape) struct Stored { id: i64, anchor: str, quote: str, text: str, author: str, agent: Option<str>, role: str, reply_to: Option<i64>, at: i64, resolved: i64 }
+@derive(app.Shape) struct Note { id: i64, anchor: str, quote: str, text: str, author: str, agent: Option<str>, role: str, reply_to: Option<i64>, at: i64, resolved: bool }
+@derive(app.Shape) struct Notes { notes: Vec<Note> }
+
+fn all(_: Nothing, _: app.Call) -> Notes needs { app.Host } fails { base.Oops } {
+    let rows = app.sql("SELECT id, anchor, quote, text, author, agent, role, reply_to, at, resolved FROM page_notes ORDER BY id LIMIT ?", [app.of(NOTES_MAX)])?.all<Stored>()?
+    Notes { notes: rows.map({ n => Note {
+        id: n.id, anchor: n.anchor.clone(), quote: n.quote.clone(), text: n.text.clone(), author: n.author.clone(), agent: n.agent.clone(),
+        role: n.role.clone(), reply_to: n.reply_to, at: n.at, resolved: n.resolved == 1,
+    } }) }
+}
+
+@derive(app.Shape) struct New { anchor: Option<str>, text: str, quote: Option<str>, reply_to: Option<i64> }
+@derive(app.Shape) struct Made { id: i64, thread: i64 }
+@derive(app.Shape) struct Held { n: i64, bytes: i64 }
+@derive(app.Shape) struct Annotated { id: i64, thread: i64, anchor: str, quote: str, text: str, by: str, agent: Option<str>, reopened: bool }
+
+fn annotate(it: New, call: app.Call) -> Made needs { app.Host } fails { base.Oops } {
+    check_caller(call)?
+    if !signed_in(call) { fail base.oops("Sign in to leave a note.") }
+    let text = app.trim(it.text)
+    let chars = app.points(text)
+    if chars == 0 || chars > TEXT_MAX_CHARS { fail base.oops("A note is 1 to $TEXT_MAX_CHARS characters.") }
+    let root: Option<Thread> = .None
+    let anchor = ""
+    let quote = ""
+    if it.reply_to is .Some(reply_to) {
+        let first = thread_of(reply_to)? ?? fail base.oops(GONE)
+        if it.anchor is .Some(named) && named != first.anchor { fail base.oops("A reply is on its thread's paragraph.") }
+        if it.quote.is_some() { fail base.oops("A reply quotes nothing: its thread's first note holds the quote.") }
+        anchor = first.anchor.clone()
+        root = .Some(first)
+    } else {
+        anchor = it.anchor.clone() ?? ""
+        if !is_anchor(anchor) { fail base.oops("A note names the paragraph it is on: its data-a id.") }
+        quote = app.first_points(app.one_line(it.quote.clone() ?? ""), QUOTE_MAX_CHARS)
+    }
+    let bytes = json_bytes(text) + json_bytes(quote)
+    let held = app.sql("SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS bytes FROM page_notes", [])?.one<Held>()?
+    if held.n >= NOTES_MAX || held.bytes + bytes > NOTES_TEXT_MAX_BYTES { fail base.oops("This page holds as many notes as it can: delete some first.") }
+    let replies: Option<i64> = match root { .Some(r) => .Some(r.id), .None => .None }
+    let id = app.sql("INSERT INTO page_notes (anchor, quote, text, bytes, author, agent, role, reply_to, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id", [
+        app.of(anchor), app.of(quote), app.of(text), app.of(bytes), app.of(call.principal), app.of(call.agent), app.of(call.role), app.of(replies), app.of(app.now()),
+    ])?.one<Id>()?.id
+    // a reply to a resolved thread reopens it, as a document's does
+    let reopened = root is .Some(r) && r.resolved == 1
+    if reopened { let _ = app.sql("UPDATE page_notes SET resolved = 0 WHERE id = ?", [app.of(replies)])? }
+    let thread = replies ?? id
+    call.publish("notes", Annotated { id, thread, anchor, quote, text, by: call.principal.clone(), agent: call.agent.clone(), reopened }, "annotated")?
+    Made { id, thread }
+}
+
+@derive(app.Shape) struct Id { id: i64 }
+@derive(app.Shape) struct Settle { id: i64, resolved: bool }
+@derive(app.Shape) struct Settled { id: i64, anchor: str, by: str, agent: Option<str> }
+
+fn resolve(it: Settle, call: app.Call) -> Settle needs { app.Host } fails { base.Oops } {
+    check_caller(call)?
+    let root = thread_of(it.id)? ?? fail base.oops(GONE)
+    if !may_change(root, call) { fail base.oops("Only the thread's author or the page's owner resolves it.") }
+    if (root.resolved == 1) != it.resolved {
+        let _ = app.sql("UPDATE page_notes SET resolved = ? WHERE id = ?", [app.of(if it.resolved { 1i64 } else { 0 }), app.of(root.id)])?
+        let said = Settled { id: root.id, anchor: root.anchor.clone(), by: call.principal.clone(), agent: call.agent.clone() }
+        call.publish("notes", said, if it.resolved { "resolved" } else { "reopened" })?
+    }
+    Settle { id: root.id, resolved: it.resolved }
+}
+
+@derive(app.Shape) struct Removed { removed: i64 }
+@derive(app.Shape) struct Went { id: i64, thread: i64, anchor: str, removed: i64, by: str, agent: Option<str> }
+
+fn remove_note(it: Id, call: app.Call) -> Removed needs { app.Host } fails { base.Oops } {
+    check_caller(call)?
+    // gone already: deleting it again changes nothing
+    let note = note_by_id(it.id)? ?? return Removed { removed: 0 }
+    if !may_change(note, call) { fail base.oops("Only a note's author or the page's owner deletes it.") }
+    let removed = app.sql("DELETE FROM page_notes WHERE id = ? OR reply_to = ? RETURNING id", [app.of(it.id), app.of(it.id)])?.len()?.to_i64()
+    if removed < 1 || (note.reply_to.is_some() && removed != 1) { fail base.oops("notes: a delete removed what it did not find") }
+    call.publish("notes", Went { id: it.id, thread: note.reply_to ?? it.id, anchor: note.anchor.clone(), removed, by: call.principal.clone(), agent: call.agent.clone() }, "removed")?
+    Removed { removed }
+}
+
+@derive(app.Shape) struct Thread { id: i64, anchor: str, author: str, reply_to: Option<i64>, resolved: i64 }
+
+fn note_by_id(id: i64) -> Option<Thread> needs { app.Host } fails { base.Oops } {
+    app.sql("SELECT id, anchor, author, reply_to, resolved FROM page_notes WHERE id = ?", [app.of(id)])?.first<Thread>()?
+}
+
+/// The thread a note is in: its first note.
+fn thread_of(id: i64) -> Option<Thread> needs { app.Host } fails { base.Oops } {
+    let note = note_by_id(id)? ?? return .None
+    let first = note.reply_to ?? return .Some(note)
+    // a thread's first note takes its replies with it when it goes
+    let root = note_by_id(first)? ?? fail base.oops("notes: note $id hangs on no thread")
+    if root.reply_to.is_some() { fail base.oops("notes: note $id hangs on no thread") }
+    .Some(root)
+}
+
+/// `/^[A-Za-z0-9_-]{1,64}$/`
+fn is_anchor(s: str) -> bool {
+    !s.is_empty() && s.len() <= ANCHOR_MAX_CHARS && std.bytes.of_str(s).all({ b => (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 95 })
+}
+
+/// The platform names every caller; what is stored of them fits the frame
+/// the limits above count on.
+fn check_caller(call: app.Call) fails { base.Oops } {
+    if call.principal.is_empty() || app.units(call.principal) > PRINCIPAL_MAX_CHARS { fail base.oops("notes: a caller is named by a principal") }
+    if call.agent is .Some(agent) && app.units(agent) > PRINCIPAL_MAX_CHARS { fail base.oops("notes: an agent is named by its npub") }
+    if !seq.has(["public", "viewer", "editor", "owner"], call.role) { fail base.oops("notes: no role ${call.role}") }
+}
+
+/// A person or an agent. An anonymous visitor is `anon:…`; the fragment
+/// itself (a triggered run) is its own npub, and may leave notes too.
+fn signed_in(call: app.Call) -> bool { call.principal.starts_with("npub1") }
+
+fn may_change(note: Thread, call: app.Call) -> bool { call.role == "owner" || note.author == call.principal }
+
+fn json_bytes(text: str) -> i64 { app.json(text).len().to_i64() }

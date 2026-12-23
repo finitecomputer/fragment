@@ -1,0 +1,198 @@
+/// The machine, its errors in words: what a bare `?` was in the Rust, where
+/// anyhow took every library's error. Where the kind of an error matters
+/// (a file that is not there) the code asks `files` itself.
+namespace sh
+
+priv fn told(e: os.Error) -> base.Oops {
+    base.oops("$e")
+}
+
+pub fn read(path: str) -> Vec<u8> needs { task.All } fails { base.Oops } {
+    files.read(path) catch { e => fail told(e) }
+}
+
+pub fn read_text(path: str) -> str needs { task.All } fails { base.Oops } {
+    files.read_to_string(path) catch { e => fail told(e) }
+}
+
+pub fn write(path: str, bytes: [u8]) needs { task.All } fails { base.Oops } {
+    files.write(path, bytes) catch { e => fail told(e) }
+}
+
+pub fn write_text(path: str, text: str) needs { task.All } fails { base.Oops } {
+    files.write_text(path, text) catch { e => fail told(e) }
+}
+
+pub fn create_dir(path: str) needs { task.All } fails { base.Oops } {
+    files.create_dir(path) catch { e => fail told(e) }
+}
+
+pub fn create_dir_all(path: str) needs { task.All } fails { base.Oops } {
+    files.create_dir_all(path) catch { e => fail told(e) }
+}
+
+pub fn remove_dir_all(path: str) needs { task.All } fails { base.Oops } {
+    files.remove_dir_all(path) catch { e => fail told(e) }
+}
+
+pub fn remove_dir(path: str) needs { task.All } fails { base.Oops } {
+    files.remove_dir(path) catch { e => fail told(e) }
+}
+
+pub fn remove_file(path: str) needs { task.All } fails { base.Oops } {
+    files.remove_file(path) catch { e => fail told(e) }
+}
+
+pub fn rename(from: str, to: str) needs { task.All } fails { base.Oops } {
+    files.rename(from, to) catch { e => fail told(e) }
+}
+
+pub fn copy(from: str, to: str) -> u64 needs { task.All } fails { base.Oops } {
+    files.copy(from, to) catch { e => fail told(e) }
+}
+
+pub fn symlink(target: str, link: str) needs { task.All } fails { base.Oops } {
+    files.symlink(target, link) catch { e => fail told(e) }
+}
+
+pub fn set_mode(path: str, mode: u32) needs { task.All } fails { base.Oops } {
+    files.set_mode(path, mode) catch { e => fail told(e) }
+}
+
+pub fn canonicalize(path: str) -> str needs { task.All } fails { base.Oops } {
+    files.canonicalize(path) catch { e => fail told(e) }
+}
+
+pub fn metadata(path: str) -> files.Meta needs { task.All } fails { base.Oops } {
+    files.metadata(path) catch { e => fail told(e) }
+}
+
+pub fn symlink_metadata(path: str) -> files.Meta needs { task.All } fails { base.Oops } {
+    files.symlink_metadata(path) catch { e => fail told(e) }
+}
+
+pub fn read_dir(path: str) -> Vec<files.Entry> needs { task.All } fails { base.Oops } {
+    files.read_dir(path) catch { e => fail told(e) }
+}
+
+/// `cmd.output()?`: how it ended and all it wrote.
+pub fn output(c: proc.Command) -> proc.Output needs { task.All } fails { base.Oops } {
+    c.output() catch { e => fail told(e) }
+}
+
+/// `cmd.status()?`: how it ended, its streams this process' own.
+pub fn status(c: proc.Command) -> proc.Status needs { task.All } fails { base.Oops } {
+    c.status() catch { e => fail told(e) }
+}
+
+/// `cmd.output()` with `input` on its standard input.
+pub fn output_of(c: proc.Command, input: [u8]) -> proc.Output needs { task.All } fails { base.Oops } {
+    let done = child.output_of(c, input, clock.NEVER) catch { e => fail told(e) }
+    done ?? fail base.oops("the wait for a child was cancelled")
+}
+
+/// `print!`.
+pub fn print(text: str) needs { task.All } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { e => base.broken("failed printing to stdout: $e") }
+}
+
+/// `serde_json::from_str(text)?`.
+pub fn json<T: std.Json>(text: str) -> T fails { base.Oops } {
+    js.decode<T>(text) catch { e => fail base.oops(js.says(e)) }
+}
+
+/// `serde_json::from_slice(bytes)?`.
+pub fn json_bytes<T: std.Json>(bytes: [u8]) -> T fails { base.Oops } {
+    js.decode_bytes<T>(bytes) catch { e => fail base.oops(js.says(e)) }
+}
+
+/// `serde_json::from_str::<Value>(text)?`.
+pub fn parse(text: str) -> std.json.Value fails { base.Oops } {
+    js.parse(text) catch { e => fail base.oops(js.says(e)) }
+}
+
+/// `serde_json::from_slice::<Value>(bytes)?`.
+pub fn parse_bytes(bytes: [u8]) -> std.json.Value fails { base.Oops } {
+    js.parse_bytes(bytes) catch { e => fail base.oops(js.says(e)) }
+}
+
+/// `String::from_utf8_lossy(&bytes)`.
+pub fn text(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// `path::absolute`: from where this process stands, `.` left out.
+pub fn absolute(path: str) -> str needs { task.All } fails { base.Oops } {
+    if path.is_empty() { fail base.oops("cannot make an empty path absolute") }
+    let at = if paths.is_absolute(path) { "/" } else { canonicalize(".")? }
+    for part in path.split("/") {
+        if !part.is_empty() && part != "." {
+            at = paths.join(at, part)
+        }
+    }
+    at
+}
+
+/// `io::stdin().is_terminal()`.
+pub fn stdin_is_terminal() -> bool needs { task.All } {
+    std.sys.Stdio.is_tty(0)
+}
+
+/// `io::stdout().is_terminal()`.
+pub fn stdout_is_terminal() -> bool needs { task.All } {
+    std.sys.Stdio.is_tty(1)
+}
+
+/// The most of an answer's body read: an API's JSON, a release's list.
+pub const ANSWER_MAX_BYTES: u64 = 64 << 20
+
+/// One request over a client of its own, its answer read whole.
+pub fn ask(a: http.Ask, move options: http.Options) -> http.Whole needs { task.All } fails { http.Error } {
+    let client = http.Client.new(move options)
+    let got = try client.whole(a, ANSWER_MAX_BYTES)
+    client.free()
+    got?
+}
+
+/// The words of a command line, one after another: `args.iter()` and its
+/// `next()`.
+pub struct Words {
+    all: Vec<str>,
+    at: u64,
+}
+
+pub fn words(all: [str]) -> Words {
+    Words { all: all.to_vec(), at: 0 }
+}
+
+pub fn Words.next(mut w: Words) -> Option<str> {
+    let word = w.all.get_cloned(w.at)
+    w.at += 1
+    word
+}
+
+/// `text` in a column of `width` characters, spaces after it: `{:<width$}`.
+pub fn column(text: str, width: u64) -> str {
+    let n = seq.chars(text).len()
+    if n >= width { text.clone() } else { "$text${std.text.repeat(" ", width - n)}" }
+}
+
+/// A list of texts as Rust's `{:?}` writes one: `["a", "b"]`.
+pub fn quoted_all(xs: [str]) -> str {
+    "[${std.text.join(seq.map(xs, { x => base.quoted(x) }), ", ")}]"
+}
+
+/// `serde_json::to_string_pretty(&x)?`.
+pub fn pretty<T: std.Json>(x: T) -> str {
+    base.sure(try base.utf8(js.pretty_bytes(x)), "JSON is UTF-8")
+}
+
+/// The nanoseconds since 1970, for a name no other run has.
+pub fn nanos() -> i64 needs { task.All } {
+    os.now_ns()
+}
+
+/// `std::env::current_exe()`: the running program's file.
+pub fn current_exe() -> str needs { task.All } fails { base.Oops } {
+    system.current_exe() catch { e => fail base.oops("$e") }
+}

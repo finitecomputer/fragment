@@ -1,0 +1,389 @@
+/// What a deploy checks of its config before anything is built, and what
+/// of it reaches the Worker's: secrets by name, logs, doors, the
+/// catalog's bounds.
+namespace fragment.xtask.deploy
+
+/// A config's rows of providers, one operator's: `name`, asking `host`,
+/// its key the store's `key`.
+priv fn operator_row(name: str, host: str, env: str, key: Option<str>) -> std.json.Value {
+    let row = js.obj([
+        ("name", js.of(name)),
+        ("kind", js.text("operator")),
+        ("hosts", js.list([js.of(host)])),
+        ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+        ("env", js.list([js.of(env)])),
+    ])
+    if key is .Some(k) { js.put(mut row, "key", js.text(k)) }
+    row
+}
+
+/// A branch deployment whose providers are `rows`.
+priv fn with_providers(rows: [std.json.Value]) -> Deployment {
+    let d = deployment(.None, .None)
+    d.providers = rows.to_vec()
+    d
+}
+
+/// The names in the store that `b` binds.
+priv fn names_bound(b: fragment.devstack.store.Bound) -> Vec<str> {
+    named_secrets(b).map({ n => n.1.clone() })
+}
+
+/// The store's answer, holding `names`.
+fn listed_as(names: [str]) -> Vec<fragment.devstack.store.Listed> {
+    seq.map(names, { n => fragment.devstack.store.Listed { name: "$n", id: "0", created: "", modified: "" } })
+}
+
+/// The door's image built from the tree, as a config names it.
+fn door_from_tree() -> std.json.Value {
+    js.obj([
+        ("image", js.obj([("dockerfile", js.text("images/simplex-door/Dockerfile")), ("build_context", js.text("."))])),
+    ])
+}
+
+/// A deployment that sells seats binds Stripe's key and its endpoint's
+/// secret from the store; a branch whose deploy makes its own endpoint
+/// (it names the key's file) binds the key alone: its endpoint's secret
+/// is a Worker secret (decision 58).
+test "a branch that makes its endpoint binds no store secret for it" {
+    let d = deployment(.None, .None)
+    d.stripe = .Some(StripeDeploy { key: "fragment-stripe-key", webhook_secret: "fragment-stripe-webhook-secret", portal: .None, tax: .None, key_file: .None, api: .None })
+    assert seq.has(names_bound(bound_for(d, .Some("p5"))?), "fragment-stripe-webhook-secret") // no key file: the store's
+    d.stripe = .Some(StripeDeploy { key: "fragment-stripe-key", webhook_secret: "fragment-stripe-webhook-secret", portal: .None, tax: .None, key_file: .Some("/run/secrets/stripe"), api: .None })
+    let production = names_bound(bound_for(d, .None)?)
+    let branch = names_bound(bound_for(d, .Some("p5"))?)
+    assert seq.has(production, "fragment-stripe-webhook-secret") && seq.has(production, "fragment-stripe-key")
+    assert !seq.has(branch, "fragment-stripe-webhook-secret") && seq.has(branch, "fragment-stripe-key")
+    assert makes_endpoint(d, .Some("p5")) && !makes_endpoint(d, .None)
+}
+
+/// Every name a config gives a store secret is one: a path (the old
+/// fields' values pasted into the new ones) or anything outside the
+/// store's characters is refused with its field, and a rotation names
+/// two host secrets, not one twice.
+test "a name that is no store name is refused" {
+    let d = deployment(.None, .None)
+    let r = said(try checked(Deployment { host_secret: "~/.config/fragment/secrets/host-secret", ..d.clone() }))
+    assert r.contains("host_secret is \"~/.config") && r.contains("looks like a file's path") // {r}
+    let r = said(try checked(Deployment { workos: WorkOs { api_key: "workos api key", ..d.workos.clone() }, ..d.clone() }))
+    assert r.contains("workos.api_key is \"workos api key\"") && !r.contains("file's path") // {r}
+    let r = said(try checked(Deployment { codestorage: CodeStorage { private_key: "", ..d.codestorage.clone() }, ..d.clone() }))
+    assert r.contains("codestorage.private_key") // {r}
+    let r = said(try checked(Deployment { host_secret_previous: .Some("fragment-host-secret"), ..d.clone() }))
+    assert r.contains("names the host secret itself") // {r}
+    let r = said(try checked(with_providers([operator_row("xai", "api.x.ai", "XAI_API_KEY", .Some("x/y"))])))
+    assert r.contains("providers: xai's key is \"x/y\"") // {r}
+    assert said(try checked(Deployment { host_secret_previous: .Some("fragment-host-secret-2026-09"), ..d.clone() })).is_empty() // a rotation's two names
+}
+
+/// The preflight: a store holding every secret the config names lets
+/// the deploy on; one lacking some is refused, naming each missing
+/// secret, its field, and the command that sets it; no store at all is
+/// refused the same way, every secret named.
+test "the preflight names each missing secret" {
+    let d = deployment(.None, .None)
+    d.host_secret_previous = .Some("fragment-host-secret-old")
+    d.providers = [operator_row("xai", "api.x.ai", "XAI_API_KEY", .Some("fragment-xai-api-key"))]
+    checked(d)?
+    let b = bound(d)?
+    let named = named_secrets(b)
+    let all = ["fragment-host-secret", "fragment-host-secret-old", "fragment-codestorage-private-key", "fragment-workos-client-id", "fragment-workos-api-key", "fragment-xai-api-key", "another-projects-secret"]
+    assert fragment.devstack.store.missing(named, listed_as(all)).is_empty() // every one there: the deploy goes on
+
+    let missing = fragment.devstack.store.missing(named, listed_as(all[..4]))
+    let config = "/home/p/.config/finite-next/e2e.jsonc"
+    let store = fragment.devstack.store.AccountStore { name: "fragment", id: "0f0e" }
+    let said = refusal(config, .Some(store), missing)
+    assert said.starts_with("the account's Secrets Store fragment (0f0e) lacks 2 of the secrets this config names; nothing was built or deployed") // {said}
+    assert said.contains("workos.api_key        cargo xtask secret set fragment-workos-api-key --config /home/p/.config/finite-next/e2e.jsonc") // {said}
+    assert said.contains("providers: xai's key  cargo xtask secret set fragment-xai-api-key --config /home/p/.config/finite-next/e2e.jsonc") // {said}
+    assert !said.contains("fragment-host-secret ") // what is there is not named: {said}
+
+    let said = refusal(config, .None, named)
+    assert said.starts_with("the account has no Secrets Store yet") // {said}
+    assert said.split("cargo xtask secret set ").len() == named.len() + 1 // {said}
+}
+
+/// Goal: a config without `connectors` leaves the cell its default; one
+/// with them hands the Worker exactly those, `[]` included; a bad one
+/// is refused before anything is built.
+test "connectors render for the worker only when named" {
+    provide { task.Host, rusqlite.Raw } {
+        let d = deployment(.Some("finite.chat"), .Some("finite.place"))
+        assert js.at(js.at(cell_of(d, names(d, .None)?)?, "vars"), "FRAGMENT_CONNECTORS").is_null() // the cell's default
+        d.connectors = .Some([])
+        let off = cell_of(d, names(d, .None)?)?
+        assert fragment.core.connectors.Policy.parse(js.word(js.at(off, "vars"), "FRAGMENT_CONNECTORS"))?.entries().is_empty()
+        let other: fragment.core.connectors.Connector = js.read(js.obj([
+            ("id", js.text("other")),
+            ("relayTargets", js.list([js.obj([("host", js.text("api.internal")), ("port", js.of(443i64))])])),
+        ]))?
+        d.connectors = .Some([other])
+        assert (try checked(d)).is_err()
+    }
+}
+
+/// The Worker's config a deploy writes: every secret a binding to its
+/// store secret by name, no secret's value and no old name anywhere in
+/// it, and the WorkOS client id no longer a variable.
+/// Goal (#814): no deployment traces its fetches, whose URLs may carry
+/// a filled secret; its logs stay on.
+test "a deploy never traces its fetches" {
+    provide { task.Host, rusqlite.Raw } {
+        for file in ["deploy/e2e.jsonc", "deploy/example.jsonc"] {
+            let v = example(file)?
+            let d = load(config_file("traces", v)?)?
+            let cell = cell_of(d, names(d, .Some("p5"))?)?
+            assert js.at(js.at(cell, "observability"), "enabled") == js.yes(true) // {file}
+            assert js.at(js.at(cell, "observability"), "traces") == js.obj([("enabled", js.yes(false))]) // {file}
+        }
+    }
+}
+
+/// Goal (2026-12-07): Cloudflare's own record of each request (its
+/// invocation log: the URL, the headers, a container's id) is kept
+/// only by a deployment that asks for it (`request_logs`: a preview's,
+/// whose hosted runs are debugged with them); our own lines are kept
+/// either way, and the admin Worker keeps what the cell does.
+/// Method: the example config rendered without the field, and with it
+/// false and true.
+test "a deploy keeps request logs only when asked" {
+    provide { task.Host, rusqlite.Raw } {
+        let v = example("deploy/example.jsonc")?
+        let root = fragment.devstack.repo_root()
+        for (asked, kept) in [(Option<bool>.None, false), (.Some(false), false), (.Some(true), true)] {
+            if asked is .Some(a) { js.put(mut v, "request_logs", js.of(a)) } else { assert js.at(v, "request_logs").is_null() }
+            let d = load(config_file("request-logs", v)?)?
+            let n = names(d, .Some("p5"))?
+            let cell = cell_of(d, n)?
+            assert js.at(cell, "observability") == js.obj([
+                ("enabled", js.yes(true)),
+                ("logs", js.obj([("enabled", js.yes(true)), ("invocation_logs", js.of(kept))])),
+                ("traces", js.obj([("enabled", js.yes(false))])),
+            ]) // {asked:?}
+            let admin = admin_config(d, cell, n, "0f0e0d0c", root)?
+            assert js.at(admin, "observability") == js.at(cell, "observability") // {asked:?}
+        }
+        js.set(mut v, ["request_logs"], js.text("yes"))
+        assert (try load(config_file("request-logs", v)?)).is_err() // a boolean or nothing
+    }
+}
+
+/// Goal: agents run on the platform only on a deployment that asks
+/// (`platform_agents`): its variable is `on` then, and absent otherwise,
+/// which the cell reads as off. Method: the example config rendered
+/// without the field, and with it false and true.
+test "platform agents are on only when asked" {
+    provide { task.Host, rusqlite.Raw } {
+        let v = example("deploy/example.jsonc")?
+        let root = fragment.devstack.repo_root()
+        for (asked, on) in [(Option<bool>.None, ""), (.Some(false), ""), (.Some(true), "on")] {
+            if asked is .Some(a) { js.put(mut v, "platform_agents", js.of(a)) } else { assert js.at(v, "platform_agents").is_null() }
+            let d = load(config_file("platform-agents", v)?)?
+            let n = names(d, .Some("p5"))?
+            let cell = cell_of(d, n)?
+            assert js.word(js.at(cell, "vars"), "FRAGMENT_PLATFORM_AGENTS") == on // {asked:?}
+        }
+        js.set(mut v, ["platform_agents"], js.text("on"))
+        assert (try load(config_file("platform-agents", v)?)).is_err() // a boolean or nothing
+    }
+}
+
+test "the deploy binds its secrets by name" {
+    provide { task.Host, rusqlite.Raw } {
+        let v = example("deploy/e2e.jsonc")?
+        js.set(mut v, ["host_secret_previous"], js.text("fragment-host-secret-old"))
+        let d = load(config_file("bindings", v)?)?
+        let n = names(d, .Some("p5"))?
+        let cell = cell_of(d, n)?
+        let bound = js.items(js.at(cell, "secrets_store_secrets")).map({ b => (js.word(b, "binding"), js.word(b, "secret_name")) })
+        assert bound == [
+                ("HOST_SECRET", "fragment-host-secret"),
+                ("HOST_SECRET_PREVIOUS", "fragment-host-secret-old"),
+                ("CODESTORAGE_KEY", "fragment-codestorage-private-key"),
+                ("WORKOS_CLIENT", "fragment-workos-client-id"),
+                ("WORKOS_KEY", "fragment-workos-api-key"),
+                ("OPERATOR_KEY_X", "fragment-x-api-key"),
+                ("OPERATOR_KEY_FIRECRAWL", "fragment-firecrawl-api-key"),
+                ("OPERATOR_KEY_FAL", "fragment-fal-api-key"),
+                ("OPERATOR_KEY_BROWSER_USE", "fragment-browser-use-api-key"),
+                ("OPERATOR_KEY_PERPLEXITY", "fragment-perplexity-api-key"),
+                ("OPERATOR_KEY_GOOGLE_PLACES", "fragment-google-places-api-key"),
+                ("OPERATOR_KEY_XAI", "fragment-xai-api-key"),
+                ("OPERATOR_KEY_ELEVENLABS", "fragment-elevenlabs-api-key"),
+            ]
+        assert js.items(js.at(cell, "secrets_store_secrets")).all({ b => js.word(b, "store_id") == "0f0e0d0c" })
+        assert js.at(js.at(cell, "vars"), "WORKOS_CLIENT_ID").is_null() // the client id is a binding now
+        let providers = js.word(js.at(cell, "vars"), "FRAGMENT_PROVIDERS")
+        assert bound[5..].all({ b => !providers.contains(b.1) }) // a key's store name is the deploy's, not the cell's
+        let whole = std.json.encode(cell)
+        for old in ["FRAGMENT_HOST_SECRET", "CODESTORAGE_PRIVATE_KEY", "WORKOS_API_KEY", "FRAGMENT_KEY_", "key_file", "secrets/"] {
+            assert !whole.contains(old) // {old} is in a rendered config
+        }
+    }
+}
+
+/// Goal: a deploy, a branch's too, uploads the release's files with the
+/// Worker, and serves none of them but through it. Method: the config it
+/// writes (under target/deploy, so paths are absolute) names the
+/// directory the build writes, bound as ASSETS, every request the
+/// Worker's first.
+test "the deploy uploads the release files" {
+    provide { task.Host, rusqlite.Raw } {
+        let own = deployment(.Some("fragment.club"), .Some("fragment.boats"))
+        for (d, branch) in [(own, Option<str>.None), (deployment(.None, .None), .Some("p5"))] {
+            let cell = cell_of(d, names(d, branch)?)?
+            let assets = js.at(cell, "assets")
+            assert js.at(assets, "directory") == js.of(paths.join(fragment.devstack.repo_root(), "cell/build/assets")) // {branch:?}
+            assert js.at(assets, "binding") == js.text("ASSETS") // {branch:?}
+            assert js.at(assets, "run_worker_first") == js.yes(true) // {branch:?}
+        }
+    }
+}
+
+/// Every deploy, and its rollback (wrangler reads the config for
+/// both), asks Cloudflare to move each object onto the new code at
+/// once (docs/MODEL.md, "Calls between releases").
+test "every object takes the deploys code at once" {
+    provide { task.Host, rusqlite.Raw } {
+        let own = deployment(.Some("fragment.club"), .Some("fragment.boats"))
+        for (d, branch) in [(own, Option<str>.None), (deployment(.None, .None), .Some("p5"))] {
+            let cell = cell_of(d, names(d, branch)?)?
+            assert js.at(js.at(cell, "durable_objects"), "code_update_strategy") == js.obj([("mode", js.text("immediate"))]) // {branch:?}
+        }
+    }
+}
+
+/// A field gone in a hard cut is refused, never deployed without:
+/// OpenRouter's key, and the secrets' files the store replaced (a
+/// provider's among them).
+test "a config naming a field gone is refused" {
+    provide { task.Host } {
+        let fresh = example("deploy/example.jsonc")?
+        // each field, and the object (a JSON pointer) it is added to
+        for (field, within) in [("openrouter_api_key_file", ""), ("host_secret_file", ""), ("key_file", "/providers/1")] {
+            let v = fresh.clone()
+            if within == "" {
+                js.put(mut v, field, js.text("~/f"))
+            } else {
+                let providers = js.items(js.at(v, "providers"))
+                let second = providers[1].clone()
+                js.put(mut second, field, js.text("~/f"))
+                providers[1] = second
+                js.put(mut v, "providers", js.list(providers))
+            }
+            let refused = said(try load(config_file(field, v)?))
+            assert refused.contains("unknown field `$field`") // {refused}
+        }
+        assert (try load(config_file("fresh", fresh)?)).is_ok()
+    }
+}
+
+/// The provider catalog, its keys' store names, and a default image are
+/// checked before anything deploys.
+test "a bad catalog or image is refused before a deploy" {
+    let row = operator_row("perplexity", "api.perplexity.ai", "PERPLEXITY_API_KEY", .None)
+    let d = with_providers([operator_row("perplexity", "api.perplexity.ai", "PERPLEXITY_API_KEY", .Some("fragment-perplexity-api-key"))])
+    let (catalog, keys) = catalog_of(d)?
+    let perplexity = base.must(catalog.get("perplexity"), "it is offered")
+    assert perplexity.price == .None // the price book's charges, at list
+    assert perplexity.charges == fragment.core.catalog.default_charges("perplexity") // the price book's charges, at list
+    assert keys == [("perplexity", "fragment-perplexity-api-key")]
+    assert !providers_said(catalog).contains("fragment-perplexity-api-key") // the key's store name is the deploy's, never the cell's
+    assert (try checked(d)).is_ok()
+    assert (try checked(with_providers([row]))).is_err() // an operator key names its store secret
+    assert (try checked(with_providers([operator_row("Perplexity", "api.perplexity.ai", "PERPLEXITY_API_KEY", .Some("k"))]))).is_err()
+    assert (try checked(with_providers([operator_row("perplexity", "localhost", "PERPLEXITY_API_KEY", .Some("k"))]))).is_err()
+    let google = js.obj([
+        ("name", js.text("google")),
+        ("kind", js.text("connection")),
+        ("hosts", js.list([js.text("www.googleapis.com")])),
+        ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+        ("env", js.list([js.text("GOOGLE_OAUTH_ACCESS_TOKEN")])),
+        ("key", js.text("k")),
+    ])
+    assert (try checked(with_providers([google]))).is_err() // a connection has no key
+    let d = deployment(.None, .None)
+    d.computers = .Some(Computers { default_image: "hermes", images: sorted.Map.new<str, Image>(), unsaved_max_ms: .None, disks: [], disk_cleaner: .None })
+    assert (try checked(d)).is_err()
+    assert (try checked(deployment(.None, .None))).is_ok()
+}
+
+/// `n` operator rows, a host of its own each and one they share.
+priv fn caught(n: u64) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    for i in 0..n {
+        rows.push(js.obj([
+            ("name", js.of("p$i")),
+            ("kind", js.text("operator")),
+            ("key", js.of("k$i")),
+            ("hosts", js.list([js.of("h$i.test"), js.text("shared.test")])),
+            ("placements", js.list([js.obj([("header", js.text("x-api-key"))])])),
+            ("env", js.list([js.of("P${i}_KEY")])),
+        ]))
+    }
+    rows
+}
+
+/// Goal: a deployment whose catalog would leave a computer's egress no
+/// room for the platform's hosts and a full Vault's is refused by the
+/// check every load runs (`secret list --config` too), naming how many
+/// it catches; one at the most loads. A host two rows name counts once,
+/// as a computer registers it once.
+test "a catalog past the egress room is refused at load" {
+    // n rows, n hosts of their own and one they share
+    assert (try checked(with_providers(caught(fragment.core.computer.egress.CATALOG_HOSTS_MAX - 1)))).is_ok()
+    let refused = said(try checked(with_providers(caught(fragment.core.computer.egress.CATALOG_HOSTS_MAX))))
+    assert refused.contains("providers: they catch ${fragment.core.computer.egress.CATALOG_HOSTS_MAX + 1} hosts, and a computer's egress has room for at most ${fragment.core.computer.egress.CATALOG_HOSTS_MAX}") // {refused}
+}
+
+/// A deployment's SimpleX doors (cell/door.mjs): none named, no door
+/// container deployed; the door's image built from the tree, its paths
+/// made the repo's, beside the computers' or alone; kept at a digest,
+/// waited for as a computer's is, and one not in this account's
+/// registry refused.
+test "a doors container is the configs alone" {
+    provide { task.Host, rusqlite.Raw } {
+        let n = names(deployment(.None, .None), .Some("preview"))?
+        let plain = cell_of(deployment(.None, .None), n)?
+        assert container_classes(plain).is_empty() // no computers and no doors: no container
+        assert js.at(js.at(plain, "vars"), "FRAGMENT_DOORS") == js.of("off") // and the cell told it runs none, so it offers no SimpleX
+        let d = deployment(.None, .None)
+        d.doors = .Some(Doors { image: Image.Built(Built { dockerfile: "images/simplex-door/Dockerfile", build_context: ".", build_vars: sorted.Map.new<str, str>() }) })
+        let cell = cell_of(d, n)?
+        assert container_classes(cell) == ["$DOOR_CLASS"] // doors alone
+        assert js.at(js.at(cell, "vars"), "FRAGMENT_DOORS").is_null() // doors run: nothing said
+        assert js.at(js.at(js.at(js.nth(js.at(cell, "containers"), 0), "images"), "door"), "dockerfile") == js.of(paths.join(fragment.devstack.repo_root(), "images/simplex-door/Dockerfile"))
+        let digest = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        let pinned = "registry.cloudflare.com/acct/fragment-preview-door@sha256:$digest"
+        d.doors = .Some(Doors { image: Image.Pinned(Pinned { image: pinned.clone() }) })
+        assert pinned_images(d) == [pinned.clone()] // waited for as a computer's pinned image is
+        assert (try checked(d)).is_ok()
+        let other = deployment(.None, .None)
+        other.doors = .Some(Doors { image: Image.Pinned(Pinned { image: "docker.io/x/door@sha256:$digest" }) })
+        assert (try checked(other)).is_err() // a door's image pinned elsewhere
+        // beside the computers': both classes, the computers' first
+        let v = example("deploy/e2e.jsonc")?
+        js.put(mut v, "doors", door_from_tree())
+        let both = load(config_file("doors-and-computers", v)?)?
+        let cell = cell_of(both, names(both, .Some("preview"))?)?
+        assert container_classes(cell) == ["Computer", "$DOOR_CLASS"]
+        // CI's deploy builds no image: a door's built from the tree is refused there too
+        let why = said(try pinned_only(both))
+        assert why.contains("the SimpleX door's") // {why}
+        // a deploy prepares at most IMAGES_MAX images, the door's among them
+        let full = deployment(.None, .None)
+        let images = sorted.Map.new<str, Image>()
+        for i in 0..fragment.xtask.prepare.IMAGES_MAX {
+            images.insert("i$i", Image.Pinned(Pinned { image: "registry.cloudflare.com/acct/fragment-preview-$i@sha256:$digest" }))
+        }
+        let computers = Computers { default_image: "i0", images, unsaved_max_ms: .None, disks: [], disk_cleaner: .None }
+        full.computers = .Some(computers.clone())
+        let with_door = deployment(.None, .None)
+        with_door.computers = .Some(computers)
+        assert (try checked(full)).is_ok() // {} computer images alone
+        with_door.doors = .Some(Doors { image: Image.Pinned(Pinned { image: pinned.clone() }) })
+        let why = said(try checked(with_door))
+        assert why.contains("more than the ${fragment.xtask.prepare.IMAGES_MAX} a deploy prepares") // {why}
+    }
+}

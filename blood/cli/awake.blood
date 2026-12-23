@@ -1,0 +1,64 @@
+/// `fragment awake "<reason>" --for <time>` (FIN-1198): an agent, from a
+/// turn, keeps its computer awake for a job the turn leaves running (a
+/// build, a crawl), up to `AWAKE_FOR_MAX_MS` at a time; its owner is told
+/// why, with Stop. `fragment awake --end` lets it sleep again. Its
+/// computer's own route (`/api/computer/awake`, docs/api.md), so an agent's
+/// alone (`FRAGMENT_AS_AGENT`).
+namespace fragment.cli.awake
+
+pub const ROUTE: str = "/api/computer/awake"
+
+/// A time as a person writes one, `90m`, `2h` or `1h30m` (hours and
+/// minutes, each once, hours first), in ms; none for anything else.
+pub fn time_ms(s: str) -> Option<i64> {
+    let (hours, rest) = match base.split_once(s, "h") {
+        .Some((h, rest)) => (Option.Some(h), rest),
+        .None => (Option<str>.None, s.clone()),
+    }
+    let minutes: Option<str> = if rest.is_empty() { Option<str>.None } else { .Some(rest.strip_suffix("m") ?? { return .None }) }
+    if hours.is_none() && minutes.is_none() {
+        return .None
+    }
+    let h = if hours is .Some(h) { count(h) ?? { return .None } } else { 0 }
+    let m = if minutes is .Some(m) { count(m) ?? { return .None } } else { 0 }
+    .Some(h * 3_600_000 + m * 60_000)
+}
+
+/// One to four digits as their number.
+priv fn count(d: str) -> Option<i64> {
+    if d.is_empty() || d.len() > 4 || !std.bytes.of_str(d).all({ b => b >= 48 && b <= 57 }) {
+        return .None
+    }
+    (try std.num.parse_i64(d)).ok()
+}
+
+/// What an agent's ask (or its end) left, in words.
+pub fn said(held: fragment.proto.computer.AwakeHeld, now_ms: i64) -> str {
+    match (held.always_on, held.until) {
+        (true, _) => ("your computer is always on: it stays awake anyway, and no hold was kept"),
+        (false, .Some(until)) => {
+            let at = (clock.said(until, "%H:%M UTC") ?? "")
+            "your computer stays awake until $at (in ${(std.num.max((until - now_ms), 0) + 59_999) / 60_000} min); its owner sees why, and can stop it. Run `fragment awake --end` when the job is done"
+        }
+        (false, .None) => "your computer can sleep again",
+    }
+}
+
+/// The ask, or its end, as the agent the CLI runs as.
+pub fn run(c: fragment.cli.api.Client, reason: Option<str>, time: Option<str>, end: bool) -> fragment.proto.computer.AwakeHeld needs { fcli.All } fails { fcli.Error } {
+    if c.agent().is_none() {
+        fail fragment.cli.usage("`fragment awake` is an agent's, on its computer: it keeps that computer awake (FRAGMENT_AS_AGENT)")
+    }
+    if end {
+        return c.call_as(c.delete(ROUTE)?)?
+    }
+    let (.Some(reason), .Some(time)) = (reason.clone(), time.clone()) else {
+        fail fragment.cli.usage("say why and for how long: fragment awake \"<reason>\" --for 2h, or --end")
+    }
+    let for_ms = (time_ms(time) ?? fail fragment.cli.usage("--for is a time like 90m, 2h or 1h30m, up to ${fragment.core.computer.limits.AWAKE_FOR_MAX_MS / 3_600_000}h, not ${base.quoted(time)}"))
+    if fragment.core.computer.lifecycle.awake_hold.awake_ask_refused(reason, for_ms) is .Some(why) {
+        fail fragment.cli.usage(why)
+    }
+    c.call_as(c.post_json(ROUTE, fragment.proto.computer.AwakeAsk { reason, for_ms })?)?
+}
+

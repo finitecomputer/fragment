@@ -1,0 +1,12 @@
+/// What of a held connection is read without the runtime:
+/// `blood test cell -k "held:"`.
+namespace fragment.cell.vault.held
+
+test "held: a provider is a catalog name's form before any route is built" {
+    assert path("list", "github")? == "vault/held/list/github"
+    provider_named("github")?
+    for not in ["", "..", "../wipe", "a/b", "a%2fb", "a b", "a?b"] {
+        assert (try path("list", not)) is .Err(e) && e.message() == "${base.quoted(not)} is no provider's name"
+        assert (try provider_named(not)) is .Err(e) && e.message() == "${base.quoted(not)} is no provider's name"
+    }
+}

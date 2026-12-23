@@ -1,0 +1,127 @@
+/// `fragment-identity-door --config <file>`: serves a box's sign-in (crate
+/// docs; docs/self-host.md, seam 4) until SIGINT or SIGTERM. Its log is its
+/// standard error: one line a sign-in.
+///
+/// `fragment-identity-door invite --config <file> --email <email> [--hours
+/// <n>]`: a passkey door's one-time invite for a new account (passkeys.rs),
+/// its link printed on standard output, for its maker alone to hand on.
+namespace fragment.identity_door
+
+pub fn main() {
+    provide { task.Host } {
+        let code = asked(std.os.args())
+        if code != 0 {
+            os.exit<()>(code)
+        }
+    }
+}
+
+/// Does what its arguments (the program's name not among them) say: the
+/// exit code.
+pub fn asked(args: [str]) -> u8 needs { task.All } {
+    if !args.is_empty() && args[0] == "invite" {
+        return invite(args[1..])
+    }
+    if args.len() != 2 || args[0] != "--config" {
+        os.warn("usage: fragment-identity-door --config <file> | invite --config <file> --email <email> [--hours <n>]")
+        return 2
+    }
+    let path = args[1]
+    let config = fragment.identity_door.config.Config.read(path) catch { e => {
+        os.warn("identity-door: $path: $e")
+        return 2
+    } }
+    match (try until_stopped(move config)) {
+        .Ok(_) => {
+            os.warn("identity-door: stopped")
+            0
+        }
+        .Err(e) => {
+            os.warn("identity-door: $e")
+            1
+        }
+    }
+}
+
+/// Serves until SIGINT or SIGTERM, whichever comes first.
+priv fn until_stopped(move config: fragment.identity_door.config.Config) needs { task.All } fails { fragment.identity_door.serve.StartError } {
+    let until = chan.Watch.new(false)
+    let ended = match move (try child.signals([child.INT, child.TERM])) {
+        .Ok(signals) => {
+            let ended = scope {
+                let hears = fork { stopped(signals, until) }
+                let ended = try fragment.identity_door.serve.Door.run(move config, until)
+                std.tasks.scope_token().cancel()
+                std.tasks.Task.join_ok(move hears)
+                ended
+            }
+            signals.free()
+            ended
+        }
+        .Err(_) => {
+            os.warn("identity-door: cannot hear signals; stop it with SIGKILL")
+            try fragment.identity_door.serve.Door.run(move config, until)
+        }
+    }
+    until.free()
+    ended?
+}
+
+priv fn stopped(signals: child.Signals, until: chan.Watch<bool>) needs { task.All } {
+    if signals.recv().is_some() {
+        let _ = until.set(true)
+    }
+}
+
+/// A flag's value.
+priv fn flag(args: [str], name: str) -> Option<str> {
+    for i in 1..std.num.max(args.len(), 1) {
+        if args[i - 1] == name {
+            return .Some(args[i].clone())
+        }
+    }
+    .None
+}
+
+/// `invite --config <file> --email <email> [--hours <n>]`.
+pub fn invite(args: [str]) -> u8 needs { task.All } {
+    let (.Some(path), .Some(email)) = (flag(args, "--config"), flag(args, "--email")) else {
+        os.warn("usage: fragment-identity-door invite --config <file> --email <email> [--hours <n>]")
+        return 2
+    }
+    let hours = match flag(args, "--hours") {
+        .None => fragment.identity_door.passkeys.INVITE_TTL_S / 3600,
+        .Some(h) => match nums.read_i64(h) {
+            // more than any invite lasts, whatever it is times 3600
+            .Some(h) => std.num.clamp(h, -1_000_000, 1_000_000),
+            .None => {
+                os.warn("identity-door: --hours is a whole number")
+                return 2
+            }
+        },
+    }
+    let config = fragment.identity_door.config.Config.read(path) catch { e => {
+        os.warn("identity-door: $path: $e")
+        return 2
+    } }
+    let .Passkeys(k) = config.signin else {
+        os.warn("identity-door: $path signs people in through a provider: it makes no invites")
+        return 2
+    }
+    let now = os.now_ms().to_i64() / 1000
+    match (try invited_by(k, config.secret, email, hours * 3600, now)) {
+        .Ok(token) => {
+            os.line("${config.root()}/invite/$token")
+            0
+        }
+        .Err(e) => {
+            os.warn("identity-door: no invite: $e")
+            1
+        }
+    }
+}
+
+priv fn invited_by(config: fragment.identity_door.passkeys.PasskeysConfig, secret: [u8], email: str, ttl_s: i64, now_s: i64) -> str needs { task.All } fails { fragment.identity_door.passkeys.PasskeyError } {
+    let door = fragment.identity_door.passkeys.Passkeys.new(config, secret)?
+    door.invite(email, ttl_s, now_s)?
+}

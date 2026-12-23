@@ -1,0 +1,36 @@
+namespace base
+
+// What the crate `url` 2.5.9 answers for each of these.
+
+test "a path is set as the crate url sets it" {
+    let cases = [
+        ("https://a.example/x?q=1#f", "/y/z", "https://a.example/y/z?q=1#f"),
+        ("https://a.example/x?q=1", "/y?z#w", "https://a.example/y%3Fz%23w?q=1"),
+        ("https://u:p@a.example:8443/", "/a b/é/../c", "https://u:p@a.example:8443/a%20b/c"),
+        ("http://a.example/x", "y", "http://a.example/y"),
+        ("http://a.example/x", "", "http://a.example/"),
+        ("http://a.example/x", "/tail ", "http://a.example/tail%20"),
+        ("http://a.example/x?q", "/%2e%2e/a//b", "http://a.example/a//b?q"),
+        ("http://a.example/x", "/a\\b", "http://a.example/a/b"),
+        ("http://a.example/x", "/a\tb", "http://a.example/ab"),
+        ("https://[::1]:81/x", "/`{}\"<>^|'", "https://[::1]:81/%60%7B%7D%22%3C%3E%5E|'"),
+    ]
+    for (from, path, to) in cases {
+        assert with_path(std.url.parse(from)?, path).href() == to
+    }
+}
+
+test "a query is set, or taken away, as the crate url does it" {
+    let cases: Vec<(str, Option<str>, str)> = [
+        ("https://a.example/x?q=1#f", .None, "https://a.example/x#f"),
+        ("https://a.example/x?q=1#f", .Some("a=b c&d='\"é"), "https://a.example/x?a=b%20c&d=%27%22%C3%A9#f"),
+        ("https://a.example/x", .Some(""), "https://a.example/x?"),
+        ("https://a.example/x", .Some("a#b?c"), "https://a.example/x?a%23b?c"),
+        ("https://a.example/x", .Some("tail "), "https://a.example/x?tail%20"),
+        ("https://a.example/x", .Some("%zz<>`"), "https://a.example/x?%zz%3C%3E`"),
+        ("https://u:p@a.example:8443/x/?", .Some("k\tv"), "https://u:p@a.example:8443/x/?kv"),
+    ]
+    for (from, query, to) in cases {
+        assert with_query(std.url.parse(from)?, query).href() == to
+    }
+}

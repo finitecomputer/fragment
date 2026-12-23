@@ -1,0 +1,14 @@
+namespace fragment.core.host
+
+/// Goal: a host reads back as it was written, and no other text is one
+/// (a computer's id is `computer:` and 24 hex, so none is `platform`).
+test "a host reads back as written and nothing else is one" {
+    let computer = "computer:${std.text.repeat("ab", 12)}"
+    for host in [Host.Computer(computer.clone()), Host.Platform] {
+        assert Host.parse(host.text()) == .Some(host.clone())
+    }
+    assert Host.parse(computer) == .Some(Host.Computer(computer))
+    for other in ["", "Platform", "platform ", "computer:", "computer:abc", "finite:juniper--x1"] {
+        assert Host.parse(other) == .None // {other:?}
+    }
+}

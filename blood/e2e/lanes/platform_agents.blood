@@ -1,0 +1,522 @@
+/// The platform host (docs/cloudflare-v1.md, decision 15; cell/src/
+/// finite_agent.rs): an operator puts an agent of theirs on the platform,
+/// which needs no computer. Added to a chat, it answers what is for it,
+/// with the records a computer's agent writes (docs/chat-records.md): its
+/// claim, its reply drafted then posted, and its end; what is for someone
+/// else starts nothing. Anyone else is refused. The shell's reads say who
+/// may choose it and where an agent runs. Taken off the platform it
+/// answers nothing, and put back it answers again. Its tools read what
+/// its owner may, as them: their brain searched and described, and
+/// someone else's refused. Its owner's skills give it the web's tools: a
+/// search goes to its vendor with the operator's key, is charged to its
+/// owner, and on someone else's ask reaches no vendor unless its owner
+/// lends their credit. In the shell, an operator's New agent offers
+/// it, and one made so needs no computer, answers in its own chat, and
+/// leaves the roster when removed. Valid and invalid.
+namespace fragment.e2e.lanes.platform_agents
+
+/// How long a turn on the platform may take to end: a wake, the alarm,
+/// and the scripted model's reply.
+priv const TURN_WITHIN: u64 = os.secs(60)
+
+priv fn platform_agents_put(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, agent: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "PUT", "/api/platform/agents/$agent", .None)?
+}
+
+priv fn platform_agents_where_(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, agent: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "GET", "/api/platform/agents/$agent", .None)?
+}
+
+priv fn platform_agents_say(api: fragment.e2e.api.Api, op: fragment.nip98.Keys, chat: str, id: str, body: std.json.Value) -> i64 needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(op, "POST", "/api/f/$chat/channels/chat", .Some(js.obj([("id", js.of(id)), ("body", js.of(body))])))?
+    if !(r.status == 200) { fail base.oops("the message $id: $r") }
+    (js.at(js.at(r.body, "record"), "seq").as_i64() ?? fail base.oops("a post answers its record's seq"))
+}
+
+priv fn platform_agents_ask_body(api: fragment.e2e.api.Api, agent: str, op: fragment.nip98.Keys, identity: str, place: str, who: fragment.nip98.Keys, id: str, body: std.json.Value) -> (str, Vec<std.json.Value>) needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(who, "POST", "/api/f/$place/channels/chat", .Some(js.obj([("id", js.of(id)), ("body", js.of(body))])))?
+    if !(r.status == 200) { fail base.oops("the message $id: $r") }
+    let turn = fragment.e2e.lanes.computers.turn_of(agent, place, "chat", js.at(js.at(r.body, "record"), "seq").as_i64() ?? fail base.oops("a post answers its record's seq"))
+    let work = ended(api, op, place, turn)
+    let reply = fragment.e2e.lanes.jobs.records(api, op, place, "chat").find({ r => js.at(r, "principal") == js.of(identity) && js.at(js.at(r, "body"), "turn") == js.of(turn) })
+    ((reply.and_then({ move r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) }) ?? std.Default.default()), work)
+}
+
+priv fn platform_agents_ask_in(api: fragment.e2e.api.Api, agent: str, op: fragment.nip98.Keys, identity: str, place: str, who: fragment.nip98.Keys, id: str, text: str) -> (str, Vec<std.json.Value>) needs { e2e.All } fails { base.Oops } {
+    platform_agents_ask_body(api, agent, op, identity, place, who, id, js.obj([("text", js.of(text))]))?
+}
+
+priv fn platform_agents_called_in(api: fragment.e2e.api.Api, agent: str, op: fragment.nip98.Keys, identity: str, place: str, who: fragment.nip98.Keys, id: str, tool: str, args: std.json.Value) -> (str, Vec<std.json.Value>) needs { e2e.All } fails { base.Oops } {
+    platform_agents_ask_in(api, agent, op, identity, place, who, id, "call: $tool ${std.json.encode(args)}")?
+}
+
+priv fn platform_agents_called(chat: str, op: fragment.nip98.Keys, api: fragment.e2e.api.Api, agent: str, identity: str, id: str, tool: str, args: std.json.Value) -> (str, Vec<std.json.Value>) needs { e2e.All } fails { base.Oops } {
+    platform_agents_called_in(api, agent, op, identity, chat, op, id, tool, args)?
+}
+
+// Both subjects share a title and a source chat. The signed post
+// chooses a life. Neither the source nor a word in the quote can.
+priv fn platform_agents_project(api: fragment.e2e.api.Api, op: fragment.nip98.Keys, label: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let made = api.create_with(op, js.obj([("label", js.of(label)), ("template", js.text("todo")), ("title", js.text("Mercury"))]))?
+    js.obj([("name", js.of(js.at(made.body, "name"))), ("npub", js.of(js.at(made.body, "npub")))])
+}
+
+priv fn platform_agents_note(api: fragment.e2e.api.Api, path: str, who: fragment.nip98.Keys, id: str, text: str, subject: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(who, "POST", path, .Some(js.obj([("id", js.of(id)), ("body", js.obj([("text", js.of(text)), ("fragmentSubject", js.of(subject))]))])))?
+}
+
+priv fn platform_agents_linked(chat: str, op: fragment.nip98.Keys, north: std.json.Value, api: fragment.e2e.api.Api, agent: str, identity: str, id: str, q: str) -> (str, Vec<std.json.Value>) needs { e2e.All } fails { base.Oops } {
+    platform_agents_ask_body(api, agent, op, identity, chat, op, id, js.obj([
+    ("text", js.of("call: fragment-search-messages ${std.json.encode(js.obj([("q", js.of(q))]))}")),
+    ("fragmentSubject", js.of(north)),
+]))?
+}
+
+priv fn platform_agents_post(api: fragment.e2e.api.Api, ivy: fragment.nip98.Keys, source: str, id: str, text: str) needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(ivy, "POST", "/api/f/$source/channels/chat", .Some(js.obj([("id", js.of(id)), ("body", js.obj([("text", js.of(text))]))])))?
+    if !(r.status == 200) { fail base.oops("$r") }
+}
+
+priv fn platform_agents_rows(api: fragment.e2e.api.Api, op_id: str) -> Vec<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.ledger.entries(api, op_id, "key:platform:")
+}
+
+priv fn platform_agents_hidden(answer: str) -> bool {
+    answer.starts_with("scripted: ") && !answer.contains("the tool ran:") && !answer.contains("7319")
+}
+
+pub fn platform_agents(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    // the operator's key; the scripted model, whose echo the reply carries
+    if !s.section_using("platform-agents", [fragment.e2e.needs.Need.Deployment, fragment.e2e.needs.Need.Operator, fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Chrome], []) {
+        return
+    }
+    let op_session = api.sign_in("operator@e2e.test")?
+    let _ = (try api.approve(op_session, s.operator))
+    let op = s.operator.clone()
+    let op_id = api.identity(op)?
+
+    let made = api.create_with(op, js.obj([("label", js.text("plat")), ("template", js.text("agent")), ("title", js.text("Juniper"))]))?
+    let agent = "${(js.at(made.body, "name").as_str() ?? fail base.oops("the agent's name"))}"
+    let ivy = api.person()?
+    let theirs = api.create_with(ivy, js.obj([("label", js.text("plat-ivy")), ("template", js.text("agent")), ("title", js.text("Wren"))]))?
+    let their_agent = "${(js.at(theirs.body, "name").as_str() ?? fail base.oops("their agent's name"))}"
+
+    // ---- who may put one there
+    let refused = platform_agents_put(api, ivy, their_agent)?
+    s.ok("a person who is no operator puts no agent on the platform (403)", refused.status == 403, refused)
+    let not_theirs = platform_agents_put(api, op, their_agent)?
+    s.ok("an operator puts no one else's agent there (403)", not_theirs.status == 403, not_theirs)
+    let on = platform_agents_put(api, op, agent)?
+    let identity = "${(js.at(on.body, "identity").as_str() ?? "")}"
+    s.ok(
+        "an operator puts their own agent on the platform: its host the platform, its identity an npub",
+        on.status == 200 && js.at(on.body, "host") == js.text("platform") && js.at(on.body, "agent") == js.of(agent) && fragment.core.npub.is_identity(identity),
+        on,
+    )
+    let again = platform_agents_put(api, op, agent)?
+    s.ok("put there again, it is as it was", again.status == 200 && js.at(again.body, "identity") == js.of(identity), again)
+
+    // ---- what the shell reads: who may choose it, and where an agent runs
+    let me_op = api.signed(op, "GET", "/api/identities/me", .None)?
+    let me_ivy = api.signed(ivy, "GET", "/api/identities/me", .None)?
+    s.ok(
+        "an operator is told they may put an agent on the platform, and no one else is told anything",
+        js.at(me_op.body, "platformAgents") == js.yes(true) && me_ivy.status == 200 && me_ivy.body.get_view("platformAgents").is_none(),
+        js.obj([
+            ("operator", js.of(me_op.body.get_view("platformAgents"))),
+            ("other", js.of(me_ivy.body.get_view("platformAgents"))),
+        ]),
+    )
+    let read = platform_agents_where_(api, op, agent)?
+    s.ok("where it runs reads back: the platform, as its identity", read.status == 200 && js.at(read.body, "host") == js.text("platform") && js.at(read.body, "identity") == js.of(identity), read)
+    let theirs_read = platform_agents_where_(api, op, their_agent)?
+    s.ok("where someone else's agent runs is not an operator's to read (403)", theirs_read.status == 403, theirs_read)
+
+    // ---- a chat with it: what is for it is answered, and nothing else
+    let chat = api.create_with(op, js.obj([("label", js.text("plat-chat")), ("template", js.text("chat")), ("title", js.text("Platform"))]))?
+    let chat = "${(js.at(chat.body, "name").as_str() ?? fail base.oops("the chat's name"))}"
+    let joined = api.signed(op, "PUT", "/api/f/$chat/members/$identity", .Some(js.obj([("role", js.text("editor"))])))?
+    if !(joined.status == 200) { fail base.oops("the agent into its chat: $joined") }
+    let ivy_id = api.identity(ivy)?
+    let elsewhere = platform_agents_say(api, op, chat, "plat-1", js.obj([("text", js.text("this is for Ivy")), ("to", js.list([js.of(ivy_id)]))]))?
+    let asked = platform_agents_say(api, op, chat, "plat-2", js.obj([("text", js.text("hello from the platform lane"))]))?
+    let turn = fragment.e2e.lanes.computers.turn_of(agent, chat, "chat", asked)
+    let work = ended(api, op, chat, turn)
+    let start = (work.map({ r => js.at(r, "body").clone() }).find({ b => js.at(b, "kind") == js.text("turn.start") }) ?? std.json.Value.Null)
+    let end = (work.map({ r => js.at(r, "body").clone() }).find({ b => js.at(b, "kind") == js.text("turn.end") }) ?? std.json.Value.Null)
+    let life = (js.at(start, "life").as_str() ?? "")
+    s.ok(
+        "its turn is claimed as a computer's agent's is: its asker, its identity, its cause and its life",
+        js.at(start, "asker") == js.of(op_id)
+            && js.at(start, "agent") == js.of(identity)
+            && js.at(start, "cause") == js.obj([("fragment", js.of(chat)), ("channel", js.text("chat")), ("seq", js.of(asked))])
+            && life.len() == 32
+            && std.bytes.of_str(life).all({ b => std.text.is_ascii_hexdigit(b) })
+            && start.get_view("code").is_none(),
+        js.of(work),
+    )
+    let chat_recs = fragment.e2e.lanes.jobs.records(api, op, chat, "chat")
+    let reply = (chat_recs.find({ r => js.at(r, "principal") == js.of(identity) && js.at(js.at(r, "body"), "turn") == js.of(turn) }) ?? std.json.Value.Null)
+    s.ok(
+        "it answers in the chat as itself, its reply naming its turn, and the turn ends idle",
+        js.at(end, "outcome") == js.text("idle") && (js.at(js.at(reply, "body"), "text").as_str() is .Some(t) && t.contains("hello from the platform lane")),
+        js.obj([("reply", js.of(reply)), ("end", js.of(end))]),
+    )
+
+    // ---- taken off, it answers nothing; put back, it answers again
+    let off = api.signed(op, "DELETE", "/api/platform/agents/$agent", .None)?
+    let gone = platform_agents_where_(api, op, agent)?
+    s.ok(
+        "its operator takes it off the platform, and it reads so",
+        off.status == 200 && js.at(off.body, "host").is_null() && gone.status == 200 && js.at(gone.body, "host").is_null() && gone.body.get_view("identity").is_none(),
+        js.obj([("off", js.of(off.body)), ("read", js.of(gone.body))]),
+    )
+    let unheard = platform_agents_say(api, op, chat, "plat-3", js.obj([("text", js.text("anyone there?"))]))?
+    // its record's wake found it off before it is put back
+    e2e.sleep(fragment.e2e.lanes.computers.QUEUE_DRAIN)
+    let back = platform_agents_put(api, op, agent)?
+    let heard = platform_agents_say(api, op, chat, "plat-4", js.obj([("text", js.text("back again"))]))?
+    let later = fragment.e2e.lanes.computers.turn_of(agent, chat, "chat", heard)
+    let work = ended(api, op, chat, later)
+    s.ok(
+        "put back, the same agent answers the next message",
+        back.status == 200 && js.at(back.body, "identity") == js.of(identity) && work.any({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.end") && js.at(js.at(r, "body"), "outcome") == js.text("idle") }),
+        js.obj([("back", js.of(back.body)), ("work", js.of(work))]),
+    )
+    // turns run oldest first: those before its last are all heard by now
+    let all_work = fragment.e2e.lanes.jobs.records(api, op, chat, "work")
+    let started: Vec<str> = seq.filter_map(all_work.filter({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.start") }), { r => js.at(js.at(r, "body"), "turn").as_str() })
+    s.ok(
+        "only the two messages for it started turns: not one for someone else, its own replies, or one sent while it was off",
+        started == [turn, later] && ![elsewhere, unheard].any({ seq => started.contains(fragment.e2e.lanes.computers.turn_of(agent, chat, "chat", seq)) }),
+        js.of(all_work),
+    )
+
+    // ---- its tools: asked in a chat, it reads what its owner may, as
+    // them (their role, at most an editor's), and nothing else
+    let brain = api.create_with(op, js.obj([("label", js.text("plat-bees")), ("template", js.text("brain")), ("title", js.text("Bees"))]))?
+    let brain = "${(js.at(brain.body, "name").as_str() ?? fail base.oops("the brain's name"))}"
+    let note = js.obj([
+        ("source", js.text("hives/queen.md")),
+        ("revision", js.text("r1")),
+        ("title", js.text("Queen")),
+        ("sections", js.list([js.obj([("id", js.text("s0")), ("text", js.text("Mark the queen with a dot of paint each spring."))])])),
+    ])
+    let indexed = api.signed(op, "POST", "/api/f/$brain/search/upsert", .Some(note))?
+    if !(indexed.status == 200) { fail base.oops("the brain's note indexed: $indexed") }
+    // the scripted model calls the tool a message names, then quotes its
+    // answer's first line
+    s.ai()?.transcripts(true)
+    let (found, work) = platform_agents_called(chat, op, api, agent, identity, "plat-5", "fragment-search", js.obj([("q", js.text("queen paint")), ("in", js.list([js.of(brain)]))]))?
+    s.ok(
+        "asked in a chat, it searches its owner's brain as them, and answers with what it found",
+        found.starts_with("scripted: the tool ran: 1. $brain hives/queen.md #s0") && work.any({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.end") && js.at(js.at(r, "body"), "outcome") == js.text("idle") }),
+        js.obj([("reply", js.of(found)), ("work", js.of(work))]),
+    )
+    let (described, _) = platform_agents_called(chat, op, api, agent, identity, "plat-6", "fragment-describe", js.obj([("fragment", js.of(brain))]))?
+    s.ok(
+        "it reads its owner's brain with their role, at most an editor's",
+        described == "scripted: the tool ran: $brain: a brain \"Bees\", its visibility link, your role editor.",
+        js.obj([("reply", js.of(described))]),
+    )
+    let (refused, _) = platform_agents_called(chat, op, api, agent, identity, "plat-7", "fragment-describe", js.obj([("fragment", js.of(their_agent))]))?
+    s.ok(
+        "a fragment its owner may not read is refused, and it says so",
+        refused.starts_with("scripted: the tool ran: Get /api/f/$their_agent/status?for=") && refused.contains(": 403 "),
+        js.obj([("reply", js.of(refused))]),
+    )
+
+    let north = platform_agents_project(api, op, "plat-north")?
+    let south = platform_agents_project(api, op, "plat-south")?
+    let name = js.at(north, "name").as_str() ?? fail base.oops("north's name")
+    let notes = api.create_with(op, js.obj([("label", js.text("plat-notes")), ("template", js.text("chat"))]))?
+    let path = "/api/f/${js.at(notes.body, "name").as_str() ?? fail base.oops("private notes")}/channels/chat"
+    let saved = platform_agents_note(api, path, op, "north", "Mercury roster blue", north)?
+    let again = platform_agents_note(api, path, op, "north", "Mercury roster blue", north)?
+    let clash = platform_agents_note(api, path, op, "north", "Mercury roster blue", south)?
+    let wrong = platform_agents_note(api, path, op, "wrong", "Mercury forged", js.obj([("name", js.of(name)), ("npub", js.of(js.at(south, "npub")))]))?
+    let denied = platform_agents_note(api, path, op, "denied", "Mercury hidden", js.obj([("name", js.of(their_agent)), ("npub", js.of(js.at(theirs.body, "npub")))]))?
+    s.ok("a signed message links only a readable life and replay cannot replace it",
+        saved.status == 200 && js.at(again.body, "replayed") == js.yes(true) && clash.status == 409 && wrong.status == 403 && denied.status == 403,
+        js.list([js.of(saved.status), js.of(again.status), js.of(clash.status), js.of(wrong.status), js.of(denied.status)]))
+    if !(platform_agents_note(api, path, op, "south", "Mercury roster red", south)?.status == 200) { fail base.oops("Condition failed: `note(&op, \"south\", \"Mercury roster red\", &south)?.status == 200`") }
+    if !(s.eventually(TURN_WITHIN, { => ((try api.signed(op, "GET", "/api/search?q=roster", .None)) is .Ok(r) && (js.array(js.at(r.body, "messages")) is .Some(m) && m.len() >= 2)) })) { fail base.oops("both subject messages delivered") }
+    let (first, _) = platform_agents_linked(chat, op, north, api, agent, identity, "linked", "Mercury")?
+    s.ok("a private lookup excludes the other Mercury even as adjacent context",
+        first.contains("roster blue") && first.contains("\"sameFragment\":true") && !first.contains("red") && !first.contains("npub1"), first)
+    let renamed = api.signed(op, "PUT", "/api/f/$name/face", .Some(js.obj([("title", js.text("Cinnabar"))])))?
+    let (after, _) = platform_agents_linked(chat, op, north, api, agent, identity, "renamed", "Cinnabar")?
+    s.ok("the same life retrieves the earlier words even when the new title never occurred",
+        renamed.status == 200 && after.contains("roster blue") && !after.contains("roster red"), after)
+    let (broad, _) = platform_agents_called(chat, op, api, agent, identity, "unlinked", "fragment-search-messages", js.obj([("q", js.text("roster"))]))?
+    s.ok("without a subject both namesakes are evidence and neither is identified",
+        broad.contains("roster blue") && broad.contains("roster red") && !broad.contains("\"sameFragment\":true"), broad)
+
+    // The agent never joined the source. Its owner has one retained
+    // message there, between two messages they must never receive.
+    let source = api.create_with(ivy, js.obj([("label", js.text("plat-source")), ("template", js.text("chat"))]))?
+    let source = js.at(source.body, "name").as_str() ?? fail base.oops("the source chat")
+    platform_agents_post(api, ivy, source, "one", "rosequartz unseenbefore")?
+    if !(api.share(source, op_id, "viewer")?.status == 200) { fail base.oops("Condition failed: `api.share(source, &op_id, \"viewer\")?.status == 200`") }
+    platform_agents_post(api, ivy, source, "two", "rosequartz locker number 7319")?
+    platform_agents_post(api, ivy, source, "reply", "Actually, use the other entrance.")?
+    platform_agents_post(api, ivy, source, "edge", "Juniper boundary check.")?
+    if !(api.signed(op, "DELETE", "/api/f/$source/members/me", .None)?.status == 200) { fail base.oops("Condition failed: `api.signed(&op, \"DELETE\", &format!(\"/api/f/{source}/members/me\"), None)?.status == 200`") }
+    platform_agents_post(api, ivy, source, "three", "rosequartz unseenafter")?
+    if !(api.share(source, op_id, "viewer")?.status == 200) { fail base.oops("Condition failed: `api.share(source, &op_id, \"viewer\")?.status == 200`") }
+    platform_agents_post(api, ivy, source, "four", "Back after a gap.")?
+    if !(api.signed(op, "DELETE", "/api/f/$source/members/me", .None)?.status == 200) { fail base.oops("Condition failed: `api.signed(&op, \"DELETE\", &format!(\"/api/f/{source}/members/me\"), None)?.status == 200`") }
+    let exact = api.signed(op, "GET", "/api/search?q=rosequartz", .None)?
+    s.ok("public search still returns only matching snippets",
+        exact.status == 200 && (js.array(js.at(exact.body, "messages")) is .Some(m) && m.len() == 1)
+            && !"${std.json.encode(exact.body)}".contains("other entrance"), exact.body)
+
+    let (found, _) = platform_agents_called(chat, op, api, agent, identity, "plat-history", "fragment-search-messages", js.obj([("q", js.text("rosequartz"))]))?
+    s.ok(
+        "the owner's private chat finds only their retained message, without a source link",
+        found.starts_with("scripted: the tool ran: ") && found.contains("locker number 7319")
+            && !found.contains("unseen") && !found.contains(source) && !found.contains("call:"),
+        found,
+    )
+
+    s.ok("a retained match carries its immediate neighbor as context, without expanding again",
+        found.contains("\"then\"") && found.contains("other entrance") && !found.contains("Juniper"), found)
+    let (edge, _) = platform_agents_called(chat, op, api, agent, identity, "plat-boundary", "fragment-search-messages", js.obj([("q", js.text("Juniper boundary"))]))?
+    s.ok("context stops at a departure even when the reader rejoins",
+        edge.contains("Juniper boundary") && !edge.contains("unseenafter") && !edge.contains("Back after") && !edge.contains("\"then\""), edge)
+
+    // ---- the web's tools, its owner's skills': a vendor's call through
+    // the operator's key for its host, charged to its owner as they lend it
+    let before = s.upstream()?.seen().len()
+    let (unskilled, _) = platform_agents_called(chat, op, api, agent, identity, "plat-8", "web-search", js.obj([("query", js.text("queen marking colours"))]))?
+    let unskilled_unsent = s.upstream()?.seen().len() == before
+    let skills = api.create_with(op, js.obj([("label", js.text("skills")), ("template", js.text("skills")), ("title", js.text("Skills"))]))?
+    if !(skills.status == 200) { fail base.oops("its owner's skills: $skills") }
+    let before = s.upstream()?.seen().len()
+    let (searched, work) = platform_agents_called(chat, op, api, agent, identity, "plat-9", "web-search", js.obj([("query", js.text("queen marking colours"))]))?
+    let seen = s.upstream()?.seen()
+    let sent = (seen.get_view(before) ?? std.json.Value.Null)
+    s.ok(
+        "its owner's skills give it the web's tools: a search goes to the vendor's host with the operator's key and the skill's fixed fields, nothing of the platform's, the key hidden in what it reads",
+        !unskilled.starts_with("scripted: the tool ran: ")
+            && unskilled_unsent
+            && seen.len() == before + 1
+            && js.at(sent, "host") == js.text("api.firecrawl.dev")
+            && js.at(sent, "method") == js.text("POST")
+            && js.at(sent, "path") == js.text("/v2/search")
+            && js.at(js.at(sent, "auth"), "authorization") == js.text("Bearer fc-e2e-631b")
+            && js.at(sent, "agent").is_null()
+            && js.at(sent, "body").as_str().and_then({ move b => (try js.parse(b)).ok() }) == .Some(js.obj([("query", js.text("queen marking colours")), ("limit", js.of(5i64))]))
+            && searched.starts_with("scripted: the tool ran: ")
+            && searched.contains("{{firecrawl}}")
+            && !searched.contains("fc-e2e-631b")
+            && work.any({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.end") && js.at(js.at(r, "body"), "outcome") == js.text("idle") }),
+        js.obj([("without", js.of(unskilled)), ("sent", js.of(sent)), ("reply", js.of(searched))]),
+    )
+    let credits = fragment.fakes.upstream.FIRECRAWL_SEARCH_CREDITS
+    let settled = s.eventually(os.secs(20), { => platform_agents_rows(api, op_id).any({ r => fragment.e2e.lanes.ledger.charged(r).is_some() }) })
+    let rows = platform_agents_rows(api, op_id)
+    let charge = fragment.e2e.lanes.credentials.charge_for("firecrawl:credit", credits.to_i64())?
+    s.ok(
+        "the search is charged to its owner's ledger: the credits its answer says, as their agent's, on no computer",
+        settled
+            && rows.len() == 1
+            && js.of(fragment.e2e.lanes.ledger.usage(rows[0])) == js.obj([("kind", js.text("key")), ("key", js.text("firecrawl:credit")), ("units", js.of(credits))])
+            && js.at(js.at(js.at(rows[0], "entry"), "row"), "agent") == js.of(identity)
+            && js.at(js.at(js.at(rows[0], "entry"), "row"), "computer").is_null()
+            && fragment.e2e.lanes.ledger.charged(rows[0]) == .Some(charge),
+        js.obj([("charge", js.of(charge)), ("rows", js.of(rows))]),
+    )
+    // someone else's ask, in a chat of theirs (in its owner's own, anyone's
+    // ask is its owner's: FIN-896), spends its owner's credit only as they
+    // lend it there
+    let hers = api.create_with(ivy, js.obj([("label", js.text("plat-ivy-chat")), ("template", js.text("chat")), ("title", js.text("Ivy's"))]))?
+    let hers = "${(js.at(hers.body, "name").as_str() ?? fail base.oops("Ivy's chat's name"))}"
+    let shared = api.share(hers, op_id, "editor")?
+    // the agent in her chat itself, as a lever leaves one (a membership
+    // from before decision 64, as the computers lane's Ben's chat has)
+    let joined = api.share(hers, identity, "editor")?
+    let unlent = api.signed(op, "PUT", "/api/f/$hers/members/$identity/lend", .Some(js.obj([("spend", js.yes(false)), ("accounts", js.yes(false))])))?
+    let before = s.upstream()?.seen().len()
+    let (asked, _) = platform_agents_called_in(api, agent, op, identity, hers, ivy, "plat-10", "web-search", js.obj([("query", js.text("swarm season"))]))?
+    let unreached = s.upstream()?.seen().len() == before
+    let card = (seq.reversed(fragment.e2e.lanes.jobs.records(api, op, hers, "work")).find({ r => js.at(r, "author") == js.text("platform") && js.at(js.at(r, "body"), "kind") == js.text("ask") }) ?? std.json.Value.Null)
+    s.ok(
+        "on someone else's ask in their chat, its owner's credit not lent there, the search reaches no vendor, charges nothing, and asks its owner on a card",
+        shared.status == 200
+            && joined.status == 200
+            && unlent.status == 200
+            && unreached
+            && asked.contains(": 403 ")
+            && asked.contains("Asked your owner, on a card in the chat")
+            && js.at(js.at(card, "body"), "asks") == js.of(op_id)
+            && js.at(js.at(card, "body"), "asker") == js.of(ivy_id)
+            && fragment.e2e.lanes.ledger.entries(api, op_id, "key:platform:").len() == 1,
+        js.obj([
+            ("reply", js.of(asked)),
+            ("card", js.of(card)),
+            ("shared", js.of(shared.status)),
+            ("joined", js.of(joined.status)),
+            ("unlent", js.of(unlent.status)),
+        ]),
+    )
+    let (shared, _) = platform_agents_called_in(api, agent, op, identity, hers, op, "history-elsewhere", "fragment-search-messages", js.obj([("q", js.text("rosequartz"))]))?
+    if !(api.share(chat, ivy_id, "viewer")?.status == 200) { fail base.oops("Condition failed: `api.share(&chat, &ivy_id, \"viewer\")?.status == 200`") }
+    let (opened, _) = platform_agents_called(chat, op, api, agent, identity, "history-shared", "fragment-search-messages", js.obj([("q", js.text("rosequartz"))]))?
+    s.ok("personal search is absent in someone else's chat and when a third reader joins the owner's chat",
+        platform_agents_hidden(shared) && platform_agents_hidden(opened), js.list([js.of(shared), js.of(opened)]))
+    // Use a signer we hold, still authorized to post after sharing. Only
+    // the private audience check should refuse its draft and reply.
+    let (signer, id) = api.own_agent(op)?
+    let room = api.create_with(op, js.obj([("label", js.text("plat-draft")), ("template", js.text("chat"))]))?
+    let room = js.at(room.body, "name").as_str() ?? fail base.oops("the draft chat")
+    if !(api.share(room, id, "editor")?.status == 200) { fail base.oops("Condition failed: `api.share(room, &id, \"editor\")?.status == 200`") }
+    let guard = "/api/f/$room/channels/chat"
+    let early = api.signed(signer, "POST", "$guard?privateReply=1", .Some(js.obj([("id", js.text("early")), ("body", js.obj([("text", js.text("first reply"))]))])))?
+    if !(api.share(room, ivy_id, "viewer")?.status == 200) { fail base.oops("Condition failed: `api.share(room, &ivy_id, \"viewer\")?.status == 200`") }
+    let late = api.signed(signer, "POST", "$guard?privateReply=1", .Some(js.obj([("id", js.text("late")), ("body", js.obj([("text", js.text("private reply"))]))])))?
+    let draft = api.signed(signer, "PUT", "$guard/draft?privateReply=1", .Some(js.obj([("turn", js.text("late")), ("text", js.text("private draft"))])))?
+    let ordinary = api.signed(signer, "POST", guard, .Some(js.obj([("id", js.text("normal")), ("body", js.obj([("text", js.text("shared reply"))]))])))?
+    s.ok("a private draft and reply cannot be published after sharing", early.status == 200 && draft.status == 403 && late.status == 403 && ordinary.status == 200,
+        js.list([js.of(early.status), js.of(draft.status), js.of(late.status), js.of(ordinary.status)]))
+    s.ai()?.transcripts(false)
+    shell_ui(mut s, api, op, op_session, agent)?
+    let off = api.signed(op, "DELETE", "/api/platform/agents/$agent", .None)?
+    if !(off.status == 200) { fail base.oops("taken off at the end: $off") }
+
+}
+
+/// The operator's shell: Settings lists their agent on the platform (no
+/// computer lists it), New agent offers Hermes, Claude Code, Codex, Antigravity and FiniteAgent,
+/// and one made with FiniteAgent runs on the platform, no computer made for
+/// it, and answers in its own chat. Shot at a desktop's width and a
+/// phone's, light and dark.
+priv fn shell_ui(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, op: fragment.nip98.Keys, session: str, juniper: str) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(30)
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for the platform-agents lane (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let shots = s.dir("platform-agents")?
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    let page = b.open("${api.base}/settings")?
+    b.viewport(page, 1280, 900, false)?
+    let card = js("#settings-page [data-agent-face=\"$juniper\"]")
+    let listed = b.until(page, "!!document.querySelector($card) && !!document.querySelector('#settings-page .agent-add-open')", wait)
+    b.click(page, "#settings-page .agent-add-open")?
+    let opened = b.until(page, "document.getElementById('new-agent')?.open === true", wait)
+    let runs = b.eval(page, "[...document.querySelectorAll('#new-agent .agent-add-runtime option')].map((o) => [o.value, o.textContent])")?
+    b.eval(page, fill("#new-agent .agent-add-name", "Rowan"))?
+    b.eval(page, "(() => { const r = document.querySelector('#new-agent .agent-add-runtime'); if (!r) return false; r.value = 'finite'; r.dispatchEvent(new Event('change', { bubbles: true })); return true; })()")?
+    let _ = (try b.screenshot(page, paths.join(shots, "new-agent-1280.png")))
+    b.viewport(page, 390, 844, true)?
+    let _ = (try b.screenshot(page, paths.join(shots, "new-agent-390.png")))
+    b.viewport(page, 1280, 900, false)?
+    s.ok(
+        "an operator's Settings lists their agent on the platform, and New agent offers Hermes, Claude Code, Codex, Antigravity and FiniteAgent",
+        listed && opened && js.of(runs) == js.list([js.list([js.text("hermes"), js.text("Hermes")]), js.list([js.text("claude"), js.text("Claude Code")]), js.list([js.text("codex"), js.text("Codex")]), js.list([js.text("antigravity"), js.text("Antigravity")]), js.list([js.text("finite"), js.text("FiniteAgent")])]),
+        js.obj([("listed", js.of(listed)), ("opened", js.of(opened)), ("runs", js.of(runs))]),
+    )
+    b.eval(page, "(document.querySelector('#new-agent .agent-add')?.requestSubmit(), true)")?
+
+    // made: on the platform, its runtime named, no computer for it, its own chat
+    let agent = ""
+    let made = s.eventually(os.secs(60), { =>
+        let one = try own_labelled(api, op, "rowan")
+        if one is .Ok(a) { agent = a.clone() }
+        one.is_ok()
+    })
+    let hosted = made && s.eventually(os.secs(60), { => ((try api.signed(op, "GET", "/api/platform/agents/$agent", .None)) is .Ok(r) && js.at(r.body, "host") == js.text("platform")) })
+    let chat = ""
+    let chat_made = s.eventually(wait, { =>
+        let one = try own_labelled(api, op, "rowan-chat")
+        if one is .Ok(c) { chat = c.clone() }
+        one.is_ok()
+    })
+    let identity = "${(js.at(api.signed(op, "GET", "/api/platform/agents/$agent", .None)?.body, "identity").as_str() ?? "")}"
+    let joined = chat_made && s.eventually(wait, { => ((try api.signed(op, "GET", "/api/f/$chat/members", .None)) is .Ok(r) && (js.array(js.at(r.body, "members")) is .Some(m) && m.any({ m => js.at(m, "principal") == js.of(identity) }))) })
+    let runtime = (try api.signed(op, "GET", "/api/f/$agent/file?path=agent.json", .None)).ok().and_then({ move r => (try js.parse(r.text)).ok() }).map({ move j => js.at(j, "runtime").clone() })
+    let computers = api.signed(op, "GET", "/api/computers", .None)?
+    let shown = chat_made && b.until(page, "!document.getElementById('new-agent')?.open && location.pathname === '/' && [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment === ${js(chat)}", wait)
+
+    // it answers in its chat, as the page shows
+    let seq = (js.at(js.at(api.signed(op, "POST", "/api/f/$chat/channels/chat", .Some(js.obj([("id", js.text("plat-ui-1")), ("body", js.obj([("text", js.text("hello Rowan"))]))])))?.body, "record"), "seq").as_i64() ?? 0)
+    let turn = fragment.e2e.lanes.computers.turn_of(agent, chat, "chat", seq)
+    let work = ended(api, op, chat, turn)
+    let drawn = s.eventually(wait, { => ((try b.eval_in_frame(page, chat, "[...document.querySelectorAll('.msg')].filter((m) => m.innerText.includes('hello Rowan')).length >= 2")) is .Ok(v) && js.of(v) == js.yes(true)) })
+    let _ = (try b.screenshot(page, paths.join(shots, "chat-1280.png")))
+    b.color_scheme(page, "dark")?
+    let _ = (try b.screenshot(page, paths.join(shots, "chat-1280-dark.png")))
+    b.viewport(page, 390, 844, true)?
+    let _ = (try b.screenshot(page, paths.join(shots, "chat-390-dark.png")))
+    b.color_scheme(page, "light")?
+    let _ = (try b.screenshot(page, paths.join(shots, "chat-390.png")))
+    s.ok(
+        "New agent, FiniteAgent: made on the platform, its agent.json naming it, no computer made, in its own chat, which opens, and it answers there",
+        hosted
+            && joined
+            && runtime == .Some(js.text("finite"))
+            && (js.array(js.at(computers.body, "computers")) is .Some(c) && c.is_empty())
+            && shown
+            && work.any({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.end") && js.at(js.at(r, "body"), "outcome") == js.text("idle") })
+            && drawn,
+        js.obj([
+            ("agent", js.of(agent)),
+            ("chat", js.of(chat)),
+            ("hosted", js.of(hosted)),
+            ("joined", js.of(joined)),
+            ("runtime", js.of(runtime)),
+            ("computers", js.of(computers.body)),
+            ("shown", js.of(shown)),
+            ("work", js.of(work)),
+            ("drawn", js.of(drawn)),
+        ]),
+    )
+    // removed (Settings' Remove deletes its fragment): it leaves the
+    // roster with no reload, and their other agent on the platform stays
+    let removed = api.signed(op, "DELETE", "/api/f/$agent", .None)?
+    b.viewport(page, 1280, 900, false)?
+    b.until(page, "!document.getElementById('layout').classList.contains('narrow') && document.getElementById('settings').getBoundingClientRect().width > 0", wait)
+    b.click(page, "#settings")?
+    let rowan = js("#settings-page [data-agent-face=\"$agent\"]")
+    let gone = b.until(page, "!document.querySelector($rowan) && !!document.querySelector($card)", wait)
+    s.ok(
+        "removed, it leaves the operator's Settings with no reload, and their other agent on the platform stays",
+        removed.status == 200 && gone,
+        js.obj([("removed", js.of(removed.status)), ("gone", js.of(gone))]),
+    )
+
+}
+
+/// `keys`' own fragment labelled `label` (the shell names what it makes
+/// from a label, with a random suffix).
+priv fn own_labelled(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, label: str) -> str needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(keys, "GET", "/api/fragments", .None)?
+    let list = (js.items(js.at(r.body, "fragments")))
+    let found = seq.find_map(list, { f => js.at(f, "name").as_str().filter({ n => js.at(f, "role") == js.text("owner") && (fragment.proto.split_fragment_name(n) is .Some((l, _)) && l == label) }) })
+    (found.map({ move x => "$x" }) ?? fail base.oops("no fragment of theirs labelled $label"))
+}
+
+/// Sets a field of the page's and fires its input, as typing would.
+priv fn fill(selector: str, value: str) -> str {
+    "(() => { const e = document.querySelector(${js(selector)}); if (!e) return false; e.value = ${js(value)}; e.dispatchEvent(new Event('input', { bubbles: true })); return true; })()"
+}
+
+/// `s` as a JavaScript string.
+priv fn js(s: str) -> str {
+    std.json.encode(s)
+}
+
+/// The work records of `turn` once it ended, or as they are at
+/// `TURN_WITHIN`.
+priv fn ended(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, chat: str, turn: str) -> Vec<std.json.Value> needs { e2e.All } {
+    let t0 = clock.now()
+    loop {
+        let work = fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, keys, chat, "work"), turn)
+        if work.any({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.end") }) || e2e.since(t0) >= TURN_WITHIN {
+            return work
+        }
+        e2e.sleep(os.ms(250))
+    }
+}

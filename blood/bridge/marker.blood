@@ -1,0 +1,97 @@
+/// The platform's markers in `/run/computer` (docs/computers.md, "The
+/// hold"): `hold` (`BRIDGE_HOLD`: claim nothing, quiet what runs, and
+/// answer it) and `saving` (`BRIDGE_SAVING`: the computer's CPU and network
+/// are the save's). The platform writes in each how long it holds, one
+/// decimal line of ms, and each is believed that long from its last write
+/// (its mtime), on this machine's clock alone: its one expiry. One whose
+/// removal the platform lost ends on its own (FIN-1176), so no lost removal
+/// keeps an agent from its turns; one touched again (a move onto a disk
+/// keeps its hold so) holds that long from the touch.
+namespace fragment.bridge.marker
+
+/// What a marker's file says.
+priv enum Mark {
+    /// No file.
+    Gone,
+    /// No lifetime: empty, as a platform from before it was written makes
+    /// it (or as the platform's `printf` begins it), or unreadable here.
+    Unended(files.Meta),
+    /// Its end on this clock: its mtime and the lifetime it holds.
+    Ends(u64),
+    /// No marker the platform writes: no file, past its bytes, no time.
+    Foreign,
+}
+
+priv fn read(path: str) -> Mark needs { bridge.All } {
+    let .Ok(meta) = try files.metadata(path) else { return Mark.Gone }
+    if !meta.is_file() {
+        return Mark.Foreign
+    }
+    match (try first_text(path)) {
+        .Ok(text) if text.is_empty() => Mark.Unended(meta),
+        .Ok(text) if text.len() <= fragment.bridge.limits.MARKER_MAX_BYTES => match (nums.read_u64(base.trim(text)), written_ms(meta)) {
+            (.Some(lasts), .Some(at)) => Mark.Ends(at.saturating_add(lasts)),
+            (.Some(_), .None) => Mark.Unended(meta),
+            (.None, _) => Mark.Foreign,
+        },
+        .Ok(_) => Mark.Foreign,
+        // removed as it was read: gone; its bytes no text: no time;
+        // unreadable here: as one with no lifetime
+        .Err(e) if e.kind == os.Kind.NotFound => Mark.Gone,
+        .Err(e) if e.kind == os.Kind.InvalidData => Mark.Foreign,
+        .Err(_) => Mark.Unended(meta),
+    }
+}
+
+/// The file's text, one byte past a marker's at most.
+priv fn first_text(path: str) -> str needs { bridge.All } fails { os.Error } {
+    files.text(bridge.read_first(path, fragment.bridge.limits.MARKER_MAX_BYTES + 1)?)?
+}
+
+/// When a marker was last written, in ms since the Unix epoch on this
+/// clock (its mtime): none before the epoch.
+priv fn written_ms(meta: files.Meta) -> Option<u64> {
+    if meta.modified < 0 { .None } else { .Some((meta.modified / 1000000).to_u64()) }
+}
+
+/// Whether an end is ahead of `now_ms`, and no further than
+/// `MARKER_AHEAD_MAX_MS`: one further is no hold's (a lifetime no hold
+/// has, a file the platform did not write, or one written that far ahead
+/// of this clock, as a clock set back after it leaves it).
+priv fn ahead(end: u64, now_ms: u64) -> bool {
+    now_ms < end && end <= now_ms.saturating_add(fragment.bridge.limits.MARKER_AHEAD_MAX_MS)
+}
+
+/// Whether the platform holds this computer at `now_ms`, on this clock
+/// (`hold`, at `BRIDGE_HOLD`): its end ahead. A hold with no lifetime,
+/// which a platform from before it was written makes, holds while it
+/// exists, as every hold did (the debt ledger).
+pub fn held_at(hold: str, now_ms: u64) -> bool needs { bridge.All } {
+    match read(hold) {
+        .Ends(end) => ahead(end, now_ms),
+        .Unended(_) => true,
+        .Gone | .Foreign => false,
+    }
+}
+
+/// Whether the platform holds this computer now (`held_at`).
+pub fn held(hold: str) -> bool needs { bridge.All } {
+    held_at(hold, fragment.bridge.log.now_ms())
+}
+
+/// Whether a save runs at `now_ms`, on this clock (`saving`, at
+/// `BRIDGE_SAVING`): its end ahead. One with no lifetime, which a platform
+/// from before it was written makes, is believed `SAVING_MARKER_MAX_AGE_MS`
+/// from its mtime, that platform's bound, never when dated ahead of this
+/// clock (the debt ledger).
+pub fn save_marked(saving: str, now_ms: u64) -> bool needs { bridge.All } {
+    match read(saving) {
+        .Ends(end) => ahead(end, now_ms),
+        .Unended(meta) => {
+            let age = os.now_ns() - meta.modified
+            age >= 0 && age.to_u64() < os.ms(fragment.bridge.limits.SAVING_MARKER_MAX_AGE_MS)
+        },
+        .Gone | .Foreign => false,
+    }
+}
+

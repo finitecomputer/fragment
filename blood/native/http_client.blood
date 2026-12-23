@@ -1,0 +1,510 @@
+/// The client: reqwest's, and hyper-util's with its pool.
+namespace http
+
+/// `ClientBuilder`. Its times are in nanoseconds.
+pub struct Options {
+    /// For the connection and its TLS.
+    pub connect_ns: Option<u64> = .None,
+    /// `timeout`, of a request that gives none: to its answer's last byte.
+    pub limit_ns: Option<u64> = .None,
+    /// The blocking client's `timeout`, which starts again for each call:
+    /// the answer's head, and each read of its body. Its own is 30 s.
+    pub call_ns: Option<u64> = .None,
+    pub user_agent: Option<str> = .None,
+    /// `redirect::Policy::limited(n)`: reqwest's own is 10. Of 0, an answer
+    /// that redirects is an answer (`Policy::none()`).
+    pub redirects: u64 = 10,
+    /// hyper-util's client, not reqwest's: a request goes as it was given,
+    /// with `host` alone added (no `accept`), and no redirect is followed.
+    pub bare: bool = false,
+    pub https_only: bool = false,
+    /// How long a connection is kept for the next request; 0 keeps none.
+    pub idle_ns: u64 = 90_000_000_000,
+    /// `add_root_certificate`, besides the system's; or these alone.
+    pub roots_pem: Vec<str> = [],
+    pub system_roots: bool = true,
+}
+
+/// A client and the connections it keeps; `share()` is reqwest's `clone()`.
+pub struct Client {
+    options: std.sync.Shared<Options>,
+    pool: Pool,
+    /// Whom it believes; read when first needed.
+    roots: chan.Lock<Vec<net.Roots>>,
+}
+
+pub fn Client.new(move options: Options) -> Client {
+    Client { options: std.sync.Shared.new(move options), pool: Pool.new(), roots: chan.Lock.new(Vec.new_linear<net.Roots>()) }
+}
+
+pub fn Client.share(c: Client) -> Client {
+    Client { options: c.options.share(), pool: c.pool.share(), roots: c.roots.share() }
+}
+
+/// Closes those it keeps, with its last handle.
+pub fn Client.free(move c: Client) needs { task.All } {
+    let Client { options, pool, roots } = move c
+    std.sync.Shared.release(move options)
+    pool.free()
+    roots.free_with({ move all => Vec.drain_with(move all, { move r => r.free() }) })
+}
+
+/// `RequestBuilder`.
+pub struct Ask {
+    pub method: str,
+    pub url: str,
+    pub headers: Headers,
+    pub body: Option<Vec<u8>>,
+    pub limit_ns: Option<u64>,
+    /// `connect_to`: where it goes, whatever the URL's host resolves to.
+    pub address: Option<std.sys.SocketAddr>,
+    /// `Options.call_ns`, for this one.
+    pub call_ns: Option<u64> = .None,
+}
+
+/// `client.request(method, url)`.
+pub fn ask(method: str, url: str) -> Ask {
+    Ask { method: method.clone(), url: url.clone(), headers: headers(), body: .None, limit_ns: .None, address: .None, call_ns: .None }
+}
+
+/// `.header(name, value)`: one more.
+pub fn Ask.header(move a: Ask, name: str, value: str) -> Ask {
+    a.headers.add(name, value)
+    a
+}
+
+/// `.bearer_auth(token)`.
+pub fn Ask.bearer(move a: Ask, token: str) -> Ask {
+    a.header("authorization", "Bearer $token")
+}
+
+/// `.body(bytes)`.
+pub fn Ask.with(move a: Ask, body: [u8]) -> Ask {
+    a.body = .Some(body.to_vec())
+    a
+}
+
+/// `.timeout(d)`, in nanoseconds: from its start to its answer's last byte.
+pub fn Ask.timeout(move a: Ask, ns: u64) -> Ask {
+    a.limit_ns = .Some(ns)
+    a
+}
+
+/// The blocking client's `timeout`, in nanoseconds: starts again for each
+/// call.
+pub fn Ask.per_call(move a: Ask, ns: u64) -> Ask {
+    a.call_ns = .Some(ns)
+    a
+}
+
+/// An answer whose body is still to be read; `free` it.
+pub struct Answer {
+    pub status: u16,
+    pub headers: Headers,
+    /// Where it came from, past its redirects.
+    pub url: str,
+    wire: Wire,
+    rest: Rest,
+    keep: bool,
+    peer: str,
+    pool: Pool,
+    until: u64,
+    call_ns: Option<u64>,
+}
+
+/// An answer read whole.
+pub struct Whole {
+    pub status: u16,
+    pub headers: Headers,
+    pub url: str,
+    pub body: Vec<u8>,
+}
+
+/// `body` as text.
+pub fn Whole.text(w: Whole) -> str {
+    std.text.from_utf8_lossy(w.body)
+}
+
+/// `.send()`: its answer's head.
+pub fn Client.send(c: Client, a: Ask) -> Answer needs { task.All } fails { Error } {
+    c.ready(a)?
+    let t = c.options.with({ o => try Trip.new(a, o) })?
+    let body: Vec<u8> = if a.body is .Some(b) { b.clone() } else { [] }
+    let most = c.options.with({ o => if o.bare { 0u64 } else { o.redirects } })
+    let hops = 0u64
+    loop {
+        let wire = c.connected(t)?
+        let head: Vec<u8> = []
+        let sends = write_ask(mut head, t.method, target_of(t.url), t.sent(), .Some(body.len()))
+        put(mut head, mut sends, body)
+        wire.out = head
+        let answer = c.answered(move wire, t)?
+        let (to, with_body) = match t.onward(answer.status, answer.headers, false) {
+            .Some(next) if most > 0 => next,
+            _ => return answer,
+        }
+        answer.free()
+        if hops == most {
+            fail about(.Redirect, "error following redirect", url_text(t.url, false), "too many redirects")
+        }
+        hops += 1
+        if (c.options.with({ o => try allowed(to, o) })) is .Err(e) {
+            // one that may be, but not for this client, is the redirect's fault
+            fail if to.scheme == "http" { about(.Redirect, "error following redirect", url_text(to, true), "${e.says}: ${e.cause}") } else { e }
+        }
+        if !with_body {
+            body = []
+        }
+        t.go(to, with_body)
+    }
+}
+
+/// `send` and the whole body, `max` bytes of it at most (`.TooLarge`).
+pub fn Client.whole(c: Client, a: Ask, max: u64) -> Whole needs { task.All } fails { Error } {
+    let answer = c.send(a)?
+    let body = try answer.body(max)
+    let (status, h, url) = (answer.status, answer.headers.clone(), answer.url.clone())
+    answer.free()
+    Whole { status, headers: h, url, body: body? }
+}
+
+/// `reqwest::get(url)` with a client of its own.
+pub fn get(url: str, max: u64) -> Whole needs { task.All } fails { Error } {
+    let c = Client.new(Options {})
+    let got = try c.whole(ask("GET", url), max)
+    c.free()
+    got?
+}
+
+/// A connection for `t`: one kept, or a new one.
+priv fn Client.connected(c: Client, t: Trip) -> Wire needs { task.All } fails { Error } {
+    let idle = c.options.with({ o => o.idle_ns })
+    let wire = match move c.pool.find(t.peer(), idle) {
+        .Some(kept) => move kept,
+        .None => Wire.new(c.dialled(t)?),
+    }
+    wire.deadline(call_ends(t.until, t.call_ns))
+    wire
+}
+
+/// When what is asked now must be there.
+priv fn call_ends(until: u64, call_ns: Option<u64>) -> u64 needs { task.All } {
+    if call_ns is .Some(ns) { std.num.min(until, clock.after(ns)) } else { until }
+}
+
+priv fn Client.dialled(c: Client, t: Trip) -> net.Stream needs { task.All } fails { Error } {
+    let ends = call_ends(t.until, t.call_ns)
+    let until = if c.options.with({ o => o.connect_ns }) is .Some(ns) { std.num.min(ends, clock.after(ns)) } else { ends }
+    // as `connect_to` and `resolve` take it: an IPv6 address in no brackets
+    let host = t.url.host.strip_prefix("[") ?? t.url.host
+    let bare = host.strip_suffix("]") ?? host
+    let addrs = if t.address is .Some(at) {
+        [at].to_vec()
+    } else {
+        net.resolve(bare, port_of(t.url)) catch { e => fail not_connected(t, ends, e, "dns error: ") }
+    }
+    let stream = net.connect_any(addrs, until) catch { e => fail not_connected(t, ends, e, "tcp connect error: ") }
+    if t.url.scheme != "https" {
+        return stream
+    }
+    stream.deadline(until)
+    let roots = match move (try c.trusted()) {
+        .Ok(r) => move r,
+        .Err(e) => {
+            stream.close()
+            fail not_connected(t, ends, e, "")
+        }
+    }
+    let went = try (move stream).secure(bare, roots)
+    roots.free()
+    match move went {
+        .Ok(s) => move s,
+        .Err(e) => fail not_connected(t, ends, e, ""),
+    }
+}
+
+priv fn not_connected(t: Trip, ends: u64, e: os.Error, where: str) -> Error needs { task.All } {
+    let said = of(e)
+    if said.why is .Cancelled || (said.why is .Timeout && clock.now() >= ends) {
+        return about(said.why, "error sending request", t.asked, said.says)
+    }
+    let why = match said.why {
+        .Timeout => Why.Timeout,
+        _ => if e.kind is .InvalidData { Why.Tls } else { Why.Connect },
+    }
+    let says = if said.why is .Timeout { said.says } else { e.says }
+    about(why, "error sending request", t.asked, "client error (Connect): $where$says")
+}
+
+/// Its roots, read the first time.
+priv fn Client.trusted(c: Client) -> net.Roots needs { task.All } fails { os.Error } {
+    let all = c.roots.lent()
+    if all.is_empty() {
+        let (system, pems) = c.options.with({ o => (o.system_roots, o.roots_pem.clone()) })
+        match move (try trusted_by(system, pems)) {
+            .Ok(r) => all.push_linear(move r),
+            .Err(e) => {
+                c.roots.back(move all)
+                fail e
+            }
+        }
+    }
+    let one = all[0].share()
+    c.roots.back(move all)
+    one
+}
+
+/// Reads the roots before the clock of a request that needs them runs.
+priv fn Client.ready(c: Client, a: Ask) needs { task.All } fails { Error } {
+    if a.url.starts_with("https:") {
+        let roots = c.trusted() catch { e => fail Error { why: .Tls, says: "builder error", cause: e.says } }
+        roots.free()
+    }
+}
+
+priv fn trusted_by(system: bool, pems: Vec<str>) -> net.Roots needs { task.All } fails { os.Error } {
+    if system { net.Roots.system(pems)? } else { net.Roots.only(pems)? }
+}
+
+/// Sends what `wire` has to send while it waits for the answer's head.
+priv fn Client.answered(c: Client, move wire: Wire, t: Trip) -> Answer needs { task.All } fails { Error } {
+    match move (try wire.answer(t.method, HEAD_LINES)) {
+        .Ok(head) => {
+            let kept = c.options.with({ o => o.idle_ns }) > 0
+            let keep = head.keep && head.status != 101 && kept && !t.headers.says("connection", "close")
+            Answer {
+                status: head.status,
+                headers: head.headers,
+                url: url_text(t.url, false),
+                wire: move wire,
+                rest: head.rest,
+                keep,
+                peer: t.peer(),
+                pool: c.pool.share(),
+                until: t.until,
+                call_ns: t.call_ns,
+            }
+        }
+        .Err(e) => {
+            wire.free()
+            fail not_answered(t, e)
+        }
+    }
+}
+
+priv fn not_answered(t: Trip, e: Error) -> Error {
+    let cause = if e.why is .Timeout || e.why is .Cancelled {
+        e.says.clone()
+    } else if e.says.contains("(os error ") {
+        "client error (SendRequest): connection error: ${e.says}"
+    } else {
+        "client error (SendRequest): ${e.says}"
+    }
+    about(e.why, "error sending request", t.asked, cause)
+}
+
+/// An answer's head may take this much: hyper's.
+priv const HEAD_BYTES: u64 = 417_792
+priv const HEAD_LINES: u64 = 100
+
+/// The next head on it that is an answer, of `lines` headers at most: those that only say to go on are
+/// passed over.
+fn Wire.answer(mut w: Wire, method: str, lines: u64) -> AnswerHead needs { task.All } fails { Error } {
+    let from = 0u64
+    loop {
+        let had = w.have()
+        let b = w.kept[w.at..w.at + had].to_vec()
+        let skip = blank_lines(b)
+        if fault(b[skip..had]) is .Some(says) {
+            fail error(.Malformed, says)
+        }
+        if head_end(b[skip..had], from) is .Some(end) {
+            let head = read_answer(b[skip..skip + end], lines, method) catch { bad => fail if bad is .TooLarge { error(.TooLarge, "message head is too large") } else { error(.Malformed, "invalid HTTP header parsed") } }
+            w.used(skip + end)
+            from = 0
+            if head.status >= 200 || head.status == 101 {
+                return head
+            }
+            continue
+        }
+        if had >= HEAD_BYTES {
+            fail error(.TooLarge, "message head is too large")
+        }
+        from = had - skip
+        if w.more()? == 0 {
+            fail gone()
+        }
+    }
+}
+
+/// Whether an answer's head is here already, or what cannot be one.
+priv fn Wire.answers(w: Wire) -> bool {
+    let at = w.at
+    loop {
+        let b = w.kept[at..w.kept.len()]
+        let from = at + blank_lines(b)
+        let b = w.kept[from..w.kept.len()]
+        if b.is_empty() {
+            return false
+        }
+        if fault(b) is .Some(_) {
+            return true
+        }
+        let .Some(end) = head_end(b, 0) else {
+            return false
+        }
+        // "HTTP/1.1 100": one that only says to go on
+        if end < 12 || b[9] != 49 || (b[10] == 48 && b[11] == 49) {
+            return true
+        }
+        at = from + end
+    }
+}
+
+/// What httparse says at once of a first line that is not an answer's.
+priv fn fault(b: [u8]) -> Option<str> {
+    let says = std.bytes.of_str("HTTP/1.")
+    for i in 0..std.num.min(b.len, 12) {
+        let c = b[i]
+        let good = if i < 7 { c == says[i] } else if i == 7 { c == 48 || c == 49 } else { true }
+        if !good {
+            return .Some("invalid HTTP version parsed")
+        }
+        if (i == 8 && c != 32) || (i > 8 && !std.text.is_ascii_digit(c)) {
+            return .Some("invalid HTTP status-code parsed")
+        }
+    }
+    .None
+}
+
+/// A request whose body is sent as it is written.
+pub struct Upload {
+    client: Client,
+    trip: Trip,
+    wire: Wire,
+    sends: Sends,
+    /// A write said so: that its peer takes no more, or has answered.
+    told: bool,
+    refused: bool,
+}
+
+/// Its head, and then a body of `size` bytes, or in chunks: `a.body` is not
+/// looked at. A redirect that wants the body again is its answer.
+pub fn Client.upload(c: Client, a: Ask, size: Option<u64>) -> Upload needs { task.All } fails { Error } {
+    c.ready(a)?
+    let t = c.options.with({ o => try Trip.new(a, o) })?
+    let wire = c.connected(t)?
+    let sends = write_ask(mut wire.out, t.method, target_of(t.url), t.sent(), size)
+    Upload { client: c.share(), trip: t, wire: move wire, sends, told: false, refused: false }
+}
+
+/// How much of an answer is kept that comes before its request has ended.
+priv const EARLY_BYTES: u64 = 1_048_576
+
+/// More of its body. False once its answer is here, or the peer takes no
+/// more: stop there, and `finish` tells the answer, or what is wrong. (For a
+/// peer that answers while it reads, writes that go on are still sent.)
+pub fn Upload.write(mut u: Upload, bytes: [u8]) -> bool needs { task.All } fails { Error } {
+    if u.refused {
+        return false
+    }
+    u.wire.deadline(call_ends(u.trip.until, u.trip.call_ns))
+    let more: Vec<u8> = []
+    put(mut more, mut u.sends, bytes)
+    u.wire.out.push_bytes(more)
+    u.refused = !(u.wire.push(EARLY_BYTES) catch { e => fail not_answered(u.trip, e) })
+    u.wire.peek(EARLY_BYTES)
+    u.told = u.told || u.refused || u.wire.answers()
+    !u.told
+}
+
+/// The body's end, and the answer's head. A body that stopped because a
+/// write said so gets no end: its connection closes with the answer.
+pub fn Upload.finish(move u: Upload) -> Answer needs { task.All } fails { Error } {
+    let Upload { client, trip, wire, sends, told, .. } = move u
+    wire.deadline(call_ends(trip.until, trip.call_ns))
+    let went = match sends {
+        .Exactly { left } if left > 0 && !told => {
+            wire.free()
+            Result<Answer, Error>.Err(not_answered(trip, error(.Malformed, "user body write aborted")))
+        }
+        _ => {
+            let whole = if sends is .Exactly { left } { left == 0 } else { !told }
+            if whole && sends is .Chunks {
+                wire.out.push_str("0\r\n\r\n")
+            }
+            match move (try client.answered(move wire, trip)) {
+                .Ok(answer) => {
+                    answer.keep = answer.keep && whole
+                    Result<Answer, Error>.Ok(move answer)
+                }
+                .Err(e) => Result<Answer, Error>.Err(e),
+            }
+        }
+    }
+    client.free()
+    went?
+}
+
+/// Gives it up; its connection is closed.
+pub fn Upload.free(move u: Upload) needs { task.All } {
+    let Upload { client, wire, .. } = move u
+    wire.free()
+    client.free()
+}
+
+/// The next bytes of its body, 0 at its end.
+pub fn Answer.read(mut a: Answer, mut buf: [u8]) -> u64 needs { task.All } fails { Error } {
+    a.wire.deadline(call_ends(a.until, a.call_ns))
+    a.wire.body(mut a.rest, mut buf) catch { e => fail undecoded(e) }
+}
+
+/// The rest of it, `max` bytes at most (`.TooLarge`).
+pub fn Answer.body(mut a: Answer, max: u64) -> Vec<u8> needs { task.All } fails { Error } {
+    a.wire.deadline(call_ends(a.until, a.call_ns))
+    a.wire.whole(mut a.rest, max) catch { e => fail undecoded(e) }
+}
+
+priv fn undecoded(e: Error) -> Error {
+    match e.why {
+        .TooLarge => e.clone(),
+        .Timeout => Error { why: e.why, says: "error decoding response body", cause: "request or response body error: ${e.says}" },
+        .Cancelled => Error { why: e.why, says: "error decoding response body", cause: e.says.clone() },
+        _ => Error { why: e.why, says: "error decoding response body", cause: "error reading a body from connection: ${e.says}" },
+    }
+}
+
+/// The moment its reads end at, in place of its request's limits.
+pub fn Answer.deadline(mut a: Answer, until: u64) {
+    a.until = until
+    a.call_ns = .None
+}
+
+/// `upgrade()`, of an answer 101: the stream, and what had been read of it.
+pub fn Answer.take(mut a: Answer) -> Option<(net.Stream, Vec<u8>)> {
+    if a.status != 101 {
+        return .None
+    }
+    let (stream, early) = a.wire.take()
+    match move stream {
+        .Some(s) => .Some((move s, early)),
+        .None => .None,
+    }
+}
+
+/// Its connection kept for the next request if it was read to its end,
+/// else closed.
+pub fn Answer.free(move a: Answer) needs { task.All } {
+    let Answer { wire, rest, keep, peer, pool, .. } = move a
+    if rest is .Length { left } && wire.have() >= left {
+        // the end of it is here already
+        wire.used(left)
+        rest = Rest.Done
+    }
+    if keep && rest is .Done && wire.have() == 0 && wire.out.is_empty() {
+        pool.keep(peer, move wire)
+    } else {
+        wire.free()
+    }
+    pool.free()
+}

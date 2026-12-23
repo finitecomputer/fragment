@@ -1,0 +1,84 @@
+/// The node's project, written from the release's cell for celld to run,
+/// and the images its computers and doors are made from.
+namespace fragment.box.stack
+
+/// The release's cell as the box's node runs it, in `node`: `node/cell`,
+/// a link to the release's cell (celld runs a project's own files alone,
+/// and keeps its state beside its config, so the node is a project of the
+/// box's that links the release in); and its configs, each path under
+/// `cell/` (its entry, its admin Worker's, its disks' cleaner Worker's,
+/// its assets), its build step
+/// dropped (the release is built), and the computers' images left to the
+/// stack (`Fleet::images`). The release itself is only read.
+pub fn write_project(release: fragment.box.release.Release, node: str) needs { os.All } fails { base.Oops } {
+    let cell = release.cell()
+    let config = fragment.devstack.read_config(cell)?
+    if js.object(config).is_none() { fail base.oops("a wrangler config is an object") }
+    let _ = js.drop(mut config, "build")
+    let main = js.at(config, "main").as_str() ?? fail base.oops("the cell's config names its entry")
+    js.put(mut config, "main", js.text(under(cell, main)?))
+    let assets = js.at(js.at(config, "assets"), "directory").as_str() ?? fail base.oops("the cell's config names its assets")
+    js.set(mut config, ["assets", "directory"], js.text(under(cell, assets)?))
+    let containers = js.array(js.at(config, "containers")) ?? fail base.oops("the cell's config names its containers")
+    if !containers.any({ c => js.word(c, "class_name") == fragment.devstack.COMPUTER_CLASS }) { fail base.oops("the cell's config has the computers' class") }
+    // each class's images are the release's pinned ones (`plan`), never a
+    // build; a release packed before doors has no doors' class
+    js.put(mut config, "containers", js.list(containers.map({ c => without_images(c) })))
+    let admin = fragment.devstack.read_admin_config(cell)?
+    let admin_main = js.at(admin, "main").as_str() ?? fail base.oops("the admin Worker's config names its entry")
+    js.put(mut admin, "main", js.text(under(cell, admin_main)?))
+    let cleaner = fragment.devstack.read_cleaner_config(cell)?
+    let cleaner_main = js.at(cleaner, "main").as_str() ?? fail base.oops("the cleaner Worker's config names its entry")
+    js.put(mut cleaner, "main", js.text(under(cell, cleaner_main)?))
+    // the link, replaced in one step (a new link renamed over it)
+    let link = paths.join(node, RELEASE_LINK)
+    let tmp = paths.join(node, ".$RELEASE_LINK.new")
+    let _ = (try files.remove_file(tmp))
+    files.symlink(cell, tmp) catch { e => fail base.within(e, "link $tmp") }
+    files.rename(tmp, link) catch { e => fail base.within(e, "move $tmp to $link") }
+    for (name, v) in [("wrangler.jsonc", config), (fragment.devstack.ADMIN_CONFIG, admin), (fragment.devstack.CLEANER_CONFIG, cleaner)] {
+        files.write(paths.join(node, name), js.pretty_bytes(v)) catch { e => fail base.oops("$e") }
+    }
+}
+
+/// A path the release's config names (`rel`), as the node's names it:
+/// under its link to the release's cell.
+priv fn under(cell: str, rel: str) -> str needs { os.All } fails { base.Oops } {
+    if rel.starts_with("/") || rel.split("/").any({ p => p == ".." }) { fail base.oops("the release's config names ${base.quoted(rel)}, outside its cell") }
+    let at = paths.join(cell, rel)
+    if !files.exists(at) { fail base.oops("the release has no $at (its config names it)") }
+    "$RELEASE_LINK/$rel"
+}
+
+/// A container's row, a computer's or a door's with no images of its own.
+priv fn without_images(row: std.json.Value) -> std.json.Value {
+    let class = js.word(row, "class_name")
+    let out = row.clone()
+    if class == fragment.devstack.COMPUTER_CLASS || class == fragment.devstack.DOOR_CLASS {
+        js.put(mut out, "images", js.obj([]))
+    }
+    out
+}
+
+/// The node's link to the release's cell (`write_project`).
+pub const RELEASE_LINK: str = "cell"
+
+/// The computer image as the node's config names it: the config's pinned
+/// reference, or else the release's, which the engine pulls once by its
+/// digest and keeps. Never a Dockerfile: a box builds nothing.
+pub fn computer_image(release: fragment.box.release.Release, config: fragment.box.config.Config) -> std.json.Value fails { base.Oops } {
+    let image = base.either(config.computer_image.clone(), release.manifest.computer_image.clone())
+        ?? fail base.oops("release ${release.manifest.version} names no agents' image (it was packed before releases named one): name one in the config's computer_image")
+    js.obj([("image", js.text(image))])
+}
+
+/// The SimpleX doors' image as the node's config names it: the release's
+/// pinned reference (`Manifest::door_image`), which the engine pulls once
+/// by its digest and keeps; none in a release packed before releases named
+/// one, which runs no doors. Never a Dockerfile: a box builds nothing.
+pub fn door_image(release: fragment.box.release.Release) -> Option<std.json.Value> {
+    match release.manifest.door_image {
+        .Some(image) => .Some(js.obj([("image", js.text(image))])),
+        .None => .None,
+    }
+}

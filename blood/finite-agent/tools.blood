@@ -1,0 +1,155 @@
+/// The tools a turn offers its model (`ToolProvider`), run through
+/// oi-kit's `run_tools` behind one adapter that keeps a turn's bounds
+/// (`ToolLimits`): its tool calls, and the bytes of each result the model
+/// is shown. A host's tools never see the bounds; no tool can pass them.
+namespace fragment.finite_agent.tools
+
+/// One tool, as the model is offered it: its name, what it does, and the
+/// JSON Schema of its input (an object's).
+pub struct ToolSpec {
+    pub name: str,
+    pub description: str,
+    pub input_schema: std.json.Value,
+}
+
+/// The tools a host gives one turn. A call answers words for the model, or
+/// why it failed, also in words: the model reads either and goes on.
+pub service ToolProvider {
+    /// The tools the turn offers, asked once as it starts.
+    fn tools() -> Vec<ToolSpec> fails { base.Oops };
+    fn call(name: str, arguments: std.json.Value) -> Result<str, str>;
+}
+
+/// A turn offered no tools: it sends what a turn sent before tools existed.
+pub layer NoTools(): ToolProvider {
+    fn tools() -> Vec<ToolSpec> fails { base.Oops } {
+        []
+    }
+
+    fn call(name: str, _arguments: std.json.Value) -> Result<str, str> {
+        .Err("There is no tool ${base.quoted(name)}.")
+    }
+}
+
+/// The bounds on a turn offered tools.
+@derive(Copy, Eq, Show)
+pub struct ToolLimits {
+    /// Model calls the turn may make: each tool round costs one, and the
+    /// answer one more.
+    pub model_calls: u64,
+    /// Tool calls the turn may make; one past it is answered that the turn
+    /// has made its calls, and runs nothing.
+    pub calls: u64,
+    /// The bytes of one result the model is shown; past them it is cut, at
+    /// a character's edge, and told so.
+    pub result_bytes: u64,
+}
+
+/// A turn that searches, reads a few files and answers fits: 16 calls
+/// in 12 model calls (some rounds ask for several at once; preview's
+/// default model took 1 to 3 calls for a search-and-read prompt). 16
+/// results of 12 KiB, about 3k tokens each, are 48k tokens at most.
+pub fn ToolLimits.default() -> ToolLimits {
+    ToolLimits { model_calls: 12, calls: 16, result_bytes: 12 * 1024 }
+}
+
+impl std.Json for ToolLimits {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("model_calls", x.model_calls)
+        o.field("calls", x.calls)
+        o.field("result_bytes", x.result_bytes)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ToolLimits.from_json_at(bytes, mut at, 0)?
+    }
+    /// A bound left out is the default's.
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let usual = ToolLimits.default()
+        ToolLimits {
+            model_calls: f.or("model_calls", usual.model_calls)?,
+            calls: f.or("calls", usual.calls)?,
+            result_bytes: f.or("result_bytes", usual.result_bytes)?,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("struct ToolLimits")
+    }
+}
+
+/// The host's tools as oi-kit's provider, its list asked once and the
+/// turn's bounds kept on every call.
+pub struct BoundedTools {
+    pub offered: Vec<oi_kit.Tool>,
+    limits: ToolLimits,
+    calls: u64,
+}
+
+/// The tools a turn offers; none is no adapter at all, so a turn
+/// offered no tools runs as it did before tools existed.
+pub fn BoundedTools.offered(limits: ToolLimits) -> Option<BoundedTools> needs { ToolProvider } fails { base.Oops } {
+    let specs = ToolProvider.tools()?
+    if specs.is_empty() {
+        return .None
+    }
+    let offered: Vec<oi_kit.Tool> = []
+    // bounded by the host's list
+    for s in specs {
+        if offered.any({ t => t.name == s.name }) {
+            fail base.oops("two tools are named ${base.quoted(s.name)}")
+        }
+        offered.push(oi_kit.Tool { name: s.name.clone(), description: s.description.clone(), input_schema: s.input_schema.clone() })
+    }
+    .Some(BoundedTools { offered, limits, calls: 0 })
+}
+
+/// One call of the model's, within the bounds.
+pub fn BoundedTools.call(mut me: BoundedTools, call: oi_kit.ToolCall) -> oi_kit.ToolAnswer needs { ToolProvider, oi_kit.Cancel } {
+    // stopped while an earlier call of the same answer ran: no more start
+    if oi_kit.Cancel.stopped() {
+        return oi_kit.ToolAnswer.error("Stopped.")
+    }
+    let made = me.calls
+    me.calls += 1
+    if made >= me.limits.calls {
+        return oi_kit.ToolAnswer.error("Not run: this turn has made its ${me.limits.calls} tool calls. Answer with what you have.")
+    }
+    let answer: Result<str, str> = .Err("Stopped.")
+    // a stop stops a slow tool too
+    let ended = oi_kit.Cancel.until({ => answer = ToolProvider.call(call.name, call.arguments) })
+    if !ended { answer = .Err("Stopped.") }
+    match answer {
+        .Ok(text) => oi_kit.ToolAnswer.success(cut(text, me.limits.result_bytes)),
+        .Err(why) => oi_kit.ToolAnswer.error(cut(why, me.limits.result_bytes)),
+    }
+}
+
+/// `text` in at most `max` bytes: as it is, or its start cut at a
+/// character's edge with a note saying so, the note counted in `max` (a
+/// bound too small for any note has none).
+pub fn cut(move text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text
+    }
+    let total = text.len()
+    // the note's longest: the bytes kept are no more digits than the total
+    let note_max = "\n[cut: the first $total of $total bytes]".len()
+    let end = (if max > note_max { max - note_max } else { 0 })
+    // bounded: a character is at most 4 bytes
+    while !text.is_char_boundary(end) {
+        end -= 1
+    }
+    match max >= note_max {
+        true => "${text[..end]}\n[cut: the first $end of $total bytes]",
+        false => {
+            let end = max
+            // bounded: a character is at most 4 bytes
+            while !text.is_char_boundary(end) {
+                end -= 1
+            }
+            text[..end].clone()
+        }
+    }
+}

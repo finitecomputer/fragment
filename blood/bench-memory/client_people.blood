@@ -1,0 +1,217 @@
+/// People, computers and agents of a stack.
+namespace fragment.bench_memory.client
+
+priv fn ensure_verified_computer_image(image: str, allow_stub: bool, context: str) fails { base.Oops } {
+    let trimmed = base.trim(image)
+    if !allow_stub && (trimmed.is_empty() || trimmed == "unknown" || trimmed == "stub") {
+        fail base.oops("$context: computer image is '$image' (not a verified real-agent image). Start with `cargo xtask dev --clean --real-agent` or pass --allow-stub for contract testing.")
+    }
+
+}
+
+/// Auto-provisions a fresh local principal on a `cargo xtask dev` stack via the local WorkOS fake.
+/// Returns `(keys, npub_id, email)`.
+pub fn FragmentClient.provision_local_person(me: FragmentClient, tag: str) -> (fragment.nip98.Keys, str, str) needs { task.All } fails { base.Oops } {
+    let keys = fragment.nip98.Keys.generate() catch { e => fail base.oops("no random bytes: errno ${e.code}") }
+    let email = "eval-$tag-${keys.pubkey_hex()[..8]}@local.test"
+    let start_url = "${me.base_url}/auth/login?return=/&login_hint=${url_enc(email)}"
+    let start = me.raw_call("GET", start_url, .None, .None, .None, .None)?
+    if !(start.status == 302) { fail base.oops("local sign-in start failed (is `cargo xtask dev` running at ${me.base_url}?): status=${start.status} body=${start.text}") }
+    let login_cookie = seq.find(start.cookies, { c => c.starts_with("fragment_login=") }) ?? fail base.oops("missing fragment_login cookie")
+    let auth_loc = start.location ?? fail base.oops("missing WorkOS redirect location")
+    let back = me.raw_call("GET", auth_loc, .None, .None, .None, .None)?
+    if !(back.status == 302) { fail base.oops("fake WorkOS authorize failed: status=${back.status} body=${back.text}") }
+    let cb_loc = back.location ?? fail base.oops("missing callback location")
+    let done = me.raw_call("GET", cb_loc, .None, .None, .Some(login_cookie), .None)?
+    if !(done.status == 302) { fail base.oops("auth callback failed: status=${done.status} body=${done.text}") }
+    let session = seq.find_map(done.cookies, { c => (try c.strip_prefix("fragment_session=")).ok().map({ move s => s.clone() }) })
+        ?? fail base.oops("missing fragment_session cookie")
+
+    // Pair the fresh NIP-98 key using the standard CLI pairing flow.
+    let begin_url = "${me.base_url}/cli/begin"
+    let begin_body = std.bytes.of_str("{}")
+    let auth = keys.header("POST", begin_url, begin_body, now_s())
+    let begun = me.sent(http.ask("POST", begin_url)
+        .header("authorization", auth)
+        .header("content-type", "application/json")
+        .header("user-agent", "memory-eval/0.3")
+        .with(begin_body))?
+    if !(begun.status == 200) { fail base.oops("POST /cli/begin failed: status=${begun.status} body=${begun.text}") }
+    let code = word_or(js.at(begun.body, "code"), "missing CLI code")?
+
+    let token1 = fragment.core.form.issue(session, "cli", now_ms() - fragment.core.form.DELAY_MS - 50)
+    let form1 = "form=${url_enc(token1)}&code=${url_enc(code)}"
+    let typed = me.raw_call(
+        "POST",
+        "${me.base_url}/cli",
+        .Some(std.bytes.of_str(form1)),
+        .Some("application/x-www-form-urlencoded"),
+        .Some("fragment_session=$session"),
+        .Some(me.base_url.clone()),
+    )?
+    if !(typed.status == 200) { fail base.oops("POST /cli failed: status=${typed.status} body=${typed.text}") }
+
+    let kept = fragment.core.cli_code.normalize(code) ?? ""
+    let token2 = fragment.core.form.issue(
+        session,
+        "cli-approve:$kept",
+        now_ms() - fragment.core.form.DELAY_MS - 50,
+    )
+    let form2 = "form=${url_enc(token2)}&code=${url_enc(kept)}"
+    let approved = me.raw_call(
+        "POST",
+        "${me.base_url}/cli/approve",
+        .Some(std.bytes.of_str(form2)),
+        .Some("application/x-www-form-urlencoded"),
+        .Some("fragment_session=$session"),
+        .Some(me.base_url.clone()),
+    )?
+    if !(approved.status == 200) { fail base.oops("POST /cli/approve failed: status=${approved.status} body=${approved.text}") }
+
+    let id = me.identity_of(keys)?
+    (keys, id, email)
+}
+
+pub fn FragmentClient.identity_of(me: FragmentClient, keys: fragment.nip98.Keys) -> str needs { task.All } fails { base.Oops } {
+    let mine = me.signed(keys, "GET", "/api/identities/me", .None)?
+    if !(mine.status == 200) { fail base.oops("GET /api/identities/me failed: status=${mine.status} body=${mine.text}") }
+    word_or(js.at(mine.body, "id"), "missing identity id")?
+}
+
+priv fn FragmentClient.parse_computer_models(view: std.json.Value) -> sorted.Map<str, str> {
+    let models: sorted.Map<str, str> = sorted.Map.new()
+    for (k, v) in js.members(js.at(view, "models")) {
+        if a_word(v) is .Some(s) {
+            let _ = models.insert(k.clone(), s)
+        } else if a_word(js.at(v, "model")) is .Some(s) {
+            let _ = models.insert(k.clone(), s)
+        }
+    }
+    models
+}
+
+/// The image `view` names, or `unknown`.
+priv fn image_of(view: std.json.Value) -> str {
+    let named = base.trim(js.word(view, "image"))
+    if named.is_empty() { "unknown" } else { named }
+}
+
+pub fn FragmentClient.computer_details(me: FragmentClient, keys: fragment.nip98.Keys, computer_id: str) -> (str, sorted.Map<str, str>) needs { task.All } fails { base.Oops } {
+    let r = me.signed(keys, "GET", "/api/computers/$computer_id", .None)?
+    if !(r.status == 200) { fail base.oops("GET /api/computers/$computer_id failed: ${r.status} ${r.text}") }
+    let image = image_of(r.body)
+    (image, FragmentClient.parse_computer_models(r.body))
+}
+
+/// Finds the computer hosting `agent_fragment` directly from `GET /api/computers` (`ComputerView` list),
+/// propagating lookup failures instead of silently skipping stub verification!
+pub fn FragmentClient.find_computer_for_agent(me: FragmentClient, keys: fragment.nip98.Keys, agent_fragment: str) -> Option<(str, str, sorted.Map<str, str>)> needs { task.All } fails { base.Oops } {
+    let r = me.signed(keys, "GET", "/api/computers", .None)?
+    if !(r.status == 200) { fail base.oops("GET /api/computers failed: ${r.status} ${r.text}") }
+    for comp in js.items(js.at(r.body, "computers")) {
+        let cid = a_word(js.at(comp, "computer")) ?? (a_word(js.at(comp, "id")) ?? "")
+        if cid.is_empty() {
+            continue
+        }
+        let list_has_agent = some_of(comp, "agents", { a => is_word(js.at(a, "fragment"), agent_fragment) })
+        if list_has_agent {
+            let img = image_of(comp)
+            let models = FragmentClient.parse_computer_models(comp)
+            if img != "unknown" {
+                return .Some((cid, img, models))
+            }
+            let (d_img, d_models) = me.computer_details(keys, cid)?
+            return .Some((cid, d_img, d_models))
+        }
+        // If `agents` was omitted in the list item, query the detail endpoint and propagate errors.
+        if !has_key(comp, "agents") {
+            let view = me.signed(keys, "GET", "/api/computers/$cid", .None)?
+            if !(view.status == 200) { fail base.oops("GET /api/computers/$cid failed: ${view.status} ${view.text}") }
+            let has_agent = some_of(view.body, "agents", { a => is_word(js.at(a, "fragment"), agent_fragment) })
+            if has_agent {
+                let img = image_of(view.body)
+                return .Some((cid, img, FragmentClient.parse_computer_models(view.body)))
+            }
+        }
+    }
+    .None
+}
+
+/// Provisions a fresh computer + default agent via standard Fragment APIs,
+/// writing `tier` and optional `runtime` into `agent.json`, and verifying
+/// the computer's image (refusing `stub` unless `allow_stub` is true).
+pub fn FragmentClient.provision_agent(me: FragmentClient, keys: fragment.nip98.Keys, tier: str, runtime: Option<str>, as_of_date: str, allow_stub: bool) -> (str, str, sorted.Map<str, str>, str, str, str, str) needs { task.All } fails { base.Oops } {
+    if !((tier is "cheap" | "medium" | "high")) { fail base.oops("invalid tier '$tier'; expected one of: cheap, medium, high") }
+
+    let skills = me.signed(
+        keys,
+        "POST",
+        "/api/fragments",
+        .Some(js.obj([("label", js.text("eval-skills")), ("template", js.text("skills"))])),
+    )?
+    if !(skills.status == 200) { fail base.oops("creating skills fragment failed: ${skills.status} ${skills.text}") }
+
+    let comp = me.signed(keys, "POST", "/api/computers", .Some(js.obj([])))?
+    if !(comp.status == 200) { fail base.oops("creating computer failed: ${comp.status} ${comp.text}") }
+    let computer_id = word_or(js.at(comp.body, "computer"), "missing computer id")?
+    let (image, models) = me.computer_details(keys, computer_id)?
+    ensure_verified_computer_image(image, allow_stub, "provisioned eval computer")?
+
+    let agent = me.signed(
+        keys,
+        "POST",
+        "/api/fragments",
+        .Some(js.obj([("label", js.text("kestrel-agent")), ("template", js.text("agent")), ("title", js.text("Kestrel Assistant"))])),
+    )?
+    if !(agent.status == 200) { fail base.oops("creating agent fragment failed: ${agent.status} ${agent.text}") }
+    let agent_name = word_or(js.at(agent.body, "name"), "missing agent name")?
+
+    let assigned = me.signed(
+        keys,
+        "PUT",
+        "/api/computers/$computer_id/agents/$agent_name",
+        .Some(js.obj([])),
+    )?
+    if !(assigned.status == 200) { fail base.oops("assigning agent failed: ${assigned.status} ${assigned.text}") }
+    let agent_identity = seq.find_map(js.items(js.at(assigned.body, "agents")), { x =>
+        if is_word(js.at(x, "fragment"), agent_name) { .Some(a_word(js.at(x, "identity"))) } else { .None }
+    }) ?? .None
+    let agent_identity = agent_identity ?? fail base.oops("missing assigned agent identity")
+
+    let soul = "You are a helpful team assistant for Kestrel Field Systems.\nCurrent scenario date: $as_of_date.\nBe accurate, concise, cite provenance when sources conflict, distinguish confirmed facts from unverified rumors or open requests, and be honest when information is unavailable or outside your access.\n"
+    let cfg = js.obj([("tier", js.of(tier))])
+    if runtime is .Some(rt) {
+        js.put(mut cfg, "runtime", js.of(rt))
+    }
+    let agent_json = "${std.text.from_utf8_lossy(js.pretty_bytes(cfg))}\n"
+    let files = me.signed(
+        keys,
+        "POST",
+        "/api/f/$agent_name/files",
+        .Some(js.obj([
+            ("key", js.text("eval-agent-init")),
+            ("message", js.text("initialize eval agent")),
+            ("files", js.list([js.obj([("path", js.text("SOUL.md")), ("text", js.of(soul))]), js.obj([("path", js.text("agent.json")), ("text", js.of(agent_json))])])),
+        ])),
+    )?
+    if !(files.status == 200) { fail base.oops("writing agent files failed: ${files.status} ${files.text}") }
+
+    let deploy = me.signed(keys, "POST", "/api/f/$agent_name/deploy", .Some(js.obj([])))?
+    if !(deploy.status == 200) { fail base.oops("deploying agent failed: ${deploy.status} ${deploy.text}") }
+
+    let (cfg_rt, cfg_tier) = me.read_configured_agent_config(keys, agent_name)?
+    (computer_id, image, models, agent_name, agent_identity, cfg_rt, cfg_tier)
+}
+
+/// Reads configured `runtime` and `tier` from `agent.json` (defaults match `images/hermes/boot`:
+/// runtime=`hermes`, tier=`cheap` when omitted!).
+pub fn FragmentClient.read_configured_agent_config(me: FragmentClient, keys: fragment.nip98.Keys, agent_fragment: str) -> (str, str) needs { task.All } fails { base.Oops } {
+    let r = me.signed(keys, "GET", "/api/f/$agent_fragment/file?path=agent.json", .None)?
+    if r.status != 200 {
+        return ("hermes", "cheap")
+    }
+    let parsed: std.json.Value = js.parse(r.text) ?? std.json.Value.Null
+    let runtime = a_word(js.at(parsed, "runtime")) ?? "hermes"
+    let tier = a_word(js.at(parsed, "tier")) ?? "cheap"
+    (runtime, tier)
+}

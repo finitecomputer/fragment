@@ -1,0 +1,120 @@
+/// An agent's SimpleX chat: made for its owner, and its poster there.
+namespace fragment.bridge.simplex.run
+
+/// Why an agent's SimpleX chat is not there to post in (`ensure_chat`).
+pub enum ChatNot {
+    /// Its name is a chat of someone else's (or one the agent is not in):
+    /// another name is chosen.
+    Taken,
+    /// The platform did not answer, or refused the making: tried again.
+    Made(fragment.bridge.api.ApiError),
+}
+
+/// An agent's SimpleX chat, by the name its link chose (`Saved::chat`),
+/// made for its owner unless it is there: made by that name in full (a
+/// chat titled `api::SIMPLEX_CHAT_TITLE`, the agent its maker and an editor,
+/// told so as a `joined`, so its bridge follows it at once), or, that name
+/// taken (409), the one it made before (a restart, a try again) when the
+/// agent is in it and its owner owns it, read from its members, never from
+/// a list that may lag its making. Each life makes the one name, once.
+pub fn ensure_chat(api: fragment.bridge.api.Api, agent: fragment.bridge.runtime.Agent, chat: str) needs { bridge.All } fails { ChatNot } {
+    match (try api.create_named_for(agent.fragment, agent.owner, chat, "chat", fragment.bridge.api.SIMPLEX_CHAT_TITLE)) {
+        .Ok(()) => fragment.bridge.log.event("simplex.chat_made", js.obj([("agent", js.text(agent.fragment)), ("chat", js.text(chat))])),
+        .Err(e) => {
+            if e.status() != .Some(409) {
+                fail ChatNot.Made(e)
+            }
+            match (try api.members(agent.fragment, chat)) {
+                .Ok(m) => {
+                    if !(m.any({ x => x.principal == agent.identity }) && m.any({ x => x.principal == agent.owner && x.role == "owner" })) {
+                        fail ChatNot.Taken
+                    }
+                }
+                .Err(e) => {
+                    if e.status() is .Some(403 | 404) {
+                        fail ChatNot.Taken
+                    }
+                    fail ChatNot.Made(e)
+                }
+            }
+        }
+    }
+}
+
+/// Its SimpleX chat made or found by its name (`ensure_chat`), tried every
+/// `CHAT_LOOK_MS` until it is; false once the bridge stops, or its name is
+/// someone else's (its manager told, which names another).
+fn ensure_until(api: fragment.bridge.api.Api, agent: fragment.bridge.runtime.Agent, chat: str, manager: chan.Queue<Msg>, stop: chan.Watch<bool>) -> bool needs { bridge.All } {
+    let t0 = clock.now()
+    // bounded: a try every CHAT_LOOK_MS until there, or the bridge stops
+    loop {
+        match (try ensure_chat(api, agent, chat)) {
+            .Ok(()) => return true,
+            .Err(.Taken) => {
+                let _ = tell(manager, Msg.ChatTaken { agent: agent.fragment.clone(), chat: chat.clone() })
+                return false
+            }
+            .Err(.Made(e)) => fragment.bridge.log.event("simplex.no_chat", js.obj([
+                ("agent", js.text(agent.fragment)),
+                ("chat", js.text(chat)),
+                ("error", js.text("$e")),
+                ("waitedMs", js.of(clock.now().saturating_sub(t0) / 1_000_000)),
+            ])),
+        }
+        if !rested(stop, os.ms(CHAT_LOOK_MS)) {
+            return false
+        }
+    }
+}
+
+/// One agent's poster on its SimpleX chat (`chat`): that chat made first,
+/// unless it is there (as its link is bound, so it shows in its owner's
+/// chats before anything is said), then each of its owner's messages, in
+/// order, as a relayed record there, its file uploaded first and let go
+/// once posted. A post refused (the chat deleted meanwhile, among others)
+/// has the chat made again, unless it is there, before the next.
+fn poster(api: fragment.bridge.api.Api, agent: fragment.bridge.runtime.Agent, chat: str, posts: chan.Queue<Post>, manager: chan.Queue<Msg>, stop: chan.Watch<bool>) needs { bridge.All } {
+    if !ensure_until(api, agent, chat, manager, stop) {
+        return
+    }
+    // bounded by the bridge's life: one message per pass
+    while posts.recv() is .Some(p) {
+        let text = match p.note {
+            .Some(note) => if base.trim(p.inbound.text) == "" { note.clone() } else { "${p.inbound.text}\n\n$note" },
+            .None => p.inbound.text.clone(),
+        }
+        let body = fragment.bridge.records.relayed_message(text, agent, fragment.bridge.records.VIA_SIMPLEX, [])
+        let id = fragment.bridge.records.relayed_id(agent.fragment, p.inbound.id)
+        let carried: Vec<fragment.bridge.runtime.LocalFile> = match p.file {
+            .Some(x) => [x.clone()],
+            .None => [],
+        }
+        let (sent, at) = fragment.bridge.driver.post_seq(api, chat, agent.fragment, fragment.bridge.records.CHAT, id, body, carried, .Some(p.door), fragment.bridge.limits.POST_TRIES_MAX, stop)
+        let said = js.obj([
+            ("agent", js.text(agent.fragment)),
+            ("chat", js.text(chat)),
+            ("id", js.text(id)),
+            ("kind", js.text(p.inbound.kind)),
+            ("file", js.yes(p.file.is_some())),
+        ])
+        match sent {
+            .Stopped => return,
+            // its file kept: the message is read again at the next start's
+            // catch-up (by the same id), and carried then if it can be
+            .Refused => {
+                fragment.bridge.log.event("simplex.unposted", said)
+                let _ = tell(manager, Msg.Delivered { agent: agent.fragment.clone(), item: p.inbound.item, ok: false, seq: .None })
+                if !ensure_until(api, agent, chat, manager, stop) {
+                    return
+                }
+            }
+            .Posted | .Taken => {
+                fragment.bridge.log.event("simplex.posted", said)
+                for x in carried {
+                    let _ = try files.remove_file(x.path)
+                }
+                let _ = tell(manager, Msg.Delivered { agent: agent.fragment.clone(), item: p.inbound.item, ok: true, seq: at })
+            }
+        }
+    }
+}

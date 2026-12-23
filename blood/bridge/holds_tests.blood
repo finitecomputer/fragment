@@ -1,0 +1,107 @@
+/// What the Rust asserts as it compiles (`const _: () = assert!(…)`) is a const
+/// here, `HOLDS_1` on, beside what it is about. Blood looks at a const only when
+/// something names it: these tests do, and are refused when one does not hold.
+/// Written by core/port/holds.py.
+namespace fragment.bridge.api
+
+test "its limits hold together" {
+    let _ = HOLDS_PACE
+}
+
+namespace fragment.bridge.disk
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}
+
+namespace fragment.bridge.limits
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_10
+    let _ = HOLDS_11
+    let _ = HOLDS_12
+    let _ = HOLDS_13
+    let _ = HOLDS_14
+    let _ = HOLDS_15
+    let _ = HOLDS_16
+    let _ = HOLDS_17
+    let _ = HOLDS_18
+    let _ = HOLDS_19
+    let _ = HOLDS_2
+    let _ = HOLDS_20
+    let _ = HOLDS_21
+    let _ = HOLDS_22
+    let _ = HOLDS_23
+    let _ = HOLDS_24
+    let _ = HOLDS_25
+    let _ = HOLDS_26
+    let _ = HOLDS_27
+    let _ = HOLDS_28
+    let _ = HOLDS_29
+    let _ = HOLDS_3
+    let _ = HOLDS_30
+    let _ = HOLDS_31
+    let _ = HOLDS_32
+    let _ = HOLDS_33
+    let _ = HOLDS_34
+    let _ = HOLDS_35
+    let _ = HOLDS_36
+    let _ = HOLDS_37
+    let _ = HOLDS_4
+    let _ = HOLDS_5
+    let _ = HOLDS_6
+    let _ = HOLDS_7
+    let _ = HOLDS_8
+    let _ = HOLDS_9
+}
+
+namespace fragment.bridge.moving
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}
+
+namespace fragment.bridge.ready
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}
+
+namespace fragment.bridge.screen
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}
+
+namespace fragment.bridge.screens
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}
+
+namespace fragment.bridge.simplex.link
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}
+
+namespace fragment.bridge.simplex.run
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_2
+}
+
+namespace fragment.bridge.simplex.wire
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_2
+}
+
+namespace fragment.bridge.tests.notices
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}

@@ -1,0 +1,59 @@
+/// `cargo xtask try <template> [name]`: a scratch app on the running dev
+/// stack.
+namespace fragment.xtask
+
+/// How long dev's port may take to answer.
+priv const CONNECT_WAIT_S: u64 = 5
+
+/// The templates `try` scaffolds.
+pub const TRY_TEMPLATES: [str; 4] = ["todo", "inbox", "notes", "doc"]
+
+pub fn try_template(args: [str]) needs { task.All } fails { base.Oops } {
+    let tpl = if args.is_empty() { "" } else { args[0].clone() }
+    if !seq.has(TRY_TEMPLATES, tpl) {
+        fail base.oops("usage: cargo xtask try <${std.text.join(TRY_TEMPLATES.to_vec(), "|")}> [name]")
+    }
+    match (try net.connect("127.0.0.1", DEV_PORT, clock.after(os.secs(CONNECT_WAIT_S)))) {
+        .Ok(stream) => stream.close(),
+        .Err(_) => fail base.oops("nothing answers on :$DEV_PORT: start `cargo xtask dev` in another terminal, wait for `ready`, then try again"),
+    }
+    let root = fragment.devstack.repo_root()
+    run(fragment.devstack.outside_cargo("cargo").args(["build", "--quiet", "--manifest-path"]).arg(paths.join(root, "Cargo.toml")).args(["-p", "fragment-cli"]))?
+    let cli = paths.join(root, "target/debug/fragment")
+    let host = "http://127.0.0.1:$DEV_PORT"
+    let name = if args.len() > 1 { args[1].clone() } else { "$tpl-${fragment.devstack.random_hex(2)}" }
+    let dir = paths.join(root, "target/devstack/try")
+    sh.create_dir_all(dir)?
+    // your CLI key must be a person's on the dev fleet (phase 4: people sign in)
+    let who = sh.output(proc.Command.new(cli).args(["whoami"]).env("FRAGMENT_HOST", host))?
+    if !who.status.success() {
+        fail base.oops("your CLI key is no one's on the dev stack yet. Once:\n  FRAGMENT_HOST=$host $cli login\n(the dev stack signs in through the WorkOS fake: any email)")
+    }
+    let out = sh.output(proc.Command.new(cli).args(["init", name.clone(), "--template", tpl.clone()]).env("FRAGMENT_HOST", host).current_dir(dir))?
+    let text = sh.text(out.stdout)
+    sh.print("$text")
+    std.sys.Stdio.write_err_bytes(out.stderr) catch { e => fail base.oops("$e") }
+    if !out.status.success() {
+        fail base.oops("fragment init failed (a name already taken? pass another: cargo xtask try $tpl <name>)")
+    }
+    let alias = "alias fragment='FRAGMENT_HOST=$host $cli'"
+    os.line("\nnext:")
+    os.line("  open it      ${line(text, "share link:")}")
+    if tpl == "inbox" {
+        let hook = line(text, "webhook URL:")
+        os.line("  post to it   curl -s -X POST '$hook' -H 'content-type: application/json' -d '{\"payload\":{\"text\":\"hi\"}}'")
+        os.line("  or a page    curl -s -X POST '$hook' -H 'content-type: application/json' -d '{\"payload\":{\"url\":\"https://example.com\"}}'")
+    }
+    os.line("  the CLI      $alias")
+    let query = if tpl == "doc" { "notes" } else { "list" }
+    os.line("               fragment runs $name | fragment channel $name | fragment call $name $query")
+    os.line("  change it    edit ${paths.join(dir, name)}, then: fragment deploy $name --dir ${paths.join(dir, name)}")
+}
+
+/// What the command's output says after `prefix`; nothing where no line does.
+priv fn line(text: str, prefix: str) -> str {
+    for l in text.lines() {
+        if (try l.strip_prefix(prefix)) is .Ok(rest) { return base.trim(rest).clone() }
+    }
+    ""
+}

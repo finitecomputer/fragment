@@ -1,0 +1,12 @@
+/// A build of the cell's ledger and search index alone, run beside the
+/// Rust's own: see main.blood.
+Package {
+    name: "fragment.cell_sides",
+    caps: [],
+    ffi: Ffi { symbols: ["cell_worker", "LedgerCell", "SearchIndexCell", "w_*"] },
+    deps: [
+        Dep { name: "fragment.base", source: .Path { path: "../base" } },
+        Dep { name: "fragment.cell", source: .Path { path: "../cell" }, allow_ffi: true },
+        Dep { name: "fragment.worker", source: .Path { path: "../worker" }, allow_ffi: true },
+    ],
+}

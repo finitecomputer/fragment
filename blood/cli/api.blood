@@ -1,0 +1,840 @@
+namespace fragment.cli.api
+
+// Thin blocking HTTP client that signs every request with NIP-98, and the
+// CLI's error codes: every answer is decoded at this door, a refusal from
+// the platform's `ErrorBody` and a success into its fragment_proto type.
+
+/// The CLI's stable error codes: `error.code` in the `--json` envelope,
+/// which agents match on (listed in GUIDE.md), each with what to do next.
+@derive(Copy, Eq)
+pub enum Code {
+    InvalidUsage,
+    InvalidRequest,
+    AuthFailed,
+    Forbidden,
+    NotFound,
+    NameTaken,
+    Conflict,
+    ConflictingBody,
+    TooLarge,
+    AppFailed,
+    RateLimited,
+    BudgetUsedUp,
+    StorageFull,
+    Unavailable,
+    OutcomeUnknown,
+    ServerError,
+}
+
+pub const Code.ALL: [Code; 16] = [
+    Code.InvalidUsage,
+    Code.InvalidRequest,
+    Code.AuthFailed,
+    Code.Forbidden,
+    Code.NotFound,
+    Code.NameTaken,
+    Code.Conflict,
+    Code.ConflictingBody,
+    Code.TooLarge,
+    Code.AppFailed,
+    Code.RateLimited,
+    Code.BudgetUsedUp,
+    Code.StorageFull,
+    Code.Unavailable,
+    Code.OutcomeUnknown,
+    Code.ServerError,
+]
+
+/// The code for each refusal the platform names. The match is
+/// exhaustive: a new `ErrorCode` does not compile until the CLI says
+/// what it means to an agent.
+pub fn Code.of(error: fragment.proto.ErrorCode) -> Code {
+    match error {
+        .InvalidRequest => Code.InvalidRequest,
+        .Unauthenticated => Code.AuthFailed,
+        .Forbidden | .NotConnected => Code.Forbidden,
+        .NotFound | .UnknownOperation | .NoCode => Code.NotFound,
+        .AlreadyExists => Code.NameTaken,
+        .ConflictingBody => Code.ConflictingBody,
+        // a write's precondition went stale (a search source's revision)
+        .Conflict => Code.Conflict,
+        .TooLarge => Code.TooLarge,
+        .AppFailed => Code.AppFailed,
+        .RateLimited => Code.RateLimited,
+        .BudgetUsedUp => Code.BudgetUsedUp,
+        .StorageFull => Code.StorageFull,
+        // the platform's own object refuses its schema: nothing an agent can fix
+        .HostFailed | .SchemaRefused => Code.ServerError,
+        // a deploy going out: the same call again in a few seconds
+        .UpstreamFailed | .RegistryUnavailable | .NodeFull | .WontWake | .Deploying => Code.Unavailable,
+    }
+}
+
+/// The code an answer's status alone names, for an answer that is not
+/// the platform's (a proxy's page): the statuses whose meaning does not
+/// depend on who answered. A 409 names no conflict the CLI can act on.
+pub fn Code.of_status(status: u16) -> Code {
+    match status {
+        401 => Code.AuthFailed,
+        403 => Code.Forbidden,
+        404 => Code.NotFound,
+        413 => Code.TooLarge,
+        429 => Code.RateLimited,
+        n if n >= 502 && n <= 504 => Code.Unavailable,
+        _ => Code.ServerError,
+    }
+}
+
+pub fn Code.as_str(move me: Code) -> str {
+    match me {
+        .InvalidUsage => "invalid_usage",
+        .InvalidRequest => "invalid_request",
+        .AuthFailed => "auth_failed",
+        .Forbidden => "forbidden",
+        .NotFound => "not_found",
+        .NameTaken => "name_taken",
+        .Conflict => "conflict",
+        .ConflictingBody => "conflicting_body",
+        .TooLarge => "too_large",
+        .AppFailed => "app_failed",
+        .RateLimited => "rate_limited",
+        .BudgetUsedUp => "budget_used_up",
+        .StorageFull => "storage_full",
+        .Unavailable => "unavailable",
+        .OutcomeUnknown => "outcome_unknown",
+        .ServerError => "server_error",
+    }
+}
+
+/// What to do next.
+pub fn Code.hint(move me: Code) -> str {
+    match me {
+        .InvalidUsage => "see `fragment --help`",
+        .InvalidRequest => "the host refused the request for the reason in the message: fix it, then send it again",
+        .AuthFailed => "run `fragment login`, or point at another host with --host / `fragment host <url>`",
+        .Forbidden => "the message says why: your identity lacks a role here (ask the owner to add you: `fragment members add <name> <your email>`), or your plan does not allow it (a guest makes no fragments: `fragment ledger` shows your plan)",
+        .NotFound => "check the fragment's name with `fragment list`, and a call's operation with `fragment status <name>` (code.operations)",
+        .NameTaken => "it exists already, as the message says: choose another name, or remove the existing fragment with `fragment rm <name>`; a key someone holds, or one revoked, cannot be added again",
+        .Conflict => "re-sync (`fragment sync`) and reapply your change",
+        .ConflictingBody => "that operation id already ran with another input: use a new --id for a new action (the same id and input replay)",
+        .TooLarge => "see the limit in the message; files of 1 MiB and up sync as blobs",
+        .AppFailed => "the app's code refused or threw (the message says why): see `fragment events <name>` and `fragment runs <name>`",
+        .RateLimited => "back off and retry shortly",
+        .BudgetUsedUp => "the payer's ledger refused it (no credit, a fragment's cap, or read-only past the overdraft): `fragment ledger` shows why; replay a held run after a top-up or next month",
+        .StorageFull => "the app's database is at its cap and the change was rolled back: delete data before writing more",
+        .Unavailable => "usually transient; retrying is safe",
+        .OutcomeUnknown => "the change may have been applied: check (`fragment status`, `fragment list`, `fragment events`) before repeating it",
+        .ServerError => "see `fragment events <name>` if it persists",
+    }
+}
+
+/// The process's exit status for a failure with this code.
+pub fn Code.exit_status(move me: Code) -> i32 {
+    match me {
+        .InvalidUsage => 2,
+        _ => 1,
+    }
+}
+
+/// An error carrying a stable machine code (surfaced in the `--json`
+/// envelope as `error.code`). Display is the plain human message.
+pub struct CodedError {
+    pub code: Code,
+    pub msg: str,
+}
+impl Show for CodedError {
+    fn show(me: Self, mut out: str) {
+        out.push(me.msg)
+    }
+}
+
+/// Every request may take this long, plus the time its body takes at
+/// [`UPLOAD_BYTES_PER_S_MIN`]: a fixed total timeout (reqwest's default is
+/// 30 s, and it covers the upload) meant no upload over 30 s ever landed.
+pub const REQUEST_TIMEOUT_BASE: u64 = os.secs(30)
+/// The slowest link an upload is promised to finish on (256 kbit/s).
+pub const UPLOAD_BYTES_PER_S_MIN: u64 = 32 * 1024
+/// How long a connection may take to open.
+pub const CONNECT_TIMEOUT: u64 = os.secs(15)
+/// Attempts per request (the first and two retries), where a retry is allowed.
+pub const REQUEST_ATTEMPTS: u32 = 3
+
+/// The time a request carrying `bytes` (up, or down when the size is
+/// known) may take.
+pub fn timeout_for(bytes: u64) -> u64 {
+    REQUEST_TIMEOUT_BASE + os.secs(bytes / UPLOAD_BYTES_PER_S_MIN)
+}
+
+/// Whether a request that may have reached the server can be sent again.
+@derive(Copy, Eq)
+pub enum Replay {
+    /// GET, HEAD, and a PUT to a content address: sending it twice does
+    /// what sending it once does, so any transport failure is retried.
+    Safe,
+    /// A write that carries its own idempotency id (an operation call):
+    /// the server answers a repeat of the id with the first call's answer,
+    /// so it is retried like a read. When every try failed and one reached
+    /// the server, the write may have been applied: the outcome is unknown,
+    /// and a retry with the same id finds out.
+    ById,
+    /// Everything else is resent only when the connection never opened. A
+    /// request that reached the server may have been applied, and sending
+    /// it again turned a commit whose answer was lost into a 409 and a
+    /// conflict copy of your own bytes, and a create into "name taken" for
+    /// your own new fragment.
+    ConnectOnly,
+}
+
+pub fn Replay.of(method: str) -> Replay {
+    match method {
+        "GET" | "HEAD" => Replay.Safe,
+        _ => Replay.ConnectOnly,
+    }
+}
+
+/// Whether this failure of one attempt may be retried.
+pub fn Replay.allows_retry(move me: Replay, connection_opened: bool) -> bool {
+    match me {
+        .Safe | .ById => true,
+        .ConnectOnly => !connection_opened,
+    }
+}
+
+/// What a request's NIP-98 signature binds besides its method and URL.
+@derive(Copy, Eq)
+pub enum Signed {
+    /// The body, by its hash (the `payload` tag): the host reads it whole.
+    Body,
+    /// The URL alone: a blob's bytes stream past the router, and its URL
+    /// names their hash, which the fragment checks as they arrive. The
+    /// router holds no body to hash, so a payload tag would add nothing
+    /// (the host takes one that names the URL's hash, as older CLIs sent).
+    Url,
+}
+
+/// Who signs a request: this machine's key, or, inside a computer, the
+/// computer's API egress, as one of its agents (docs/computers.md): the
+/// request names the agent (`x-fragment-agent`) and the egress signs it, so
+/// nothing here holds a key.
+pub enum Signer {
+    Key(fragment.cli.auth.Identity),
+    Agent(AgentMode),
+}
+
+/// The agent mode: the agent fragment the egress signs as, and the person it
+/// acts for (`for`), on the routes that honor it (`honors_for`).
+@derive(Eq)
+pub struct AgentMode {
+    pub agent: str,
+    pub acting_for: Option<str>,
+}
+
+/// The header that names the agent a request acts as.
+pub const AGENT_HEADER: str = "x-fragment-agent"
+
+/// Whether an agent names its owner in `for` on `method path`: where the
+/// platform honors it (`fragment_core::mandate::honors_for`, the egress's
+/// one list), and a fragment's own routes at `/f/…` (its live socket),
+/// which its egress takes as it came. It says what the call is for; the
+/// egress says whose it may be (cell/src/runs_on.rs `asked`).
+pub fn honors_for(method: str, path: str) -> bool {
+    fragment.core.mandate.honors_for(method, path) || path.starts_with("/f/")
+}
+
+pub fn Signer.from_identity(id: fragment.cli.auth.Identity) -> Signer {
+    Signer.Key(id.clone())
+}
+
+/// The path as sent with `method`: an agent acting for someone names
+/// them in `for` on the routes that honor it.
+pub fn Signer.path(me: Signer, method: str, path: str) -> str {
+    match me {
+        .Agent(AgentMode { acting_for: .Some(who), .. }) if honors_for(method, path) => {
+            let sep = if path.contains("?") { "&" } else { "?" }
+            "$path${sep}for=${encode_q(who)}"
+        }
+        _ => "$path",
+    }
+}
+
+/// The header that says who sends `method url` with `body`: a NIP-98
+/// signature by the key, or the agent's name for the egress to sign.
+pub fn Signer.header(me: Signer, method: str, url: str, body: [u8]) -> (str, str) needs { fcli.All } {
+    match me {
+        .Key(id) => ("authorization", id.nip98_header(method, url, body)),
+        .Agent(mode) => (AGENT_HEADER, mode.agent.clone()),
+    }
+}
+
+/// Who a client signs as: an identity's key, or a `Signer` whole (Rust's
+/// `impl Into<Signer>`).
+pub trait Signs {
+    fn signer(x: Self) -> Signer;
+}
+impl Signs for Signer { fn signer(x: Signer) -> Signer { x.clone() } }
+impl Signs for fragment.cli.auth.Identity { fn signer(x: fragment.cli.auth.Identity) -> Signer { Signer.Key(x.clone()) } }
+
+/// The host, and who signs. Its HTTP client and the full names bare
+/// labels resolved to (`fragment`), this run's, are the process's own
+/// (`fcli.State`), so this is plain data.
+pub struct Client {
+    pub host: str,
+    pub signer: Signer,
+    /// `-v`: one stderr line per signed request
+    pub verbose: bool,
+}
+
+pub struct Resp {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub fragment_ref: Option<str>,
+}
+
+pub fn Resp.ok(me: Resp) -> bool {
+    me.status >= 200 && me.status < 300
+}
+
+/// The host's refusal, as its `ErrorBody` names it. An answer that is
+/// not one (a proxy's page, say) says only its status, and the status
+/// alone names what it can (`Code::of_status`).
+pub fn Resp.refusal(me: Resp) -> CodedError {
+    assert !me.ok() // a refusal is an answer outside 2xx
+    match (try js.decode_bytes<fragment.proto.ErrorBody>(me.body)) {
+        .Ok(e) => CodedError { code: Code.of(e.error), msg: "http ${me.status}: ${e.message}" },
+        .Err(_) => {
+            let code = Code.of_status(me.status)
+            let text = base.first_chars(std.text.from_utf8_lossy(me.body), 200)
+            CodedError { code, msg: "http ${me.status} (not the platform's answer): $text" }
+        }
+    }
+}
+
+/// What the CLI calls itself to a host: its name, version, and system.
+pub fn user_agent() -> str needs { task.All } {
+    "fragment-cli/${fragment.cli.VERSION} (${fcli.system()}; ${system.arch()})"
+}
+
+pub fn Client.new<S: Signs>(host: str, signer: S) -> Client {
+    Client { host: base.trim_end(host, "/"), signer: S.signer(signer), verbose: false }
+}
+
+/// The fragment `name` names: itself, named in full (`todo--k3x9`), or
+/// for a bare label (`todo`), the one fragment of the caller's list
+/// with it (their own, among several), asked once a run. The platform
+/// names fragments in full only (decision 47).
+pub fn Client.fragment(me: Client, name: str) -> str needs { fcli.All } fails { fcli.Error } {
+    if fragment.proto.valid_fragment_name(name) || !fragment.proto.valid_label(name) {
+        return name.clone()
+    }
+    let key = me.name_key(name)
+    if fcli.look({ s => s.names.with({ mut n => (try n.get(key)).ok() }) }) is .Some(full) {
+        return full
+    }
+    let list: fragment.proto.FragmentList = me.call_as(me.get("/api/fragments")?)?
+    let full = resolve_label(name, list.fragments) catch { e => fail fcli.coded(Code.NotFound, e.whole()) }
+    fcli.look({ s => s.names.with({ mut n => {
+        let _ = n.insert(key.clone(), full.clone())
+    } }) })
+    full
+}
+
+/// A label's place among the names the process has resolved: each host's
+/// and signer's apart.
+priv fn Client.name_key(me: Client, label: str) -> str {
+    let who = match me.signer {
+        .Key(id) => id.pubkey_hex(),
+        .Agent(mode) => "${mode.agent} ${mode.acting_for ?? ""}",
+    }
+    "${me.host}\n$who\n$label"
+}
+
+/// `path` with the fragment it names (`/api/f/<name>/…`) in full.
+priv fn Client.resolved(me: Client, path: str) -> str needs { fcli.All } fails { fcli.Error } {
+    if !path.starts_with("/api/f/") {
+        return path.clone()
+    }
+    let rest = path["/api/f/".len()..]
+    let end = base.find_where(rest, { c => c == '/' || c == '?' }) ?? rest.len()
+    let full = me.fragment(rest[..end].clone())?
+    "/api/f/$full${rest[end..]}"
+}
+
+/// This machine's key, or a usage error: an agent holds none (its
+/// computer's egress signs for it).
+pub fn Client.key(me: Client) -> fragment.cli.auth.Identity fails { fcli.Error } {
+    match me.signer {
+        .Key(id) => id.clone(),
+        .Agent(mode) => fail fcli.coded(Code.InvalidUsage, "${mode.agent} is an agent and holds no key: its computer signs each request as it (FRAGMENT_AS_AGENT), so keys and logins are its owner's to manage"),
+    }
+}
+
+/// The agent mode, when this client acts as an agent.
+pub fn Client.agent(me: Client) -> Option<AgentMode> {
+    match me.signer {
+        .Agent(mode) => .Some(mode.clone()),
+        .Key(_) => .None,
+    }
+}
+
+/// The writer this client's commits name (a conflict copy's suffix): its
+/// key's first 8 hex, or an agent's name's hash's.
+pub fn Client.writer_id(me: Client) -> str {
+    match me.signer {
+        .Key(id) => id.pubkey_hex()[..8].clone(),
+        .Agent(mode) => std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(mode.agent))[..4]),
+    }
+}
+
+/// The URL a `method` request to `path` goes to (with `for`, as an
+/// agent acting for someone on a route that honors it).
+pub fn Client.url(me: Client, method: str, path: str) -> str {
+    "${me.host}${me.signer.path(method, path)}"
+}
+
+priv fn Client.request(me: Client, method: str, path: str, body: [u8]) -> Resp needs { fcli.All } fails { fcli.Error } {
+    me.send(method, path, body, Replay.of(method), Signed.Body, timeout_for(body.len()), .None)?
+}
+
+/// One signed request, retried within [`REQUEST_ATTEMPTS`] as `replay`
+/// allows (`send_retrying`); `content_type` names the body's type, when
+/// it has one.
+priv fn Client.send(me: Client, method: str, path: str, body: [u8], replay: Replay, signed: Signed, timeout: u64, content_type: Option<str>) -> Resp needs { fcli.All } fails { fcli.Error } {
+    let path = me.resolved(path)?
+    let url = me.url(method, path)
+    let what = "$method $path"
+    let web = fcli.web()
+    // a blob's URL names its bytes' hash: its signature binds no body
+    let bound: [u8] = if signed is .Body { body } else { b"" }
+    let sent = try send_retrying(web, { => me.asks(method, url, bound, timeout, content_type) }, body, replay, if me.verbose { .Some(what.clone()) } else { .None })
+    web.free()
+    let host = me.host
+    match move sent {
+        .Ok(w) => Resp { status: w.status, body: w.body.clone(), fragment_ref: w.headers.get("x-fragment-ref") },
+        .Err(.Unbuilt(e)) => fail fcli.within(e, "building the request"),
+        // the request may have been applied: say so, and never send it again blind
+        .Err(.Unknown(e)) => fail fcli.coded(Code.OutcomeUnknown, "$what: the request may have reached $host, but its answer was lost ($e); it may have been applied, so check before repeating it"),
+        .Err(.Exhausted { last, reached }) => {
+            if reached && replay is .ById {
+                fail fcli.coded(Code.OutcomeUnknown, "$what: $REQUEST_ATTEMPTS tries reached $host or may have, and none got an answer ($last); it may have been applied")
+            }
+            // every attempt failed: surface the last error with its cause — a
+            // bare "failed after retries" turned a host dropping large bodies
+            // into a silent 90s mystery
+            fail fcli.coded(Code.Unavailable, "request failed after retries ($host unreachable, or it dropped the connection mid-body — check the request size): $last")
+        }
+    }
+}
+
+/// One attempt's head, signed now: `payload` is what its signature binds.
+priv fn Client.asks(me: Client, method: str, url: str, payload: [u8], timeout: u64, content_type: Option<str>) -> http.Ask needs { fcli.All } {
+    let (header, value) = me.signer.header(method, url, payload)
+    let req = http.ask(method, url).header(header, value).per_call(timeout)
+    if content_type is .Some(t) { req.header("content-type", t) } else { req }
+}
+
+pub fn Client.get(me: Client, path: str) -> Resp needs { fcli.All } fails { fcli.Error } {
+    me.request("GET", path, [])?
+}
+pub fn Client.post_json<V: std.Json>(me: Client, path: str, v: V) -> Resp needs { fcli.All } fails { fcli.Error } {
+    me.request("POST", path, js.bytes_of(v))?
+}
+/// A bounded slow operation, such as icon generation. It retains the
+/// normal non-idempotent POST retry policy.
+pub fn Client.post_json_with_timeout<V: std.Json>(me: Client, path: str, v: V, timeout: u64) -> Resp needs { fcli.All } fails { fcli.Error } {
+    me.send("POST", path, js.bytes_of(v), Replay.ConnectOnly, Signed.Body, timeout, .None)?
+}
+/// A POST whose body carries its idempotency id (an operation call):
+/// retried like a read (`Replay::ById`).
+pub fn Client.post_json_by_id<V: std.Json>(me: Client, path: str, v: V) -> Resp needs { fcli.All } fails { fcli.Error } {
+    let body = js.bytes_of(v)
+    me.send("POST", path, body, Replay.ById, Signed.Body, timeout_for(body.len()), .None)?
+}
+/// `post_json_by_id` for a call the server may take up to `timeout` to
+/// answer (a wipe's: `fragment_core::wipe::CALL_ANSWER_MS`).
+pub fn Client.post_json_by_id_within<V: std.Json>(me: Client, path: str, v: V, timeout: u64) -> Resp needs { fcli.All } fails { fcli.Error } {
+    me.send("POST", path, js.bytes_of(v), Replay.ById, Signed.Body, timeout, .None)?
+}
+pub fn Client.put_json<V: std.Json>(me: Client, path: str, v: V) -> Resp needs { fcli.All } fails { fcli.Error } {
+    me.request("PUT", path, js.bytes_of(v))?
+}
+pub fn Client.put_bytes(me: Client, path: str, bytes: [u8]) -> Resp needs { fcli.All } fails { fcli.Error } {
+    me.request("PUT", path, bytes)?
+}
+/// A PUT to a content address (a blob named by its bytes' hash): safe
+/// to send again whatever became of the first, and signed over its URL;
+/// `content_type` is what a page reading it gets (`__blob`).
+pub fn Client.put_blob(me: Client, path: str, bytes: [u8], content_type: Option<str>) -> Resp needs { fcli.All } fails { fcli.Error } {
+    me.send("PUT", path, bytes, Replay.Safe, Signed.Url, timeout_for(bytes.len()), content_type)?
+}
+/// A GET whose answer is known to be about `bytes` long (a blob), given
+/// the time that takes.
+pub fn Client.get_sized(me: Client, path: str, bytes: u64) -> Resp needs { fcli.All } fails { fcli.Error } {
+    me.send("GET", path, [], Replay.Safe, Signed.Body, timeout_for(bytes), .None)?
+}
+/// A POST that does the same however often it is sent (a copy into a
+/// content address): retried as a read is.
+pub fn Client.post_safe(me: Client, path: str, bytes: u64) -> Resp needs { fcli.All } fails { fcli.Error } {
+    me.send("POST", path, [], Replay.Safe, Signed.Body, timeout_for(bytes), .None)?
+}
+
+/// A refusal's body, at most, where the answer is not read whole.
+priv const REFUSAL_MAX_BYTES: u64 = 64 * 1024
+
+/// What one try of a range came to.
+priv enum Ranged {
+    Got(Vec<u8>),
+    Refused(fcli.Error),
+    /// Lost on the way: tried again.
+    Lost(str),
+}
+
+/// `len` bytes of what `path` answers, from `offset` (a `Range` the
+/// answer must honor whole, 206 with a matching `Content-Range`), or its
+/// refusal. Checks status, `Content-Range`, and `Content-Length` before
+/// reading body bytes, and caps reads at `len + 1` bytes so a server
+/// ignoring `Range` (e.g. answering 200 with a multi-gigabyte stage) can
+/// never be buffered into memory (FIN-555).
+pub fn Client.get_range(me: Client, path: str, offset: u64, len: u64) -> Vec<u8> needs { fcli.All } fails { fcli.Error } {
+    assert len > 0 // a range holds a byte
+    let end = (offset.checked_add(len - 1) ?? fail fcli.oops("$path: range overflow at $offset+$len"))
+    let range = "bytes=$offset-$end"
+    let resolved = me.resolved(path)?
+    let url = me.url("GET", resolved)
+    let what = "GET $resolved ($range)"
+    let last: Option<str> = .None
+    for attempt in 0..REQUEST_ATTEMPTS {
+        if attempt > 0 {
+            fcli.sleep(os.ms(300 * attempt.to_u64()))
+        }
+        let t0 = os.Instant.now()
+        let web = fcli.web()
+        let sent = try web.send(me.asks("GET", url, [], timeout_for(len), .None).header("range", range))
+        web.free()
+        let tried = match move sent {
+            .Ok(resp) => {
+                fragment.cli.notice.heard(http_host(resp.url), resp.headers.get("x-fragment-cli"))
+                if me.verbose {
+                    os.warn("$what -> ${resp.status} (${t0.elapsed_ms()}ms [retries=$attempt])")
+                }
+                let tried = one_range(mut resp, path, range, offset, end, len)
+                resp.free()
+                tried
+            }
+            .Err(e) => {
+                if e.why is .Malformed {
+                    fail fcli.within(e, "building the request")
+                }
+                Ranged.Lost("$e")
+            }
+        }
+        match move tried {
+            .Got(body) => return body,
+            .Refused(e) => fail e,
+            .Lost(why) => {
+                if me.verbose {
+                    os.warn("$what -> retry after error (${t0.elapsed_ms()}ms [retries=$attempt])")
+                }
+                last = .Some(why)
+            }
+        }
+    }
+    fail fcli.coded(Code.Unavailable, "request failed after retries (${me.host} unreachable, or it dropped the connection mid-body — check the request size): ${last ?? "no error recorded"}")
+}
+
+priv fn one_range(mut resp: http.Answer, path: str, range: str, offset: u64, end: u64, len: u64) -> Ranged needs { fcli.All } {
+    let status = resp.status
+    if !(status >= 200 && status < 300) {
+        return match (try head_of(mut resp, REFUSAL_MAX_BYTES)) {
+            .Ok(body) => Ranged.Refused(fcli.own(Resp { status, body, fragment_ref: .None }.refusal()).context("$path, $range")),
+            .Err(_) => Ranged.Lost(BODY),
+        }
+    }
+    if status != 206 {
+        return Ranged.Refused(fcli.oops("$path, $range: answered $status, not 206 Partial Content"))
+    }
+    let content_range = resp.headers.get("content-range")
+    if !(content_range is .Some(cr) && valid_content_range(cr, offset, end)) {
+        return Ranged.Refused(fcli.oops("$path, $range: answered 206 with content-range ${fcli.debug(content_range)}, not bytes $offset-$end/*"))
+    }
+    let stated = resp.headers.get("content-length").and_then({ move n => (try ints.u64_radix(n, 10)).ok() })
+    if stated is .Some(cl) && cl != len {
+        return Ranged.Refused(fcli.oops("$path, $range: answered 206 with content-length $cl, not $len"))
+    }
+    match (try head_of(mut resp, len.saturating_add(1))) {
+        .Ok(body) => {
+            if body.len() != len {
+                return Ranged.Refused(fcli.oops("$path, $range: answered 206 with ${body.len()} bytes, not $len"))
+            }
+            Ranged.Got(body)
+        }
+        .Err(_) => Ranged.Lost(BODY),
+    }
+}
+
+/// An answer's first `most` bytes: `take(most).read_to_end`.
+priv fn head_of(mut resp: http.Answer, most: u64) -> Vec<u8> needs { fcli.All } fails { http.Error } {
+    let (body, piece): (Vec<u8>, Vec<u8>) = ([], Vec.filled(PIECE_BYTES, 0))
+    while body.len() < most {
+        let want = std.num.min(most - body.len(), PIECE_BYTES)
+        let n = resp.read(mut piece[..want])?
+        if n == 0 {
+            break
+        }
+        body.push_bytes(piece[..n])
+    }
+    body
+}
+
+/// What reqwest says of a body that broke off as it was read in pieces.
+priv const BODY: str = "request or response body error"
+
+/// The error of a download that broke off: `copy_to`'s, which says so of
+/// the copying and of the reading.
+fn broke_off(e: http.Error, path: str) -> fcli.Error {
+    let read = http.Error { why: e.why, says: BODY, cause: e.cause.clone() }
+    fcli.own(read).context(BODY).context("GET $path: the download broke off")
+}
+
+/// Read or written at once, of a body that goes by in pieces.
+pub const PIECE_BYTES: u64 = 64 * 1024
+
+/// A signed GET whose answer goes to `to` as it arrives (an export's
+/// archive, which may be tens of gigabytes), never held whole, given
+/// the time its `bytes` take: its bytes. A refusal is read whole, as
+/// any other's is.
+pub fn Client.download(me: Client, path: str, to: str, bytes: u64) -> u64 needs { fcli.All } fails { fcli.Error } {
+    let resp = me.downloading(path, bytes)?
+    defer { resp.free() }
+    let file = files.create(to) catch { e => fail fcli.within(e, "writing $to") }
+    defer { file.close() }
+    let (n, piece) = (0u64, Vec.filled(PIECE_BYTES, 0u8))
+    loop {
+        let got = resp.read(mut piece) catch { e => fail broke_off(e, path) }
+        if got == 0 {
+            return n
+        }
+        file.write_all(piece[..got]) catch { e => fail fcli.own(e).context(BODY).context("GET $path: the download broke off") }
+        n += got
+    }
+}
+
+/// `download`'s answer in pieces, each given to `piece` as it arrives
+/// (`fragment offload`'s checks hash them), never held whole: its bytes.
+@inline pub fn Client.download_into(me: Client, path: str, bytes: u64, piece: |[u8]| -> ()) -> u64 needs { fcli.All } fails { fcli.Error } {
+    let resp = me.downloading(path, bytes)?
+    defer { resp.free() }
+    let (n, held) = (0u64, Vec.filled(PIECE_BYTES, 0u8))
+    loop {
+        let got = resp.read(mut held) catch { e => fail broke_off(e, path) }
+        if got == 0 {
+            break
+        }
+        piece(held[..got])
+        n += got
+    }
+    n
+}
+
+/// A signed GET's answer once it is a success, its body still to come:
+/// `free()` it.
+pub fn Client.downloading(me: Client, path: str, bytes: u64) -> http.Answer needs { fcli.All } fails { fcli.Error } {
+    let url = me.url("GET", path)
+    if me.verbose {
+        os.warn("GET $path")
+    }
+    let web = fcli.web()
+    let sent = try web.send(me.asks("GET", url, [], timeout_for(bytes), .None))
+    web.free()
+    let resp = match move sent {
+        .Ok(resp) => resp,
+        .Err(e) => fail fcli.within(e, "GET $path"),
+    }
+    if resp.status >= 200 && resp.status < 300 {
+        return resp
+    }
+    let (status, body) = (resp.status, (try resp.body(WHOLE)).ok() ?? [])
+    resp.free()
+    fail fcli.own(Resp { status, body, fragment_ref: .None }.refusal())
+}
+pub fn Client.head(me: Client, path: str) -> Resp needs { fcli.All } fails { fcli.Error } {
+    me.request("HEAD", path, [])?
+}
+pub fn Client.delete(me: Client, path: str) -> Resp needs { fcli.All } fails { fcli.Error } {
+    me.request("DELETE", path, [])?
+}
+
+/// An answer decoded at the door: a success into `T` (its
+/// fragment_proto type), a refusal into its code (`CodedError`).
+pub fn Client.call_as<T: std.Json>(_me: Client, resp: Resp) -> T fails { fcli.Error } {
+    if !resp.ok() {
+        fail fcli.own(resp.refusal())
+    }
+    // Rust names the type it wanted here; Blood has no names of types.
+    js.decode_bytes<T>(resp.body) catch { e => fail fcli.coded(Code.ServerError, "the host's answer is not what was asked for: ${js.says(e)} (is this CLI older or newer than the host?)") }
+}
+
+/// `call_as` for an answer fragment_proto has no type for.
+pub fn Client.call(me: Client, resp: Resp) -> std.json.Value fails { fcli.Error } {
+    // The members in serde_json's order, not in the answer's own.
+    js.sorted(me.call_as<std.json.Value>(resp)?)
+}
+
+/// How every try of a request failed.
+pub enum Failed {
+    /// it could not be built, so it never left
+    Unbuilt(http.Error),
+    /// it may have reached the server, and its `Replay` forbids another try
+    Unknown(http.Error),
+    /// every try failed, and `reached`: one may have reached the server
+    Exhausted { last: str, reached: bool },
+}
+
+/// The fragment a bare `label` names on a list: the one with it, or of
+/// several, the one the caller owns; anything else says what to name.
+pub fn resolve_label(label: str, listed: [fragment.proto.ListedFragment]) -> str fails { fcli.Error } {
+    let with: Vec<fragment.proto.ListedFragment> = listed.to_vec().filter({ f => fragment.proto.split_fragment_name(f.name) is .Some((l, _)) && l == label })
+    let owned: Vec<fragment.proto.ListedFragment> = with.filter({ f => f.role == fragment.proto.Role.Owner })
+    if with.len() == 1 {
+        with[0].name.clone()
+    } else if owned.len() == 1 {
+        owned[0].name.clone()
+    } else if with.is_empty() {
+        fail fcli.oops("no fragment labelled $label on your list (`fragment list` names each in full)")
+    } else {
+        fail fcli.oops("$label could be any of ${std.text.join(with.map({ f => f.name.clone() }), ", ")}: name one in full")
+    }
+}
+
+/// An answer read whole has no bound of its own, as in the Rust.
+pub const WHOLE: u64 = 1 << 62
+
+/// A body from here on goes out in pieces, straight from the buffer kept
+/// for its retries: a blob's PUT (up to `BLOB_MAX_BYTES`) once held whole
+/// copies beside it.
+pub const PIECES_FROM: u64 = 1024 * 1024
+
+/// One attempt: `ask` with `body`, and its answer read whole. An answer cut
+/// off mid-body is as lost as one that never came.
+pub fn attempt(web: http.Client, ask: http.Ask, body: [u8]) -> http.Whole needs { fcli.All } fails { http.Error } {
+    if body.len() < PIECES_FROM {
+        return web.whole(if body.is_empty() { ask.clone() } else { ask.clone().with(body) }, WHOLE)?
+    }
+    let up = web.upload(ask, .Some(body.len()))?
+    let at = 0u64
+    let went = loop {
+        if at == body.len() {
+            break Result<(), http.Error>.Ok(())
+        }
+        let n = std.num.min(PIECES_FROM, body.len() - at)
+        match (try up.write(body[at..at + n])) {
+            .Ok(true) => at += n,
+            // its answer is here, or it takes no more: `finish` says which
+            .Ok(false) => break Result<(), http.Error>.Ok(()),
+            .Err(e) => break Result<(), http.Error>.Err(e.clone()),
+        }
+    }
+    if went is .Err(e) {
+        up.free()
+        fail e
+    }
+    let answer = up.finish()?
+    let read = try answer.body(WHOLE)
+    let (status, headers, url) = (answer.status, answer.headers.clone(), answer.url.clone())
+    answer.free()
+    http.Whole { status, headers, url, body: read? }
+}
+
+/// Sends `build()`'s request with `body` up to [`REQUEST_ATTEMPTS`] times,
+/// as `replay` allows: long-lived sync clients hold keep-alive pools that go
+/// stale when the host restarts, and without retries a watcher wedges until
+/// its process is restarted (observed live on relay-vault). `log` names the
+/// request in a stderr line per try (`-v`).
+@inline pub fn send_retrying(web: http.Client, build: || -> http.Ask, body: [u8], replay: Replay, log: Option<str>) -> http.Whole needs { fcli.All } fails { Failed } {
+    let (last, reached): (Option<str>, bool) = (.None, false)
+    let got: Option<http.Whole> = .None
+    for n in 0..REQUEST_ATTEMPTS {
+        if got.is_none() {
+            if n > 0 {
+                fcli.sleep(os.ms(300 * n.to_u64()))
+            }
+            let ask = build()
+            got = tried(web, ask, body, n, replay, log, mut last, mut reached)?
+        }
+    }
+    got ?? fail Failed.Exhausted { last: last ?? "no error recorded", reached }
+}
+
+/// One try of `send_retrying`: its answer, or none where it may be sent
+/// again.
+pub fn tried(web: http.Client, ask: http.Ask, body: [u8], n: u32, replay: Replay, log: Option<str>, mut last: Option<str>, mut reached: bool) -> Option<http.Whole> needs { fcli.All } fails { Failed } {
+    let t0 = os.Instant.now()
+    match (try attempt(web, ask, body)) {
+        .Ok(answer) => {
+            fragment.cli.notice.heard(http_host(answer.url), answer.headers.get("x-fragment-cli"))
+            if log is .Some(what) {
+                os.warn("$what -> ${answer.status} (${t0.elapsed_ms()}ms [retries=$n])")
+            }
+            .Some(answer)
+        }
+        .Err(e) => {
+            if e.why is .Malformed {
+                fail Failed.Unbuilt(e)
+            }
+            if !replay.allows_retry(!e.is_connect()) {
+                fail Failed.Unknown(e)
+            }
+            if log is .Some(what) {
+                os.warn("$what -> retry after error (${t0.elapsed_ms()}ms [retries=$n])")
+            }
+            reached = reached || !e.is_connect()
+            last = .Some("$e")
+            .None
+        }
+    }
+}
+
+/// `Url::host_str` of an answer's URL.
+pub fn http_host(url: str) -> Option<str> {
+    let u = base.url(url) catch { _ => return .None }
+    base.host(u).map({ move h => host_text(h) })
+}
+
+/// As a URL writes it: an IPv6 address in its brackets.
+priv fn host_text(h: base.Host) -> str {
+    match h {
+        .Domain(name) => name.clone(),
+        .Ipv4(ip) => "$ip",
+        .Ipv6(ip) => "[$ip]",
+    }
+}
+
+/// Whether a `Content-Range` header honors the exact requested byte span
+/// `offset..=end` (`bytes <offset>-<end>/<total>` where `<total>` is `*` or a
+/// size strictly greater than `end`).
+priv fn valid_content_range(header: str, offset: u64, end: u64) -> bool {
+    let trimmed = base.trimmed(header)
+    if !trimmed.starts_with("bytes ") {
+        return false
+    }
+    let rest = trimmed["bytes ".len()..]
+    let .Some((span, total)) = base.split_once(rest, "/") else { return false }
+    let .Some((start, finish)) = base.split_once(span, "-") else { return false }
+    let (.Ok(start), .Ok(finish)) = (try ints.u64_radix(start, 10), try ints.u64_radix(finish, 10)) else { return false }
+    if start != offset || finish != end {
+        return false
+    }
+    total == "*" || ((try ints.u64_radix(total, 10)) is .Ok(n) && n > end)
+}
+
+pub fn encode_q(s: str) -> str {
+    // minimal percent-encoding for query values we control (paths, names)
+    let out = ""
+    for b in std.bytes.of_str(s) {
+        if b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '.' || b == '/' {
+            out.push_byte(b)
+        } else {
+            out.push("%${base.fmt(b, "02X")}")
+        }
+    }
+    out
+}

@@ -1,0 +1,536 @@
+namespace fragment.core.manifest
+
+/// `map["key"]`: what a test knows is there.
+priv fn held<V: Clone>(m: sorted.Map<str, V>, key: str) -> V {
+    base.must(m.get(key), "$key is there")
+}
+
+test "kinds and templates" {
+    assert parse(b"{}")?.kind() == fragment.proto.FragmentKind.App
+    assert parse(b"{\"kind\":\"brain\"}")?.kind() == fragment.proto.FragmentKind.Brain
+    assert parse(b"{\"kind\":\"skills\"}")?.kind() == fragment.proto.FragmentKind.Skills
+    assert parse(b"{\"kind\":\"sessions\"}")?.kind() == fragment.proto.FragmentKind.Sessions
+    assert (try parse(b"{\"kind\":\"bot\"}")).is_err()
+    // a kind this build does not know is refused, with what it may be:
+    // a list reads one as `Other` (proto), a manifest never, nor
+    // `other`, the fallback's own name
+    for k in ["site", "other", "App"] {
+        let refused = base.refusal((try parse(std.bytes.of_str("{\"kind\":\"$k\"}"))))
+        assert refused.says == "kind is app, chat, agent, brain or skills, not ${base.quoted(k)}"
+    }
+    assert (try parse(b"{\"template\":\"Chat\"}")).is_err()
+    let blessed = parse(b"{\"kind\":\"chat\",\"meta\":{\"title\":\"Chat\",\"description\":\"d\"},\"channels\":{\"chat\":{\"read\":\"public\",\"post\":\"viewer\"}}}")?
+    let own = parse(b"{\"template\":\"chat\",\"meta\":{\"title\":\"Garden\"}}")?
+    let m = on_template(own, blessed)?
+    assert (m.kind(), m.title(), m.template) == (fragment.proto.FragmentKind.Chat, .Some("Garden"), .Some("chat"))
+    assert m.meta.and_then({ move x => x.description }) == .Some("d") // the template's face fills what the fragment's leaves out
+    assert m.channels.contains("chat") // the template's channels run
+    // its own code is a fork's, not an override
+    let declares = parse(b"{\"template\":\"chat\",\"channels\":{\"x\":{\"read\":\"viewer\",\"post\":\"editor\"}}}")?
+    assert base.refusal((try on_template(declares, blessed))).says.contains("fork it")
+    let wrong = parse(b"{\"template\":\"chat\",\"kind\":\"agent\"}")?
+    assert (try on_template(wrong, blessed)).is_err()
+    assert (try on_template(parse(b"{}")?, blessed)).is_err() // only a fragment that names a template
+}
+
+/// Goal: a face is its cell's, never its manifest's (the audit's
+/// move 4): a `meta.title` is a default a face with none takes, and a
+/// face never refuses an install. Valid: a title up to its limit.
+/// Invalid: one past it, or no text, names nothing and refuses
+/// nothing; a `meta.role` (a release before's) is no one's.
+test "a manifests title is a default and refuses nothing" {
+    let most = std.text.repeat("t", fragment.proto.limits.TITLE_MAX_CHARS)
+    assert parse(std.bytes.of_str("{\"meta\":{\"title\":\"$most\"}}"))?.title() == .Some(most.clone())
+    assert parse(std.bytes.of_str("{\"meta\":{\"title\":\"${most}t\",\"description\":\"d\"}}"))?.title() == .None // too long: no default
+    assert parse(b"{\"meta\":{\"title\":7}}")?.title() == .None // no text: no default
+    let old = parse(std.bytes.of_str("{\"template\":\"agent\",\"meta\":{\"title\":\"Rowan\",\"role\":\"${std.text.repeat("r", fragment.proto.limits.ROLE_MAX_CHARS + 1)}\"}}"))?
+    assert old.title() == .Some("Rowan") // a role, even past what a face takes, refuses nothing
+    assert fragment.core.face.role(.Some("  ")) == .None // a role of spaces is none: no blank tag
+    assert fragment.core.face.role(.Some(" dev ")) == .Some("dev")
+}
+
+/// Goal: an inbox names a header and one of its secrets, both of their
+/// shapes, and nothing else; a fragment on a template declares none.
+/// Telegram's is stored as every release before stored it.
+test "an inbox reads a secret from a header" {
+    let m = parse(b"{\"inbox\":{\"header\":\"x-telegram-bot-api-secret-token\",\"secret\":\"TELEGRAM_WEBHOOK_SECRET\"}}")?
+    let telegram = InboxDecl { check: InboxCheck.Header { header: "x-telegram-bot-api-secret-token", secret: "TELEGRAM_WEBHOOK_SECRET" }, answer: .None }
+    assert m.inbox == .Some(telegram.clone())
+    assert telegram.stored() == "x-telegram-bot-api-secret-token TELEGRAM_WEBHOOK_SECRET" // its stored row, unchanged
+    assert (try InboxDecl.from_stored(telegram.stored())) == .Ok(telegram)
+    assert parse(b"{}")?.inbox == .None
+    for bad in [
+        r#"{"inbox":"x"}"#,
+        r#"{"inbox":{"header":"X-Secret","secret":"S"}}"#,
+        r#"{"inbox":{"header":"x-fragment-inbox-token","secret":"S"}}"#,
+        r#"{"inbox":{"header":"cookie","secret":"S"}}"#,
+        r#"{"inbox":{"header":"authorization","secret":"S"}}"#,
+        r#"{"inbox":{"header":"x secret","secret":"S"}}"#,
+        r#"{"inbox":{"header":"x-secret","secret":"lower"}}"#,
+        r#"{"inbox":{"header":"x-secret"}}"#,
+        r#"{"inbox":{"header":"x-secret","secret":"S","also":1}}"#,
+    ] {
+        assert (try parse(std.bytes.of_str(bad))).is_err() // {bad}
+    }
+    let blessed = parse(b"{\"kind\":\"chat\",\"inbox\":{\"header\":\"x-secret\",\"secret\":\"S\"}}")?
+    assert on_template(parse(b"{\"template\":\"telegram\"}")?, blessed)?.inbox == blessed.inbox // a template's inbox is its fragments'
+    assert base.refusal((try on_template(parse(b"{\"template\":\"telegram\",\"inbox\":{\"header\":\"x-other\",\"secret\":\"T\"}}")?, blessed))).says.contains("inbox")
+}
+
+/// Goal: an inbox checks an HMAC instead (crate::inbox), and may name
+/// a query of its own as its answer; each is refused at deploy unless
+/// of its shape, and stored as JSON a release before it reads as no
+/// header, so admits nothing (valid, invalid, restart: read back).
+test "an inbox checks an hmac and answers" {
+    let slack = b"{\"operations\":{\"handshake\":{\"kind\":\"query\"},\"intake\":{\"kind\":\"job\"}},\n            \"inbox\":{\"hmac\":{\"secret\":\"SLACK_SIGNING_SECRET\",\"header\":\"x-slack-signature\",\"prefix\":\"v0=\",\n              \"signed\":\"v0:{x-slack-request-timestamp}:{body}\",\"fresh\":\"x-slack-request-timestamp\",\"within_s\":300},\"answer\":\"handshake\"}}"
+    let i = base.must(parse(slack)?.inbox.clone(), "it is there")
+    let .Hmac(h) = i.check.clone() else { return base.broken(i.stored()) }
+    assert (h.secret, h.prefix, h.fresh.clone()) == ("SLACK_SIGNING_SECRET", "v0=", .Some(("x-slack-request-timestamp", 300)))
+    assert i.answer == .Some("handshake")
+    let stored = i.stored()
+    assert stored.starts_with("{") && base.split_once(stored, " ").is_none() // no `<header> <SECRET>` for a release before it: {stored}
+    assert (try InboxDecl.from_stored(stored)) == .Ok(i)
+    let header = parse(b"{\"operations\":{\"hi\":{\"kind\":\"query\"}},\"inbox\":{\"header\":\"x-secret\",\"secret\":\"S\",\"answer\":\"hi\"}}")?.inbox.clone().get()?
+    assert header.stored().starts_with("{") // an answer is stored as JSON
+    assert (try InboxDecl.from_stored(header.stored())) == .Ok(header)
+    assert (try InboxDecl.from_stored("nospace")).is_err() && (try InboxDecl.from_stored("{")).is_err()
+    for (bad, why) in [
+        (r#"{"inbox":{"hmac":{"secret":"S","header":"x-sig","signed":"v0:{x-time}"}}}"#, "body"),
+        (r#"{"inbox":{"hmac":{"secret":"S","header":"x-sig","signed":"{body}","algorithm":"sha1"}}}"#, "algorithm"),
+        (r#"{"inbox":{"hmac":{"secret":"S","header":"x-sig","signed":"{body}","fresh":"x-time","within_s":300}}}"#, "{x-time}"),
+        (r#"{"inbox":{"hmac":{"secret":"S","header":"x-sig","signed":"{x-before}:{x-time}:{x-after}:{body}","fresh":"x-time","within_s":300}}}"#, "one reading"),
+        (r#"{"inbox":{"hmac":{"secret":"S","header":"x-sig","signed":"{x-time}.{body}","within_s":300}}}"#, "come together"),
+        (r#"{"inbox":{"hmac":{"secret":"S","header":"x-sig","signed":"{body}"},"header":"x-sig","secret":"S"}}"#, "not both"),
+        (r#"{"inbox":{"hmac":{"secret":"S","header":"x-sig","signed":"{body}"},"answer":"none"}}"#, "no declared"),
+        (r#"{"operations":{"j":{"kind":"job"}},"inbox":{"header":"x-sig","secret":"S","answer":"j"}}"#, "not a query"),
+        (r#"{"operations":{"q":{"kind":"query","role":"owner"}},"inbox":{"header":"x-sig","secret":"S","answer":"q"}}"#, "not a query an editor"),
+        (r#"{"operations":{"q":{"kind":"query"}},"inbox":{"header":"x-sig","secret":"S","answer":1}}"#, "answer"),
+        (r#"{"inbox":{"answer":"q"}}"#, "inbox.header"),
+    ] {
+        let e = base.refusal((try parse(std.bytes.of_str(bad))))
+        assert e.says.contains(why) // {bad}: {e}
+    }
+}
+
+/// The release before's reader (cell/src/fragment.rs, 2c45cb5f7).
+priv fn before_reads(row: str) -> bool {
+    base.split_once(row, " ") is .Some((h, s)) && inbox_header_ok(h) && fragment.proto.valid_secret_name(s)
+}
+
+/// Goal: a row the release before can't read never reaches it
+/// (docs/MODEL.md: such a value makes its release forward only). Both
+/// new shapes, an HMAC and a header with an answer, are JSON that its
+/// reader (`split_once(' ')`) reads as no `<header> <SECRET>`, while
+/// Telegram's header-only row reads as it always has. An object that
+/// took Fragment step 9 is refused by the code of eight steps before
+/// it reads a row, so rollout's `eligible` never rolls back across it
+/// (the schema changed); rolled forward, the row reads as written
+/// (valid, rollback, restart). Method: each row written to this code's
+/// object as the cell writes it (`inbox_secret`); started by the code
+/// of eight steps; then by this code again.
+test "an inbox the release before cannot read makes it forward only" {
+    provide { rusqlite.Raw } {
+        let telegram = InboxDecl { check: InboxCheck.Header { header: "x-telegram-bot-api-secret-token", secret: "TELEGRAM_WEBHOOK_SECRET" }, answer: .None }
+        assert before_reads(telegram.stored()) && InboxDecl.from_stored(telegram.stored())? == telegram // Telegram's row reads as it always has
+        let hmac = parse(b"{\"operations\":{\"hi\":{\"kind\":\"query\"}},\"inbox\":{\"hmac\":{\"secret\":\"S\",\"header\":\"x-sig\",\"prefix\":\"v0=\",\n            \"signed\":\"v0 at {x-time}: {body}\",\"fresh\":\"x-time\",\"within_s\":300},\"answer\":\"hi\"}}")?
+        let answered = parse(b"{\"operations\":{\"hi\":{\"kind\":\"query\"}},\"inbox\":{\"header\":\"x-secret\",\"secret\":\"S\",\"answer\":\"hi\"}}")?
+        let newest = fragment.core.migrate.FRAGMENT.steps.len().to_u32()
+        let before = fragment.core.migrate.stepped(fragment.core.migrate.FRAGMENT.steps[..8], fragment.core.migrate.FRAGMENT)
+        for m in [hmac, answered] {
+            let decl = base.must(m.inbox.clone(), "it has an inbox")
+            let row = decl.stored()
+            assert !before_reads(row) // the release before reads no header and secret in {row}
+            let db = fragment.core.migrate.host.Lite.new()
+            defer db.close()
+            assert db.transaction({ db => try db.migrate(fragment.core.migrate.FRAGMENT, 0) })? == fragment.core.migrate.Ran.Made { version: newest }
+            db.exec("INSERT INTO meta (key, value) VALUES ('inbox_secret', '${std.text.replace(row, "'", "''")}')")?
+            let refused = db.transaction({ db => try db.migrate(before, 100) })
+            assert base.refusal(refused) == fragment.core.migrate.SchemaError.Newer { class: "Fragment", held: newest, known: 8 } // the release before refuses the object
+            assert db.transaction({ db => try db.migrate(fragment.core.migrate.FRAGMENT, 200) })? == fragment.core.migrate.Ran.Current { version: newest }
+            let back = db.rows("SELECT value FROM meta WHERE key = 'inbox_secret'")?
+            assert InboxDecl.from_stored(base.must(js.at(back[0], "value").as_str(), "it is text"))? == decl // rolled forward, it reads as written
+        }
+        assert newest >= 9 && fragment.core.migrate.FRAGMENT.steps[8].name == "inbox_forward_only" // the inbox's step is step 9
+    }
+}
+
+test "operations and defaults" {
+    let m = parse(b"{\"name\":\"t\",\"visibility\":\"public\",\"editors\":[],\"workflows\":[],\n            \"operations\":{\"list\":{\"kind\":\"query\"},\"add\":{\"kind\":\"mutation\",\"input\":{\"type\":\"object\"}},\n            \"sign\":{\"kind\":\"mutation\",\"role\":\"public\"}},\"meta\":{\"title\":\"T\"}}")?
+    assert held(m.operations, "list") == fragment.proto.OpDecl { kind: fragment.proto.OpKind.Query, role: fragment.proto.Role.Viewer, input: .None, ephemeral: false, description: .None }
+    assert held(m.operations, "add").role == fragment.proto.Role.Editor
+    assert held(m.operations, "add").input == .Some(js.obj([("type", js.text("object"))]))
+    assert held(m.operations, "sign").role == fragment.proto.Role.Public
+    let ops = parse(b"{\"operations\":{\"frame\":{\"kind\":\"mutation\",\"ephemeral\":true},\"add\":{\"kind\":\"mutation\",\"ephemeral\":false}}}")?.operations
+    assert held(ops, "frame").ephemeral && !held(ops, "add").ephemeral // a mutation may keep no ledger row
+    for bad in [b"{\"operations\":{\"q\":{\"kind\":\"query\",\"ephemeral\":true}}}"[..], b"{\"operations\":{\"j\":{\"kind\":\"job\",\"ephemeral\":true}}}", b"{\"operations\":{\"m\":{\"kind\":\"mutation\",\"ephemeral\":1}}}"] {
+        assert base.refusal((try parse(bad))).says.contains(".ephemeral") // only a mutation is ephemeral, with a boolean
+    }
+    assert m.title() == .Some("T")
+    assert m.ignored == ["visibility", "editors"]
+    assert parse(b"{}")? == Manifest.default()
+    let m = parse(b"{\"channels\":{\"chat\":{},\"news\":{\"read\":\"public\"}}}")?
+    assert held(m.channels, "chat").read == fragment.proto.Role.Viewer
+    assert held(m.channels, "news").read == fragment.proto.Role.Public
+    assert held(m.channels, "chat").post == .None // a channel takes no posts unless it names who may
+    let m = parse(b"{\"operations\":{\"digest\":{\"kind\":\"job\"},\"save\":{\"kind\":\"mutation\"}},\"channels\":{\"chat\":{}},\n            \"triggers\":[{\"cron\":\"0 9 * * *\",\"run\":\"digest\"},{\"channel\":\"inbox\",\"run\":\"save\"},{\"channel\":\"chat\",\"run\":\"digest\"},\n            {\"files\":\"notes/**\",\"run\":\"digest\"}]}")?
+    assert held(m.operations, "digest") == fragment.proto.OpDecl { kind: fragment.proto.OpKind.Job, role: fragment.proto.Role.Editor, input: .None, ephemeral: false, description: .None }
+    assert m.triggers.len() == 4
+    assert m.triggers[0] == fragment.proto.TriggerDecl { on: fragment.proto.TriggerOn.Cron("0 9 * * *"), run: "digest", from: .None, kinds: [] }
+    assert m.triggers[1].on == fragment.proto.TriggerOn.Channel("inbox")
+    assert m.triggers[3].on == fragment.proto.TriggerOn.Files("notes/**")
+    let back: fragment.proto.TriggerDecl = shape.read(shape.of(m.triggers[0]))?
+    assert back == m.triggers[0] // stored triggers read back
+}
+
+/// Goal: an operation may say what it does, in plain text within its
+/// bounds, and status carries it as the manifest gave it. Method: valid
+/// descriptions (the longest, counted in characters, not bytes; line
+/// breaks and tabs) read back from the wire as status serves them, and
+/// again (a replay changes nothing); one without says nothing of it; a
+/// blessed template's are its fragments'; each bad one is refused,
+/// naming the operation and why.
+test "an operation may describe itself" {
+    let max = fragment.proto.limits.OP_DESCRIPTION_MAX_CHARS
+    let longest = std.text.repeat("é", max)
+    let manifest = js.obj([
+        ("operations", js.obj([
+            ("count", js.obj([("kind", js.text("query")), ("description", js.text("The cards punched so far: {n, holes}."))])),
+            ("press", js.obj([("kind", js.text("mutation")), ("description", shape.of(longest))])),
+            ("reset", js.obj([
+                ("kind", js.text("mutation")),
+                ("description", js.text("Set every count to zero.\n\tThe tape keeps its records.")),
+            ])),
+            ("pump", js.obj([("kind", js.text("job"))])),
+        ])),
+    ]).encode()
+    let m = parse(std.bytes.of_str(manifest))?
+    assert held(m.operations, "count").description == .Some("The cards punched so far: {n, holes}.")
+    assert held(m.operations, "press").description.map({ move d => std.text.char_count(d) }) == .Some(max) // the limit counts characters: {max} two-byte ones pass
+    assert (held(m.operations, "reset").description is .Some(d) && d.contains("\n\t")) // line breaks and tabs are plain text
+    assert held(m.operations, "pump").description == .None
+    assert parse(std.bytes.of_str(manifest))? == m // the same manifest reads the same again
+    let wire = shape.of(m.operations)
+    assert js.at(wire, "count") == js.obj([
+        ("kind", js.text("query")),
+        ("role", js.text("viewer")),
+        ("description", js.text("The cards punched so far: {n, holes}.")),
+    ])
+    assert js.at(wire, "pump").get_view("description").is_none() // an operation without one says nothing of it: {}
+    let back: sorted.Map<str, fragment.proto.OpDecl> = shape.read(wire)?
+    assert back == m.operations // status's operations read back
+    let older: fragment.proto.OpDecl = shape.read(js.obj([("kind", js.text("query")), ("role", js.text("viewer"))]))?
+    assert older.description == .None // a host from before descriptions reads as none
+    let blessed = parse(b"{\"kind\":\"brain\",\"operations\":{\"zoom\":{\"kind\":\"query\",\"description\":\"Expand part of the view.\"}}}")?
+    let on = on_template(parse(b"{\"template\":\"brain\"}")?, blessed)?
+    assert held(on.operations, "zoom").description == .Some("Expand part of the view.") // a blessed template's descriptions are its fragments'
+    for (bad, says) in [
+        (js.text(""), "operations.q.description is empty"),
+        (js.text(" \n\t"), "operations.q.description is empty"),
+        (shape.of(std.text.repeat("x", max + 1)), "operations.q.description is 1025 characters, over 1024"),
+        (shape.of(std.text.repeat("é", max + 1)), "operations.q.description is 1025 characters, over 1024"),
+        (js.text("ring\u{7}"), "operations.q.description is plain text"),
+        (js.text("nul\u{0}"), "operations.q.description is plain text"),
+        (shape.of(7i64), "operations.q.description must be a string"),
+        (.Null, "operations.q.description must be a string"),
+        (js.list([js.text("a")]), "operations.q.description must be a string"),
+        (js.obj([("en", js.text("a"))]), "operations.q.description must be a string"),
+    ] {
+        let manifest = js.obj([("operations", js.obj([("q", js.obj([("kind", js.text("query")), ("description", shape.of(bad))]))]))]).encode()
+        let why = base.refusal((try parse(std.bytes.of_str(manifest))))
+        assert why.says.contains(says) // {why}
+    }
+    let why = base.refusal((try parse(b"{\"operations\":{\"q\":{\"kind\":\"query\",\"desc\":\"x\"}}}")))
+    assert why.says.contains("description)") // the unknown-key refusal names it: {why}
+}
+
+/// Goal: a channel trigger may start runs only for one kind of poster
+/// (a chat's push: its agents' replies). Method: `from` on a channel
+/// trigger, valid and not; on a cron or files trigger, refused.
+test "a channel trigger may name its posters" {
+    let m = parse(b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"channels\":{\"chat\":{\"post\":\"viewer\"}},\"triggers\":[{\"channel\":\"chat\",\"from\":\"agent\",\"run\":\"n\"},{\"channel\":\"chat\",\"run\":\"n\"}]}")?
+    assert m.triggers[0] == fragment.proto.TriggerDecl { on: fragment.proto.TriggerOn.Channel("chat"), run: "n", from: .Some(fragment.proto.IdentityKind.Agent), kinds: [] }
+    assert m.triggers[1].from == .None // no from: every record
+    let wire = shape.of(m.triggers[0])
+    assert wire == js.obj([("channel", js.text("chat")), ("run", js.text("n")), ("from", js.text("agent"))])
+    assert shape.read<fragment.proto.TriggerDecl>(wire)? == m.triggers[0] // it reads back
+    assert !shape.text(m.triggers[1]).contains("from") // a trigger without from says nothing of it
+    for (bad, says) in [
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"channels\":{\"chat\":{}},\"triggers\":[{\"channel\":\"chat\",\"from\":\"robot\",\"run\":\"n\"}]}"[..], "from is person or agent"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"channels\":{\"chat\":{}},\"triggers\":[{\"channel\":\"chat\",\"from\":7,\"run\":\"n\"}]}", "from must be a string"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"triggers\":[{\"cron\":\"* * * * *\",\"from\":\"agent\",\"run\":\"n\"}]}", "from is a channel trigger's"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"triggers\":[{\"files\":\"a/**\",\"from\":\"person\",\"run\":\"n\"}]}", "from is a channel trigger's"),
+    ] {
+        let e = base.refusal((try parse(bad)))
+        assert e.says.contains(says) // {e}
+    }
+}
+
+/// Goal (FIN-747): a channel trigger may start runs only for some kinds
+/// of record (a connector's mirror: its agent's questions on `work`,
+/// not each step of its turns). Method: `kinds` beside `from`, as it
+/// serializes and reads back; empty, too many, twice, misnamed, and on
+/// a trigger of another kind, refused at deploy.
+test "a channel trigger may name its kinds" {
+    let m = parse(b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"channels\":{\"work\":{\"post\":\"viewer\"}},\"triggers\":[{\"channel\":\"work\",\"from\":\"agent\",\"kinds\":[\"turn.prompt\"],\"run\":\"n\"}]}")?
+    assert m.triggers[0] == fragment.proto.TriggerDecl { on: fragment.proto.TriggerOn.Channel("work"), run: "n", from: .Some(fragment.proto.IdentityKind.Agent), kinds: ["turn.prompt"] }
+    let wire = shape.of(m.triggers[0])
+    assert wire == js.obj([
+        ("channel", js.text("work")),
+        ("run", js.text("n")),
+        ("from", js.text("agent")),
+        ("kinds", js.list([js.text("turn.prompt")])),
+    ])
+    assert shape.read<fragment.proto.TriggerDecl>(wire)? == m.triggers[0] // it reads back
+    let nine: Vec<str> = seq.range(0, fragment.proto.limits.TRIGGER_KINDS_MAX + 1).map({ i => "\"k$i\"" })
+    let too_many = "{\"operations\":{\"n\":{\"kind\":\"job\"}},\"channels\":{\"work\":{}},\"triggers\":[{\"channel\":\"work\",\"kinds\":[${std.text.join(nine, ",")}],\"run\":\"n\"}]}"
+    for (bad, says) in [
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"channels\":{\"work\":{}},\"triggers\":[{\"channel\":\"work\",\"kinds\":[],\"run\":\"n\"}]}"[..], "at least one"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"channels\":{\"work\":{}},\"triggers\":[{\"channel\":\"work\",\"kinds\":[\"a\",\"a\"],\"run\":\"n\"}]}", "twice"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"channels\":{\"work\":{}},\"triggers\":[{\"channel\":\"work\",\"kinds\":[\"no spaces\"],\"run\":\"n\"}]}", "which is no kind"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"channels\":{\"work\":{}},\"triggers\":[{\"channel\":\"work\",\"kinds\":\"turn.prompt\",\"run\":\"n\"}]}", "must be an array"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"triggers\":[{\"cron\":\"* * * * *\",\"kinds\":[\"x\"],\"run\":\"n\"}]}", "kinds is a channel trigger's"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"triggers\":[{\"installed\":true,\"kinds\":[\"x\"],\"run\":\"n\"}]}", "kinds is a channel trigger's"),
+        (std.bytes.of_str(too_many), "at most ${fragment.proto.limits.TRIGGER_KINDS_MAX}"),
+    ] {
+        let e = base.refusal((try parse(bad)))
+        assert e.says.contains(says) // {e}
+    }
+}
+
+/// Goal: an operation may run once after each install of new code (a
+/// brain re-reading what changed). Method: `"installed": true`, valid
+/// and stored as it serializes; any other value, or beside another
+/// kind, refused at deploy.
+test "an installed trigger is true and alone" {
+    let m = parse(b"{\"operations\":{\"n\":{\"kind\":\"mutation\"}},\"triggers\":[{\"installed\":true,\"run\":\"n\"}]}")?
+    assert m.triggers[0] == fragment.proto.TriggerDecl { on: fragment.proto.TriggerOn.Installed(true), run: "n", from: .None, kinds: [] }
+    let wire = shape.of(m.triggers[0])
+    assert wire == js.obj([("installed", js.yes(true)), ("run", js.text("n"))])
+    assert shape.read<fragment.proto.TriggerDecl>(wire)? == m.triggers[0] // it reads back
+    for (bad, says) in [
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"triggers\":[{\"installed\":false,\"run\":\"n\"}]}"[..], "installed must be true"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"triggers\":[{\"installed\":\"yes\",\"run\":\"n\"}]}", "installed must be true"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"triggers\":[{\"installed\":true,\"cron\":\"* * * * *\",\"run\":\"n\"}]}", "exactly one of"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"triggers\":[{\"installed\":true,\"from\":\"agent\",\"run\":\"n\"}]}", "from is a channel trigger's"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"query\"}},\"triggers\":[{\"installed\":true,\"run\":\"n\"}]}", "is a query"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\",\"role\":\"owner\"}},\"triggers\":[{\"installed\":true,\"run\":\"n\"}]}", "a trigger acts as an editor"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"triggers\":[{\"installed\":true}]}", "needs run"),
+    ] {
+        let e = base.refusal((try parse(bad)))
+        assert e.says.contains(says) // {e}
+    }
+}
+
+/// Goal: a brain catches up when someone comes back to it (FIN-372),
+/// declared as installed is: `"woke": true`, valid alone, running a
+/// mutation or a job an editor may.
+test "a woke trigger is true and alone" {
+    let m = parse(b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"triggers\":[{\"woke\":true,\"run\":\"n\"}]}")?
+    assert m.triggers[0] == fragment.proto.TriggerDecl { on: fragment.proto.TriggerOn.Woke(true), run: "n", from: .None, kinds: [] }
+    let wire = shape.of(m.triggers[0])
+    assert wire == js.obj([("woke", js.yes(true)), ("run", js.text("n"))])
+    assert shape.read<fragment.proto.TriggerDecl>(wire)? == m.triggers[0] // it reads back
+    for (bad, says) in [
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"triggers\":[{\"woke\":false,\"run\":\"n\"}]}"[..], "woke must be true"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"triggers\":[{\"woke\":true,\"installed\":true,\"run\":\"n\"}]}", "exactly one of"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\"}},\"triggers\":[{\"woke\":true,\"files\":\"a/**\",\"run\":\"n\"}]}", "exactly one of"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"query\"}},\"triggers\":[{\"woke\":true,\"run\":\"n\"}]}", "is a query"),
+        (b"{\"operations\":{\"n\":{\"kind\":\"job\",\"role\":\"owner\"}},\"triggers\":[{\"woke\":true,\"run\":\"n\"}]}", "a trigger acts as an editor"),
+    ] {
+        let e = base.refusal((try parse(bad)))
+        assert e.says.contains(says) // {e}
+    }
+}
+
+/// Goal: a template makes the files view its page, and says what it
+/// opens first and its status line, without the view knowing it
+/// (FIN-372); a fragment on a blessed template takes its template's.
+test "files make the files view a page" {
+    let m = parse(b"{\"operations\":{\"st\":{\"kind\":\"query\"}},\"files\":{\"page\":true,\"home\":\"wiki/index.md\",\"status\":\"st\"}}")?
+    assert m.files == .Some(FilesDecl { page: true, home: .Some("wiki/index.md"), status: .Some("st"), graph: false })
+    assert shape.of(base.must(m.files, "it is there")) == js.obj([("page", js.yes(true)), ("home", js.text("wiki/index.md")), ("status", js.text("st"))])
+    let g = parse(b"{\"files\":{\"page\":true,\"graph\":true}}")?
+    assert g.files == .Some(FilesDecl { page: true, graph: true, ..FilesDecl.default() }) // it opens on its graph
+    assert shape.of(base.must(g.files, "it is there")) == js.obj([("page", js.yes(true)), ("graph", js.yes(true))])
+    assert !shape.read<FilesDecl>(js.obj([("page", js.yes(true))]))?.graph // a stored decl from before reads as no graph
+    assert parse(b"{\"files\":{}}")?.files == .Some(FilesDecl.default()) // page is false unless said
+    assert parse(b"{}")?.files == .None
+    for (bad, says) in [
+        (b"{\"files\":true}"[..], "files must be an object"),
+        (b"{\"files\":{\"page\":\"yes\"}}", "files.page must be true or false"),
+        (b"{\"files\":{\"graph\":1}}", "files.graph must be true or false"),
+        (b"{\"files\":{\"search\":true}}", "unknown key \"search\""),
+        (b"{\"files\":{\"home\":\"app.mjs\"}}", "files.home must be a content path"),
+        (b"{\"files\":{\"home\":\"site/index.html\"}}", "files.home must be a content path"),
+        (b"{\"files\":{\"home\":\"../x.md\"}}", "files.home must be a content path"),
+        (b"{\"files\":{\"status\":\"nope\"}}", "names no declared operation"),
+        (b"{\"operations\":{\"j\":{\"kind\":\"job\"}},\"files\":{\"status\":\"j\"}}", "is not a query"),
+    ] {
+        let e = base.refusal((try parse(bad)))
+        assert e.says.contains(says) // {e}
+    }
+    let blessed = parse(b"{\"kind\":\"brain\",\"operations\":{\"st\":{\"kind\":\"query\"}},\"files\":{\"page\":true,\"status\":\"st\"}}")?
+    let own = parse(b"{\"template\":\"brain\",\"meta\":{\"title\":\"Garden\"}}")?
+    assert on_template(own, blessed)?.files == blessed.files // the template's
+    let mine = parse(b"{\"template\":\"brain\",\"files\":{\"page\":false}}")?
+    assert base.refusal((try on_template(mine, blessed))).says.contains("not files") // its own is the template's to say
+}
+
+test "postable channels" {
+    let m = parse(b"{\"channels\":{\"chat\":{\"read\":\"public\",\"post\":\"public\"},\"notes\":{\"post\":\"editor\"},\"desk\":{\"read\":\"editor\",\"post\":\"owner\"}}}")?
+    assert held(m.channels, "chat") == fragment.proto.ChannelDecl { read: fragment.proto.Role.Public, post: .Some(fragment.proto.Role.Public), signed_in: false, from: .None, listed: .None, newest: [] } // a post role as loose as read
+    assert held(m.channels, "notes") == fragment.proto.ChannelDecl { read: fragment.proto.Role.Viewer, post: .Some(fragment.proto.Role.Editor), signed_in: false, from: .None, listed: .None, newest: [] } // read defaults to viewer beside a post role
+    let control = held(parse(b"{\"channels\":{\"control\":{\"post\":\"viewer\",\"signedIn\":true}}}")?.channels, "control")
+    assert control == fragment.proto.ChannelDecl { read: fragment.proto.Role.Viewer, post: .Some(fragment.proto.Role.Viewer), signed_in: true, from: .None, listed: .None, newest: [] } // a post role for signed-in posters only
+    assert held(m.channels, "desk").post == .Some(fragment.proto.Role.Owner) // a post role tighter than read
+    for (bad, says) in [
+        (b"{\"channels\":{\"chat\":{\"read\":\"viewer\",\"post\":\"public\"}}}"[..], "channels.chat.post (public) is looser than its read (viewer)"),
+        (b"{\"channels\":{\"chat\":{\"post\":\"public\"}}}", "channels.chat.post (public) is looser than its read (viewer)"),
+        (b"{\"channels\":{\"chat\":{\"read\":\"owner\",\"post\":\"editor\"}}}", "channels.chat.post (editor) is looser than its read (owner)"),
+        (b"{\"channels\":{\"chat\":{\"post\":\"anyone\"}}}", "channels.chat.post must be public, viewer, editor, or owner"),
+        (b"{\"channels\":{\"chat\":{\"post\":true}}}", "channels.chat.post must be public"),
+        (b"{\"channels\":{\"chat\":{\"signedIn\":true}}}", "channels.chat.signedIn is about who may post: give it a post role"),
+        (b"{\"channels\":{\"chat\":{\"post\":\"viewer\",\"signedIn\":\"yes\"}}}", "channels.chat.signedIn must be true or false"),
+    ] {
+        let why = base.refusal((try parse(bad)))
+        assert why.says.contains(says) // {why}
+    }
+}
+
+test "a channel may name its posters kind" {
+    let m = parse(b"{\"channels\":{\"work\":{\"read\":\"viewer\",\"post\":\"editor\",\"from\":\"agent\"},\"asks\":{\"post\":\"viewer\",\"from\":\"person\"},\"chat\":{\"post\":\"viewer\"}}}")?
+    assert held(m.channels, "work") == fragment.proto.ChannelDecl { read: fragment.proto.Role.Viewer, post: .Some(fragment.proto.Role.Editor), signed_in: false, from: .Some(fragment.proto.IdentityKind.Agent), listed: .None, newest: [] } // its agent members post
+    assert held(m.channels, "asks").from == .Some(fragment.proto.IdentityKind.Person) // its person members post
+    assert held(m.channels, "chat").from == .None // no from: whoever holds the post role
+    let wire = shape.of(held(m.channels, "work"))
+    assert wire == js.obj([("read", js.text("viewer")), ("post", js.text("editor")), ("from", js.text("agent"))])
+    assert shape.read<fragment.proto.ChannelDecl>(wire)? == held(m.channels, "work") // it reads back
+    assert !shape.text(held(m.channels, "chat")).contains("from") // a channel without from says nothing of it
+    for (bad, says) in [
+        (b"{\"channels\":{\"work\":{\"post\":\"editor\",\"from\":\"robot\"}}}"[..], "channels.work.from is person or agent, not \"robot\""),
+        (b"{\"channels\":{\"work\":{\"post\":\"editor\",\"from\":\"Agent\"}}}", "channels.work.from is person or agent"),
+        (b"{\"channels\":{\"work\":{\"post\":\"editor\",\"from\":7}}}", "channels.work.from must be a string"),
+        (b"{\"channels\":{\"work\":{\"post\":\"editor\",\"from\":[\"agent\"]}}}", "channels.work.from must be a string"),
+        (b"{\"channels\":{\"work\":{\"from\":\"agent\"}}}", "channels.work.from is about who may post: give it a post role"),
+        (b"{\"channels\":{\"work\":{\"read\":\"editor\",\"from\":\"person\"}}}", "channels.work.from is about who may post"),
+        (b"{\"channels\":{\"work\":{\"post\":\"editor\",\"form\":\"agent\"}}}", "unknown key \"form\" (read, post, signedIn, from, listed, newest)"),
+    ] {
+        let why = base.refusal((try parse(bad)))
+        assert why.says.contains(says) // {why}
+    }
+}
+
+/// A channel may list its records of some kinds on its members' rows
+/// (`listed`): valid declarations read back whole; every other shape,
+/// a name that is none, a repeat, or one past a bound is refused at
+/// deploy, saying which. Method: `parse`, as an install reads it.
+test "a channel may list its records" {
+    let m = parse(b"{\"channels\":{\"work\":{\"post\":\"editor\",\"from\":\"agent\",\"listed\":{\"kinds\":[\"turn.start\",\"turn.end\"],\"fields\":[\"asks\"]}},\"wall\":{\"listed\":{\"kinds\":[\"mood\"]}}}}")?
+    let work = base.must(held(m.channels, "work").listed.clone(), "work lists")
+    assert work.kinds == ["turn.start", "turn.end"] && work.fields == ["asks"]
+    assert held(m.channels, "wall").listed == .Some(fragment.proto.ListedDecl { kinds: ["mood"], fields: [] }) // fields are optional; a listed channel need take no posts
+    let wire = shape.of(held(m.channels, "work"))
+    assert js.at(wire, "listed") == js.obj([("kinds", js.list([js.text("turn.start"), js.text("turn.end")])), ("fields", js.list([js.text("asks")]))])
+    let most = "{\"channels\":{\"c\":{\"listed\":{\"kinds\":${shape.of(seq.range(0, fragment.proto.limits.LISTED_KINDS_MAX).map({ i => "k$i" })).encode()},\"fields\":${shape.of(seq.range(0, fragment.proto.limits.LISTED_FIELDS_MAX).map({ i => "f$i" })).encode()}}}}}"
+    assert (try parse(std.bytes.of_str(most))).is_ok() // as many kinds and fields as the bounds allow
+    let kinds_over = "{\"channels\":{\"c\":{\"listed\":{\"kinds\":${shape.of(seq.range(0, fragment.proto.limits.LISTED_KINDS_MAX + 1).map({ i => "k$i" })).encode()}}}}}"
+    let fields_over = "{\"channels\":{\"c\":{\"listed\":{\"kinds\":[\"k\"],\"fields\":${shape.of(seq.range(0, fragment.proto.limits.LISTED_FIELDS_MAX + 1).map({ i => "f$i" })).encode()}}}}}"
+    let long_kind = "{\"channels\":{\"c\":{\"listed\":{\"kinds\":[\"${std.text.repeat("k", 65)}\"]}}}}"
+    for (bad, says) in [
+        (b"{\"channels\":{\"c\":{\"listed\":true}}}"[..], "channels.c.listed must be an object"),
+        (b"{\"channels\":{\"c\":{\"listed\":{}}}}", "channels.c.listed.kinds names the kinds of record its members' lists show: at least one"),
+        (b"{\"channels\":{\"c\":{\"listed\":{\"kinds\":[]}}}}", "at least one"),
+        (b"{\"channels\":{\"c\":{\"listed\":{\"kinds\":\"turn.start\"}}}}", "channels.c.listed.kinds must be an array of names"),
+        (b"{\"channels\":{\"c\":{\"listed\":{\"kinds\":[7]}}}}", "channels.c.listed.kinds must be an array of names"),
+        (b"{\"channels\":{\"c\":{\"listed\":{\"kinds\":[\"turn start\"]}}}}", "channels.c.listed.kinds has \"turn start\", which is no kind"),
+        (b"{\"channels\":{\"c\":{\"listed\":{\"kinds\":[\"a\",\"a\"]}}}}", "channels.c.listed.kinds names \"a\" twice"),
+        (std.bytes.of_str(kinds_over), "channels.c.listed.kinds names 9: at most 8"),
+        (std.bytes.of_str(long_kind), "which is no kind"),
+        (b"{\"channels\":{\"c\":{\"listed\":{\"kinds\":[\"a\"],\"fields\":[\"kind\"]}}}}", "channels.c.listed.fields has \"kind\", which is no field"),
+        (b"{\"channels\":{\"c\":{\"listed\":{\"kinds\":[\"a\"],\"fields\":[\"a.b\"]}}}}", "which is no field"),
+        (b"{\"channels\":{\"c\":{\"listed\":{\"kinds\":[\"a\"],\"fields\":[\"x\",\"x\"]}}}}", "channels.c.listed.fields names \"x\" twice"),
+        (b"{\"channels\":{\"c\":{\"listed\":{\"kinds\":[\"a\"],\"fields\":{\"x\":1}}}}}", "channels.c.listed.fields must be an array of names"),
+        (std.bytes.of_str(fields_over), "channels.c.listed.fields names 5: at most 4"),
+        (b"{\"channels\":{\"c\":{\"listed\":{\"kinds\":[\"a\"],\"field\":[\"x\"]}}}}", "channels.c.listed has an unknown key \"field\" (kinds, fields)"),
+    ] {
+        let why = base.refusal((try parse(bad)))
+        assert why.says.contains(says) // {why}
+    }
+}
+
+/// A channel may keep each poster's newest record of some kinds
+/// (`newest`): valid declarations read back whole, and say nothing when
+/// there are none; every other shape, a kind that is none, a repeat, or
+/// one past the bound is refused at deploy, saying which.
+test "a channel may keep its posters newest" {
+    let m = parse(b"{\"channels\":{\"work\":{\"post\":\"editor\",\"from\":\"agent\",\"newest\":[\"turn.helpers\"]},\"wall\":{}}}")?
+    assert held(m.channels, "work").newest == ["turn.helpers"]
+    assert held(m.channels, "wall").newest.is_empty() // none declared: none kept
+    assert js.at(shape.of(held(m.channels, "work")), "newest") == js.list([js.text("turn.helpers")])
+    assert shape.of(held(m.channels, "wall")).get_view("newest").is_none() // none kept: none written
+    let most = "{\"channels\":{\"c\":{\"newest\":${shape.of(seq.range(0, fragment.proto.limits.NEWEST_KINDS_MAX).map({ i => "k$i" })).encode()}}}}"
+    assert held(parse(std.bytes.of_str(most))?.channels, "c").newest.len() == fragment.proto.limits.NEWEST_KINDS_MAX // as many kinds as the bound allows
+    let over = "{\"channels\":{\"c\":{\"newest\":${shape.of(seq.range(0, fragment.proto.limits.NEWEST_KINDS_MAX + 1).map({ i => "k$i" })).encode()}}}}"
+    for (bad, says) in [
+        (b"{\"channels\":{\"c\":{\"newest\":[]}}}"[..], "channels.c.newest names the kinds of record it keeps each poster's newest of: at least one"),
+        (b"{\"channels\":{\"c\":{\"newest\":\"turn.helpers\"}}}", "channels.c.newest must be an array of names"),
+        (b"{\"channels\":{\"c\":{\"newest\":[1]}}}", "channels.c.newest must be an array of names"),
+        (b"{\"channels\":{\"c\":{\"newest\":[\"turn helpers\"]}}}", "channels.c.newest has \"turn helpers\", which is no kind"),
+        (b"{\"channels\":{\"c\":{\"newest\":[\"a\",\"a\"]}}}", "channels.c.newest names \"a\" twice"),
+        (std.bytes.of_str(over), "channels.c.newest names 5: at most 4"),
+    ] {
+        let why = base.refusal((try parse(bad)))
+        assert why.says.contains(says) // {why}
+    }
+}
+
+test "refusals" {
+    for bad in [
+        b"[]"[..],
+        b"{\"operations\":{\"Bad\":{\"kind\":\"query\"}}}",
+        b"{\"operations\":{\"x\":{\"kind\":\"task\"}}}",
+        b"{\"operations\":{\"x\":{\"kind\":\"job\"}},\"triggers\":[{\"cron\":\"* * * *\",\"run\":\"x\"}]}",
+        b"{\"operations\":{\"x\":{\"kind\":\"query\"}},\"triggers\":[{\"cron\":\"* * * * *\",\"run\":\"x\"}]}",
+        b"{\"operations\":{\"x\":{\"kind\":\"job\",\"role\":\"owner\"}},\"triggers\":[{\"cron\":\"* * * * *\",\"run\":\"x\"}]}",
+        b"{\"operations\":{\"x\":{\"kind\":\"job\"}},\"triggers\":[{\"channel\":\"events\",\"run\":\"x\"}]}",
+        b"{\"operations\":{\"x\":{\"kind\":\"job\"}},\"triggers\":[{\"channel\":\"chat\",\"run\":\"x\"}]}",
+        b"{\"operations\":{\"x\":{\"kind\":\"job\"}},\"triggers\":[{\"files\":\"/abs\",\"run\":\"x\"}]}",
+        b"{\"operations\":{\"x\":{\"kind\":\"job\"}},\"triggers\":[{\"cron\":\"* * * * *\",\"files\":\"a\",\"run\":\"x\"}]}",
+        b"{\"operations\":{\"x\":{\"kind\":\"job\"}},\"triggers\":[{\"cron\":\"* * * * *\",\"run\":\"y\"}]}",
+        b"{\"operations\":{\"x\":{\"kind\":\"job\"}},\"triggers\":[{\"cron\":\"* * * * *\"}]}",
+        b"{\"operations\":{\"x\":{\"kind\":\"job\"}},\"triggers\":{\"cron\":\"* * * * *\",\"run\":\"x\"}}",
+        b"{\"operations\":{\"x\":{\"kind\":\"query\",\"rol\":\"public\"}}}",
+        b"{\"operations\":{\"x\":{\"kind\":\"query\",\"role\":\"admin\"}}}",
+        b"{\"operations\":{\"x\":{\"kind\":\"query\",\"input\":\"string\"}}}",
+        b"{\"operations\":{\"x\":{\"kind\":\"query\",\"input\":{\"pattern\":\"^a\"}}}}",
+        b"{\"channels\":{\"events\":{}}}",
+        b"{\"operations\":{\"fetch\":{\"kind\":\"query\"}}}",
+        b"{\"operations\":{\"constructor\":{\"kind\":\"mutation\"}}}",
+        b"{\"channels\":{\"Chat\":{}}}",
+        b"{\"channels\":{\"chat\":{\"write\":\"public\"}}}",
+    ] {
+        assert (try parse(bad)).is_err() // {}
+    }
+}
+
+/// Goal (FIN-391): a site names what is kept for good, its bundler's
+/// output folder, and nothing can take the whole site. Valid: folders
+/// and files named outright. Invalid: a pattern from the root (`**`,
+/// `*.js`), a path out of `site/` or naming it, not a list of strings,
+/// past `IMMUTABLE_MAX`, and on a blessed template (its site is the
+/// release's).
+test "immutable names a sites long lived paths" {
+    let m = parse(b"{\"immutable\":[\"assets/**\",\"fonts/inter.woff2\",\"_app/immutable/\"]}")?
+    assert m.immutable == ["assets/**", "fonts/inter.woff2", "_app/immutable/"]
+    assert parse(b"{\"immutable\":[]}")?.immutable.is_empty() && parse(b"{}")?.immutable.is_empty()
+    for bad in [r#""assets/**""#, r#"["**"]"#, r#"["*.js"]"#, r#"["?ssets/**"]"#, r#"["/assets/**"]"#, r#"["../assets/**"]"#, r#"["assets/../x"]"#, r#"["site/assets/**"]"#, r#"[""]"#, r#"[3]"#, r#"["assets//x"]"#] {
+        let why = base.refusal((try parse(std.bytes.of_str("{\"immutable\":$bad}"))))
+        assert why.says.starts_with("immutable") // {bad}: {why}
+    }
+    let most: Vec<str> = seq.range(0, fragment.proto.limits.IMMUTABLE_MAX + 1).map({ i => "\"a$i/**\"" })
+    assert (try parse(std.bytes.of_str("{\"immutable\":[${std.text.join(seq.after(most, 1), ",")}]}"))).is_ok() // IMMUTABLE_MAX paths
+    assert base.refusal((try parse(std.bytes.of_str("{\"immutable\":[${std.text.join(most, ",")}]}")))).says.contains("at most")
+    let blessed = parse(b"{\"kind\":\"chat\",\"meta\":{\"title\":\"Chat\"}}")?
+    let own = parse(b"{\"template\":\"chat\",\"immutable\":[\"assets/**\"]}")?
+    assert base.refusal((try on_template(own, blessed))).says.contains("immutable")
+}

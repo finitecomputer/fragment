@@ -1,0 +1,342 @@
+/// The commands about you: this key, your account, your money.
+namespace fragment.cli
+
+fn run_login(cli: commands.Cli, j: bool, force: bool, no_wait: bool, no_browser: bool) needs { fcli.All } fails { fcli.Error } {
+    // an agent has no key to log in with: its computer signs for it
+    if agent_mode()? is .Some(mode) {
+        fail usage("${mode.agent} is an agent and needs no login: its computer signs each request as it (FRAGMENT_AS_AGENT)")
+    }
+    // the key this machine signs with: the one it has, or a new one
+    let key_existed = !force && load_config().secret_key.is_some()
+    if !key_existed {
+        save_config("secret_key", fragment.cli.auth.Identity.generate().secret_hex())?
+    }
+    let c = require_client(cli.host, cli.verbose)?
+    // whose is this key? (401 until someone signed in approves it)
+    let key = c.key()?
+    let done = known(c)?
+    // a host named with --host answered as a platform: it is this
+    // machine's from now on, so neither `fragment login` again nor
+    // any other command needs `--host` (`fragment host` changes it;
+    // FRAGMENT_HOST is the environment's to keep naming, and saves
+    // nothing)
+    if cli.host.is_some() && load_config().host != .Some(c.host.clone()) {
+        save_config("host", c.host)?
+    }
+    if done.is_none() {
+        // a code for the person to type at the platform's `/cli`,
+        // signed in (ten minutes good, once): no link approves a key,
+        // only what they type from this terminal
+        let begun: fragment.proto.CliCode = c.call_as(c.post_json("/cli/begin", js.obj([]))?)?
+        // the page to type it at is this host's own: never one an
+        // answer names, which the CLI would open in a browser
+        let page = "${c.host}/cli"
+        // and the code is one a person can type, as the CLI shows it,
+        // nothing else (a host's answer is printed to a terminal)
+        let code = fragment.core.cli_code.display(fragment.core.cli_code.normalize(begun.code) ?? fail fcli.oops("${c.host} answered no code a person can type"))
+        let npub = key.npub()
+        let tail = npub[npub.len() - 8..]
+        if no_wait {
+            json_exit(j, js.obj([
+                ("npub", js.of(npub)),
+                ("pending", js.yes(true)),
+                ("code", js.of(code)),
+                ("url", js.of(page)),
+                ("expiresAt", js.of(begun.expires_at)),
+            ]))?
+            os.line("open $page in a browser where you are signed in, and type this code (good for ten minutes, once):\n  $code")
+            os.line("the page should show a key ending in $tail; then run `fragment login` again")
+            return
+        }
+        os.warn("open $page, sign in, and type this code (good for ten minutes, once):\n  $code\nthe page should show a key ending in $tail")
+        if !no_browser {
+            let _ = try open_link(if fcli.macos() { "open" } else { "xdg-open" }, page)
+        }
+        let t0 = os.Instant.now()
+        while done.is_none() {
+            if t0.elapsed() > os.secs(600) {
+                fail fcli.oops("no one typed the code in ten minutes; run `fragment login` again for a fresh one")
+            }
+            fcli.sleep(os.secs(2))
+            done = known(c)?
+        }
+    }
+    let v = base.must(done, "approved")
+    // whom it acts as, by the email they sign in with: a key added
+    // to someone else's account shows here at once (never echo the
+    // key itself)
+    json_exit(
+        j,
+        js.obj([
+            ("npub", js.of(key.npub())),
+            ("id", js.of(v.id)),
+            ("email", js.of(v.email)),
+            ("kind", js.of(v.kind)),
+            ("owner", js.of(v.owner)),
+            ("host", js.of(c.host)),
+            ("config", js.of("${config_path()}")),
+            ("existing", js.of(key_existed)),
+        ]),
+    )?
+    os.line("logged in as ${(v.email ?? v.id)} on ${c.host}")
+    os.line("identity: ${v.id}")
+    os.line("key: ${key.npub()}")
+}
+
+/// Whose the key `c` signs with is; none until someone approves it.
+priv fn known(c: fragment.cli.api.Client) -> Option<fragment.proto.IdentityView> needs { fcli.All } fails { fcli.Error } {
+    let r = c.get("/api/identities/me")?
+    if r.status == 401 {
+        return .None
+    }
+    .Some(c.call_as<fragment.proto.IdentityView>(r)?)
+}
+
+fn run_host(cli: commands.Cli, j: bool, url: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let cfg = load_config()
+    match url {
+        .Some(url) => {
+            let url = "${base.trim_end(url, "/")}"
+            if !url.starts_with("https://") && !url.starts_with("http://") {
+                fail usage("host must be an http(s) URL, e.g. http://127.0.0.1:8790")
+            }
+            let p = save_config("host", url)?
+            json_exit(j, js.obj([("host", js.of(url)), ("config", js.of("$p"))]))?
+            os.line("default host set: $url")
+            os.line("config: $p")
+        }
+        .None => {
+            json_exit(j, js.obj([("host", js.of(resolve_host(cli.host, cfg)))]))?
+            os.line("host: ${resolve_host(cli.host, cfg)}")
+        }
+    }
+}
+
+fn run_guide(cli: commands.Cli) needs { fcli.All } fails { fcli.Error } {
+    fcli.print(agent_doc(GUIDE, cli.host))?
+}
+
+fn run_skill(cli: commands.Cli) needs { fcli.All } fails { fcli.Error } {
+    fcli.print(agent_doc(SKILL, cli.host))?
+}
+
+fn run_whoami(c: fragment.cli.api.Client, j: bool) needs { fcli.All } fails { fcli.Error } {
+    let v: fragment.proto.IdentityView = c.call_as(c.get("/api/identities/me")?)?
+    if c.agent() is .Some(mode) {
+        // an agent: no key here, its computer's egress signs as it
+        json_exit(j, js.obj([("agent", js.of(mode.agent)), ("for", js.of(mode.acting_for)), ("host", js.of(c.host)), ("identity", js.of(v))]))?
+        print_identity(v, "")
+        os.line("agent: ${mode.agent} (its computer signs each request as it)")
+        if mode.acting_for is .Some(who) {
+            os.line("acting for: $who")
+        }
+        os.line("host: ${c.host}")
+        return
+    }
+    let npub = c.key()?.npub()
+    json_exit(j, js.obj([("npub", js.of(npub)), ("host", js.of(c.host)), ("identity", js.of(v))]))?
+    print_identity(v, npub)
+    os.line("host: ${c.host}")
+}
+
+fn run_keys_rotate(cli: commands.Cli, c: fragment.cli.api.Client, j: bool) needs { fcli.All } fails { fcli.Error } {
+    let old = c
+    let old_key = old.key()?.clone()
+    let fresh = fragment.cli.auth.Identity.generate()
+    // 1. the old key adds the new one, which proves itself inside
+    let url = "${old.host}/api/identities/me/keys"
+    let proof = fresh.proof("POST", url, old_key.pubkey_hex())
+    let _ = old.call_as<fragment.proto.IdentityView>(old.post_json("/api/identities/me/keys", js.obj([("proof", js.of(proof))]))?)?
+    // 2. this machine switches to it (both keys work until step 3)
+    save_config("secret_key", fresh.secret_hex())?
+    let new = require_client(cli.host, cli.verbose)?
+    // 3. the new key revokes the old one
+    // (a call no one answers leaves by `?` first, as every call does)
+    let answer = new.delete("/api/identities/me/keys/${old_key.pubkey_hex()}")?
+    let v = new.call_as<fragment.proto.IdentityView>(answer) catch { e => {
+        os.warn("the new key is in use, but revoking the old one failed: $e\nrevoke it: fragment keys revoke ${old_key.npub()}")
+        fail e
+    } }
+    let new_npub = new.key()?.npub()
+    json_exit(j, js.obj([("npub", js.of(new_npub)), ("revoked", js.of(old_key.npub())), ("identity", js.of(v))]))?
+    os.line("$new_npub replaces ${old_key.npub()} (revoked); every grant stays with ${v.id}")
+}
+
+fn run_keys_revoke(c: fragment.cli.api.Client, j: bool, npub: str) needs { fcli.All } fails { fcli.Error } {
+    let hex = (fragment.core.npub.parse(npub) ?? fail fcli.oops("$npub is not an npub or a 64-hex key"))
+    if hex == c.key()?.pubkey_hex() {
+        fail fcli.oops("that is the key this machine signs with: rotate it instead (`fragment keys rotate`)")
+    }
+    let v: fragment.proto.IdentityView = c.call_as(c.delete("/api/identities/me/keys/$hex")?)?
+    json_exit(j, v)?
+    os.line("revoked $npub")
+}
+
+fn run_export(c: fragment.cli.api.Client, j: bool, out: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let v: fragment.proto.export.ExportView = c.call_as(c.post_json("/api/export", js.obj([]))?)?
+    // bounded: a build fails past its own time (`BUILD_MAX_MS`), and so does this wait
+    let t0 = os.Instant.now()
+    let most = os.ms(fragment.core.export.limits.BUILD_MAX_MS.to_u64() + 600_000)
+    while v.state == fragment.proto.export.ExportState.Building {
+        if t0.elapsed() > most {
+            fail fcli.oops("export ${v.id} is still building after ${most / os.secs(3600)} hours")
+        }
+        if !j {
+            fcli.warn_part("\rbuilding export ${v.id}: ${v.progress.done} of ${v.progress.total} parts, ${v.progress.bytes} bytes   ")
+        }
+        fcli.sleep(os.secs(2))
+        let status: fragment.proto.export.ExportStatus = c.call_as(c.get("/api/export")?)?
+        v = status.export ?? fail fcli.oops("the export went away as it was built")
+    }
+    if !j {
+        os.warn("")
+    }
+    let (.Some(download), .Ready) = (v.download.clone(), v.state) else {
+        let why = if v.error is .Some(e) { "${debug_name(e.code)}: ${e.message}" } else { debug_name(v.state) }
+        fail fcli.oops("export ${v.id} did not finish: $why")
+    }
+    let day = base.first_chars(fragment.core.export.rfc3339(v.started_at), 10)
+    let out = (out ?? ("fragment-export-$day.tar"))
+    let n = c.download(download, out, (v.size ?? 0))?
+    if v.size != Option.Some(n) {
+        fail fcli.oops("$out holds $n bytes, not the export's ${(v.size ?? 0)}: download it again")
+    }
+    json_exit(j, js.obj([("export", js.of(v)), ("out", js.of(out))]))?
+    os.line("$out: export ${v.id} ($n bytes), kept until it expires")
+}
+
+/// A plain enum's value as Rust's `{:?}` says it, from its JSON word:
+/// `too_large` is `TooLarge`.
+priv fn debug_name<T: std.Json>(x: T) -> str {
+    std.text.join((js.of(x).as_str() ?? "").split("_").map({ w => "${std.text.upper(base.first_chars(w, 1))}${w[std.num.min(1u64, w.len())..]}" }), "")
+}
+
+fn run_ledger(c: fragment.cli.api.Client, j: bool, sub: Option<commands.LedgerCmd>) needs { fcli.All } fails { fcli.Error } {
+    match sub {
+        .None => {
+            let v: fragment.proto.ledger.LedgerStatus = c.call_as(c.get("/api/ledger")?)?
+            json_exit(j, v)?
+            let plan = "${(js.of(v.plan).as_str() ?? "")}"
+            let credit = if v.balance_micros < 0 { "${fragment.core.price.book.dollars(-v.balance_micros)} owed" } else { "${fragment.core.price.book.dollars(v.balance_micros)} left" }
+            os.line("${v.month}: $credit, plan $plan")
+            os.line("${standing_text(v.standing)}")
+            for f in v.fragments {
+                os.line("  ${f.fragment}\t${fragment.core.price.book.dollars(f.spent_micros)} of its ${fragment.core.price.book.dollars(f.cap_micros)} cap")
+            }
+        }
+        .Some(.Grant { who, usd, why, id }) => {
+            if who.starts_with("org:") {
+                fail usage("an org is credited by `fragment operator credit <org> <usd> --why W --id REF`, its invoice's or payment's reference")
+            }
+            let me: fragment.proto.IdentityView = c.call_as(c.get("/api/identities/me")?)?
+            let id = (id ?? "cli-${fcli.random_hex(16)}")
+            let body = js.obj([("id", js.of(id)), ("micros", js.of(micros_of(usd)?)), ("by", js.of(me.id)), ("why", js.of(why))])
+            let _ = c.call(c.post_json("/api/ledger/$who/grant", body)?)?
+            json_exit(j, js.obj([("granted", js.of(body))]))?
+            os.line("granted $who ${fragment.core.price.book.dollars(micros_of(usd)?)} ($id)")
+        }
+    }
+}
+
+fn run_cap(c: fragment.cli.api.Client, j: bool, name: str, usd: str) needs { fcli.All } fails { fcli.Error } {
+    let micros: Option<i64> = match usd {
+        "default" => Option<i64>.None,
+        n => .Some(micros_of(clap.read_f64(n) ?? fail usage("a cap is dollars, or `default`"))?),
+    }
+    let id = "cli-${fcli.random_hex(16)}"
+    let v = c.call(c.put_json("/api/f/$name/cap", js.obj([("id", js.of(id)), ("micros", js.of(micros))]))?)?
+    json_exit(j, v)?
+    os.line("$name: ${fragment.core.price.book.dollars((js.at(v, "capMicros").as_i64() ?? 0))} a month${if js.is_true(v, "default") { " (the default)" } else { "" }}")
+}
+
+fn run_invites(c: fragment.cli.api.Client, j: bool, sub: Option<commands.InvitesCmd>) needs { fcli.All } fails { fcli.Error } {
+    let waiting: fragment.proto.InvitesWaiting = c.call_as(c.get("/api/invites")?)?
+    let .Some(sub) = sub else {
+        json_exit(j, waiting)?
+        if waiting.invites.is_empty() {
+            os.line("no invites wait for a yes")
+        }
+        for i in waiting.invites {
+            let expires_s = std.num.max(i.expires_at / 1000, 0).to_u64()
+            let from = (i.from ?? "someone")
+            os.line("${i.fragment}\t${i.role.as_str()}\t${i.title}\tfrom $from, to ${i.email}, until ${chrono_like(expires_s)}")
+        }
+        return
+    }
+    let (name, yes) = match sub {
+        .Accept { name } => (name.clone(), true),
+        .Decline { name } => (name.clone(), false),
+    }
+    // a name in full, or the label of one invite waiting
+    let named: Vec<str> = waiting.invites.map({ i => i.fragment.clone() }).filter({ f => f == name || (fragment.proto.split_fragment_name(f) is .Some((l, _)) && l == name) })
+    let full = match named.len() {
+        1 => named[0].clone(),
+        0 => fail fcli.coded(fragment.cli.api.Code.NotFound, "no invite waits for a yes on $name (`fragment invites` lists them)"),
+        _ => fail usage("several invites wait on fragments labeled $name: name one in full (${std.text.join(named, ", ")})"),
+    }
+    let v = c.call(c.post_json("/api/invites/$full/${if yes { "accept" } else { "decline" }}", js.obj([]))?)?
+    json_exit(j, v)?
+    match yes {
+        true => os.line("accepted: $full is shared with you now, as ${(js.at(v, "role").as_str() ?? "?")}"),
+        false => os.line("declined the invite to $full"),
+    }
+}
+
+fn run_quote(c: fragment.cli.api.Client, j: bool, items: Vec<str>) needs { fcli.All } fails { fcli.Error } {
+    let asked = fragment.cli.quote.parse(items) catch { e => fail usage(e.whole()) }
+    let answer = fragment.cli.quote.quote(c, asked.clone())?
+    json_exit(j, answer)?
+    for line in fragment.cli.quote.said(asked, answer) {
+        os.line("$line")
+    }
+}
+
+/// Dollars, as the ledger's micro-dollars: positive, at most a cent's
+/// millionth apart from what was typed.
+pub fn micros_of(usd: f64) -> i64 fails { fcli.Error } {
+    if !usd.is_finite() || usd <= 0.0 || usd > 1e9 {
+        fail usage("a positive number of dollars")
+    }
+    (usd * fragment.core.price.limits.USD.to_f64()).round().to_i64()
+}
+
+/// What a standing stops, for people.
+pub fn standing_text(s: fragment.proto.ledger.Standing) -> str {
+    match s {
+        .Ok => "agents run, AI runs, fragments take writes",
+        .AgentsStopped { why } => "agents and AI are stopped (${js.of(why).as_str() ?? ""})",
+        .ReadOnly { why } => "your fragments are read-only (${js.of(why).as_str() ?? ""})",
+    }
+}
+
+pub fn print_identity(v: fragment.proto.IdentityView, this_key: str) needs { fcli.All } {
+    os.line("identity: ${v.id} (${v.kind.as_str()})")
+    if v.email is .Some(email) {
+        os.line("email: $email")
+    }
+    for k in v.keys {
+        let state = match (k.npub == this_key, k.revoked_at) {
+            (true, _) => "this key",
+            (false, .None) => "active",
+            (false, .Some(_)) => "revoked",
+        }
+        // a place's key names its place (docs/api.md, Places); a connection's
+        // (an MCP client's), what it is and whether it changes things
+        match (k.place, k.label, k.writes) {
+            (.Some(place), _, _) => os.line("  ${k.npub}  $state  $place"),
+            (.None, .Some(label), .Some(true)) => os.line("  ${k.npub}  $state  $label, reads and changes"),
+            (.None, .Some(label), _) => os.line("  ${k.npub}  $state  $label, reads"),
+            (.None, .None, _) => os.line("  ${k.npub}  $state"),
+        }
+    }
+    for a in v.agents {
+        os.line("  agent $a")
+    }
+}
+
+/// Opens `url` with the desktop's opener: started, never waited for. On
+/// Linux, `xdg-open` runs a browser in the foreground when none is running,
+/// and `fragment login` must see its approval without that browser closing.
+pub fn open_link(opener: str, url: str) -> proc.Child needs { fcli.All } fails { os.Error } {
+    proc.Command.new(opener).arg(url).stdin(.Null).stdout(.Null).stderr(.Null).spawn()?
+}

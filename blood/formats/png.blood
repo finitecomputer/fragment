@@ -1,0 +1,475 @@
+/// PNG, as crates/core's icon.rs and phone.rs, their tests and the fakes use
+/// the crate `png` 0.18.1: a still image read whole, its samples made 8 bits
+/// each and its palette and transparency filled in
+/// (`Transformations::EXPAND | STRIP_16`, with or without `ALPHA`), and an
+/// 8-bit image written.
+///
+/// It takes and refuses the files that crate does, by its rules: a bad
+/// checksum on a critical chunk refuses the file and on another drops the
+/// chunk; the pixels' own checksum is not read; an image is whole once the
+/// chunk after its pixels has begun; whatever follows is not read. Refusals
+/// here say why in their own words, which no caller reads.
+///
+/// Three differences, all in broken or absurd files. An indexed image whose
+/// palette is no whole number of colours makes that crate panic, and is
+/// refused here. Where the compressed pixels are cut or broken right after
+/// the last one needed, one of the two may read the image and the other
+/// refuse it. And an ICC profile's unpacked size is not counted against the
+/// reader's limit, since it is not unpacked.
+namespace fragment.formats.png
+
+@derive(Copy, Eq, Show)
+pub enum Color { Grayscale, Rgb, Indexed, GrayscaleAlpha, Rgba }
+
+/// How many samples a pixel of this colour has.
+pub fn Color.samples(c: Color) -> u64 {
+    match c {
+        .Grayscale => 1,
+        .Indexed => 1,
+        .GrayscaleAlpha => 2,
+        .Rgb => 3,
+        .Rgba => 4,
+    }
+}
+
+/// Why a file is no PNG this reads.
+@derive(Eq, Show)
+pub struct Refused { pub says: str }
+
+/// A PNG's header, and what comes before its pixels.
+pub struct Info {
+    pub width: u32,
+    pub height: u32,
+    /// Bits a sample: 1, 2, 4, 8 or 16.
+    pub depth: u8,
+    pub color: Color,
+    pub interlaced: bool,
+    priv palette: Option<Vec<u8>>,
+    priv trns: Option<Vec<u8>>,
+    /// Where its first `IDAT` begins, at its length.
+    priv pixels_at: u64,
+}
+
+/// An image's rows, one after another with nothing between them.
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub color: Color,
+    /// The bytes in one row.
+    pub line_size: u64,
+    pub data: Vec<u8>,
+}
+
+priv const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+/// The reader's buffer for one chunk, before its limit counts it.
+priv const CHUNK_BUFFER: u64 = 128
+/// The largest frame unpacked: what a 32-bit computer can hold (the cell's).
+priv const FRAME_MAX_BYTES: u64 = 0x7fff_ffff
+
+/// The most a chunk of no kind known here may hold: whatever its length says.
+priv const ANY_LENGTH: u64 = 0xffff_ffff
+
+priv fn no(says: str) -> Refused { Refused { says: says.clone() } }
+
+priv fn be32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() << 24 | b[at + 1].to_u32() << 16 | b[at + 2].to_u32() << 8 | b[at + 3].to_u32()
+}
+
+/// What a reader may still set aside, as the crate counts it: its chunks'
+/// buffer once it grows, its texts and one row.
+priv struct Budget { left: u64, buffer: u64 }
+
+priv fn spend(mut b: Budget, bytes: u64) fails { Refused } {
+    if bytes > b.left { fail no("over the reader's limit") }
+    b.left -= bytes
+}
+
+/// The buffer doubles until a chunk of `length` bytes fits.
+priv fn hold(mut b: Budget, length: u64) fails { Refused } {
+    while b.buffer < length {
+        if b.left == 0 { fail no("over the reader's limit") }
+        let more = std.num.min(b.buffer, b.left)
+        spend(mut b, more)?
+        b.buffer += more
+    }
+}
+
+/// An animation's frame before the pixels: it must be the whole image.
+priv fn frame_control(info: Info, data: [u8], due: u32) fails { Refused } {
+    if be32(data, 0) != due { fail no("an animation out of order") }
+    let whole = be32(data, 4) == info.width && be32(data, 8) == info.height && be32(data, 12) == 0 && be32(data, 16) == 0
+    if data[24] > 2 || data[25] > 1 || !whole { fail no("an animation's frame that is not the image's") }
+}
+
+priv fn header(data: [u8]) -> Info fails { Refused } {
+    let (width, height) = (be32(data, 0), be32(data, 4))
+    if width == 0 || height == 0 { fail no("no pixels") }
+    let depth = data[8]
+    let color: Color = match data[9] {
+        0 => .Grayscale,
+        2 => .Rgb,
+        3 => .Indexed,
+        4 => .GrayscaleAlpha,
+        6 => .Rgba,
+        _ => fail no("no such colour"),
+    }
+    let paired = match depth {
+        1 | 2 | 4 => color == .Grayscale || color == .Indexed,
+        8 => true,
+        16 => color != .Indexed,
+        _ => false,
+    }
+    if !paired { fail no("no such depth for its colour") }
+    if data[10] != 0 || data[11] != 0 || data[12] > 1 { fail no("an unknown compression, filter or interlace") }
+    Info { width, height, depth, color, interlaced: data[12] == 1, palette: .None, trns: .None, pixels_at: 0 }
+}
+
+/// The transparent colour or the palette's alphas, as the rows compare them;
+/// none for a chunk that does not fit the image, which is passed over.
+priv fn transparency(info: Info, data: [u8]) -> Option<Vec<u8>> {
+    let deep = info.depth == 16
+    match info.color {
+        .Grayscale => {
+            if data.len() < 2 { return .None }
+            if deep { return .Some(owned(data)) }
+            .Some([data[1]])
+        },
+        .Rgb => {
+            if data.len() < 6 { return .None }
+            if deep { return .Some(owned(data)) }
+            .Some([data[1], data[3], data[5]])
+        },
+        .Indexed => if info.palette is .None { .None } else { .Some(owned(data)) },
+        _ => .None,
+    }
+}
+
+priv fn owned(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    out.push_bytes(b)
+    out
+}
+
+/// How long a chunk of this kind may be; one of another length is refused,
+/// or passed over when the image can do without it.
+priv fn lengths(kind: [u8]) -> (u64, u64) fails { Refused } {
+    if kind == b"PLTE" { return (3, 768) }
+    if kind == b"IEND" { return (0, 0) }
+    if kind == b"fcTL" { return (26, 26) }
+    if kind == b"tRNS" { return (1, 256) }
+    if kind == b"bKGD" { return (1, 6) }
+    if kind == b"eXIf" || kind == b"iCCP" || is_text(kind) { return (0, 0x7fff_ffff) }
+    if kind == b"IHDR" { fail no("two headers") }
+    if kind[0] & 32 == 0 || kind == b"fdAT" { fail no("an unknown critical chunk") }
+    (0, ANY_LENGTH)
+}
+
+/// Whether the checksum of the chunk at `at` holds; refused when the file
+/// ends before the chunk does.
+priv fn sound(bytes: [u8], at: u64) -> bool fails { Refused } {
+    let length = be32(bytes, at).to_u64()
+    if bytes.len() - at - 8 < length + 4 { fail no("cut short") }
+    let end = at + 8 + length
+    std.hash.crc32(bytes[at + 4..end]) == be32(bytes, end)
+}
+
+/// Reads a PNG up to its pixels. `limit`: the bytes its reader may set aside
+/// (`png::Limits`), past which the file is refused.
+pub fn read_info(bytes: [u8], limit: u64) -> Info fails { Refused } {
+    if bytes.len() < 16 || bytes[0..8] != SIGNATURE[..] { fail no("no PNG's signature") }
+    if bytes[12..16] != b"IHDR" { fail no("a chunk before the header") }
+    if be32(bytes, 8) != 13 { fail no("a chunk of the wrong length") }
+    if !sound(bytes, 8)? { fail no("a chunk's checksum") }
+    let info = header(bytes[16..29])?
+    let budget = Budget { left: limit, buffer: CHUNK_BUFFER }
+    let background = false
+    let frames: u32 = 0
+    let at: u64 = 8 + 25
+    while bytes.len() - at >= 8 {
+        let length = be32(bytes, at).to_u64()
+        let kind = bytes[at + 4..at + 8]
+        if kind == b"IDAT" {
+            spend(mut budget, info.line(info.width, false))?
+            info.pixels_at = at
+            return info
+        }
+        let (least, most) = lengths(kind)?
+        let critical = kind[0] & 32 == 0
+        let fits = length >= least && length <= most
+        if !fits && (critical || kind == b"fcTL") { fail no("a chunk of the wrong length") }
+        // a kind it knows is kept whole while it is read
+        if fits && most != ANY_LENGTH { hold(mut budget, length)? }
+        let whole = sound(bytes, at)?
+        let data = bytes[at + 8..at + 8 + length]
+        if !whole && critical { fail no("a chunk's checksum") }
+        at += 12 + length
+        if !whole || !fits { continue }
+        if kind == b"IEND" { fail no("no pixels") }
+        if kind == b"PLTE" {
+            if info.palette is .Some(_) { fail no("two palettes") }
+            info.palette = .Some(owned(data))
+        } else if kind == b"tRNS" {
+            if info.trns is .None { info.trns = transparency(info, data) }
+        } else if kind == b"fcTL" {
+            frame_control(info, data, frames)?
+            frames += 1
+        } else if kind == b"bKGD" {
+            if !background && info.color == .Indexed && info.palette is .None { fail no("a background before the palette") }
+            let due: u64 = match info.color { .Indexed => 1, .Grayscale | .GrayscaleAlpha => 2, _ => 6 }
+            background = background || length == due
+        } else if is_text(kind) {
+            spend(mut budget, length)?
+        }
+    }
+    fail no("cut short")
+}
+
+priv fn is_text(kind: [u8]) -> bool { kind == b"tEXt" || kind == b"zTXt" || kind == b"iTXt" }
+
+/// The colour a frame comes out in: no palette, and an alpha where the file
+/// has a transparency or the caller asked for one.
+pub fn Info.output_color(info: Info, alpha: bool) -> Color {
+    let clear = alpha || info.trns is .Some(_)
+    match info.color {
+        .Grayscale if clear => .GrayscaleAlpha,
+        .Rgb if clear => .Rgba,
+        .Indexed if clear => .Rgba,
+        .Indexed => .Rgb,
+        c => c,
+    }
+}
+
+/// The bytes in a row of `width` pixels as they come out, 8 bits a sample.
+priv fn Info.line(info: Info, width: u32, alpha: bool) -> u64 { width.to_u64() * info.output_color(alpha).samples() }
+
+/// The bytes in a row of `width` pixels as they are filed, without its filter.
+priv fn Info.filed(info: Info, width: u64) -> u64 { (width * info.color.samples() * info.depth.to_u64() + 7) / 8 }
+
+/// One of the seven passes of an interlaced image, or the whole of another:
+/// its first pixel, its steps and its size.
+@derive(Copy)
+priv struct Pass { x: u64, y: u64, dx: u64, dy: u64, w: u64, h: u64 }
+
+priv const ADAM7: [(u64, u64, u64, u64); 7] = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+
+priv fn passes(info: Info) -> Vec<Pass> {
+    let (width, height) = (info.width.to_u64(), info.height.to_u64())
+    if !info.interlaced { return [Pass { x: 0, y: 0, dx: 1, dy: 1, w: width, h: height }] }
+    let out: Vec<Pass> = []
+    for (x, y, dx, dy) in ADAM7 {
+        if width > x && height > y {
+            out.push(Pass { x, y, dx, dy, w: (width - x + dx - 1) / dx, h: (height - y + dy - 1) / dy })
+        }
+    }
+    out
+}
+
+/// The image's rows: palette and transparency filled in, 16 bits cut to 8,
+/// fewer than 8 widened. `bytes` is the file `read_info` read; `alpha` gives
+/// every pixel an alpha, 255 where the file has none.
+pub fn Info.frame(info: Info, bytes: [u8], alpha: bool) -> Frame fails { Refused } {
+    if info.color == .Indexed {
+        let colours = match info.palette { .Some(p) => p.len(), .None => fail no("no palette") }
+        if colours % 3 != 0 { fail no("a palette of no whole colours") }
+    }
+    let color = info.output_color(alpha)
+    let line = info.line(info.width, alpha)
+    let height = info.height.to_u64()
+    if line > FRAME_MAX_BYTES || line * height > FRAME_MAX_BYTES { fail no("too large to hold") }
+    let parts = passes(info)
+    let need: u64 = 0
+    for p in parts { need += p.h * (1 + info.filed(p.w)) }
+    let raw = pixels(bytes, info.pixels_at, need)?
+    let palette = info.colors()
+    let data: Vec<u8> = Vec.filled(line * height, 0u8)
+    let at: u64 = 0
+    let bpp = std.num.max(info.color.samples() * info.depth.to_u64() / 8, 1)
+    let samples = color.samples()
+    for p in parts {
+        let row = info.filed(p.w)
+        // bounded: a pass's rows are the image's at most
+        for y in 0..p.h {
+            let above: u64 = if y == 0 { 0 } else { at - row }
+            let filter = raw[at]
+            unfilter(mut raw, at + 1, above, y > 0, row, bpp, filter)?
+            let to = (p.y + y * p.dy) * line + p.x * samples
+            widen(info, palette, color, raw[at + 1..at + 1 + row], p.w, mut data, to, p.dx * samples)
+            at += 1 + row
+        }
+    }
+    Frame { width: info.width, height: info.height, color, line_size: line, data }
+}
+
+/// The first `need` bytes of the rows, filters included, out of the `IDAT`
+/// chunks from `first` on.
+priv fn pixels(bytes: [u8], first: u64, need: u64) -> Vec<u8> fails { Refused } {
+    let packed: Vec<u8> = []
+    let at = first
+    let done = false
+    while !done {
+        // the next chunk must have begun before the pixels are whole
+        if bytes.len() - at < 8 { fail no("cut short") }
+        if bytes[at + 4..at + 8] != b"IDAT" { done = true; continue }
+        let length = be32(bytes, at).to_u64()
+        if !sound(bytes, at)? { fail no("a chunk's checksum") }
+        packed.push_bytes(bytes[at + 8..at + 8 + length])
+        at += 12 + length
+    }
+    if packed.len() < 2 { fail no("cut short") }
+    let (method, flags) = (packed[0].to_u32(), packed[1].to_u32())
+    if method & 15 != 8 || method >> 4 > 7 || flags & 32 != 0 || (method << 8 | flags) % 31 != 0 { fail no("no zlib header") }
+    let raw: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: need, max_blocks: std.u64.MAX, size_hint: need }
+    let got = std.compress.deflate.inflate_prefix_into(packed[2..], options, std.compress.deflate.WINDOW, mut raw) catch { _ => fail no("broken compression") }
+    if raw.len() != need { fail no("too few pixels") }
+    raw
+}
+
+/// Takes a row's filter off in place: the row at `cur`, the one above at
+/// `up` (none for a pass's first, read as zeros), `len` bytes each.
+priv fn unfilter(mut raw: [u8], cur: u64, up: u64, above: bool, len: u64, bpp: u64, filter: u8) fails { Refused } {
+    match filter {
+        0 => {},
+        1 => for i in bpp..len { raw[cur + i] = raw[cur + i].wrapping_add(raw[cur + i - bpp]) },
+        2 => if above { for i in 0..len { raw[cur + i] = raw[cur + i].wrapping_add(raw[up + i]) } },
+        3 => for i in 0..len {
+            let a: u32 = if i >= bpp { raw[cur + i - bpp].to_u32() } else { 0 }
+            let b: u32 = if above { raw[up + i].to_u32() } else { 0 }
+            raw[cur + i] = raw[cur + i].wrapping_add(((a + b) / 2).to_u8())
+        },
+        4 => for i in 0..len {
+            let a: i32 = if i >= bpp { raw[cur + i - bpp].to_i32() } else { 0 }
+            let b: i32 = if above { raw[up + i].to_i32() } else { 0 }
+            let c: i32 = if above && i >= bpp { raw[up + i - bpp].to_i32() } else { 0 }
+            raw[cur + i] = raw[cur + i].wrapping_add(paeth(a, b, c).to_u8())
+        },
+        _ => fail no("an unknown row filter"),
+    }
+}
+
+/// The neighbour nearest `a + b - c`: left, above, or above left.
+@inline
+priv fn paeth(a: i32, b: i32, c: i32) -> i32 {
+    let (pa, pb, pc) = ((b - c).abs(), (a - c).abs(), (a + b - c - c).abs())
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// The palette as 256 RGBA colours, those it lacks opaque black. Alphas for
+/// more colours than it has are all passed over.
+priv fn Info.colors(info: Info) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let Some(palette) = info.palette else { return out }
+    let have = palette.len() / 3
+    for i in 0..256u64 {
+        let (r, g, b): (u8, u8, u8) = if i < have { (palette[i * 3], palette[i * 3 + 1], palette[i * 3 + 2]) } else { (0, 0, 0) }
+        let a: u8 = match info.trns {
+            .Some(t) if t.len() <= have && i < t.len() => t[i],
+            _ => 255,
+        }
+        out.push_bytes([r, g, b, a])
+    }
+    out
+}
+
+/// Writes one filed row's `width` pixels as `color`, 8 bits a sample, from
+/// `to` on, `step` bytes from one pixel to the next.
+priv fn widen(info: Info, palette: [u8], color: Color, row: [u8], width: u64, mut out: [u8], to: u64, step: u64) {
+    let samples = color.samples()
+    let at = to
+    if info.color == .Indexed || info.depth < 8 {
+        let depth = info.depth.to_u64()
+        let mask: u32 = (1u32 << info.depth.to_u32()) - 1
+        let key: u32 = match info.trns { .Some(t) if info.color == .Grayscale => t[0].to_u32(), _ => 256 }
+        for x in 0..width {
+            let bit = x * depth
+            let shift = 8 - info.depth.to_u32() - (bit & 7).to_u32()
+            let v = row[bit >> 3].to_u32() >> shift & mask
+            if info.color == .Indexed {
+                for c in 0..samples { out[at + c] = palette[v.to_u64() * 4 + c] }
+            } else {
+                out[at] = (v * (255 / mask)).to_u8()
+                if samples == 2 { out[at + 1] = if v == key { 0 } else { 255 } }
+            }
+            at += step
+        }
+        return
+    }
+    let own = info.color.samples()
+    let wide: u64 = if info.depth == 16 { 2 } else { 1 }
+    for x in 0..width {
+        let from = x * own * wide
+        for c in 0..own { out[at + c] = row[from + c * wide] }
+        if samples > own {
+            let clear = match info.trns { .Some(t) => row[from..from + own * wide] == t[..], .None => false }
+            out[at + own] = if clear { 0 } else { 255 }
+        }
+        at += step
+    }
+}
+
+/// An 8-bit image of `color`, as a PNG: `data` is its rows, one after
+/// another. Rows are filtered as the crate's encoder does by default; their
+/// compression is std's, so the file's bytes are not that crate's.
+///
+/// Fails when `data` is not `width` × `height` pixels, or for an indexed
+/// image, which would need a palette.
+pub fn encode(width: u32, height: u32, color: Color, data: [u8]) -> Vec<u8> fails { Refused } {
+    if width == 0 || height == 0 { fail no("no pixels") }
+    if color == .Indexed { fail no("no palette") }
+    let bpp = color.samples()
+    let line = width.to_u64() * bpp
+    if data.len() / line != height.to_u64() || data.len() % line != 0 { fail no("not one byte a sample") }
+    let raw: Vec<u8> = Vec.with_capacity(data.len() + height.to_u64())
+    let trial: Vec<u8> = Vec.filled(line, 0u8)
+    for y in 0..height.to_u64() { filter_row(data, y * line, line, bpp, mut trial, mut raw) }
+    let out: Vec<u8> = Vec.with_capacity(data.len() / 2 + 128)
+    out.push_bytes(SIGNATURE)
+    let code: u8 = match color { .Grayscale => 0, .Rgb => 2, .Indexed => 3, .GrayscaleAlpha => 4, .Rgba => 6 }
+    let head: Vec<u8> = []
+    push32(mut head, width)
+    push32(mut head, height)
+    head.push_bytes([8, code, 0, 0, 0])
+    chunk(mut out, b"IHDR", head)
+    chunk(mut out, b"IDAT", std.compress.deflate.deflate_zlib(raw))
+    chunk(mut out, b"IEND", [])
+    out
+}
+
+/// Appends the row at `at` with the filter whose bytes, read as signed, sum
+/// to the least, the later of up, left, average and Paeth among equals.
+priv fn filter_row(data: [u8], at: u64, line: u64, bpp: u64, mut trial: [u8], mut raw: Vec<u8>) {
+    let best = raw.len()
+    let least: u64 = std.u64.MAX
+    for f in [2u8, 1, 3, 4] {
+        let cost: u64 = 0
+        for i in 0..line {
+            let a: i32 = if i >= bpp { data[at + i - bpp].to_i32() } else { 0 }
+            let b: i32 = if at > 0 { data[at + i - line].to_i32() } else { 0 }
+            let c: i32 = if at > 0 && i >= bpp { data[at + i - line - bpp].to_i32() } else { 0 }
+            let guess: i32 = match f { 1 => a, 2 => b, 3 => (a + b) / 2, _ => paeth(a, b, c) }
+            let v = data[at + i].wrapping_sub(guess.to_u8())
+            trial[i] = v
+            cost += if v < 128 { v.to_u64() } else { 256 - v.to_u64() }
+        }
+        if cost <= least {
+            least = cost
+            raw.truncate(best)
+            raw.push(f)
+            raw.push_bytes(trial)
+            if cost == 0 { return }
+        }
+    }
+}
+
+priv fn push32(mut out: Vec<u8>, v: u32) {
+    out.push_bytes([(v >> 24).to_u8(), (v >> 16 & 255).to_u8(), (v >> 8 & 255).to_u8(), (v & 255).to_u8()])
+}
+
+priv fn chunk(mut out: Vec<u8>, kind: [u8], data: [u8]) {
+    push32(mut out, data.len().to_u32())
+    let from = out.len()
+    out.push_bytes(kind)
+    out.push_bytes(data)
+    let sum = std.hash.crc32(out[from..])
+    push32(mut out, sum)
+}

@@ -1,0 +1,32 @@
+namespace fragment.core.registry.allowlist
+
+test "normalizes and deduplicates emails" {
+    assert normalize_email("  Alice@Example.COM ") == .Some("alice@example.com")
+    assert normalize_email("a+tag@sub.example.com") == .Some("a+tag@sub.example.com")
+    let list = parse_env_list(" Bob@Example.com , alice@example.com, bob@example.com ")?
+    assert list == ["alice@example.com", "bob@example.com"]
+}
+
+test "rejects invalid emails and fails closed" {
+    for bad in ["", "   ", "not-an-email", "@example.com", "alice@", "a@b@c.com", "a b@example.com", "a\n@example.com", "a,b@example.com"] {
+        assert normalize_email(bad) == .None // should reject {bad:?}
+    }
+    assert (try parse_env_list("alice@example.com, ,bob@example.com")).is_err()
+    assert (try parse_env_list("alice@example.com,not-an-email")).is_err()
+    assert parse_env_list("   ")?.is_empty()
+}
+
+test "enforces allowlist cap" {
+    let too_many: Vec<str> = seq.range(0, ALLOWLIST_MAX + 1).map({ i => "u$i@example.com" })
+    assert (try normalize_list(too_many)).is_err()
+    let exact: Vec<str> = seq.range(0, ALLOWLIST_MAX).map({ i => "u$i@example.com" })
+    assert normalize_list(exact)?.len() == ALLOWLIST_MAX
+}
+
+test "validates notes" {
+    assert check_note(.None)? == .None
+    assert check_note(.Some("   "))? == .None
+    assert check_note(.Some("  demo for guest "))? == .Some("demo for guest")
+    assert (try check_note(.Some("line1\nline2"))).is_err()
+    assert (try check_note(.Some(std.text.repeat("x", NOTE_MAX_CHARS + 1)))).is_err()
+}

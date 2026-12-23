@@ -1,0 +1,584 @@
+/// The wire lock (`crates/proto/wire.lock`): the OpenAPI document as one
+/// fact a line, so a change's diff is its list of wire changes, and what
+/// a change may do to them by who writes each shape (`Direction`):
+///
+/// | change                                           | out  | in   | both |
+/// |--------------------------------------------------|------|------|------|
+/// | add a route, an optional field, a credential     | pass | pass | pass |
+/// | add a required field; optional→required          | pass | fail | fail |
+/// | required→optional                                | fail | pass | fail |
+/// | remove or rename a field; change a type          | fail | fail | fail |
+/// | make a field nullable                            | fail | pass | fail |
+/// | make a nullable field not                        | pass | fail | fail |
+/// | add a value to an open enum or union             | pass | pass | pass |
+/// | add a value or a branch to a closed one          | fail | pass | fail |
+/// | remove a value, a branch, a route, a credential  | fail | fail | fail |
+/// | add a field to a type its old readers close      | fail | pass | fail |
+/// | stop closing a type an old reader closes         | fail | pass | fail |
+/// | narrow a bound                                   | pass | fail | fail |
+/// | widen a bound                                    | fail | pass | fail |
+/// | change the default of a field one may leave out  | fail | fail | fail |
+/// | stop reading an unknown value as one (`other`)   | fail | fail | fail |
+///
+/// `out` is what the cell writes and clients read (answers, the frames
+/// they receive); `in` what clients write and the cell reads (requests,
+/// the frames they send, query parameters); `both` both. A closed type
+/// refuses fields it does not know (`deny_unknown_fields`); an open enum
+/// or union is one its readers read past (`x-fragment-open`). A bound is
+/// what a value may be beyond its type: an integer's range (its `format`
+/// and `minimum`/`maximum`), a number's, a string's length, `pattern` and
+/// `format`, a list's length and `uniqueItems`, a map's size, `multipleOf`.
+/// Making a closed `in` type of an open one, and an open enum of a closed
+/// one a client reads, fail too. Each failure names the fact it breaks: a
+/// line of the lock, master's or this one's. `wire.retired` waives exactly
+/// those it names (mod.rs); retiring a closed type's line also lets it
+/// gain fields.
+///
+/// A route's path and query parameters are an `in` shape of its own
+/// (`<op>.path`, `<op>.query`, empty when it takes none), so its first
+/// optional parameter is a new optional field. A union's branches are
+/// values of it, each with its shape: by its tag (a constant string or
+/// number each holds, still a field of its branch, read as any other) or
+/// by its place (`#<i>`); a branch may be open. A
+/// nullable inline shape is a field's `T|null`; `null` one a branch holds
+/// only as null or absent; `never` one a condition branch forbids (`false`)
+/// of the fields its object describes, which serde must refuse there
+/// (defaults.rs): else its reader fills it in, and the shape is refused.
+/// A `false` anywhere else is refused.
+///
+/// An optional field says what leaving it out means, by its `default`;
+/// one that does not is refused. schemars drops a default its field's
+/// `skip_serializing_if` skips, and a nullable field's absence need not
+/// be null, so such a field declares it (`schemars(extend("default" = …))`)
+/// and defaults.rs holds every stated default to what serde reads of its
+/// field left out. Spared are a route's parameters, a field every
+/// condition beside it requires or forbids, and a condition branch's
+/// predicate on a field described above it: their absence is said where
+/// they are described. Integers' ranges compare
+/// exactly; a u128's would not, and is refused.
+///
+/// A fact the schema cannot hold comes from serde's source (source.rs):
+/// `other <type> <value>`, a reader that reads a value of `type` it does
+/// not know as `value` (`#[serde(other)]`), so dropping it fails and
+/// adding it passes.
+///
+/// The projection is closed: every keyword of every schema is a fact
+/// (`STRUCTURAL`, `BOUNDS`) or says nothing a reader decodes by
+/// (`DOCUMENTARY`), and a schema with any other is refused, so a
+/// constraint never goes missing from the lock unseen. An enum's branch
+/// that says more than its value is read as a union's branch, and held to
+/// the same.
+namespace fragment.xtask.wire.lock
+
+pub const HEADER: str = "# The wire's facts (docs/wire/openapi.json, and serde's source for what a
+# schema cannot say: `other`), one a line: what clients call and the
+# shapes they send and read. `cargo xtask wire` writes it
+# from crates/proto; `cargo xtask check` fails when it is not what proto
+# makes, or when it breaks a fact master's holds in a way an older
+# client would feel (xtask/src/wire/lock.rs). Never edit it by hand: a
+# fact gone on purpose is retired in wire.retired.
+"
+
+/// Keywords that make a shape: its fields, items, branches and values.
+priv const STRUCTURAL: [str; 10] = ["type", "properties", "required", "items", "additionalProperties", "$$ref", "oneOf", "anyOf", "const", "enum"]
+/// Keywords that bound a value beyond its type, and its default.
+priv const BOUNDS: [str; 15] = [
+    "format",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "minProperties",
+    "maxProperties",
+    "pattern",
+    "multipleOf",
+    "default",
+]
+/// Keywords no reader decodes by.
+priv const DOCUMENTARY: [str; 9] = ["description", "title", "examples", "deprecated", "readOnly", "writeOnly", "$$comment", "x-fragment-direction", "x-fragment-open"]
+
+/// Every fact of the document, sorted, after the header.
+pub fn project(doc: std.json.Value) -> str fails { base.Oops } {
+    project_with(doc, [])?
+}
+
+/// `project`, with facts the document cannot say: serde's source's
+/// (source.rs), `other <type> <value>`: a reader reads a value of `type`
+/// it does not know as `value`.
+pub fn project_with(doc: std.json.Value, extra: [str]) -> str fails { base.Oops } {
+    let p = Projector { lines: sorted.Set.of(extra.to_vec()), params: 0, predicates: [] }
+    let paths = js.object(js.at(doc, "paths")) ?? fail base.oops("the document has paths")
+    for (path, item) in paths.entries_view() {
+        if !(item is .Object { .. }) { fail base.oops("a path item is an object") }
+        for (method, op) in js.members(item) { p.route(path, method, op)? }
+    }
+    let schemas = js.object(js.at(js.at(doc, "components"), "schemas")) ?? fail base.oops("the document has components")
+    for (name, schema) in schemas.entries_view() {
+        wire_name(name, "a component")?
+        let direction = fragment.xtask.wire.openapi.Direction.parse(js.word(schema, "x-fragment-direction")) ?? fail base.oops("$name names its direction")
+        p.node(name, schema, direction, js.is_true(schema, "x-fragment-open"))?
+    }
+    let out = "$HEADER\n"
+    for line in p.lines.items_view() {
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+/// A route's facts: where it is, what it accepts, takes and answers.
+priv fn Projector.route(mut me: Projector, path: str, method: str, op: std.json.Value) fails { base.Oops } {
+    let name = js.at(op, "operationId").as_str() ?? fail base.oops("an operation is named")
+    me.say("route $name ${std.text.ascii_upper_str(method)} $path")
+    for requirement in js.items(js.at(op, "security")) {
+        let schemes = js.members(requirement)
+        let scheme = if schemes.is_empty() { "none" } else { schemes[0].0 }
+        me.say("route $name accepts $scheme")
+    }
+    // its inputs beside its body, each an `in` shape every route has
+    // (empty when it takes none), so a first optional one is a new
+    // optional field: a path's and a query's
+    for at in ["path", "query"] {
+        let fields = js.obj([])
+        let required = js.list([])
+        for param in js.items(js.at(op, "parameters")) {
+            if js.word(param, "in") != at { continue }
+            let n = js.at(param, "name").as_str() ?? fail base.oops("a parameter is named")
+            js.put(mut fields, n, js.at(param, "schema"))
+            if js.is_true(param, "required") { js.push(mut required, js.text(n)) }
+        }
+        let pseudo = "$name.$at"
+        me.params += 1
+        me.object(pseudo, js.obj([("type", js.text("object")), ("properties", fields), ("required", required)]), fragment.xtask.wire.openapi.Direction.In, false)?
+        me.params -= 1
+        me.say("route $name $at $pseudo")
+    }
+    if js.pointer(op, "/requestBody/content/application~1json/schema") is .Some(body) {
+        let t = me.render(body, "$name.request", fragment.xtask.wire.openapi.Direction.In)?
+        me.say("route $name request $t")
+    }
+    if js.pointer(op, "/responses/200/content/application~1json/schema") is .Some(body) {
+        let t = me.render(body, "$name.response", fragment.xtask.wire.openapi.Direction.Out)?
+        me.say("route $name response $t")
+    }
+    // bytes taken and answered: each a slot of its media type
+    for (key, slot) in [("x-fragment-takes", "takes"), ("x-fragment-bytes", "bytes")] {
+        if !has(op, key) { continue }
+        let media = js.at(op, key).as_str() ?? fail base.oops("bytes name their media type")
+        if media.is_empty() || base.words(media) != [media.clone()] { fail base.oops("$name: a media type is one word, not ${base.quoted(media)}") }
+        me.say("route $name $slot $media")
+    }
+    if has(op, "x-fragment-socket") {
+        let socket = js.at(op, "x-fragment-socket")
+        let sends = js.at(socket, "sends")
+        if !(sends is .Null) {
+            let t = me.render(sends, "$name.sends", fragment.xtask.wire.openapi.Direction.In)?
+            me.say("route $name sends $t")
+        }
+        let t = me.render(js.at(socket, "receives"), "$name.receives", fragment.xtask.wire.openapi.Direction.Out)?
+        me.say("route $name receives $t")
+    }
+}
+
+priv struct Projector {
+    priv lines: sorted.Set<str>,
+    /// Inside a route's parameters, whose absence each parameter's doc
+    /// says (not given), or the reference's scratch projection.
+    priv params: u64,
+    /// The fields described by the objects a condition branch stands
+    /// beside (`branches` of `object`): a branch's own field of one of
+    /// these names is a predicate on it, not data of its own.
+    priv predicates: Vec<sorted.Set<str>>,
+}
+
+priv fn Projector.say(mut me: Projector, move line: str) {
+    let _ = me.lines.insert(line)
+}
+
+/// Whether an object has a member of this name, null too.
+fn has(v: std.json.Value, key: str) -> bool {
+    js.members(v).any({ m => m.0 == key })
+}
+
+/// A schema's keywords, every one of them known, and every name it gives
+/// one the lock can write.
+priv fn known(schema: std.json.Value, at: str) fails { base.Oops } {
+    if !(schema is .Object { .. }) { fail base.oops("$at: a schema is an object") }
+    let map = js.members(schema)
+    if seq.find(map, { m => !seq.has(STRUCTURAL, m.0) && !seq.has(BOUNDS, m.0) && !seq.has(DOCUMENTARY, m.0) }) is .Some((k, _)) {
+        fail base.oops("$at: the wire lock does not know `$k`, so it cannot say what changing it breaks: teach xtask/src/wire/lock.rs, or describe the type another way")
+    }
+    for (name, _) in js.members(js.at(schema, "properties")) { wire_name(name, at)? }
+    for name in strings_in(js.at(schema, "required")) { wire_name(name, at)? }
+    for name in strings_in(js.at(schema, "enum")) { wire_name(name, at)? }
+    if js.at(schema, "const").as_str() is .Some(name) { wire_name(name, at)? }
+}
+
+/// A list's strings, what else it holds left out.
+fn strings_in(v: std.json.Value) -> Vec<str> {
+    seq.filter_map(js.items(v), { x => x.as_str() })
+}
+
+/// A name the lock writes as a segment of a path or a word of a line:
+/// letters, digits, `_` and `-` alone, so no name can stand for another
+/// shape's (`settings.mode`, read back, is the field `mode` of a shape
+/// `settings`).
+priv fn wire_name(name: str, at: str) fails { base.Oops } {
+    if !fragment.xtask.wire.source.wire_name_ok(name) {
+        fail base.oops("$at: the wire name ${base.quoted(name)}: the lock writes names of letters, digits, `_` and `-` alone, as its paths are dotted and its lines spaced (xtask/src/wire/lock.rs)")
+    }
+}
+
+/// The keywords that make its shape.
+priv fn structural(schema: std.json.Value) -> std.json.Value {
+    js.obj(seq.keep(js.members(schema), { m => seq.has(STRUCTURAL, m.0) }))
+}
+
+fn types_of(schema: std.json.Value) -> Vec<str> {
+    match js.at(schema, "type") {
+        .Str { value: t } => [t],
+        .List { .. } => seq.filter_map(js.items(js.at(schema, "type")), { v => v.as_str() }),
+        _ => [],
+    }
+}
+
+/// Its types as one word, to match on: none is "", two "integer,null".
+fn typed(schema: std.json.Value) -> str {
+    std.text.join(types_of(schema), ",")
+}
+
+/// `{type: null}`, as `Option` writes its absence.
+fn is_null(schema: std.json.Value) -> bool {
+    if !(schema is .Object { .. }) { return false }
+    let s = js.members(structural(schema))
+    s.len() == 1 && s[0].0 == "type" && s[0].1.as_str() == .Some("null")
+}
+
+/// A union's branches: `oneOf`, or an `anyOf` that is not `T|null`.
+priv fn union_of(schema: std.json.Value) -> Option<(str, Vec<std.json.Value>)> {
+    if js.array(js.at(schema, "oneOf")) is .Some(branches) { return .Some(("oneOf", branches)) }
+    let any = js.array(js.at(schema, "anyOf"))?
+    let nullable = any.len() == 2 && seq.keep(any, { b => is_null(b) }).len() == 1
+    if nullable { .None } else { .Some(("anyOf", any)) }
+}
+
+/// A named shape: a component, a union's branch, an inline object.
+priv fn Projector.node(mut me: Projector, name: str, schema: std.json.Value, direction: fragment.xtask.wire.openapi.Direction, open: bool) fails { base.Oops } {
+    let dir = direction.as_str()
+    if schema is .Bool { value: true } {
+        me.say("type $name $dir is any")
+        return
+    }
+    known(schema, name)?
+    let types = types_of(schema)
+    if types.len() > 1 {
+        fail base.oops("$name: a shape of several types (${base.quoted_all(types)}): a nullable one is a field's (`T|null`), and the wire lock reads no other")
+    }
+    if enum_values(schema) is .Some(values) {
+        me.bounds(name, schema)?
+        me.enumeration(name, values, direction, open)
+        return
+    }
+    if has(schema, "properties") || has(schema, "required") || typed(schema) == "object" {
+        me.object(name, schema, direction, open)?
+        return
+    }
+    if !has(schema, "type") && union_of(schema) is .Some((keyword, branches)) {
+        me.bounds(name, schema)?
+        me.union(name, keyword, branches, direction, open)?
+        return
+    }
+    let t = me.render(schema, name, direction)?
+    me.say("type $name $dir is $t")
+}
+
+priv fn Projector.enumeration(mut me: Projector, name: str, values: [str], direction: fragment.xtask.wire.openapi.Direction, open: bool) {
+    me.say("type $name ${direction.as_str()} enum${opened(open)}")
+    for v in values { me.say("value $name $v") }
+}
+
+fn opened(open: bool) -> str {
+    if open { " open" } else { "" }
+}
+
+/// A union: `union(<tag>)` when every branch names itself by a
+/// constant of one property (serde's `tag`), each branch projected as
+/// `<name>.<its tag>`, its tag a field of it; else `union(oneOf)` or
+/// `union(anyOf)`, each branch `<name>.#<i>` by its place.
+priv fn Projector.union(mut me: Projector, name: str, keyword: str, branches: [std.json.Value], direction: fragment.xtask.wire.openapi.Direction, open: bool) fails { base.Oops } {
+    let tag = tag_of(branches)
+    let kind = tag.clone() ?? keyword
+    me.say("type $name ${direction.as_str()} union($kind)${opened(open)}")
+    me.branches(name, branches, tag, direction)?
+}
+
+/// Each branch's key as a value of `name`, and its shape under it.
+priv fn Projector.branches(mut me: Projector, name: str, branches: [std.json.Value], tag: Option<str>, direction: fragment.xtask.wire.openapi.Direction) fails { base.Oops } {
+    for i in 0..branches.len() {
+        let b = branches[i]
+        let key = match tag {
+            .Some(t) => base.must(tag_value(b, t), "tag_of found it"),
+            .None => "#$i",
+        }
+        me.say("value $name $key")
+        // the tag stays a field of its branch, read as any other: its
+        // constant, whether it is required, and anything else it says
+        me.node("$name.$key", b, direction, js.is_true(b, "x-fragment-open"))?
+    }
+}
+
+priv fn Projector.object(mut me: Projector, name: str, schema: std.json.Value, direction: fragment.xtask.wire.openapi.Direction, open: bool) fails { base.Oops } {
+    known(schema, name)?
+    if !(typed(schema) is "" | "object") {
+        fail base.oops("$name: an object's schema of type ${base.quoted_all(types_of(schema))}")
+    }
+    let extra = js.at(schema, "additionalProperties")
+    let kind = if extra is .Bool { value: false } { "object closed" } else { "object" }
+    me.say("type $name ${direction.as_str()} $kind${opened(open)}")
+    me.bounds(name, schema)?
+    if js.at(schema, "$$ref").as_str() is .Some(r) { me.say("extends $name ${component_of(r)}") }
+    let required: sorted.Set<str> = sorted.Set.of(strings_in(js.at(schema, "required")))
+    let props = js.at(schema, "properties")
+    let union = union_of(schema)
+    // the names every condition beside these fields requires or forbids:
+    // none is left out where its reader might fill it in. A forbidding
+    // branch is held to serde refusing the field there (defaults.rs), so
+    // its absence invents no value
+    let conditioned: Vec<str> = match union {
+        .Some((_, branches)) => seq.filter_map(js.members(props), { m => if branches.all({ b => conditions(b, m.0) }) { .Some(m.0.clone()) } else { .None } }),
+        .None => [],
+    }
+    let predicates: sorted.Set<str> = seq.last(me.predicates) ?? sorted.Set.new()
+    for (field, s) in js.members(props) {
+        let need = if required.contains(field) { "required" } else { "optional" }
+        // what leaving it out means is part of the wire, said by its
+        // default: schemars drops one its `skip_serializing_if` skips, and
+        // a null field's need not be null (wire/defaults.rs holds each to serde)
+        let said_elsewhere = me.params > 0 || seq.has(conditioned, field) || predicates.contains(field)
+        let t = me.field(name, field, s, direction, predicates.contains(field))?
+        if need == "optional" && !said_elsewhere && !has(s, "default") {
+            fail base.oops(r#"$name.$field: an optional field that says nothing of what leaving it out means: give it `#[cfg_attr(feature = "schema", schemars(extend("default" = …)))]`, its serde default as JSON (schemars leaves out a default its `skip_serializing_if` skips; an `Option`'s is usually `null`)"#.replace("$$name", name).replace("$$field", field))
+        }
+        me.say("field $name.$field $need $t")
+    }
+    // a condition's names it requires present, whatever they hold
+    for field in required.items_view() {
+        if !has(props, field) { me.say("field $name.$field required any") }
+    }
+    // the fields it may hold beyond those it names: `*`
+    if has(schema, "additionalProperties") && !(extra is .Bool { .. }) {
+        let t = me.render(extra, "$name.*", direction)?
+        me.say("field $name.* optional $t")
+    }
+    // a flattened union beside its fields: its branches' fields of the
+    // names these describe (and those described above) are predicates
+    if union is .Some((keyword, branches)) {
+        let tag = tag_of(branches)
+        me.say("branches $name ${tag.clone() ?? keyword}")
+        let described = predicates.clone()
+        for (k, _) in js.members(props) { let _ = described.insert(k.clone()) }
+        me.predicates.push(described)
+        let done = try me.branches(name, branches, tag, direction)
+        let _ = me.predicates.try_pop()
+        done?
+    }
+}
+
+/// Whether a condition branch requires or forbids `f`.
+priv fn conditions(b: std.json.Value, f: str) -> bool {
+    seq.has(strings_in(js.at(b, "required")), f) || js.at(js.at(b, "properties"), f) is .Bool { value: false }
+}
+
+/// A field's own shape is data again, whatever its object stands beside;
+/// `false` only as a condition's on a field described above.
+priv fn Projector.field(mut me: Projector, name: str, field: str, s: std.json.Value, direction: fragment.xtask.wire.openapi.Direction, described: bool) -> str fails { base.Oops } {
+    if s is .Bool { value: false } {
+        if !described {
+            fail base.oops("$name.$field: a schema that admits no value (`false`) on a field no object above describes: only a condition branch may forbid a field its object describes, and serde must refuse it there (xtask/src/wire/defaults.rs)")
+        }
+        return "never"
+    }
+    me.predicates.push(sorted.Set.new())
+    let t = try me.render(s, "$name.$field", direction)
+    let _ = me.predicates.try_pop()
+    t?
+}
+
+/// A `$ref`'s component's name.
+fn component_of(r: str) -> str {
+    base.cut_start(r, fragment.xtask.wire.openapi.COMPONENTS)
+}
+
+/// A schema as a field's type: a component's name, a scalar, a list
+/// or map of one, a constant, `T|null`, or an inline enum, union or
+/// object projected under `at`; its bounds as facts at `at`.
+priv fn Projector.render(mut me: Projector, schema: std.json.Value, at: str, direction: fragment.xtask.wire.openapi.Direction) -> str fails { base.Oops } {
+    match schema {
+        .Bool { value: true } => return "any",
+        // no value: only a condition's forbidding of a field (`object`)
+        .Bool { value: false } => fail base.oops("$at: a schema that admits no value (`false`): only a condition branch may forbid a field its object describes, and serde must refuse it there (xtask/src/wire/defaults.rs)"),
+        _ => {}
+    }
+    known(schema, at)?
+    let s = structural(schema)
+    let keys: Vec<str> = seq.map(js.members(s), { m => m.0.clone() })
+    let types = types_of(schema)
+    // a nullable inline shape: the shape under `at`, or null
+    if types.len() == 2 && seq.has(types, "null") && (seq.has(keys, "properties") || seq.has(types, "object")) {
+        let inner = schema.clone()
+        js.put(mut inner, "type", js.text(base.must(seq.find(types, { t => t != "null" }), "one is not null")))
+        return "${me.render(inner, at, direction)?}|null"
+    }
+    if keys.is_empty() {
+        me.bounds(at, schema)?
+        return "any"
+    }
+    let union = union_of(schema)
+    if keys == ["anyOf"] && union.is_none() {
+        me.bounds(at, schema)?
+        let one = base.must(seq.find(js.items(js.at(s, "anyOf")), { b => !is_null(b) }), "T|null has its T")
+        return "${me.render(one, at, direction)?}|null"
+    }
+    let objectish = typed(schema) is "" | "object"
+    if enum_values(schema).is_some() || seq.has(keys, "properties") || (union.is_some() && objectish) {
+        me.node(at, schema, direction, js.is_true(schema, "x-fragment-open"))?
+        return at.clone()
+    }
+    if keys == ["$$ref"] && js.at(s, "$$ref").as_str() is .Some(r) {
+        me.bounds(at, schema)?
+        return component_of(r)
+    }
+    if seq.has(keys, "const") && keys.len() <= 2 {
+        me.bounds(at, schema)?
+        return js.at(s, "const").encode()
+    }
+    let nullable = seq.has(types, "null")
+    // whether the node says its type and `more` alone
+    let items_only = keys.all({ k => k == "type" || k == "items" })
+    let typed_only = keys.all({ k => k == "type" })
+    let object_only = keys.all({ k => k == "type" || k == "additionalProperties" })
+    let extra = js.at(s, "additionalProperties")
+    let is_map = object_only && seq.has(keys, "additionalProperties") && !(extra is .Bool { value: false })
+    let rendered = match std.text.join(seq.keep(types, { t => t != "null" }), ",") {
+        "array" if items_only => {
+            me.bounds(at, schema)?
+            let items = if seq.has(keys, "items") { js.at(s, "items") } else { js.yes(true) }
+            "array<${me.render(items, "$at.item", direction)?}>"
+        }
+        "object" if is_map => {
+            me.bounds(at, schema)?
+            "map<${me.render(extra, "$at.value", direction)?}>"
+        }
+        "object" => {
+            me.node(at, schema, direction, false)?
+            at.clone()
+        }
+        "string" | "integer" | "number" | "boolean" if typed_only => {
+            me.bounds(at, schema)?
+            seq.keep(types, { t => t != "null" })[0].clone()
+        }
+        "" if nullable && typed_only => return "null",
+        _ => fail base.oops("$at: a schema the wire lock does not know how to read (${s.encode()}): teach xtask/src/wire/lock.rs, or describe the type another way"),
+    }
+    if nullable { "$rendered|null" } else { rendered }
+}
+
+/// Its bounds and default, as `bound <at> <kind> <value>` facts.
+priv fn Projector.bounds(mut me: Projector, at: str, schema: std.json.Value) fails { base.Oops } {
+    let types = types_of(schema)
+    let numeric = seq.has(types, "integer") || seq.has(types, "number")
+    if numeric {
+        let range = numeric_range(schema, seq.has(types, "integer")) catch { e => fail base.within(e, "$at's range") }
+        if range is .Some(r) { me.say("bound $at range ${r.render()}") }
+    } else if ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"].any({ k => has(schema, k) }) {
+        fail base.oops("$at: a numeric bound on a value that is no number")
+    }
+    for (kind, lo, hi) in [("length", "minLength", "maxLength"), ("items", "minItems", "maxItems"), ("props", "minProperties", "maxProperties")] {
+        if !has(schema, lo) && !has(schema, hi) { continue }
+        let low = count(schema, lo, at)? ?? "0"
+        let high = match count(schema, hi, at)? { .Some(h) => "=$h", .None => "" }
+        me.say("bound $at $kind $low..$high")
+    }
+    if js.is_true(schema, "uniqueItems") { me.say("bound $at unique") }
+    if has(schema, "pattern") {
+        let p = js.at(schema, "pattern").as_str() ?? fail base.oops("$at: a pattern is a string")
+        me.say("bound $at pattern $p")
+    }
+    if !numeric && has(schema, "format") {
+        let f = js.at(schema, "format").as_str() ?? fail base.oops("$at: a format is a string")
+        me.say("bound $at format $f")
+    }
+    if has(schema, "multipleOf") { me.say("bound $at multiple ${js.at(schema, "multipleOf").encode()}") }
+    if has(schema, "default") { me.say("bound $at default ${fragment.proto.canonical_json(js.at(schema, "default"))}") }
+}
+
+priv fn count(schema: std.json.Value, k: str, at: str) -> Option<str> fails { base.Oops } {
+    if !has(schema, k) { return .None }
+    let n = js.at(schema, k).as_u64() ?? fail base.oops("$at: $k is a count")
+    .Some("$n")
+}
+
+/// The tag every branch names itself by: a property each holds as a
+/// constant string or number, `type` first, each branch's its own.
+pub fn tag_of(branches: [std.json.Value]) -> Option<str> {
+    if branches.is_empty() { return .None }
+    let keys: Vec<str> = seq.map(js.members(js.at(branches[0], "properties")), { m => m.0.clone() })
+    let (first, rest) = seq.parted(keys, { k => k == "type" })
+    seq.find(seq.joined(first, rest), { t =>
+        let named: Vec<str> = seq.filter_map(branches, { b => tag_value(b, t) })
+        let apart: sorted.Set<str> = sorted.Set.of(named.clone())
+        named.len() == branches.len() && apart.len() == branches.len()
+    })
+}
+
+/// A branch's value of its tag, as its key.
+pub fn tag_value(branch: std.json.Value, tag: str) -> Option<str> {
+    match js.at(js.at(js.at(branch, "properties"), tag), "const") {
+        .Str { value: s } => .Some(s),
+        .Number { value: n } => .Some(std.json.Value.Number { value: n }.encode()),
+        _ => .None,
+    }
+}
+
+/// A string enum's values: `enum`, or a `oneOf` of string constants and
+/// enums (schemars writes a documented variant as its own branch).
+fn enum_values(schema: std.json.Value) -> Option<Vec<str>> {
+    if js.array(js.at(schema, "enum")) is .Some(items) {
+        if whole_strings(items) is .Some(values) { return .Some(values) }
+    }
+    let branches = js.array(js.at(schema, "oneOf"))?
+    let values: Vec<str> = []
+    for b in branches {
+        // a branch that says more than its value is a union's, visited as one
+        let bare = b is .Object { .. } && js.members(b).all({ m => m.0 is "const" | "enum" || (m.0 == "type" && m.1.as_str() == .Some("string")) || seq.has(DOCUMENTARY, m.0) })
+        if !bare { return .None }
+        let listed: Option<Vec<str>> = match js.array(js.at(b, "enum")) { .Some(items) => whole_strings(items), .None => .None }
+        match (js.at(b, "const").as_str(), listed) {
+            (.Some(c), .None) => values.push(c),
+            (.None, .Some(e)) => for v in e { values.push(v.clone()) },
+            _ => return .None,
+        }
+    }
+    .Some(values)
+}
+
+/// A list's strings, if it holds nothing else.
+priv fn whole_strings(items: [std.json.Value]) -> Option<Vec<str>> {
+    seq.whole(seq.map(items, { s => s.as_str() }))
+}
+
+/// A schema as the lock writes a field's type (the reference's).
+pub fn type_of(schema: std.json.Value, at: str) -> str {
+    let scratch = Projector { lines: sorted.Set.new(), params: 1, predicates: [] }
+    scratch.render(schema, at, fragment.xtask.wire.openapi.Direction.Both) catch { _ => "any" }
+}
+
+/// A component's string values, if it is an enum (the reference's).
+pub fn values_of(schema: std.json.Value) -> Option<Vec<str>> {
+    enum_values(schema)
+}

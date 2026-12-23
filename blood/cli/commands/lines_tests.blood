@@ -1,0 +1,46 @@
+/// The parser and the tables against the Rust's: what `clap` answered to
+/// each of these lines, byte for byte (`commands/lines.blood`).
+namespace commands
+
+@derive(std.Json)
+struct Said { line: Vec<str>, want: std.json.Value }
+
+/// What a line was read as, as the vectors have it.
+fn answer(line: [str]) -> std.json.Value needs { clap.Reads } {
+    let m = all().parse("fragment", line) catch { stop =>
+        return js.obj([("text", js.text(stop.text)), ("fault", js.yes(stop.fault))])
+    }
+    let path: Vec<str> = []
+    let at = m.clone()
+    while at.under() is .Some((name, under)) {
+        path.push(name.clone())
+        at = under.clone()
+    }
+    let given = seq.keep(at.given, { g => !seq.has(["host", "json", "verbose"], g.id) })
+    js.obj([
+        ("path", js.of(path)),
+        ("given", js.obj(given.map({ g => (g.id.clone(), js.of(g.values)) }))),
+        ("host", m.everywhere("host").map_or(std.json.Value.Null, { move g => js.of(g.values) })),
+        ("json", js.yes(m.everywhere("json").is_some())),
+        ("verbose", js.yes(m.everywhere("verbose").is_some())),
+    ])
+}
+
+test "every line is read as clap reads it" {
+    provide { Values } {
+        let wrong: Vec<str> = []
+        for l in LINES.split("\n") {
+            let said = js.decode<Said>(l)?
+            let is = js.sorted(answer(said.line))
+            let want = js.sorted(said.want)
+            if is != want {
+                wrong.push("line ${js.raw_of(said.line)}\n  is   ${js.raw_of(is)}\n  want ${js.raw_of(want)}")
+            }
+        }
+        for w in seq.first_of(wrong, 1) {
+            let from = base.must(base.find_where(w, { c => c == '\n' }), "two lines")
+            assert w[from..std.num.min(w.len(), from + 480)] == ""
+        }
+        assert wrong.len() == 0
+    }
+}

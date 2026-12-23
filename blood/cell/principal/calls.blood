@@ -1,0 +1,396 @@
+/// A person's list's calls as types: each call's route, its body, and its
+/// answer, defined once. The router, fragments and the other objects ask
+/// with them (`principal::ask`, or `principal::pass` for an answer passed
+/// on unread), and the list decodes the same body and answers the same
+/// type (`PrincipalCell::route`), so the two ends agree at compile time, as
+/// the Registry's calls (registry/calls.rs) and the ledger's routes do.
+/// The one call that is no request and answer, a page's socket, is
+/// `principal::watch`.
+namespace fragment.cell.principal.calls
+
+/// A fragment's change to this identity's row (members.rs `flush_index`,
+/// ended.rs `tell_ended`). `incarnation` is the fragment's creation time
+/// (a deleted and re-created fragment is a new incarnation); `version`
+/// orders changes within one. The owner's row carries the fragment's
+/// sharing, as it was when the change was sent.
+@derive(std.Json, shape.Serde)
+pub struct IndexChange {
+    pub fragment: str,
+    pub role: Option<fragment.proto.Role>,
+    /// Losing a role preserves received chat messages. Ending the fragment does not.
+    pub left: bool,
+    /// The person's current channel_joins version for a release chat.
+    pub chat_grant: Option<i64>,
+    /// Unsent words from one closed grant. Never confers a role.
+    pub departure: Option<ChatDeparture>,
+    pub incarnation: i64,
+    pub version: i64,
+    pub sharing: Option<fragment.proto.Sharing>,
+    /// What it is and its title, on every row a role names.
+    pub face: Option<Face>,
+    /// The channels its search holds (those every member may read), on
+    /// every row a role names.
+    pub searched: Option<Vec<str>>,
+    /// What its members are doing (listed.rs in the fragment): the listed
+    /// records of the channels this row's role may read, on every row a
+    /// role names; none takes away what the row showed.
+    pub listed: Vec<fragment.proto.ListedRecord>,
+}
+
+/// The change that takes the row away: its fragment's life ended.
+pub fn IndexChange.gone(move fragment: str, incarnation: i64, version: i64) -> IndexChange {
+    IndexChange { fragment, role: .None, left: false, chat_grant: .None, departure: .None, incarnation, version, sharing: .None, face: .None, searched: .None, listed: [] }
+}
+
+pub const IndexChange.PATH: str = "/index"
+impl fragment.cell.routed.Call<fragment.cell.error.Nothing> for IndexChange {
+    fn path(_c: Self) -> str { IndexChange.PATH }
+}
+
+/// What a person's list shows of a fragment, kept as its row's `face`.
+@derive(Default, shape.Serde)
+pub struct Face {
+    @shape.Serde(default: true)
+    pub kind: fragment.proto.FragmentKind,
+    @shape.Serde(default: true)
+    pub title: Option<str>,
+    /// An agent fragment's picture's address.
+    @shape.Serde(default: true, omit_empty: true)
+    pub picture: Option<str>,
+    /// An agent fragment's role (its `meta.role`).
+    @shape.Serde(default: true, omit_empty: true)
+    pub role: Option<str>,
+    /// Its agent members, the first added first (`limits::LISTED_AGENTS_MAX`).
+    @shape.Serde(default: true, omit_empty: true)
+    pub agents: Vec<str>,
+    /// It runs the release's chat template: its page is the platform's.
+    @shape.Serde(rename: "chatRelease", default: true, omit_empty: true)
+    pub chat_release: bool,
+}
+
+impl std.Json for Face {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("kind", x.kind)
+        o.field("title", x.title)
+        o.field_if(x.picture.is_some(), "picture", x.picture)
+        o.field_if(x.role.is_some(), "role", x.role)
+        o.field_if(!x.agents.is_empty(), "agents", x.agents)
+        o.field_if(x.chat_release, "chatRelease", x.chat_release)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Face.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Face {
+            kind: f.or("kind", std.Default.default())?,
+            title: f.or("title", std.Default.default())?,
+            picture: f.or("picture", std.Default.default())?,
+            role: f.or("role", std.Default.default())?,
+            agents: f.or("agents", std.Default.default())?,
+            chat_release: f.or("chatRelease", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Face")
+    }
+}
+
+/// `GET /api/fragments`'s answer, whole: the router passes it on. An
+/// agent's (`agent`) says what its messages carry (`Config::uploads_for`).
+@derive(Default, std.Json, shape.Serde)
+pub struct List {
+    pub agent: bool,
+}
+
+pub const List.PATH: str = "/list"
+impl fragment.cell.routed.Call<fragment.proto.FragmentList> for List {
+    fn path(_c: Self) -> str { List.PATH }
+}
+
+/// The signer's own view of a fragment of theirs, set (`PUT
+/// /api/fragments/{name}/archived`, `…/dock`, `…/pinned`): a flag on their
+/// row, which changes nothing of the fragment's, nor anyone else's list.
+@derive(std.Json, shape.Serde)
+pub struct SetOwn {
+    pub fragment: str,
+    pub own: Own,
+    pub on: bool,
+}
+
+/// The person's own flags on a row.
+@derive(Copy, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub enum Own {
+    Archived,
+    Dock,
+    Pinned,
+    /// Their yes to its page's use of their microphone: a release chat's is
+    /// their one for every such chat (principal.rs `set_own`).
+    Microphone,
+}
+
+pub const SetOwn.PATH: str = "/own"
+impl fragment.cell.routed.Call<fragment.cell.error.Nothing> for SetOwn {
+    fn path(_c: Self) -> str { SetOwn.PATH }
+}
+
+/// `PUT /api/fragments/{name}/seen`, for the signer.
+@derive(std.Json, shape.Serde)
+pub struct MarkSeen {
+    pub fragment: str,
+}
+
+pub const MarkSeen.PATH: str = "/seen"
+impl fragment.cell.routed.Call<fragment.proto.Seen> for MarkSeen {
+    fn path(_c: Self) -> str { MarkSeen.PATH }
+}
+
+/// `GET /api/search?q=`, over the signer's list.
+@derive(std.Json, shape.Serde)
+pub struct Search {
+    pub q: str,
+}
+
+pub const Search.PATH: str = "/search"
+impl fragment.cell.routed.Call<fragment.proto.SearchAnswer> for Search {
+    fn path(_c: Self) -> str { Search.PATH }
+}
+
+/// Runtime only. The caller verifies the asking post and its audience.
+/// Return quotes, never source handles or the owner's fragment list.
+@derive(std.Json, shape.Serde)
+pub struct PrivateMessages {
+    pub q: str,
+    pub chat: str,
+    pub seq: i64,
+    pub context: bool,
+    pub subject: Option<str>,
+}
+
+pub const PrivateMessages.PATH: str = "/private-messages"
+impl fragment.cell.routed.Call<Vec<std.json.Value>> for PrivateMessages {
+    fn path(_c: Self) -> str { PrivateMessages.PATH }
+}
+
+/// A page of messages already owed at removal, under its original grant.
+@derive(std.Json, shape.Serde)
+pub struct ChatDeparture {
+    pub grant: i64,
+    pub entries: Vec<SearchEntry>,
+}
+
+/// A fragment's messages, for this person's search (search.rs sends it).
+@derive(std.Json, shape.Serde)
+pub struct SearchBatch {
+    pub fragment: str,
+    pub incarnation: i64,
+    pub chat_grant: Option<i64>,
+    pub entries: Vec<SearchEntry>,
+}
+
+/// One message: its place in its fragment's search log (`n`, from 1,
+/// never reused within an incarnation), its record, and its text.
+@derive(std.Json, shape.Serde)
+pub struct SearchEntry {
+    pub n: i64,
+    pub channel: str,
+    pub seq: i64,
+    pub at: i64,
+    pub text: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(omit_empty: true)
+    pub subject: Option<str>,
+}
+
+/// What a delivery did: `member` is false when this list holds no role on
+/// the fragment at that incarnation (not yet, or not any more), and took
+/// nothing; `applied` counts the entries new here.
+@derive(std.Json, shape.Serde)
+pub struct SearchApplied {
+    pub member: bool,
+    pub applied: u64,
+}
+
+pub const SearchBatch.PATH: str = "/search/entries"
+impl fragment.cell.routed.Call<SearchApplied> for SearchBatch {
+    fn path(_c: Self) -> str { SearchBatch.PATH }
+}
+
+/// Something of the person's that their list does not hold changed (what
+/// they are told: their computer's notices, the invites waiting on their
+/// emails): each open page reads the list, and their notices, again. A
+/// page that missed it reads again as it reconnects.
+@derive(std.Json, shape.Serde)
+pub struct Changed {}
+
+pub const Changed.PATH: str = "/changed"
+impl fragment.cell.routed.Call<fragment.cell.error.Nothing> for Changed {
+    fn path(_c: Self) -> str { Changed.PATH }
+}
+
+/// `POST /api/export`: their export started, or the one building (export.rs).
+@derive(std.Json, shape.Serde)
+pub struct ExportStart {
+    pub person: str,
+}
+
+pub const ExportStart.PATH: str = "/export/start"
+impl fragment.cell.routed.Call<fragment.proto.export.ExportView> for ExportStart {
+    fn path(_c: Self) -> str { ExportStart.PATH }
+}
+
+/// `GET /api/export`: their newest export.
+@derive(std.Json, shape.Serde)
+pub struct ExportNow {}
+
+pub const ExportNow.PATH: str = "/export/status"
+impl fragment.cell.routed.Call<fragment.proto.export.ExportStatus> for ExportNow {
+    fn path(_c: Self) -> str { ExportNow.PATH }
+}
+
+/// `GET` (`HEAD`: `head`) `/api/export/{id}/download`: its archive, or the
+/// `range` of it asked for, as R2 answers it.
+@derive(std.Json, shape.Serde)
+pub struct ExportDownload {
+    pub id: str,
+    pub head: bool,
+    pub range: Option<str>,
+}
+
+pub const ExportDownload.PATH: str = "/export/download"
+impl fragment.cell.routed.Call<worker.Response> for ExportDownload {
+    fn path(_c: Self) -> str { ExportDownload.PATH }
+}
+
+/// A wipe's read of the list (wipe.rs): its rows a page at a time, after
+/// `after` (a fragment's name), any role or none.
+@derive(std.Json, shape.Serde)
+pub struct WipeView {
+    pub after: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct WipePage {
+    pub rows: Vec<WipeRow>,
+    pub more: bool,
+}
+
+/// A row as a wipe reads it: any role, or none (a fragment left or ended).
+@derive(std.Json, shape.Serde)
+pub struct WipeRow {
+    pub fragment: str,
+    pub role: Option<fragment.proto.Role>,
+}
+
+pub const WipeView.PATH: str = "/wipe/view"
+impl fragment.cell.routed.Call<WipePage> for WipeView {
+    fn path(_c: Self) -> str { WipeView.PATH }
+}
+
+/// A wipe's end of the list: its sockets closed and every table emptied,
+/// with the row that says it was wiped, in one step. Again, it changes
+/// nothing.
+@derive(std.Json, shape.Serde)
+pub struct WipeEnd {}
+
+/// The rows it held as it ended.
+@derive(std.Json, shape.Serde)
+pub struct WipeEnded {
+    pub rows: u64,
+}
+
+pub const WipeEnd.PATH: str = "/wipe/end"
+impl fragment.cell.routed.Call<WipeEnded> for WipeEnd {
+    fn path(_c: Self) -> str { WipeEnd.PATH }
+}
+
+/// A wipe's end of the person's exports (export.rs `wipe_exports`), before
+/// the list's own.
+@derive(std.Json, shape.Serde)
+pub struct WipeExports {
+    pub person: str,
+}
+
+/// `more`: objects are left (call again).
+@derive(std.Json, shape.Serde)
+pub struct ExportsWiped {
+    pub more: bool,
+}
+
+pub const WipeExports.PATH: str = "/wipe/exports"
+impl fragment.cell.routed.Call<ExportsWiped> for WipeExports {
+    fn path(_c: Self) -> str { WipeExports.PATH }
+}
+
+/// Fleets with levers only (`/api/test/list`): a lever on the list
+/// (`PrincipalCell::test_lever`).
+@derive(std.Json, shape.Serde)
+pub struct ListLever {
+    pub op: str,
+}
+
+pub const ListLever.PATH: str = "/test/list"
+impl fragment.cell.routed.Call<std.json.Value> for ListLever {
+    fn path(_c: Self) -> str { ListLever.PATH }
+}
+
+/// Fleets with levers only (`/api/test/export`): a lever on the person's
+/// export (export.rs `export_lever`).
+@derive(std.Json, shape.Serde)
+pub struct ExportLever {
+    pub op: str,
+    pub steps: Option<u32>,
+}
+
+pub const ExportLever.PATH: str = "/test/export"
+impl fragment.cell.routed.Call<std.json.Value> for ExportLever {
+    fn path(_c: Self) -> str { ExportLever.PATH }
+}
+
+/// `POST /notices/acks`: this person's read and dismiss acks for notices.
+@derive(std.Json, shape.Serde)
+pub struct NoticeAcks {}
+
+pub const NoticeAcks.PATH: str = "/notices/acks"
+impl fragment.cell.routed.Call<Vec<fragment.core.notice.NoticeAck>> for NoticeAcks {
+    fn path(_c: Self) -> str { NoticeAcks.PATH }
+}
+
+/// `POST /notices/read`: mark these notice IDs read in this person's inbox.
+@derive(std.Json, shape.Serde)
+pub struct MarkNoticesReadCall {
+    pub ids: Vec<str>,
+}
+
+pub const MarkNoticesReadCall.PATH: str = "/notices/read"
+impl fragment.cell.routed.Call<fragment.cell.error.Nothing> for MarkNoticesReadCall {
+    fn path(_c: Self) -> str { MarkNoticesReadCall.PATH }
+}
+
+/// `POST /notices/dismiss`: dismiss a dismissible notice for this person.
+@derive(std.Json, shape.Serde)
+pub struct DismissNoticeCall {
+    pub id: str,
+}
+
+pub const DismissNoticeCall.PATH: str = "/notices/dismiss"
+impl fragment.cell.routed.Call<fragment.cell.error.Nothing> for DismissNoticeCall {
+    fn path(_c: Self) -> str { DismissNoticeCall.PATH }
+}
+
+/// `POST /notices/forget`: silently drop stale read-only notice acknowledgements
+/// matching their observed `read_at` (never touching dismissals or newer reads).
+@derive(std.Json, shape.Serde)
+pub struct ForgetNoticeAcksCall {
+    pub stale: Vec<fragment.core.notice.StaleAck>,
+}
+
+pub const ForgetNoticeAcksCall.PATH: str = "/notices/forget"
+impl fragment.cell.routed.Call<fragment.cell.error.Nothing> for ForgetNoticeAcksCall {
+    fn path(_c: Self) -> str { ForgetNoticeAcksCall.PATH }
+}

@@ -1,0 +1,631 @@
+/// The Hermes image's answer to the platform's hold (docs/computers.md,
+/// "The hold"). Before a save the
+/// platform touches `/run/computer/hold` and waits for `held`. This image
+/// answers once its bridge claims nothing (the bridge's own answer,
+/// `BRIDGE_HELD`) and once it has copied every SQLite database under
+/// `/data` with SQLite's online backup, each whole and as of one moment,
+/// into a staging directory the save keeps. Its answer names exactly what
+/// it copied (each database and its `-wal`, `-shm`, `-journal`) as what the
+/// save leaves out, so a hot copy of a database Hermes is writing, which
+/// could tear, is never what a wake
+/// restores; a database made after the copy is named by none, and is kept
+/// hot rather than lost. A restore puts the copies back before Hermes
+/// starts, and `PRAGMA quick_check` proves each before the guest takes a
+/// turn.
+///
+/// Why SQLite's backup API from Rust (rusqlite), not Hermes' own: `hermes
+/// backup --quick` copies a fixed list of files under one home, missing a
+/// database a plugin or a profile keeps elsewhere; its `_safe_copy_db` is
+/// per file, but copies 256 pages a step with 0.1 s between, so a busy
+/// database restarts its copy and a large one takes seconds the hold does
+/// not have. One `step(-1)` copies a database in one read transaction: a
+/// consistent copy whatever writes beside it, never restarted.
+namespace fragment.hermes_boot.held
+
+/// The platform's hold, and this image's answer to it.
+pub const HOLD: str = "/run/computer/hold"
+pub const HELD: str = "/run/computer/held"
+/// What this image says of a hold it has not answered yet: what it waits
+/// on, or why its copy failed (the platform logs it, docs/computers.md),
+/// at most this long.
+pub const UNHELD: str = "/run/computer/unheld"
+pub const UNHELD_MAX_BYTES: u64 = 1024
+/// The bridge's own answer (its `BRIDGE_HELD`): no claim in flight.
+pub const BRIDGE_HELD: str = "/var/lib/fragment-run/bridge-held"
+/// What a computer keeps, and where the copies wait, under names the save
+/// keeps (`<n>.sqlite`), with the manifest that names them written last.
+pub const DATA: str = "/data"
+pub const STAGING: str = "/data/held-copies"
+/// Each linked agent's SimpleX core (the bridge's simplex/run.rs): never
+/// copied under a hold, since the bridge answers a hold only once every
+/// core has stopped, so the save takes its databases whole as they are.
+/// A copy would need the core's databases readable as the hermes user,
+/// and in WAL mode a reader that cannot write their directory cannot open
+/// them.
+pub const SIMPLEX: str = "/data/simplex"
+priv const MANIFEST: str = "manifest.json"
+/// The live files beside a database that are its, never a copy's.
+priv const SIDECARS: [str; 3] = ["-wal", "-shm", "-journal"]
+/// Directory entries one walk of `/data` reads at most.
+priv const WALK_ENTRIES_MAX: u64 = 200_000
+/// Databases one hold copies at most (the platform's answer bound: four
+/// lines each).
+pub const DATABASES_MAX: u64 = 128
+/// A line the answer names is at most this long (the platform's bound).
+priv const LINE_MAX_BYTES: u64 = 256
+/// A copy's tries while its database is locked (a checkpoint, a recovery),
+/// and the pause between. One locked longer is held by its owner (SQLite's
+/// exclusive locking mode, in which a running Chromium keeps its own
+/// databases): no copy of one moment can be had while it runs, so it is
+/// kept hot, as one made after the copy is.
+priv const COPY_TRIES_MAX: u32 = 20
+priv const COPY_RETRY_MS: u64 = 50
+/// The 16 bytes every SQLite database begins with.
+priv const SQLITE_HEADER: [u8; 16] = [0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0]
+
+/// Why a hold could not be answered, or a copy put back or checked.
+pub enum HeldError {
+    /// A directory could not be read.
+    Walk { path: str, why: str },
+    /// More entries or databases than a hold reads.
+    TooMany { what: str, max: u64 },
+    Copy { path: str, why: str },
+    Staging(str),
+    /// The manifest does not read, or names what is no copy of ours.
+    Manifest(str),
+    /// A database's check failed: the save that restored it is unusable.
+    Check { path: str, why: str },
+}
+
+impl Show for HeldError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Walk { path, why } => out.push("${path}: $why"),
+            .TooMany { what, max } => out.push("more than $max $what"),
+            .Copy { path, why } => out.push("copying ${path}: $why"),
+            .Staging(why) => out.push("the staging: $why"),
+            .Manifest(why) => out.push("the manifest: $why"),
+            .Check { path, why } => out.push("${path} failed its check: $why"),
+        }
+    }
+}
+
+/// One copy: its name in the staging, the live path it is of, its size,
+/// and the owner and mode the live file had.
+@derive(Eq, std.Json)
+pub struct Copied {
+    pub file: str,
+    pub path: str,
+    pub bytes: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+/// The staging's manifest, written once every copy is whole.
+@derive(Eq, std.Json)
+pub struct Manifest {
+    pub copies: Vec<Copied>,
+}
+
+/// `text`, at most `max` bytes, cut at a character.
+pub fn cut(text: str, max: u64) -> str {
+    fragment.bridge.records.cut_bytes(text, max)
+}
+
+priv fn named_db(path: str) -> bool {
+    paths.extension(path) == .Some("db")
+}
+
+/// Whether the file at `path` begins as every SQLite database does (its
+/// first 16 bytes). One that does not, whatever its name, is no database:
+/// an empty file, or another program's own format (Mesa's shader cache is
+/// `mesa_cache.db`).
+priv fn is_sqlite(path: str) -> bool needs { bridge.All } {
+    let head = [0u8; 16]
+    let f = files.open(path) ?? { return false }
+    let read = try f.read_exact(mut head)
+    f.close()
+    read.is_ok() && head == SQLITE_HEADER
+}
+
+/// Every SQLite database the answer leaves out: each regular file named
+/// `*.db` under `root`, outside `skip` (the staging, and what the save
+/// keeps whole) and outside what the save leaves out whole
+/// (`left_out_whole`: throwaway browser profiles and caches, never copied,
+/// never checked), that begins with SQLite's header. Whatever else is so
+/// named (a directory, which is walked; a link, which is not followed; a
+/// file of another format, such as the agent's desktop's Mesa shader
+/// cache) is no database to copy: the answer names it not, so the save
+/// keeps it as it is.
+pub fn databases(root: str, skip: [str]) -> Vec<str> needs { bridge.All } fails { HeldError } {
+    let gone = whole_matcher(root)?
+    let found: Vec<str> = []
+    let stack: Vec<str> = [root.clone()]
+    let seen = 0u64
+    // bounded by WALK_ENTRIES_MAX
+    while stack.try_pop() is .Some(dir) {
+        let entries = match (try files.read_dir(dir)) {
+            .Ok(e) => e,
+            .Err(e) => {
+                if e.kind is .NotFound && dir != root { continue }
+                fail HeldError.Walk { path: dir, why: "$e" }
+            }
+        }
+        for entry in entries {
+            seen += 1
+            if seen > WALK_ENTRIES_MAX {
+                fail HeldError.TooMany { what: "entries under /data", max: WALK_ENTRIES_MAX }
+            }
+            let path = entry.path.clone()
+            if seq.has(skip, path) {
+                continue
+            }
+            // a file that went as it was read is no database to keep
+            let meta = files.symlink_metadata(path) ?? { continue }
+            if meta.is_dir() {
+                // the save leaves it out whole: nothing in it is copied
+                if !gone.matched(path, true).is_ignore() {
+                    stack.push(path)
+                }
+            } else if meta.is_file() && named_db(path) && is_sqlite(path) {
+                found.push(path)
+            }
+        }
+    }
+    if found.len() > DATABASES_MAX {
+        fail HeldError.TooMany { what: "databases", max: DATABASES_MAX }
+    }
+    found.sort_by({ a, b => paths.order(a, b) })
+    found
+}
+
+/// Why one database was not copied.
+priv enum Uncopied {
+    /// Locked through every try: its owner's, kept hot.
+    Locked,
+    Failed(str),
+}
+
+/// Copies `src` whole into `dst` (a new file), by SQLite's online backup
+/// in one step: one read transaction, so the copy is of one moment
+/// whatever writes beside it. A locked source is tried again, bounded.
+priv fn copy_one(src: str, dst: str) needs { bridge.All } fails { Uncopied } {
+    let from = rusqlite.Connection.open_with_flags(src, rusqlite.OpenFlags.SQLITE_OPEN_READ_WRITE.with(rusqlite.OpenFlags.SQLITE_OPEN_NO_MUTEX)) catch { e => fail Uncopied.Failed("$e") }
+    defer { let _ = try from.close() }
+    // the tries below are the only wait (rusqlite's own is 5 s a step)
+    from.busy_timeout(0) catch { e => fail Uncopied.Failed("$e") }
+    let to = rusqlite.Connection.open(dst) catch { e => fail Uncopied.Failed("$e") }
+    let copied = try backed_up(from, to)
+    let _ = try to.close()
+    copied?
+    let f = files.open(dst) catch { e => fail Uncopied.Failed("$e") }
+    let synced = try f.sync_all()
+    f.close()
+    if synced is .Err(e) {
+        fail Uncopied.Failed("$e")
+    }
+}
+
+priv fn backed_up(from: rusqlite.Connection, to: rusqlite.Connection) needs { bridge.All } fails { Uncopied } {
+    let backup = rusqlite.backup.Backup.new(from, to) catch { e => fail Uncopied.Failed("$e") }
+    let done = try whole(backup)
+    backup.finish()
+    done?
+    // the copy stands alone: no journal of its own beside it
+    to.execute_batch("PRAGMA journal_mode = DELETE") catch { e => fail Uncopied.Failed("$e") }
+}
+
+priv fn whole(backup: rusqlite.backup.Backup) needs { bridge.All } fails { Uncopied } {
+    let tries = 0u32
+    // bounded by COPY_TRIES_MAX
+    loop {
+        tries += 1
+        match backup.step(-1) catch { e => fail Uncopied.Failed("$e") } {
+            .Done => return,
+            .More => {}
+            .Busy | .Locked => {
+                if tries >= COPY_TRIES_MAX {
+                    fail Uncopied.Locked
+                }
+                os.sleep_ms(COPY_RETRY_MS)
+            }
+        }
+        if tries >= COPY_TRIES_MAX {
+            fail Uncopied.Failed("not done after $tries steps")
+        }
+    }
+}
+
+/// Copies each of `dbs` into `staging`, then writes the manifest, so a
+/// manifest is only ever of copies that are whole. One its owner holds
+/// locked through every try is not copied (it is kept hot: the manifest,
+/// and so the answer, names it not); any other failure fails the whole. The staging is made,
+/// empty and the caller's, by `make_staging` (as root: `/data` is root's);
+/// the caller is the user who owns the databases (opening one creates its
+/// `-wal` and `-shm` as the opener's).
+pub fn copy_all(dbs: [str], staging: str) -> Manifest needs { bridge.All } fails { HeldError } {
+    assert dbs.len() <= DATABASES_MAX // the walk bounds the databases
+    let there = files.read_dir(staging) catch { e => fail HeldError.Staging("$e") }
+    if !there.is_empty() {
+        fail HeldError.Staging("$staging is not empty")
+    }
+    let copies: Vec<Copied> = []
+    for (i, db) in seq.numbered(dbs) {
+        let file = "$i.sqlite"
+        let dst = paths.join(staging, file)
+        let meta = files.metadata(db) catch { e => fail HeldError.Copy { path: db.clone(), why: "$e" } }
+        match (try copy_one(db, dst)) {
+            .Ok(_) => {}
+            .Err(.Locked) => {
+                // nothing of it stays in the staging
+                for suffix in ["", "-journal"] {
+                    let _ = try files.remove_file(paths.join(staging, "$file$suffix"))
+                }
+                continue
+            }
+            .Err(.Failed(why)) => fail HeldError.Copy { path: db.clone(), why: why.clone() },
+        }
+        let copy = files.metadata(dst) catch { e => fail HeldError.Copy { path: db.clone(), why: "$e" } }
+        assert copy.len > 0 // a copy holds at least its header
+        copies.push(Copied { file, path: db.clone(), bytes: copy.len, uid: meta.uid, gid: meta.gid, mode: meta.mode })
+    }
+    let manifest = Manifest { copies }
+    let tmp = paths.join(staging, "manifest.json.tmp")
+    write_synced(tmp, std.json.encode(manifest), paths.join(staging, MANIFEST)) catch { e => fail HeldError.Manifest("$e") }
+    manifest
+}
+
+/// `text` at `tmp`, on the disk, then named `path`.
+priv fn write_synced(tmp: str, text: str, path: str) needs { bridge.All } fails { os.Error } {
+    files.write_text(tmp, text)?
+    let f = files.open(tmp)?
+    let synced = try f.sync_all()
+    f.close()
+    synced?
+    files.rename(tmp, path)?
+}
+
+/// Makes the staging anew, empty, owned by `owner` (the user who copies).
+pub fn make_staging(staging: str, owner: Option<(u32, u32)>) needs { bridge.All } fails { HeldError } {
+    clear_staging(staging)?
+    files.create_dir_all(staging) catch { e => fail HeldError.Staging("$e") }
+    if owner is .Some((uid, gid)) {
+        files.chown(staging, uid, gid) catch { e => fail HeldError.Staging("chown: $e") }
+    }
+}
+
+/// Removes the staging, whatever it holds.
+pub fn clear_staging(staging: str) needs { bridge.All } fails { HeldError } {
+    match (try files.remove_dir_all(staging)) {
+        .Ok(_) => {}
+        .Err(e) if e.kind is .NotFound => {}
+        .Err(e) => fail HeldError.Staging("$e"),
+    }
+}
+
+/// The manifest in `staging`, when one is there and every copy it names is
+/// whole (each a file of its size, of a database under `/data`).
+pub fn read_manifest(data: str, staging: str) -> Option<Manifest> needs { bridge.All } fails { HeldError } {
+    let text = match (try files.read(paths.join(staging, MANIFEST))) {
+        .Ok(t) => t,
+        .Err(e) if e.kind is .NotFound => return .None,
+        .Err(e) => fail HeldError.Manifest("$e"),
+    }
+    let manifest = std.json.decode_bytes<Manifest>(text) catch { e => fail HeldError.Manifest(js.says(e)) }
+    if manifest.copies.len() > DATABASES_MAX {
+        fail HeldError.Manifest("${manifest.copies.len()} copies")
+    }
+    for c in manifest.copies {
+        let path = c.path.clone()
+        let names = path.split("/")
+        let under_data = paths.is_absolute(path) && paths.starts_with(path, data) && !paths.starts_with(path, staging) && !names.any({ p => p == ".." })
+        let file_ok = !c.file.contains("/") && c.file.ends_with(".sqlite")
+        if !under_data || !named_db(path) || !file_ok {
+            fail HeldError.Manifest("${c.path} is no copy of a database under $data")
+        }
+        let bytes = (files.metadata(paths.join(staging, c.file)) catch { e => fail HeldError.Manifest("${c.file}: $e") }).len
+        if bytes != c.bytes {
+            fail HeldError.Manifest("${c.file} is $bytes bytes, not ${c.bytes}")
+        }
+    }
+    .Some(manifest)
+}
+
+/// At a start, before Hermes: on a disk (docs/computers.md, "A disk"),
+/// nothing goes back, as its live databases are as its disk kept them,
+/// never older than a hold's copy (an export's save's, that save's alone),
+/// and the copies go; otherwise `put_back`.
+pub fn put_back_on(disk: bool, data: str, staging: str) -> Vec<str> needs { bridge.All } fails { HeldError } {
+    if disk {
+        clear_staging(staging)?
+        return []
+    }
+    put_back(data, staging)?
+}
+
+/// At a start, before Hermes: puts back what the staging's manifest names,
+/// each copy over its live path, the live file's `-wal`, `-shm` and
+/// `-journal` removed (they are of the file the save left out, never of the
+/// copy), its owner and mode as they were; then removes the staging. No
+/// manifest (no copy, or one cut short) puts nothing back. Idempotent: a
+/// second call finds no staging. Answers what it put back.
+pub fn put_back(data: str, staging: str) -> Vec<str> needs { bridge.All } fails { HeldError } {
+    let manifest = read_manifest(data, staging)? ?? {
+        clear_staging(staging)?
+        return []
+    }
+    let put: Vec<str> = []
+    for c in manifest.copies {
+        let path = c.path.clone()
+        for sidecar in SIDECARS {
+            let side = "$path$sidecar"
+            match (try files.remove_file(side)) {
+                .Ok(_) => {}
+                .Err(e) if e.kind is .NotFound => {}
+                .Err(e) => fail HeldError.Copy { path: side, why: "$e" },
+            }
+        }
+        if paths.parent(path) is .Some(dir) {
+            files.create_dir_all(dir) catch { e => fail HeldError.Copy { path: path.clone(), why: "$e" } }
+        }
+        files.rename(paths.join(staging, c.file), path) catch { e => fail HeldError.Copy { path: path.clone(), why: "$e" } }
+        // of a file this put in place; what either call says is not asked
+        let _ = try files.chown(path, c.uid, c.gid)
+        let _ = try files.set_mode(path, c.mode)
+        put.push(path)
+    }
+    clear_staging(staging)?
+    put
+}
+
+/// What a move onto a disk puts where `put_back` would (docs/computers.md,
+/// "A move onto a disk"): each copy the staging's manifest names, at its
+/// live path under `data`, its live file's sidecars never moved (the save
+/// left them out, as it did the live file); and the staging, which never
+/// moves. Refused while a database a restore's check reads (`databases`,
+/// as `check-restore` finds them) has no copy this hold: kept live, as its
+/// owner held it locked, it could be torn, and a move has no check that
+/// falls back past it (Codex on FIN-851); a later sleep's hold copies it.
+pub fn move_puts(data: str, staging: str) -> (Vec<fragment.bridge.moving.Put>, Vec<str>) needs { bridge.All } fails { HeldError } {
+    let skip: Vec<str> = []
+    if paths.strip_prefix(staging, data) is .Some(rel) { skip.push(rel) }
+    let manifest = read_manifest(data, staging)? ?? Manifest { copies: [] }
+    for db in databases(data, [staging.clone(), paths.join(data, "work"), paths.join(data, "simplex")])? {
+        if !manifest.copies.any({ c => c.path == db }) {
+            fail HeldError.Copy { path: db.clone(), why: "kept live by this hold (no copy of it): a move waits for a hold that copies it" }
+        }
+    }
+    let puts: Vec<fragment.bridge.moving.Put> = []
+    for c in manifest.copies {
+        let to = paths.strip_prefix(c.path, data) ?? fail HeldError.Manifest("${c.path} is not under $data")
+        let replaces = seq.map(SIDECARS, { s => "$to$s" })
+        puts.push(fragment.bridge.moving.Put { from: paths.join(staging, c.file), to, replaces, uid: c.uid, gid: c.gid, mode: c.mode })
+    }
+    (puts, skip)
+}
+
+/// `PRAGMA quick_check` on each of `dbs`: the first that fails, and why. A
+/// database that will not open fails it too. The caller is the user who
+/// owns them (opening one creates its `-wal` and `-shm` as the opener's).
+pub fn quick_check(dbs: [str]) needs { bridge.All } fails { HeldError } {
+    for db in dbs {
+        match (try check_of(db)) {
+            .Ok(answer) => {
+                if answer != "ok" { fail HeldError.Check { path: db.clone(), why: answer } }
+            }
+            .Err(why) => fail HeldError.Check { path: db.clone(), why: why.says.clone() },
+        }
+    }
+}
+
+/// What `PRAGMA quick_check` answers of one, first row, first column.
+priv fn check_of(db: str) -> str needs { bridge.All } fails { base.Oops } {
+    let c = rusqlite.Connection.open_with_flags(db, rusqlite.OpenFlags.SQLITE_OPEN_READ_WRITE.with(rusqlite.OpenFlags.SQLITE_OPEN_NO_MUTEX)) catch { e => fail base.oops("$e") }
+    let answer = try first_word(c)
+    let _ = try c.close()
+    match answer {
+        .Ok(word) => word,
+        .Err(e) => fail base.oops("$e"),
+    }
+}
+
+priv fn first_word(c: rusqlite.Connection) -> str needs { bridge.All } fails { rusqlite.Error } {
+    c.query_row("PRAGMA quick_check", [])?.get<str>(0)?
+}
+
+/// Every file under `root` that is a SQLite database by its first bytes,
+/// whatever its name (a browser's cookies are one): what the Docker rung
+/// checks after a restore.
+pub fn sqlite_files(root: str) -> Vec<str> needs { bridge.All } fails { HeldError } {
+    let found: Vec<str> = []
+    let stack: Vec<str> = [root.clone()]
+    let seen = 0u64
+    // bounded by WALK_ENTRIES_MAX
+    while stack.try_pop() is .Some(dir) {
+        let entries = files.read_dir(dir) ?? { continue }
+        for entry in entries {
+            seen += 1
+            if seen > WALK_ENTRIES_MAX {
+                fail HeldError.TooMany { what: "entries", max: WALK_ENTRIES_MAX }
+            }
+            let path = entry.path.clone()
+            let meta = files.symlink_metadata(path) ?? { continue }
+            if meta.is_dir() {
+                stack.push(path)
+            } else if meta.is_file() && meta.len >= 100 && is_sqlite(path) {
+                found.push(path)
+            }
+        }
+    }
+    found.sort_by({ a, b => paths.order(a, b) })
+    found
+}
+
+/// Whether the answer can name `db` exactly: its path under `data` as an
+/// anchored gitignore pattern, of letters, digits and `._-/` only (no
+/// character a pattern reads as more), within the platform's bound. One it
+/// cannot name is not copied: the save keeps it hot, never leaves it out.
+pub fn nameable(data: str, db: str) -> bool {
+    let rel = paths.strip_prefix(db, data) ?? { return false }
+    !rel.is_empty() && rel.len() + 1 + "-journal".len() <= LINE_MAX_BYTES && std.bytes.of_str(rel).all({ b => std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b == '/' })
+}
+
+/// The patterns an answer holds at most: the platform refuses one past
+/// this and saves the guest whole (fragment_core::computer::LEFT_OUT_MAX).
+pub const ANSWER_LINES_MAX: u64 = 512
+
+/// What a save leaves out beside the databases it copied: caches a tool
+/// fetches or rebuilds again (a package manager's downloads, a browser's
+/// caches), so a save keeps the person's work and state, not gigabytes the
+/// computer fetches again: a computer's saves grew past its disk
+/// (2026-11-03). Only exact, known places: a cache directory of a home
+/// (Hermes', the desktop's terminal's; each agent's, its terminal's `~` in
+/// its work), and the caches inside a browser's own profile directory
+/// (Chromium's or Chrome's under such a home, each agent's own browser
+/// profile), at its top or one profile down, never deeper and never `**`:
+/// a folder of a person's that happens to be called `Cache` is theirs, and
+/// when in doubt a save keeps it (a cache missed costs disk; a folder
+/// wrongly left out loses work). Anchored to `/data` (the platform applies
+/// those under `/work/` to the work's own save), a trailing `/` a
+/// directory, `*` one name, a space as `?` (the platform's patterns take
+/// no space). Named, never all of `.cache`: some of it is state (a Hugging
+/// Face token is `.cache/huggingface/token`).
+pub const HOMES: [str; 2] = ["/hermes/", "/work/*/home/"]
+pub const HOME_CACHES: [str; 13] = [
+    ".cache/pip/",
+    ".cache/uv/",
+    ".cache/ms-playwright/",
+    ".cache/puppeteer/",
+    ".cache/node-gyp/",
+    ".cache/huggingface/hub/",
+    ".cache/torch/",
+    ".cache/go-build/",
+    ".cache/yarn/",
+    ".cache/pnpm/",
+    ".cache/typescript/",
+    ".npm/_cacache/",
+    ".npm/_npx/",
+]
+/// A browser's own profile directories (its user data directory): under
+/// each home, Chromium's and Chrome's; each agent's own (`browser-profile`
+/// in its work: boot/src/main.rs, `work_dirs`).
+pub const BROWSERS: [str; 5] = ["/hermes/.config/chromium/", "/hermes/.config/google-chrome/", "/work/*/browser-profile/", "/work/*/home/.config/chromium/", "/work/*/home/.config/google-chrome/"]
+/// What in one is a cache: a profile's (`Default`, `Profile 1`: one name
+/// down), or the whole directory's (`GPUPersistentCache` holds a SQLite
+/// `cache.db` since Chromium 154).
+pub const BROWSER_CACHES: [str; 11] = ["*/Cache/", "*/Code?Cache/", "*/GPUCache/", "*/DawnGraphiteCache/", "*/DawnWebGPUCache/", "*/Service?Worker/CacheStorage/", "GrShaderCache/", "ShaderCache/", "GraphiteDawnCache/", "GPUPersistentCache/", "component_crx_cache/"]
+
+/// Every cache pattern a save leaves out: each home's tools', then each
+/// browser profile's.
+pub fn caches() -> Vec<str> {
+    let homes = seq.flat_map(HOMES, { h => seq.map(HOME_CACHES, { c => "$h$c" }) })
+    let browsers = seq.flat_map(BROWSERS, { b => seq.map(BROWSER_CACHES, { c => "$b$c" }) })
+    homes.append_move(browsers)
+    homes
+}
+
+/// Throwaway browser profiles: each one browser's for its life alone,
+/// of no use once it is gone, never a person's. A save leaves them out
+/// whole, a hold copies nothing in them (four lines of the answer a
+/// database: a teammate's computer's 33 leaked profiles and Hermes' 9 made
+/// 104 of the 128 databases a hold copies at most, and from 2026-12-08
+/// every hold failed), and each start removes those of the lives before
+/// (desktop.rs, `remove_throwaway`), before anything can start a browser.
+///
+/// - Distro Chromium started headless with no profile named: its profile
+///   in `chromium-headless/scoped_dir*` under the caller's config home,
+///   its cache beside it under its cache home (each home `HOMES` names),
+///   the profile removed only when Chromium exits cleanly, the cache
+///   never. The image keeps both in `/tmp` (hermes.rs, `CHROMIUM_HOOK`);
+///   these are what a Chromium killed before it did left.
+/// - Hermes' own (`browser_exec`'s launcher), each in its home's
+///   `cache/browser/chromium` (Hermes' default home, each profile's, and
+///   each retired profile's, `main.rs`'s `profiles`), which Hermes keeps
+///   for throwaway profiles alone (its `_ephemeral_root`) and whose reaper
+///   removes only its own PID namespace's: every container is a namespace
+///   of its own, so each life's stayed for good.
+pub const THROWAWAY: [str; 7] = [
+    "/hermes/.config/chromium-headless/scoped_dir*/",
+    "/hermes/.cache/chromium-headless/scoped_dir*/",
+    "/work/*/home/.config/chromium-headless/scoped_dir*/",
+    "/work/*/home/.cache/chromium-headless/scoped_dir*/",
+    "/hermes/cache/browser/chromium/*/",
+    "/hermes/profiles/*/cache/browser/chromium/*/",
+    "/hermes-retired/*/cache/browser/chromium/*/",
+]
+
+/// What a save leaves out whole, so nothing in it is copied: the
+/// throwaway browser profiles, then the caches.
+pub fn left_out_whole() -> Vec<str> {
+    let all: Vec<str> = seq.map(THROWAWAY, { t => t.clone() })
+    all.append_move(caches())
+    all
+}
+
+/// `left_out_whole` as gitignore reads it, anchored at `root` (`/data`), as
+/// the platform's save reads the answer.
+priv fn whole_matcher(root: str) -> fragment.formats.gitignore.Gitignore fails { HeldError } {
+    let g = fragment.formats.gitignore.GitignoreBuilder.new(root)
+    for p in left_out_whole() {
+        g.add_line(p) catch { e => fail HeldError.Walk { path: root.clone(), why: "$p: $e" } }
+    }
+    g.build()
+}
+
+/// Claude Code's installs under Hermes' home (docs/computers.md, "Claude
+/// Code in our Hermes image"): each version a directory of its own, and
+/// the one it runs named by its link.
+pub const CLAUDE_VERSIONS: str = "hermes/.local/share/claude/versions"
+pub const CLAUDE_BIN: str = "hermes/.local/bin/claude"
+
+/// Claude Code's versions but the one it runs, which its self-update keeps
+/// beside the new one (about 200 MB each): left out, as the next update
+/// would remove them. None unless the link names a version that is there,
+/// so the one it runs is never left out.
+pub fn old_claude_versions(data: str) -> Vec<str> needs { bridge.All } {
+    let link = files.read_link(paths.join(data, CLAUDE_BIN)) ?? { return [] }
+    let current = paths.file_name(link) ?? { return [] }
+    let names: Vec<str> = seq.map(files.read_dir(paths.join(data, CLAUDE_VERSIONS)) ?? { return [] }, { e => e.name.clone() })
+    if !seq.has(names, current) {
+        return []
+    }
+    let out: Vec<str> = names.filter({ n => n != current && !n.is_empty() && std.bytes.of_str(n).all({ b => std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' }) }).map({ n => "/$CLAUDE_VERSIONS/$n" })
+    out.sort()
+    out
+}
+
+/// The whole answer to a hold: what was copied (`answer`), then what a
+/// save leaves out beside it (`left_out_whole`: the throwaway browser
+/// profiles, then the caches; then `old_claude_versions`), as many as fit
+/// in `ANSWER_LINES_MAX`: the copies' lines always, which the restore
+/// needs whole. One cut is saved hot, never copied nor checked.
+pub fn answer_with_caches(data: str, copies: [Copied]) -> str needs { bridge.All } {
+    let out = answer(data, copies)
+    let lines = out.lines().len()
+    assert lines <= ANSWER_LINES_MAX // the copies' lines fit: {lines}
+    let more = left_out_whole()
+    more.append_move(old_claude_versions(data))
+    for p in seq.first_of(more, ANSWER_LINES_MAX - lines) {
+        out.push(p)
+        out.push("\n")
+    }
+    out
+}
+
+/// The answer to a hold: exactly what was copied, each database and its
+/// journal files, one anchored pattern a line, relative to `data`. A
+/// database Hermes makes after the copy is named by none, so the save
+/// keeps it hot rather than leaving it out.
+pub fn answer(data: str, copies: [Copied]) -> str {
+    let out = ""
+    for c in copies {
+        assert nameable(data, c.path) // only a nameable database is copied: {}
+        let rel = base.must(paths.strip_prefix(c.path, data), "under the data")
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            out.push("/$rel$suffix\n")
+        }
+    }
+    out
+}
+

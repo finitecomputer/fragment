@@ -1,0 +1,855 @@
+/// Orgs and seats' public wire types (docs/billing.md; docs/cloudflare-v1.md,
+/// decisions 51 to 53): what the shell and the CLI read of a person's seat
+/// and their org, and what operators send to comp a seat. The rules are
+/// `fragment_core::org`; the registry keeps the rows.
+namespace fragment.proto.org
+
+/// A seat's kind: the plan it gives its holder (decision 25).
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum SeatKind {
+    /// A computer that sleeps when idle, and $50 of credit a month: an
+    /// operator's comp (or a deployment's plan) only, no longer sold
+    /// (Paul, 2026-10-15).
+    Seat,
+    /// $200 a month, the one seat sold: a computer that stays awake,
+    /// unless its owner lets it sleep, and $100 of credit a month.
+    SeatAlwaysOn,
+}
+
+/// The one kind Stripe sells (Paul, 2026-10-15: "the $200 plan and
+/// the $25 credit pack"), and the kind a buyer who names none buys.
+pub const SeatKind.SOLD: SeatKind = SeatKind.SeatAlwaysOn
+
+/// `SOLD`, as serde's default for a body's `kind`.
+pub fn SeatKind.sold() -> SeatKind {
+    SeatKind.SOLD
+}
+
+pub fn SeatKind.plan(move me: SeatKind) -> fragment.proto.ledger.Plan {
+    match me {
+        .Seat => fragment.proto.ledger.Plan.Seat,
+        .SeatAlwaysOn => fragment.proto.ledger.Plan.SeatAlwaysOn,
+    }
+}
+
+pub fn SeatKind.as_str(move me: SeatKind) -> str {
+    match me {
+        .Seat => "seat",
+        .SeatAlwaysOn => "seat_always_on",
+    }
+}
+
+pub fn SeatKind.parse(s: str) -> Option<SeatKind> {
+    match s {
+        "seat" => .Some(SeatKind.Seat),
+        "seat_always_on" => .Some(SeatKind.SeatAlwaysOn),
+        _ => .None,
+    }
+}
+
+/// An org's name and id, as a seat's holder sees it.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct OrgRef {
+    pub id: str,
+    pub name: str,
+}
+
+/// A person's own seat (`GET /api/seat`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct SeatView {
+    /// The seat's id in its org.
+    pub id: str,
+    pub org: OrgRef,
+    pub kind: SeatKind,
+    /// An operator's, outside Stripe.
+    pub comped: bool,
+    /// Whether the seat is in good standing (a lapsed one stops agents).
+    pub good: bool,
+    /// Whether its holder lets their `seat_always_on` computer sleep.
+    pub sleeps: bool,
+    pub admin: bool,
+    /// While its org's subscription is a trial: when it ends (seconds).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub trial_ends: Option<i64>,
+}
+
+/// An offer to a person: an org named an email of theirs for a seat, an
+/// admin's place, or both. Nothing of it is theirs until they accept it
+/// (`POST /api/seat/offers/{id}/accept`), which moves them from an org
+/// they are in; they may decline it.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct OfferedSeat {
+    pub id: str,
+    pub org: OrgRef,
+    /// The seat offered (`None`: an admin's place alone).
+    pub kind: Option<SeatKind>,
+    pub admin: bool,
+    /// An operator's comp, outside Stripe.
+    pub comped: bool,
+    /// Who offered it: the email of the person who did (an admin, or an
+    /// operator who is a person; `None`: an operator key no one holds, or
+    /// someone since gone).
+    pub from: Option<str>,
+    /// The email of theirs it names.
+    pub email: str,
+}
+
+/// A person's seat, their org, and the seats offered them.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct MySeat {
+    pub seat: Option<SeatView>,
+    /// The org they are in without a seat (an admin who holds none).
+    pub org: Option<OrgRef>,
+    pub admin: bool,
+    /// They pay for their org (their Checkout made its subscription): only
+    /// they open its billing (Stripe's portal).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub pays: bool,
+    pub offered: Vec<OfferedSeat>,
+    /// Their org pays Finite by invoice (an operator's mark, `Invoiced`):
+    /// its seats are comps, and no card pays for it.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub invoiced: bool,
+}
+
+/// `GET /api/seat`'s answer: `MySeat`, whether they are a guest
+/// (`fragment_core::permit::guest`), and what is sold, for a page to show:
+/// none where nothing is (no Stripe: billing off, every seat a comp).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct SeatStatus {
+    @std.Json(flatten: true)
+    @shape.Serde(flatten: true)
+    pub mine: MySeat,
+    pub guest: bool,
+    pub offer: Option<Offer>,
+}
+
+/// What is sold (decision 25; `fragment_core::stripe::offer`), in
+/// micro-dollars: the one seat's kind, its monthly price and the credit it
+/// includes each month, and a credit pack's price.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Offer {
+    pub kind: SeatKind,
+    pub seat_micros: i64,
+    pub included_micros: i64,
+    pub pack_micros: i64,
+}
+
+/// `PUT /api/seat`: a `seat_always_on` holder lets their computer sleep, or not.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct SetSleeps {
+    pub sleeps: bool,
+}
+
+/// One of an org's people: an admin, a seat's holder, or both, held by a
+/// person (`person`) who accepted it, or offered to an email.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct OrgMember {
+    /// The row's id: a seat is changed or removed by it.
+    pub id: str,
+    /// `None`: an offer to `email`, until whoever holds it accepts it.
+    pub person: Option<str>,
+    /// The email it was offered to; a held one shows its holder's latest.
+    pub email: str,
+    pub admin: bool,
+    pub seat: Option<SeatKind>,
+    pub comped: bool,
+    pub added_at: i64,
+}
+
+/// `GET /api/org` (an admin's view; an operator's of any org).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct OrgView {
+    pub id: str,
+    pub name: str,
+    pub created_at: i64,
+    pub members: Vec<OrgMember>,
+    /// Who pays: the person whose Checkout made its subscription (`None`:
+    /// comped only, never paid, or paid by invoice). Only they step down
+    /// as its admin.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub payer: Option<str>,
+    /// It pays Finite by invoice (`None`: it does not).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub invoiced: Option<Invoiced>,
+    /// When its running trial ends, seconds since the epoch (`None`: it is
+    /// in no trial).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub trial_end: Option<i64>,
+}
+
+/// `PUT /api/admin/orgs/{org}/trial`: when an org's running trial ends, an
+/// operator's (FIN-898): seconds since the epoch, earlier or later than
+/// its end now, at most 90 days from now.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct SetTrialEnd {
+    pub trial_end: i64,
+}
+
+/// An org's invoiced mark (docs/billing.md, "An org paid by invoice"): an
+/// operator's, set while it pays Finite directly, outside Stripe. Its
+/// admins' seats are comps while it is set.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Invoiced {
+    /// The seats it prepaid for, held or offered (`None`: no cap).
+    pub seats: Option<u64>,
+    /// When an operator set it, ms.
+    pub at: i64,
+}
+
+/// `PUT /api/admin/orgs/{org}/invoiced`: an operator marks an org paid by
+/// invoice (`invoiced`, its prepaid `seats` when named), or clears the
+/// mark, once by `id`. Clearing it keeps its seats.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct SetInvoiced {
+    pub id: str,
+    pub invoiced: bool,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub seats: Option<u64>,
+}
+
+/// `POST /api/admin/seats`: an operator comps a seat of `kind` for
+/// `email`, in `org` (an existing one), or else in the org its person is
+/// in, or else in a new org of one named by the email.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct CompSeat {
+    pub email: str,
+    pub kind: SeatKind,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub org: Option<str>,
+    /// When a new comp ends by itself, ms since the epoch (none: it lasts
+    /// until ended). A comp held already keeps its own.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub until_ms: Option<i64>,
+}
+
+/// `PATCH /api/admin/seats/<id>`: a comped seat's new kind.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct SetSeatKind {
+    pub kind: SeatKind,
+}
+
+/// An operator's comp, done: the seat, and the org it is in.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Comped {
+    pub seat: OrgMember,
+    pub org: OrgRef,
+    /// Whether this call made the seat (a replay answers the same seat, `false`).
+    pub created: bool,
+    /// Whether the platform mailed the email its seat (a new comp, on a
+    /// deployment that sends mail; a mail that failed is `false`, the seat made).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub mailed: bool,
+}
+
+/// A trial code (decision 56), as operators see it.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct TrialCode {
+    pub id: str,
+    /// As shown: `XXXX-XXXX-XXXX-XXXX`.
+    pub code: str,
+    pub name: str,
+    pub kind: SeatKind,
+    pub days: u32,
+    pub capacity: u64,
+    /// After this (ms), it is refused.
+    pub expires_at: Option<i64>,
+    pub active: bool,
+    /// Each change raises it: a change names the one it saw.
+    pub revision: u64,
+    pub created_at: i64,
+    pub created_by: str,
+    /// Its uses that bought a subscription, and its Checkouts still open.
+    pub subscribed: u64,
+    pub open: u64,
+    pub uses: Vec<TrialUse>,
+}
+
+/// Someone's use of a trial code.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct TrialUse {
+    pub person: str,
+    pub email: Option<str>,
+    pub at: i64,
+    /// Its subscription's status, once its Checkout completed.
+    pub status: Option<str>,
+}
+
+/// `POST /api/admin/trials`: a new code; `code` none, one is made. Its
+/// `kind` is the seat sold (`SeatKind::SOLD`) when none is named; the
+/// registry refuses any other.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct NewTrialCode {
+    pub name: str,
+    @shape.Serde(or: "SeatAlwaysOn")
+    pub kind: SeatKind,
+    pub days: u32,
+    pub capacity: u64,
+    @shape.Serde(default: true)
+    pub expires_at: Option<i64>,
+    @shape.Serde(default: true)
+    pub code: Option<str>,
+}
+
+impl std.Json for NewTrialCode {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("name", x.name)
+        o.field("kind", x.kind)
+        o.field("days", x.days)
+        o.field("capacity", x.capacity)
+        o.field("expiresAt", x.expires_at)
+        o.field("code", x.code)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        NewTrialCode.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = NewTrialCode {
+            name: f.need("name")?,
+            kind: f.or("kind", SeatKind.sold())?,
+            days: f.need("days")?,
+            capacity: f.need("capacity")?,
+            expires_at: f.or("expiresAt", std.Default.default())?,
+            code: f.or("code", std.Default.default())?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("NewTrialCode")
+    }
+}
+
+/// `PATCH /api/admin/trials/<id>`: what changes, if `revision` is still
+/// the code's (else 409). Capacity only grows.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct TrialCodeChange {
+    pub revision: u64,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub capacity: Option<u64>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub active: Option<bool>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub code: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub expires_at: Option<i64>,
+}
+
+/// A person as the operators' list shows them (`GET /api/admin/people`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct AdminPerson {
+    pub npub: str,
+    pub email: Option<str>,
+    pub joined_at: i64,
+    pub last_sign_in_at: Option<i64>,
+    pub org: Option<OrgRef>,
+    pub admin: bool,
+    pub seat: Option<AdminSeat>,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct AdminSeat {
+    pub id: str,
+    pub kind: SeatKind,
+    pub comped: bool,
+    pub good: bool,
+    /// Whether its holder lets their `seat_always_on` computer sleep (their
+    /// choice in Settings, `PUT /api/seat`): why a good always-on seat's
+    /// computer is not always on. An older cell's answer has none: false.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub sleeps: bool,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct AdminPeople {
+    pub people: Vec<AdminPerson>,
+    /// Ask after this for the next page (`None`: the last).
+    pub next: Option<str>,
+}
+
+/// An org as the operators' list shows it (`GET /api/admin/orgs`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct AdminOrg {
+    pub id: str,
+    pub name: str,
+    pub created_at: i64,
+    /// Its subscription's status (`None`: it never paid).
+    pub status: Option<str>,
+    pub customer: Option<str>,
+    pub subscription: Option<str>,
+    pub period_end: Option<i64>,
+    pub cancel_at_end: bool,
+    pub admins: u64,
+    pub paid_seats: u64,
+    pub comped_seats: u64,
+    pub pending: u64,
+    /// It pays Finite by invoice (`None`: it does not).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub invoiced: Option<Invoiced>,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct AdminOrgs {
+    pub orgs: Vec<AdminOrg>,
+    pub next: Option<str>,
+}
+
+/// One push waiting in a queue, tried and failed at least once.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Failing {
+    /// `plan` (a person's ledger and computer) or `quantity` (an org's
+    /// subscription in Stripe).
+    pub queue: str,
+    pub target: str,
+    pub tries: u64,
+    pub due: i64,
+}
+
+/// Billing's health (`GET /api/admin/health`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct AdminHealth {
+    pub orgs_paying: u64,
+    pub orgs_lapsed: u64,
+    pub seats_paid: u64,
+    pub seats_comped: u64,
+    pub plan_pushes_queued: u64,
+    pub quantity_pushes_queued: u64,
+    pub failing: Vec<Failing>,
+    /// The newest subscription event applied (Stripe's seconds).
+    pub last_event_at: Option<i64>,
+    /// The oldest copy of a subscription (ms): the reconcile keeps it
+    /// within a day.
+    pub oldest_copy_at: Option<i64>,
+}
+
+/// The operators' glance (`GET /api/admin/glance`): who joined and signed
+/// in, from the registry, and what ran, from the deployment's Workers
+/// Logs, read as it is asked (no cache: the page asks again every minute).
+/// Never a person's own objects: no number here calls a computer, a
+/// fragment or a ledger.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct AdminGlance {
+    /// When it was read (ms).
+    pub at: i64,
+    pub signups: GlanceSignups,
+    pub signed_in: GlanceSignedIn,
+    /// The newest people, newest first (`fragment_core::glance::NEW_PEOPLE_MAX`).
+    pub new_people: Vec<GlancePerson>,
+    pub logs: GlanceLogs,
+}
+
+/// People made in the last hour, since `dayStart` (the operator's
+/// midnight), in the last seven days, and ever.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct GlanceSignups {
+    pub hour: u64,
+    pub today: u64,
+    pub week: u64,
+    pub total: u64,
+}
+
+/// People who signed in in the last day and the last seven: a sign-in,
+/// not use (a session lasts thirty days).
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct GlanceSignedIn {
+    pub day: u64,
+    pub week: u64,
+}
+
+/// A person who joined, as the glance lists them.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct GlancePerson {
+    pub npub: str,
+    pub email: Option<str>,
+    pub joined_at: i64,
+    pub last_sign_in_at: Option<i64>,
+    pub seat: Option<AdminSeat>,
+    /// When their first agent was made, if one was.
+    pub agent_at: Option<i64>,
+    /// Their computer's id.
+    pub computer: str,
+    /// Whether their computer was awake in the last seven days, as the
+    /// logs say; none when the logs were not read.
+    pub computer_up: Option<bool>,
+}
+
+/// What the deployment's Workers Logs say, or why there is nothing.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(tag: "state", rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase", tag: "state")
+pub enum GlanceLogs {
+    /// No key to read them is bound (`observability_read` in the
+    /// deployment's config: docs/secrets.md).
+    NotConfigured,
+    /// The read failed: why, as Cloudflare or the platform said.
+    @shape.Serde(rename_all: "camelCase")
+    Failed { why: str },
+    @shape.Serde(rename_all: "camelCase")
+    Read {
+        /// When these numbers were read (ms): a read is kept a short while
+        /// (`fragment_core::glance::LOGS_FRESH_MS`), so this is how old they
+        /// are, which the page shows.
+        at: i64,
+        /// Why a newer read failed, when these are a kept one standing in
+        /// for it (a 429 under the account's query limit).
+        @std.Json(rename: "whyKept", omit_empty: true)
+        @shape.Serde(default: true, omit_empty: true)
+        why_kept: Option<str>,
+        /// Distinct computers whose lines say they are awake: in the last
+        /// ten minutes (an awake one logs at least every five), since
+        /// `dayStart`, in the last seven days.
+        @std.Json(rename: "computersAwakeNow")
+        computers_awake_now: u64,
+        @std.Json(rename: "computersAwakeToday")
+        computers_awake_today: u64,
+        @std.Json(rename: "computersAwakeWeek")
+        computers_awake_week: u64,
+        /// Computers whose lines in the last day say they are in trouble,
+        /// the most lines first.
+        trouble: Vec<GlanceTrouble>,
+        /// Why the reasons saves failed (`GlanceTrouble::why`) were not
+        /// read, when they were not: the rest stands without them.
+        @std.Json(rename: "whyUnread", omit_empty: true)
+        @shape.Serde(default: true, omit_empty: true)
+        why_unread: Option<str>,
+    },
+}
+
+/// A computer in trouble, as its lines in the last day say.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct GlanceTrouble {
+    pub computer: str,
+    pub kind: TroubleKind,
+    /// Its lines that said so.
+    pub lines: u64,
+    /// Whose it is, and their email, when a person's computer.
+    pub npub: Option<str>,
+    pub email: Option<str>,
+    /// For `saves_failing`: the reason its newest failed save gave, and
+    /// when, if that line is among the newest read
+    /// (`fragment_core::glance::WHYS_READ_MAX`); none for another kind.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub why: Option<TroubleWhy>,
+}
+
+/// Why a computer's save failed, as its line said: the platform's words,
+/// short, with a person's paths left out (`fragment_core::glance::why`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct TroubleWhy {
+    /// When it was logged (ms).
+    pub at: i64,
+    pub text: str,
+}
+
+@derive(Copy, Eq, Ord, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum TroubleKind {
+    /// Its starts kept failing: it won't wake until its owner restarts it.
+    WontWake,
+    /// A save of it failed.
+    SavesFailing,
+    /// Its disk had less than `fragment_core::computer::ROOM_TOLD_MAX` of
+    /// room (docs/computers.md, "Room to restore").
+    DiskFilling,
+}
+
+/// What an operator did (`GET /api/admin/log`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct AdminLogEntry {
+    pub n: u64,
+    pub at: i64,
+    pub operator: str,
+    pub action: str,
+    pub target: str,
+    pub detail: str,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct AdminLog {
+    pub entries: Vec<AdminLogEntry>,
+    /// Ask before this for the next page (`None`: the last).
+    pub next: Option<u64>,
+}
+
+/// A person in an org's content (decisions 69 to 71), apart from its
+/// seats: in by their own yes to an admin's place; one who stepped down is
+/// in it still, an admin no more.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct ContentPerson {
+    pub person: str,
+    /// Their latest sign-in's email.
+    pub email: Option<str>,
+    pub admin: bool,
+    /// When they came in (ms).
+    pub since: i64,
+}
+
+/// A content admin's place offered to an email: no one's until whoever
+/// signs in with it accepts it, while the grounds it was made on hold;
+/// answered once, withdrawn, or expired.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct ContentOffer {
+    pub id: str,
+    pub org: OrgRef,
+    pub email: str,
+    /// `admin`, `payer` (the org's first) or `operator` (a recovery).
+    pub grounds: str,
+    /// Who offered it: their email (`None`: an operator key no one holds).
+    pub from: Option<str>,
+    pub at: i64,
+    pub expires_at: i64,
+    /// `accepted`, `declined`, `withdrawn` or `expired`; `None` while it
+    /// waits.
+    pub answer: Option<str>,
+}
+
+/// The content admins' places offered to a person's emails
+/// (`GET /api/orgs/offers`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct ContentOffers {
+    pub offers: Vec<ContentOffer>,
+}
+
+/// One entry of an org's governance log: who did what to whom, under
+/// which request id.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct GovernanceEntry {
+    pub seq: u64,
+    pub at: i64,
+    /// The person who did it (an operator's name for a recovery).
+    pub actor: str,
+    pub action: str,
+    pub subject: Option<str>,
+    pub request: str,
+    /// What it did, by id (never an email).
+    pub detail: std.json.Value,
+}
+
+impl std.Json for GovernanceEntry {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("seq", x.seq)
+        o.field("at", x.at)
+        o.field("actor", x.actor)
+        o.field("action", x.action)
+        o.field("subject", x.subject)
+        o.field("request", x.request)
+        o.field("detail", x.detail)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        GovernanceEntry.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = GovernanceEntry {
+            seq: f.need("seq")?,
+            at: f.need("at")?,
+            actor: f.need("actor")?,
+            action: f.need("action")?,
+            subject: f.need("subject")?,
+            request: f.need("request")?,
+            detail: f.value("detail")?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("GovernanceEntry")
+    }
+}
+
+/// An org's content, to its content admins (`GET /api/orgs/{org}/content`):
+/// its people, the admins' places offered and waiting, and its governance
+/// log, the newest first, a page at a time.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct OrgContent {
+    pub org: OrgRef,
+    pub people: Vec<ContentPerson>,
+    pub offers: Vec<ContentOffer>,
+    pub log: Vec<GovernanceEntry>,
+    /// Ask `before` this for the next page (`None`: the last).
+    pub next: Option<u64>,
+}
+
+/// `POST /api/admin/orgs/{org}/payer`: an operator names the person an
+/// org's credit is invoiced to (an email, or an npub), once by `id`: its
+/// governance log's record of who pays (orgs pay out of band), which gives
+/// them no power of its own.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct NamePayer {
+    pub id: str,
+    pub person: str,
+}
+
+/// An org's payer named (`NamePayer`): who, and the log entry's number.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct PayerNamed {
+    pub org: str,
+    pub person: str,
+    pub email: Option<str>,
+    pub seq: u64,
+}
+
+/// `POST /api/orgs/{org}/content-admin-offers`: offer `email` a content
+/// admin's place, once by `id`.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct NewContentAdmin {
+    pub id: str,
+    pub email: str,
+}
+
+/// One operator-added entry in the deployment's sign-in allowlist
+/// (`GET /api/admin/allowlist`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct AllowlistEntry {
+    pub email: str,
+    pub added_at: i64,
+    pub added_by: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub note: Option<str>,
+}
+
+/// `GET /api/admin/allowlist`: whether this deployment restricts sign-in to an
+/// allowlist, the read-only emails from its deploy config, and any guest emails
+/// added live by operators.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct AllowlistView {
+    pub restricted: bool,
+    pub configured: Vec<str>,
+    pub added: Vec<AllowlistEntry>,
+}
+
+/// `POST /api/admin/allowlist`: an operator adds a guest email to this
+/// deployment's sign-in allowlist.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct AllowlistAdd {
+    pub email: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub note: Option<str>,
+}
+
+/// `DELETE /api/admin/allowlist?email=...`: result of removing an
+/// operator-added email (revoking any active sessions if the email is no
+/// longer allowed by deploy config either).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct AllowlistRemoved {
+    pub email: str,
+    pub removed: bool,
+    pub sessions_revoked: u64,
+}
+

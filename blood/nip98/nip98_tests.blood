@@ -1,0 +1,203 @@
+/// crates/nip98's own tests, one for one.
+namespace fragment.nip98
+
+priv const NOW: i64 = 1_790_000_000
+priv const URL: str = "http://127.0.0.1:8790/api/fragments"
+priv const BODY: str = "{\"name\":\"a\"}"
+
+priv fn keys(n: u8) -> Keys {
+    let secret: [u8; 32] = [n; 32]
+    let .Some(k) = Keys.from_secret_hex(std.enc.hex_str(secret)) else { assert false; return keys(1) }
+    k
+}
+
+/// The signer, or the refusal, as one comparable value.
+priv fn verify_at(header: str, method: str, at: str, body: [u8]) -> Result<str, AuthError> {
+    try verify_request(.Some(header.clone()), method, at, Payload.of(body), NOW, 60)
+}
+
+priv fn is_by(r: Result<str, AuthError>, k: Keys) -> bool { r is .Ok(who) && who == k.pubkey_hex() }
+
+priv fn is_refused(r: Result<str, AuthError>, why: AuthError) -> bool { r is .Err(e) && e == why }
+
+priv fn is_malformed(r: Result<str, AuthError>) -> bool { r is .Err(e) && e is .Malformed(_) }
+
+priv fn raw(text: str) -> str { "Nostr ${std.enc.base64_str(std.bytes.of_str(text), .Standard)}" }
+
+/// An event by `k`, correctly signed over whatever `edit` made of a good
+/// request header: it fails only on what the edit broke.
+priv fn signed_with(k: Keys, edit: (mut Event) -> ()) -> str fails { AuthError } {
+    let event = decode(.Some(k.header("POST", URL, b"", NOW)))?
+    edit(mut event)
+    let id = event_id(event.pubkey, event.created_at, event.kind, event.tags, event.content)
+    event.id = std.enc.hex_str(id)
+    event.sig = k.sign_digest(id)
+    encode(event)
+}
+
+/// A pin from another implementation: this secret's x-only key as
+/// @noble/curves computes it.
+test "a known secret has its known key" {
+    assert keys(1).pubkey_hex() == "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
+}
+
+test "a signed request verifies" {
+    let k = keys(1)
+    assert is_by(verify_at(k.header("POST", URL, BODY, NOW), "POST", URL, BODY), k)
+    assert is_by(verify_at(k.header("GET", URL, b"", NOW), "GET", URL, b""), k)
+    assert verify(.Some(k.header("POST", URL, BODY, NOW)), "POST", URL, BODY, NOW, 60)? == k.pubkey_hex()
+    // a trailing `?` is no query; a default port is no port
+    assert is_by(verify_at(k.header("GET", "http://x/a?", b"", NOW), "GET", "http://x/a", b""), k)
+    assert is_by(verify_at(k.header("GET", "https://x:443/a", b"", NOW), "GET", "https://x/a", b""), k)
+    // the edge of the window is inside it
+    assert is_by(verify_at(k.header("GET", URL, b"", NOW - 60), "GET", URL, b""), k)
+}
+
+test "a header that is not an event is refused" {
+    let k = keys(1)
+    assert is_refused(try verify_request(.None, "POST", URL, Payload.of(b""), NOW, 60), .MissingHeader)
+    assert is_refused(verify_at("Bearer x", "POST", URL, b""), .MissingHeader)
+    assert is_refused(verify_at("Nostr %%%", "POST", URL, b""), .Malformed("not base64"))
+    assert is_refused(verify_at(raw("{not json"), "POST", URL, b""), .Malformed("not JSON"))
+    // a bad created_at, a missing field, a tag that is not strings
+    let good = std.json.encode(decode(.Some(k.header("POST", URL, b"", NOW)))?)
+    assert is_by(verify_at(raw(good), "POST", URL, b""), k)
+    let soon = verify_at(raw(good.replace("\"created_at\":$NOW", "\"created_at\":\"soon\"")), "POST", URL, b"")
+    assert soon is .Err(e) && e.message().contains("not a NIP-01 event")
+    assert is_malformed(verify_at(raw(good.replace("\"content\":\"\",", "")), "POST", URL, b""))
+    assert is_malformed(verify_at(raw(good.replace("[\"u\",\"$URL\"]", "[\"u\",7]")), "POST", URL, b""))
+}
+
+test "every refusal of a well formed event" {
+    let k = keys(1)
+    let h = k.header("POST", URL, BODY, NOW)
+    // kind, key, clock
+    assert is_refused(verify_at(signed_with(k, { e => e.kind = 1 })?, "POST", URL, b""), .WrongKind)
+    assert is_refused(verify_at(signed_with(k, { e => e.pubkey = "ab" })?, "POST", URL, b""), .BadPubkey)
+    assert is_refused(verify_at(signed_with(k, { e => e.pubkey = std.text.ascii_upper_str(e.pubkey) })?, "POST", URL, b""), .BadPubkey)
+    // 64 hex that is no point on the curve (x past the field's prime)
+    assert is_refused(verify_at(signed_with(k, { e => e.pubkey = "f".repeat(64) })?, "POST", URL, b""), .BadPubkey)
+    assert is_refused(try verify(.Some(h.clone()), "POST", URL, BODY, NOW + 61, 60), .Stale(-61))
+    assert is_refused(try verify(.Some(h.clone()), "POST", URL, BODY, NOW - 61, 60), .Stale(61))
+    // the ends of i64 are stale, not a subtraction that wraps to fresh
+    for created_at in [std.i64.MIN, std.i64.MIN + NOW, std.i64.MAX] {
+        let far = verify_at(signed_with(k, { e => e.created_at = created_at })?, "POST", URL, b"")
+        assert far is .Err(e) && e is .Stale(_)
+    }
+    // URL
+    assert is_refused(verify_at(h, "POST", "http://127.0.0.1:8790/api/f/x", BODY), .UrlMismatch)
+    assert is_refused(verify_at(h, "POST", "http://127.0.0.1:8790/api/fragments?x=1", BODY), .UrlMismatch)
+    assert is_refused(verify_at(h, "POST", "https://127.0.0.1:8790/api/fragments", BODY), .UrlMismatch)
+    assert is_refused(verify_at(signed_with(k, { e => e.tags.retain({ t => t[0] != "u" }) })?, "POST", URL, b""), .UrlMismatch)
+    assert is_refused(verify_at(signed_with(k, { e => e.tags[0][1] = "not a url" })?, "POST", URL, b""), .UrlMismatch)
+    assert is_refused(verify_at(h, "POST", "not a url", BODY), .UrlMismatch)
+    // method
+    assert is_refused(verify_at(h, "PUT", URL, BODY), .MethodMismatch)
+    assert is_refused(verify_at(signed_with(k, { e => e.tags[1][1] = "post" })?, "POST", URL, b""), .MethodMismatch)
+    assert is_refused(verify_at(signed_with(k, { e => e.tags.retain({ t => t[0] != "method" }) })?, "POST", URL, b""), .MethodMismatch)
+    // body
+    assert is_refused(verify_at(h, "POST", URL, b"{}"), .PayloadMismatch)
+    assert is_refused(verify_at(k.header("POST", URL, b"", NOW), "POST", URL, BODY), .PayloadMismatch)
+}
+
+/// Goal: a signature over a body does not authorize the same request
+/// without it. Method: a header whose payload tag names a body, sent
+/// with none, is refused; one naming the hash of nothing is not.
+test "a payload tag binds an empty body too" {
+    let k = keys(1)
+    assert is_refused(verify_at(k.header("POST", URL, BODY, NOW), "POST", URL, b""), .PayloadMismatch)
+    let empty = k.header_for_payload("POST", URL, .Some(sha_hex(b"")), NOW)
+    assert is_by(verify_at(empty, "POST", URL, b""), k)
+    // and a key proof (which carries no body) is held to the same rule
+    let signer = "ab".repeat(32)
+    let lifted = signed_with(k, { e =>
+        e.tags.push(["payload", sha_hex(b"x")])
+        e.tags.push(["p", "ab".repeat(32)])
+    })?
+    assert is_refused(try verify_proof(lifted, "POST", URL, signer, NOW, 60), .PayloadMismatch)
+}
+
+/// Goal: a blob upload, whose bytes the router never holds, is signed
+/// over its URL, which names the bytes' hash; a payload tag naming
+/// that hash (what older CLIs sent) is as good as none, and one naming
+/// other bytes is refused.
+test "a streamed body is bound by its url" {
+    let k = keys(1)
+    let sha = sha_hex(b"the blob's bytes")
+    let at = "http://127.0.0.1:8790/api/f/a.b/blobs/$sha"
+    let by_sha = k.header("PUT", at, b"the blob's bytes", NOW)
+    let of_nothing = k.header_for_payload("PUT", at, .Some(sha_hex(b"")), NOW)
+    assert is_by(try verify_request(.Some(by_sha.clone()), "PUT", at, .Streamed(sha.clone()), NOW, 60), k)
+    assert is_by(try verify_request(.Some(k.header("PUT", at, b"", NOW)), "PUT", at, .Streamed(sha.clone()), NOW, 60), k)
+    assert is_by(try verify_request(.Some(of_nothing), "PUT", at, .Streamed(sha.clone()), NOW, 60), k)
+    assert is_refused(try verify_request(.Some(k.header("PUT", at, b"other bytes", NOW)), "PUT", at, .Streamed(sha.clone()), NOW, 60), .PayloadMismatch)
+    // a route that reads its body holds the tag to the body it read
+    assert is_refused(verify_at(by_sha, "PUT", at, b""), .PayloadMismatch)
+    // the tag is held to the hash the route names, never taken on its word
+    assert is_refused(try verify_request(.Some(by_sha.clone()), "PUT", at, .Streamed(sha_hex(b"other bytes")), NOW, 60), .PayloadMismatch)
+}
+
+test "a tampered event is refused" {
+    let k = keys(1)
+    let h = k.header("GET", URL, b"", NOW)
+    let event = decode(.Some(h.clone()))?
+    event.created_at = NOW + 1
+    assert is_refused(verify_at(encode(event), "GET", URL, b""), .IdMismatch)
+    // another key's name on this signature, the id recomputed to match
+    let event = decode(.Some(h.clone()))?
+    event.pubkey = keys(2).pubkey_hex()
+    event.id = std.enc.hex_str(event_id(event.pubkey, event.created_at, event.kind, event.tags, event.content))
+    assert is_refused(verify_at(encode(event), "GET", URL, b""), .BadSignature)
+    let event = decode(.Some(h.clone()))?
+    event.sig = "zz"
+    assert is_refused(verify_at(encode(event), "GET", URL, b""), .BadSignature)
+    // a signature of any other size is refused, never a trap
+    let sizes: Vec<u64> = [0, 1, 2, 31, 32, 63, 64, 65, 128]
+    for bytes in sizes {
+        event.sig = "ab".repeat(bytes)
+        assert is_refused(verify_at(encode(event), "GET", URL, b""), .BadSignature)
+    }
+}
+
+test "key proofs" {
+    let signer = keys(1)
+    let new = keys(2)
+    let who = signer.pubkey_hex()
+    let p = new.proof("POST", URL, who, NOW)
+    assert is_by(try verify_proof(p, "POST", URL, who, NOW, 60), new)
+    // meant for someone else, another request, stale
+    assert is_refused(try verify_proof(p, "POST", URL, new.pubkey_hex(), NOW, 60), .NotForSigner)
+    assert is_refused(try verify_proof(p, "POST", "http://127.0.0.1:8790/api/x", who, NOW, 60), .UrlMismatch)
+    assert is_refused(try verify_proof(p, "DELETE", URL, who, NOW, 60), .MethodMismatch)
+    assert is_refused(try verify_proof(p, "POST", URL, who, NOW + 61, 60), .Stale(-61))
+    // an ordinary request header names no one
+    assert is_refused(try verify_proof(new.header("POST", URL, b"", NOW), "POST", URL, who, NOW, 60), .NotForSigner)
+}
+
+/// Goal: a digest's signature verifies by its key alone, for that digest
+/// alone; anything malformed is refused, never a trap.
+test "digests sign and verify" {
+    let k = keys(7)
+    let digest = std.crypto.sha256("fragment door test")
+    let sig = k.sign_digest(digest)
+    assert sig.len() == 128 && sig == k.sign_digest(digest)
+    assert verify_digest(k.pubkey_hex(), digest, sig)
+    assert !verify_digest(keys(8).pubkey_hex(), digest, sig)
+    let flipped = digest
+    flipped[0] = flipped[0] ^ 1
+    assert !verify_digest(k.pubkey_hex(), flipped, sig)
+    for bad in ["", "ab", "zz".repeat(64), "ab".repeat(65)] { assert !verify_digest(k.pubkey_hex(), digest, bad) }
+    assert !verify_digest("ab", digest, sig) && !verify_digest("00".repeat(32), digest, sig)
+}
+
+test "the arrived url is the one the client named" {
+    assert arrived_url("http://x/a?b=1", .Some("https"))? == "https://x/a?b=1"
+    assert arrived_url("http://x/a", .None)? == "http://x/a"
+    assert arrived_url("http://x/a", .Some("http"))? == "http://x/a"
+    assert arrived_url("https://x/a", .Some("https"))? == "https://x/a"
+    // a signature for the https URL verifies on the request a proxy forwarded
+    let k = keys(1)
+    let arrived = arrived_url("http://fragment.club/api/fragments", .Some("https"))?
+    let h = k.header("GET", "https://fragment.club/api/fragments", b"", NOW)
+    assert is_by(verify_at(h, "GET", arrived, b""), k)
+}

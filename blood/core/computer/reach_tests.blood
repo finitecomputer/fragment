@@ -1,0 +1,55 @@
+namespace fragment.core.computer.reach
+
+priv const M: i64 = 60_000
+
+priv fn failing(since: Option<i64>) -> Heard {
+    Heard { dns: .Some("failing"), dns_since: since, failed_since: .None }
+}
+
+test "public dns failing is told from its first failure until it answers" {
+    let r = Reach.default().heard(failing(.Some(100 * M)), 101 * M, 7)
+    assert r.dns_since == .Some(100 * M)
+    // said again later: still from its first failure
+    let r = r.heard(failing(.Some(120 * M)), 121 * M, 7)
+    assert r.notices(130 * M, .Some(7)) == [fragment.proto.computer.ComputerNotice.Unreached { dns_since: .Some(100 * M), from: .None, to: .None }]
+    // asleep, or another start, says nothing of it: that start's check says anew
+    assert r.notices(130 * M, .None).is_empty()
+    assert r.notices(130 * M, .Some(8)).is_empty()
+    let next = r.heard(Heard { failed_since: .None, ..Heard.default() }, 131 * M, 8)
+    assert next.dns_since == .None // another start's guest keeps no warning of the last's
+    assert r.heard(failing(.None), 140 * M, 8).notices(140 * M, .Some(8)) == [fragment.proto.computer.ComputerNotice.Unreached { dns_since: .Some(140 * M), from: .None, to: .None }] // its own, from its own report
+    // a read that says nothing of DNS keeps it; one that answers ends it
+    assert r.heard(Heard.default(), 131 * M, 7) == r
+    let ok = r.heard(Heard { dns: .Some("ok"), ..Heard.default() }, 132 * M, 7)
+    assert ok.notices(132 * M, .Some(7)).is_empty() // {ok:?}
+    // a guest's time from the future is now; from long before, a day back;
+    // none past i64's ends overflows
+    assert Reach.default().heard(failing(.Some(500 * M)), 200 * M, 1).dns_since == .Some(200 * M)
+    let far = Reach.default().heard(failing(.Some(i64.MIN)), 200 * M + UNREACHED_TOLD_MS, 1)
+    assert far.dns_since == .Some(200 * M + UNREACHED_TOLD_MS) // a nonsense time is none: now
+    assert Reach.default().heard(failing(.Some(1)), 200 * M + UNREACHED_TOLD_MS, 1).dns_since == .Some(200 * M) // a day back at most
+}
+
+test "a long run of unanswered calls is told for a day a short one never" {
+    let short = Reach.default().heard(Heard { failed_since: .Some(10 * M), ..Heard.default() }, 12 * M, 1)
+    assert short.notices(12 * M, .Some(1)).is_empty() // a deploy's reconnect is nothing to tell
+    let long = Reach.default().heard(Heard { failed_since: .Some(10 * M), ..Heard.default() }, 60 * M, 1)
+    assert long.notices(61 * M, .None) == [fragment.proto.computer.ComputerNotice.Unreached { dns_since: .None, from: .Some(10 * M), to: .Some(60 * M) }]
+    // a later short run keeps the long one; a day after it, it is no more
+    let later = long.heard(Heard { failed_since: .Some(70 * M), ..Heard.default() }, 71 * M, 1)
+    assert later.unreached == .Some((10 * M, 60 * M))
+    assert later.notices(60 * M + UNREACHED_TOLD_MS, .Some(1)).is_empty()
+    // a run told before its start ended is told asleep too: its owner's to see
+    assert long.notices(61 * M, .None).len() == 1
+    // a nonsense run (none, or i64's least) is no run
+    assert Reach.default().heard(Heard { failed_since: .Some(i64.MIN), ..Heard.default() }, 60 * M, 1).unreached == .None
+}
+
+test "its words are its own and nothing else" {
+    assert Heard.default().is_empty()
+    let r = Reach { dns_since: .Some(1), dns_life: 4, unreached: .Some((2, 3)) }
+    let json = shape.text(r)
+    assert json == r#"{"dnsSince":1,"dnsLife":4,"unreached":[2,3]}"#
+    assert shape.decode<Reach>(json)? == r
+    assert shape.decode<Reach>("{}")? == Reach.default()
+}

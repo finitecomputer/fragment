@@ -1,0 +1,360 @@
+/// The file plane: storage tokens, pins moved by the refresh
+/// route, and the poll backstop; then the CLI's deploy, preview, rollback,
+/// and drafts against the cell.
+namespace fragment.e2e.lanes.plane
+
+priv fn listing(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> Vec<(str, u64)> needs { e2e.All } {
+    ((try api.signed(keys, "GET", "/api/f/$name/files", .None)).ok()
+        .and_then({ move r => js.array(js.at(r.body, "files")) }) ?? std.Default.default())
+        .map({ f => ("${(js.at(f, "path").as_str() ?? "")}", (js.at(f, "size").as_u64() ?? 0)) })
+}
+
+priv fn read(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, path: str) -> Option<str> needs { e2e.All } {
+    let r = (try api.signed(keys, "GET", "/api/f/$name/file?path=$path", .None)).ok()?
+    (if (r.status == 200) { .Some(r.text) } else { .None })
+}
+
+priv fn files_lane(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let name = s.named(api, owner, "files")?
+    let c = s.create(api, owner, name)?
+    let repo = "${(js.at(c, "repo").as_str() ?? "")}"
+
+    let r = api.signed(owner, "GET", "/api/f/$name/storage-token", .None)?
+    let token = "${(js.at(r.body, "token").as_str() ?? "")}"
+    let claims: std.json.Value = (seq.first(seq.after(token
+        .split("."), 1))
+        .and_then({ move p => (try base64.decode_url(p)).ok() })
+        .and_then({ move b => (try js.parse_bytes(b)).ok() }) ?? std.json.Value.Null)
+    s.ok("a storage token names the fragment's repo", r.status == 200 && js.at(r.body, "repo") == js.of(repo) && js.at(claims, "repo") == js.of(repo), r)
+    s.ok("its scopes are git read and write only", js.at(claims, "scopes") == js.list([js.text("git:read"), js.text("git:write")]), claims)
+    s.ok("it lives exactly a storage token's lifetime", (js.at(claims, "exp").as_i64() ?? 0) - (js.at(claims, "iat").as_i64() ?? 0) == fragment.proto.limits.STORAGE_TOKEN_TTL_S, claims)
+    s.ok("it names who minted it (their identity)", js.at(claims, "sub") == js.text("editor:${api.identity(owner)?}"), claims)
+    let r = e2e.asked(http.ask("GET", "${s.store_url()?}/api/repos/$repo/branch?name=main").bearer(token), os.secs(30))?
+    let (st, why) = (r.status, js.at((js.parse(r.text()) ?? std.json.Value.Null), "detail").clone())
+    s.ok("code.storage accepts it (a fresh repo has no main: 404, branch not found)", st == 404 && why == js.text("branch not found"), "$st ${e2e.said(why)}")
+
+    s.commit(c, [("notes/a.md", .Some(b"hello v1\n"))])?
+    s.ok("a pushed file is listed after the refresh", listing(api, owner, name).contains(("notes/a.md", 9)), "")
+    s.ok("the file reads through the cell", read(api, owner, name, "notes/a.md") == .Some("hello v1\n"), "")
+    let r = api.signed(owner, "GET", "/api/f/$name/file?path=../etc/passwd", .None)?
+    s.ok("a path outside the repo is 400", r.status == 400, r)
+    s.commit(c, [("notes/a.md", .Some(b"hello v2\n"))])?
+    s.ok("reads follow the next push", read(api, owner, name, "notes/a.md") == .Some("hello v2\n"), "")
+    s.commit(c, [("notes/a.md", .None)])?
+    s.ok("a deleted file reads 404", read(api, owner, name, "notes/a.md").is_none(), "")
+    s.ok("and leaves the listing", !listing(api, owner, name).any({ pair => let (p, _) = pair; p == "notes/a.md" }), "")
+    let r = api.signed(owner, "GET", "/api/f/$name/manifest", .None)?
+    s.ok("no fragment.json at main is 404", r.status == 404, r)
+    s.commit(c, [("fragment.json", .Some(b"{\"name\":\"x\",\"visibility\":\"public\",\"editors\":[\"npub1x\"]}"))])?
+    let r = api.signed(owner, "GET", "/api/f/$name/manifest", .None)?
+    s.ok("manifest answers fragment.json at main", r.status == 200 && js.at(r.body, "visibility") == js.text("public"), r)
+    let r = api.status(owner, name)?
+    s.ok("fragment.json's visibility grants nothing", js.at(r.body, "visibility") == js.text("link"), r)
+    let r = api.signed(owner, "GET", "/api/f/$name/events", .None)?
+    s.ok("the event log says fragment.json's access keys are ignored", r.text.contains("manifest.ignored"), r)
+
+    // pushes no one refreshed
+    s.unannounced_commit(repo, [("quiet.md", .Some(b"unannounced"))], "unannounced")?
+    let r = api.signed(owner, "POST", "/api/f/$name/refresh", .Some(js.obj([])))?
+    s.ok("refresh moves main at once", r.status == 200 && js.at(js.at(js.at(r.body, "refs"), "main"), "moved") == js.yes(true) && js.at(js.at(js.at(r.body, "refs"), "live"), "absent") == js.yes(true), r)
+    s.ok("refresh made the file visible", read(api, owner, name, "quiet.md") == .Some("unannounced"), "")
+    // a writer names the ref it moved, and only that one is read again
+    s.unannounced_commit(repo, [("named.md", .Some(b"main alone"))], "unannounced")?
+    let r = api.signed(owner, "POST", "/api/f/$name/refresh", .Some(js.obj([("ref", js.text("main"))])))?
+    s.ok(
+        "a refresh naming main moves main and reads live not at all",
+        r.status == 200 && js.at(js.at(js.at(r.body, "refs"), "main"), "moved") == js.yes(true) && js.at(r.body, "refs").get_view("live").is_none() && read(api, owner, name, "named.md") == .Some("main alone"),
+        r,
+    )
+    let r = api.signed(owner, "POST", "/api/f/$name/refresh", .Some(js.obj([("ref", js.text("dev"))])))?
+    s.ok("a ref the platform does not pin is 400", r.status == 400, r)
+    s.unannounced_commit(repo, [("polled.md", .Some(b"found by the poll"))], "unannounced")?
+    let polled = s.eventually(os.secs(fragment.e2e.POLL_S.to_u64() * 5), { => read(api, owner, name, "polled.md").is_some() })
+    s.ok("the poll backstop finds a commit no one refreshed, a storage token since", polled, "")
+    let r = api.unsigned("POST", "/api/f/$name/webhook", .Some(js.obj([])))?
+    s.ok("code.storage's push webhooks are not taken", r.status == 401, r)
+    let stranger = api.person()?
+    let r = api.signed(stranger, "GET", "/api/f/$name/files", .None)?
+    s.ok("a stranger cannot list files", r.status == 403, r)
+
+}
+
+pub fn files(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("files", [fragment.e2e.needs.Need.Fakes]) {
+        return
+    }
+    files_lane(mut s, api)?
+}
+
+priv fn text(out: proc.Output) -> str {
+    "${std.text.from_utf8_lossy(out.stdout)}${std.text.from_utf8_lossy(out.stderr)}"
+}
+
+priv fn deploy_page(name: str, cookie: str, api: fragment.e2e.api.Api) -> str needs { e2e.All } {
+    ((try api.page(name, "", .Some(cookie.clone()))).map({ move r => r.text }).ok() ?? "")
+}
+
+// a deploy of the files live holds already moves nothing and makes no
+// commit, and says so: its answer's `changed: false`, and a line in
+// words beside live's URL (an agent read such a deploy as an update)
+priv fn deploy_deploys(api: fragment.e2e.api.Api, home: str, name: str, s: fragment.e2e.Suite) -> u64 needs { e2e.All } fails { base.Oops } {
+    let d = s.cli_json(api, home, ["drafts", name.clone(), "--json"])?
+    js.array(js.at(d, "deploys")).map_or(0, { move x => x.len() })
+}
+
+priv fn deploy_conditional(api: fragment.e2e.api.Api, name: str, keys: fragment.nip98.Keys, tag: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call { method: "GET", url: "${api.base}/api/f/$name/card", keys: .Some(keys.clone()), extra: [("if-none-match", "$tag")], ..fragment.e2e.api.Call.default() })?
+}
+
+// the platform's deploy, each way a rollback leaves live (the CLI's
+// deploy is the platform's, POST …/deploy, under the plane lock)
+priv fn deploy_rolled_back(api: fragment.e2e.api.Api, home: str, name: str, live1: str, cookie: str, mut s: fragment.e2e.Suite) -> bool needs { e2e.All } fails { base.Oops } {
+    s.cli(api, home, ["rollback", name.clone(), "--to", live1.clone()])?
+    s.eventually(os.secs(10), { => deploy_page(name, cookie, api).contains("v1 marker") })
+}
+
+priv fn deploy_deployed(api: fragment.e2e.api.Api, home: str, name: str, site: str, cookie: str, mut s: fragment.e2e.Suite, marker: str) -> bool needs { e2e.All } fails { base.Oops } {
+    s.cli(api, home, ["deploy", name.clone(), "--dir", e2e.must(.Some(site.clone()), "it is there")?])?
+    s.eventually(os.secs(10), { => deploy_page(name, cookie, api).contains(marker) })
+}
+
+// operations' descriptions: deployed, kept by the next deploy, and a bad one refused
+priv fn deploy_described(list: str) -> str fails { base.Oops } {
+    let m: std.json.Value = e2e.sure((try js.parse(EMBED_TODO_JSON)), "the fixture is JSON")?
+    js.set(mut m, ["operations", "list", "description"], js.of(list))
+    js.set(mut m, ["operations", "add_todo", "description"], js.text("Add a todo: {text}. Answers its {id}."))
+    "${std.json.encode(m)}"
+}
+
+priv fn deploy_descriptions(st: std.json.Value) -> Vec<Option<std.json.Value>> {
+    seq.map(["list", "add_todo", "count"], { op =>
+        let held = js.at(js.at(js.at(st, "code"), "operations"), op)
+        if held.get_view("description").is_some() { Option<std.json.Value>.Some(js.at(held, "description")) } else { Option<std.json.Value>.None }
+    })
+}
+
+pub fn deploy(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("deploy", []) {
+        return
+    }
+    let home = s.dir("deploy-home")?
+    let site = s.dir("deploy-site")?
+    files.create_dir_all(paths.join(site, "site")) catch { e => fail base.oops("$e") }
+    s.login(api, home)?
+    // a fragment's tokens are credentials: shown only on request
+    let plain = s.cli_json(api, home, ["create", s.name("deploy-plain"), "--json"])?
+    s.ok(
+        "create --json leaves out the tokens unless asked",
+        js.at(plain, "name").is_str() && ["viewToken", "inboxToken"].all({ t => plain.get_view(t).is_none() }),
+        plain,
+    )
+    let out = s.cli(api, home, ["create", s.name("deploy-human")])?
+    s.ok("and create prints none, pointing at `fragment open`", out.status.success() && !text(out).contains("?view=") && !text(out).contains("?t=") && text(out).contains("fragment open"), text(out))
+    let created = s.cli_json(api, home, ["create", s.name("deploy"), "--show-tokens", "--json"])?
+    s.ok("--show-tokens shows them", js.at(created, "viewToken").is_str() && js.at(created, "inboxToken").is_str(), created)
+    let name = "${(js.at(created, "name").as_str() ?? "")}"
+    let view = "${(js.at(created, "viewToken").as_str() ?? "")}"
+    let cookie = "fragview=$view"
+
+    files.write_text(paths.join(site, "site/index.html"), "<h1>v1 marker</h1>") catch { e => fail base.oops("$e") }
+    let out = s.cli(api, home, ["deploy", name.clone(), "--dir", e2e.must(.Some(site.clone()), "it is there")?, "--note", "first"])?
+    s.ok("deploy prints the fragment's own origin", text(out).contains("live: ${base.trim_end(api.site_url(name, ""), "/")}"), text(out))
+    s.ok("a deploy that changes something says nothing of nothing changing", !text(out).contains("Nothing changed"), text(out))
+    let st = s.cli_json(api, home, ["status", name.clone(), "--json"])?
+    s.ok("after a deploy live is main's tip", js.at(js.at(st, "pins"), "live").is_str() && js.at(js.at(st, "pins"), "live") == js.at(js.at(st, "pins"), "main"), st)
+    s.ok("the site serves the deploy", deploy_page(name, cookie, api).contains("v1 marker"), deploy_page(name, cookie, api))
+
+    // the deploy's preview card, shot after it, never in its request (decision 31)
+    let keys = s.cli_keys(home) ?? e2e.key()
+    let live1 = "${(js.at(js.at(st, "pins"), "live").as_str() ?? "")}"
+    let cards = s.shoots_cards()
+    let first = if cards {
+        let first = fragment.e2e.lanes.site.card_showing(s, api, keys, name, live1)
+        s.ok("the deploy makes a preview card of the live it deployed", (first is .Some(shown) && fragment.e2e.lanes.site.is_card(shown)), fragment.e2e.lanes.site.card_detail(first))
+        let made = fragment.e2e.lanes.site.event_kinds(api, keys, name).filter({ k => k == "card.made" }).len()
+        s.ok("one card for one deploy", made == 1, made)
+        first
+    } else {
+        s.skip_card("the deploy makes a preview card of the live it deployed, one card for one deploy")
+        Option<fragment.e2e.api.Reply>.None
+    }
+
+    let before = deploy_deploys(api, home, name, s)?
+    let same = s.cli_json(api, home, ["deploy", name.clone(), "--dir", site.clone(), "--json"])?
+    let st_same = s.cli_json(api, home, ["status", name.clone(), "--json"])?
+    let after = deploy_deploys(api, home, name, s)?
+    s.ok(
+        "a deploy of the files live holds already answers changed: false, and moves nothing: live, main and the deploys listed are as they were",
+        js.at(same, "changed") == js.yes(false) && js.at(same, "liveTip") == js.at(js.at(st, "pins"), "live") && js.at(st_same, "pins") == js.at(st, "pins") && after == before,
+        js.obj([
+            ("deploy", js.of(same)),
+            ("pins", js.list([js.of(js.at(st, "pins")), js.of(js.at(st_same, "pins"))])),
+            ("deploys", js.list([js.of(before), js.of(after)])),
+        ]),
+    )
+    let out = s.cli(api, home, ["deploy", name.clone(), "--dir", site.clone()])?
+    s.ok(
+        "and says so in words, live's URL beside it",
+        out.status.success()
+            && text(out).contains("Nothing changed: live is still ${live1[..std.num.min(12u64, live1.len())]}")
+            && text(out).contains("live: ${base.cut_end(api.site_url(name, ""), "/")}"),
+        text(out),
+    )
+
+    files.write_text(paths.join(site, "site/index.html"), "<h1>v2 marker</h1>") catch { e => fail base.oops("$e") }
+    let moved = s.cli_json(api, home, ["deploy", name.clone(), "--dir", site.clone(), "--json"])?
+    let st2 = s.cli_json(api, home, ["status", name.clone(), "--json"])?
+    s.ok("a second deploy moves live", js.at(js.at(st2, "pins"), "live") != js.at(js.at(st, "pins"), "live"), st2)
+    s.ok("and answers changed: true, naming the new live", js.at(moved, "changed") == js.yes(true) && js.at(moved, "liveTip") == js.at(js.at(st2, "pins"), "live"), moved)
+    s.ok("the site follows live", deploy_page(name, cookie, api).contains("v2 marker"), deploy_page(name, cookie, api))
+    if cards {
+        let second = fragment.e2e.lanes.site.card_showing(s, api, keys, name, (js.at(js.at(st2, "pins"), "live").as_str() ?? ""))
+        let (tag1, tag2) = ((first.clone().map({ move r => r.header("etag") }) ?? ""), (second.clone().map({ move r => r.header("etag") }) ?? ""))
+        s.ok(
+            "a second deploy replaces the card: another image, of the new live",
+            (second is .Some(shown) && fragment.e2e.lanes.site.is_card(shown)) && tag2 != tag1 && second.clone().map({ move r => r.bytes.clone() }) != first.clone().map({ move r => r.bytes.clone() }),
+            js.obj([
+                ("first", js.of(fragment.e2e.lanes.site.card_detail(first))),
+                ("second", js.of(fragment.e2e.lanes.site.card_detail(second))),
+            ]),
+        )
+        let (same, old) = (deploy_conditional(api, name, keys, tag2)?, deploy_conditional(api, name, keys, tag1)?)
+        s.ok("the card revalidates by its tag: 304 for the current one, the new image for the one before", same.status == 304 && same.bytes.is_empty() && old.status == 200 && old.header("etag") == tag2, "${same.status} | ${old.status}")
+    } else {
+        s.skip_card("a second deploy replaces the card, which revalidates by its tag")
+    }
+    let repo = (js.at(created, "repo").as_str() ?? "")
+    match s.hosted() {
+        true => s.skip("code.storage holds live where the CLI moved it", "it reads the code.storage fake's branches (a preview's git is real)"),
+        false => s.ok("code.storage holds live where the CLI moved it", js.of(s.head(repo, "live")?) == js.at(js.at(st2, "pins"), "live"), ""),
+    }
+
+    let out = s.cli(api, home, ["drafts", name.clone()])?
+    let drafts = text(out)
+    s.ok("drafts lists the deploys, live marked", drafts.contains("[live]") && drafts.lines().filter({ l => l.len() > 8 && std.bytes.of_str(l)[8] == ' ' }).len() >= 2, drafts)
+    let out = s.cli(api, home, ["rollback", name.clone()])?
+    s.ok("rollback reports the move", text(out).contains("rolled back"), text(out))
+    s.ok("the site serves the rolled-back content", s.eventually(os.secs(10), { => deploy_page(name, cookie, api).contains("v1 marker") }), deploy_page(name, cookie, api))
+    let st3 = s.cli_json(api, home, ["status", name.clone(), "--json"])?
+    s.ok("rollback is a new live commit", js.at(js.at(st3, "pins"), "live") != js.at(js.at(st2, "pins"), "live"), st3)
+
+    // code arrives with a deploy
+    files.write_text(paths.join(site, "app.mjs"), EMBED_TODO_MJS) catch { e => fail base.oops("$e") }
+    files.write_text(paths.join(site, "fragment.json"), EMBED_TODO_JSON) catch { e => fail base.oops("$e") }
+    s.cli(api, home, ["deploy", name.clone(), "--dir", site.clone()])?
+    let st5 = s.cli_json(api, home, ["status", name.clone(), "--json"])?
+    s.ok(
+        "the app installs from the live commit",
+        js.at(js.at(st5, "code"), "sha") == js.at(js.at(st5, "pins"), "live") && js.at(js.at(js.at(js.at(st5, "code"), "operations"), "add_todo"), "kind") == js.text("mutation"),
+        js.at(st5, "code"),
+    )
+    // the deploy after the rollback: code.storage merges three ways, so a
+    // merge of main into the rolled-back live keeps v1's page beside main's
+    // new files
+    s.ok("a deploy after a rollback serves main: the page the rollback reverted shows main's version", deploy_page(name, cookie, api).contains("v2 marker"), deploy_page(name, cookie, api))
+    let ok = deploy_rolled_back(api, home, name, live1, cookie, mut s)? && deploy_deployed(api, home, name, site, cookie, mut s, "v2 marker")?
+    s.ok("a deploy after a rollback with main unchanged since serves main again (a restore of main's tip)", ok, deploy_page(name, cookie, api))
+    let restored = s.cli_json(api, home, ["status", name.clone(), "--json"])?
+    let again = s.cli_json(api, home, ["deploy", name.clone(), "--dir", site.clone(), "--json"])?
+    let st_again = s.cli_json(api, home, ["status", name.clone(), "--json"])?
+    s.ok(
+        "and a deploy again changes nothing: live holds main's files already, though not main's tip (its restore is refused as no change)",
+        js.at(again, "changed") == js.yes(false)
+            && js.at(js.at(restored, "pins"), "live") != js.at(js.at(restored, "pins"), "main")
+            && js.at(again, "liveTip") == js.at(js.at(restored, "pins"), "live")
+            && js.at(st_again, "pins") == js.at(restored, "pins"),
+        js.obj([("deploy", js.of(again)), ("pins", js.list([js.of(js.at(restored, "pins")), js.of(js.at(st_again, "pins"))]))]),
+    )
+    let back = deploy_rolled_back(api, home, name, live1, cookie, mut s)?
+    files.write_text(paths.join(site, "site/index.html"), "<h1>v3 marker</h1>") catch { e => fail base.oops("$e") }
+    let ok = back && deploy_deployed(api, home, name, site, cookie, mut s, "v3 marker")?
+    s.ok("a deploy that changes the page a rollback reverted serves main's change (a merge alone conflicts)", ok, deploy_page(name, cookie, api))
+    files.write_text(paths.join(site, "site/index.html"), "<h1>v4 marker</h1>") catch { e => fail base.oops("$e") }
+    let ok = deploy_deployed(api, home, name, site, cookie, mut s, "v4 marker")?
+    s.ok("and the deploy after it serves main (its restore changes nothing)", ok, deploy_page(name, cookie, api))
+    if s.cli_keys(home) is .Some(keys) {
+        let r = api.op(keys, name, "add_todo", "d1", js.obj([("text", js.text("deployed"))]))?
+        s.ok("the deployed app answers", r.status == 200 && js.at(js.at(r.body, "result"), "id") == js.of(1i64), r)
+    } else {
+        s.ok("the CLI's key is readable for the op check", false, home)
+    }
+
+    let described = deploy_described("Every todo, oldest first.\nAnswers {todos}.")?
+    files.write_text(paths.join(site, "fragment.json"), described) catch { e => fail base.oops("$e") }
+    s.cli(api, home, ["deploy", name.clone(), "--dir", site.clone()])?
+    let st = s.cli_json(api, home, ["status", name.clone(), "--json"])?
+    s.ok(
+        "fragment status shows each operation's description as the manifest gave it, and none for one without",
+        deploy_descriptions(st) == [.Some(js.text("Every todo, oldest first.\nAnswers {todos}.")), .Some(js.text("Add a todo: {text}. Answers its {id}.")), .None],
+        js.at(js.at(st, "code"), "operations"),
+    )
+    files.write_text(paths.join(site, "site/index.html"), "<h1>v5 marker</h1>") catch { e => fail base.oops("$e") }
+    let ok = deploy_deployed(api, home, name, site, cookie, mut s, "v5 marker")?
+    let again = s.cli_json(api, home, ["status", name.clone(), "--json"])?
+    s.ok(
+        "a deploy that leaves fragment.json as it was keeps them",
+        ok && js.at(js.at(again, "code"), "sha") != js.at(js.at(st, "code"), "sha") && js.at(js.at(again, "code"), "operations") == js.at(js.at(st, "code"), "operations"),
+        js.at(again, "code"),
+    )
+    let described = deploy_described("")?
+    files.write_text(paths.join(site, "fragment.json"), described) catch { e => fail base.oops("$e") }
+    let out = s.cli(api, home, ["deploy", name.clone(), "--dir", site.clone(), "--json"])?
+    let refused: std.json.Value = (js.decode_bytes(out.stdout) ?? std.json.Value.Null)
+    let kept = s.cli_json(api, home, ["status", name.clone(), "--json"])?
+    s.ok(
+        "an empty description is refused (invalid_request, naming it), and the last good code keeps serving its own",
+        out.status.code() == .Some(1)
+            && js.at(js.at(refused, "error"), "code") == js.text("invalid_request")
+            && (js.at(js.at(refused, "error"), "message").as_str() is .Some(m) && m.contains("operations.list.description is empty"))
+            && js.at(js.at(kept, "code"), "sha") == js.at(js.at(again, "code"), "sha")
+            && js.at(js.at(kept, "code"), "operations") == js.at(js.at(again, "code"), "operations"),
+        js.obj([("refused", js.of(refused)), ("code", js.of(js.at(kept, "code")))]),
+    )
+    let described = deploy_described(std.text.repeat("x", fragment.proto.limits.OP_DESCRIPTION_MAX_CHARS + 1))?
+    files.write_text(paths.join(site, "fragment.json"), described) catch { e => fail base.oops("$e") }
+    let out = s.cli(api, home, ["deploy", name.clone(), "--dir", site.clone(), "--json"])?
+    let refused: std.json.Value = (js.decode_bytes(out.stdout) ?? std.json.Value.Null)
+    s.ok(
+        "and so is one over 1024 characters",
+        out.status.code() == .Some(1) && (js.at(js.at(refused, "error"), "message").as_str() is .Some(m) && m.contains("operations.list.description is 1025 characters, over 1024")),
+        refused,
+    )
+    files.write_text(paths.join(site, "fragment.json"), EMBED_TODO_JSON) catch { e => fail base.oops("$e") }
+    s.cli(api, home, ["deploy", name.clone(), "--dir", site.clone()])?
+    let plain = s.cli_json(api, home, ["status", name.clone(), "--json"])?
+    s.ok("a deploy without them drops them", deploy_descriptions(plain) == [.None, .None, .None], js.at(js.at(plain, "code"), "operations"))
+
+    // a deploy whose code the platform refuses says so and fails
+    let good = s.cli_json(api, home, ["status", name.clone(), "--json"])?
+    files.write_text(paths.join(site, "fragment.json"), e2e.replace_first(EMBED_TODO_JSON, "\"add_todo\"", "\"Add-Todo\"")) catch { e => fail base.oops("$e") }
+    let out = s.cli(api, home, ["deploy", name.clone(), "--dir", site.clone()])?
+    s.ok(
+        "a deploy whose code is refused exits non-zero, naming why",
+        !out.status.success() && text(out).contains("refused its code") && text(out).contains("Add-Todo"),
+        text(out),
+    )
+    let st6 = s.cli_json(api, home, ["status", name.clone(), "--json"])?
+    s.ok("and the last good code keeps serving", js.at(js.at(st6, "code"), "sha") == js.at(js.at(good, "code"), "sha") && js.at(js.at(st6, "pins"), "live") != js.at(js.at(good, "pins"), "live"), js.at(st6, "code"))
+    let out = s.cli(api, home, ["deploy", name.clone(), "--dir", site])?
+    let short = (js.at(js.at(st6, "pins"), "live").as_str().map({ move l => "${l[..std.num.min(12, l.len())]}" }) ?? "")
+    s.ok(
+        "the same refused deploy again fails as nothing changed, not as live moving",
+        !out.status.success() && text(out).contains("nothing changed: live is still $short, and the platform refused its code") && !text(out).contains("live moved"),
+        text(out),
+    )
+
+    // a fragment on a template the release runs has no repo until its
+    // first writer: its first deploy makes the repo and live in that same
+    // call, a change, never "nothing changed"
+    let made = api.create_with(keys, js.obj([("label", js.of(s.name("deploy-brain"))), ("template", js.text("brain"))]))?
+    let brain = "${(js.at(made.body, "name").as_str() ?? "")}"
+    let first = s.cli_json(api, home, ["deploy", brain.clone(), "--json"])?
+    let st_brain = s.cli_json(api, home, ["status", brain, "--json"])?
+    s.ok(
+        "a first deploy of a fragment the release ran, its repo and live made in that call, answers changed: true",
+        made.status == 200 && js.at(first, "changed") == js.yes(true) && js.at(js.at(st_brain, "pins"), "live").is_str() && js.at(first, "liveTip") == js.at(js.at(st_brain, "pins"), "live"),
+        js.obj([("made", js.of(made.status)), ("deploy", js.of(first)), ("pins", js.of(js.at(st_brain, "pins")))]),
+    )
+
+}

@@ -1,0 +1,89 @@
+namespace fragment.core.cli_code
+
+/// Valid: a draw is LEN letters of the alphabet, each letter reachable,
+/// and reads back as typed in any case, with a hyphen or spaces.
+test "a code is drawn from the alphabet and typed back" {
+    let bytes = [0u8; 32]
+    for i in 0..bytes.len() {
+        bytes[i] = (i * 13 % 256).to_u8()
+    }
+    let code = base.must(from_random(bytes), "it is there")
+    assert valid(code)
+    assert code == "BRJZQHXP"
+    let shown = display(code)
+    assert shown == "BRJZ-QHXP"
+    for typed in [shown.clone(), std.text.lower(shown), " brjz qhxp ", "BRJZQHXP"] {
+        assert normalize(typed) == .Some(code.clone()) // {typed:?}
+    }
+    // every letter is drawn: byte n maps to ALPHABET[n % 20]
+    let all = [0u8; 32]
+    for i in 0..32 { all[i] = (i % 20).to_u8() }
+    let drawn: Vec<str> = []
+    for k in 0..3 {
+        let bytes = [0u8; 32]
+        for i in 0..RANDOM_BYTES { bytes[i] = all[(i + k * 8) % RANDOM_BYTES] }
+        drawn.push(base.must(from_random(bytes), "a code is drawn"))
+    }
+    let seen: sorted.Set<u8> = sorted.Set.of(seq.flat_map(drawn, { c => std.bytes.of_str(c) }))
+    assert seen.len() == ALPHABET.len() // {drawn:?}
+}
+
+/// Bytes at or past 240 are skipped, never folded into a letter (which
+/// would favour the first sixteen); too few accepted is a fresh draw.
+test "a draw rejects the biased bytes" {
+    let bytes = [255u8; 32]
+    assert from_random(bytes) == .None
+    for i in RANDOM_BYTES - LEN..bytes.len() {
+        bytes[i] = 239 - i.to_u8()
+    }
+    let code = base.must(from_random(bytes), "it is there")
+    assert code.len() == LEN
+    assert code[..1] == std.text.from_utf8_lossy([ALPHABET[(239 - (RANDOM_BYTES - LEN)) % 20]])
+}
+
+/// Invalid: anything that is not a code reads as none (a miss).
+test "what is no code is refused" {
+    for bad in ["", "BQHV", "BQHV-MDS", "BQHV-MDSKB", "AQHV-MDSK", "BQHV-MDS0", "BQHV_MDSK", "ВQHV-MDSK", std.text.repeat("B", TYPED_MAX_BYTES + 1), "BQHV-MDSK${std.text.repeat(" ", TYPED_MAX_BYTES)}"] {
+        assert normalize(bad) == .None // {bad:?}
+    }
+    assert !valid("bqhvmdsk")
+}
+
+/// A person's wrong codes: MISSES_MAX of them within TTL_MS make them
+/// wait; TTL_MS after the first, they are forgotten.
+test "misses are bounded then forgotten" {
+    let t = 1_790_000_000_000
+    assert may_try(.None, t)
+    let m: Option<Misses> = .None
+    for n in 1..=MISSES_MAX {
+        assert may_try(m, t + n.to_i64()) // {n}
+        m = .Some(missed(m, t + n.to_i64()))
+    }
+    assert m == .Some(Misses { count: MISSES_MAX, since_ms: t + 1 })
+    assert !may_try(m, t + 1 + TTL_MS - 1)
+    assert may_try(m, t + 1 + TTL_MS)
+    assert missed(m, t + 1 + TTL_MS) == Misses { count: 1, since_ms: t + 1 + TTL_MS }
+}
+
+/// What asked is shown on a line, bounded, however the request named
+/// itself: no place, one half of it, control characters, or too long.
+test "what asked is shown on a bounded line" {
+    let t = 1_790_000_000_000
+    let a = Asked.of(t, .Some("Lagos"), .Some("NG"), .Some("fragment-cli/0.14.1 (linux; x86_64)"))
+    assert a.line(t + 30_000) == "asked just now from Lagos, NG, by fragment-cli/0.14.1 (linux; x86_64)"
+    assert a.line(t + 60_000) == "asked 1 minute ago from Lagos, NG, by fragment-cli/0.14.1 (linux; x86_64)"
+    assert a.line(t + 9 * 60_000 + 1) == "asked 9 minutes ago from Lagos, NG, by fragment-cli/0.14.1 (linux; x86_64)"
+    assert Asked.of(t, .None, .Some("NG"), .None).line(t) == "asked just now from NG"
+    assert Asked.of(t, .None, .None, .Some("  ")).line(t) == "asked just now from a place the platform could not tell"
+    let odd = Asked.of(t, .Some("Lag\nos"), .Some(std.text.repeat("X", 500)), .Some("ua\r\nX-Evil: 1${std.text.repeat("y", 500)}"))
+    assert (odd.place is .Some(p) && std.text.char_count(p) <= PLACE_MAX_CHARS && !p.contains("\n")) // {odd:?}
+    assert (odd.agent is .Some(a) && std.text.char_count(a) <= AGENT_MAX_CHARS && !a.contains("\r") && !a.contains("\n")) // {odd:?}
+    assert a.line(t - 5).starts_with("asked just now") // a clock behind is never a negative time
+}
+
+/// A code lives TTL_MS, and the sweep takes it at the boundary.
+test "a code lives its ttl" {
+    let t = 1_790_000_000_000
+    assert live(t, t) && live(t, t + TTL_MS - 1)
+    assert !live(t, t + TTL_MS) && !live(t, t + TTL_MS + 1)
+}

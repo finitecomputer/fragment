@@ -1,0 +1,756 @@
+/// An agent's name, role and picture (docs/api.md, "An agent's name and
+/// picture"): its title and role its cell's own (`PUT /api/f/{name}/face`,
+/// no commit and no deploy, FIN-541), its picture its `avatar.png` at main
+/// (a commit, no deploy), the one source everything shows it by. Renamed
+/// and given a picture through the routes Settings and `fragment agent`
+/// use, it reaches its owner's list (what the shell draws), a chat's
+/// `__people` (what its page draws), the share sheet, the access view and
+/// its picture's own address. The same change again commits and records
+/// nothing new (replay); a picture too large or that is no picture, a title
+/// blank or too long, a role too long or a chat's, and someone else's agent
+/// are refused, the face kept; taken away, the picture is gone everywhere.
+/// A rename says its name in its job in the same request: refused there,
+/// neither changes; an answer lost, it is looked for at main. An older CLI,
+/// renaming by its `fragment.json`, still renames it (the debt ledger). A
+/// node's restart keeps it all (restart.rs).
+namespace fragment.e2e.lanes.faces
+
+priv const WAIT: u64 = os.secs(30)
+
+/// Two pictures, 16×16 PNGs: orange and blue.
+priv const ORANGE: str = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mO46a9NEmIY1TCqYfhqAADneVMQLy52+gAAAABJRU5ErkJggg=="
+priv const BLUE: str = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mPQrrpJEmIY1TCqYfhqAABnSH4QybTRQgAAAABJRU5ErkJggg=="
+
+/// A picture's bytes from its base64.
+pub fn picture(b64: str) -> Vec<u8> fails { base.Oops } {
+    e2e.sure((try base64.decode(b64)), "a fixture PNG")?
+}
+
+/// The orange picture, for another lane's agent.
+pub fn orange() -> Vec<u8> fails { base.Oops } {
+    picture(ORANGE)?
+}
+
+/// The blue picture, distinct from the icon lane's orange photograph.
+pub fn blue() -> Vec<u8> fails { base.Oops } {
+    picture(BLUE)?
+}
+
+/// Where an identity's picture of `bytes` is served (fragment_core::face).
+pub fn picture_path(identity: str, bytes: [u8]) -> str {
+    fragment.core.face.picture_path(identity, std.enc.hex_str(std.crypto.sha256(bytes)))
+}
+
+/// An agent of `owner`'s: a fragment on the agent template titled `title`,
+/// run by their computer (which gives it its identity, and is never woken
+/// here). Its fragment and its identity.
+pub fn agent_of(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, the_base: str, title: str) -> (std.json.Value, str) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, the_base)?
+    let r = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("agent")), ("title", js.of(title))]))?
+    if !(r.status == 200) { fail base.oops("the agent fragment: $r") }
+    s.owned(r.body, owner)?
+    let r = api.signed(owner, "POST", "/api/computers", .Some(js.obj([])))?
+    let computer = "${(js.at(r.body, "computer").as_str() ?? fail base.oops("a computer: $r"))}"
+    let r = api.signed(owner, "PUT", "/api/computers/$computer/agents/$name", .Some(js.obj([])))?
+    let id = "${(js.items(js.at(r.body, "agents")).find({ a => js.at(a, "fragment") == js.of(name) }).and_then({ move a => js.at(a, "identity").as_str() }) ?? "")}"
+    if !(fragment.core.npub.is_identity(id)) { fail base.oops("its computer took it: $r") }
+    let made = api.status(owner, name)?.body
+    (js.obj([("name", js.of(name)), ("repo", js.of(js.at(made, "repo")))]), id)
+}
+
+/// An agent's name and picture as Settings and `fragment agent` set them:
+/// its title through its face (when one), its `avatar.png` (`Some` bytes,
+/// or `None` to take it away; untouched when not asked) a commit to main
+/// (`key`, when one), with no deploy. The first answer (its face's, else
+/// its files'), and its files' when both were asked.
+pub fn set_face(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, agent: str, title: Option<str>, avatar: Option<Option<[u8]>>, key: Option<str>) -> (fragment.e2e.api.Reply, Option<fragment.e2e.api.Reply>) needs { e2e.All } fails { base.Oops } {
+    let named: Option<fragment.e2e.api.Reply> = match title {
+        .Some(t) => .Some(api.signed(keys, "PUT", "/api/f/$agent/face", .Some(js.obj([("title", js.of(t))])))?),
+        .None => .None,
+    }
+    let file: Option<std.json.Value> = match avatar {
+        .Some(.Some(bytes)) => .Some(js.obj([("path", js.text("avatar.png")), ("base64", js.of(base64.encode(bytes)))])),
+        .Some(.None) => .Some(js.obj([("path", js.text("avatar.png")), ("delete", js.yes(true))])),
+        .None => .None,
+    }
+    let pictured: Option<fragment.e2e.api.Reply> = match file {
+        .Some(file) => {
+            let body = js.obj([("message", js.text("its picture")), ("files", js.list([js.of(file)]))])
+            if key is .Some(key) {
+                js.put(mut body, "key", js.of(key))
+            }
+            .Some(api.signed(keys, "POST", "/api/f/$agent/files", .Some(body))?)
+        }
+        .None => .None,
+    }
+    match (named, pictured) {
+        (.Some(named), pictured) => (named, pictured),
+        (.None, .Some(pictured)) => (pictured, .None),
+        (.None, .None) => fail base.oops("set_face asked for nothing"),
+    }
+}
+
+/// `name`'s row in `keys`' list (`GET /api/fragments`): what the shell draws.
+pub fn row(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } {
+    let r = (try api.signed(keys, "GET", "/api/fragments", .None)).ok()
+    (r.and_then({ move r => js.array(js.at(r.body, "fragments")).and_then({ move l => l.find({ f => js.at(f, "name") == js.of(name) }) }) }) ?? std.json.Value.Null)
+}
+
+/// `id`'s profile as `chat`'s page asks it (`__people`, with a site cookie).
+pub fn people(api: fragment.e2e.api.Api, chat: str, cookie: str, id: str) -> std.json.Value needs { e2e.All } {
+    let r = (try api.page(chat, "__people?id=$id", .Some("fragment_site=$cookie"))).ok()
+    (r.map({ move r => js.at(js.at(r.body, "profiles"), id).clone() }) ?? std.json.Value.Null)
+}
+
+/// The picture at `path` (on the platform), as anyone fetches it.
+pub fn fetched(api: fragment.e2e.api.Api, path: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call { method: "GET", url: "${api.base}$path", ..fragment.e2e.api.Call.default() })?
+}
+
+/// How many of `kind` a fragment's newest events hold.
+priv fn events(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, kind: str) -> u64 needs { e2e.All } {
+    fragment.e2e.lanes.site.event_kinds(api, keys, name).filter({ k => k == kind }).len()
+}
+
+/// A JPEG of more than `bytes`, its picture the icon lane's 40×24
+/// photograph: comment segments after its start (the shell lane's photo).
+pub fn heavy_jpeg(bytes: u64) -> Vec<u8> needs { e2e.All } fails { base.Oops } {
+    let photo: Vec<u8> = fragment.e2e.lanes.icons.photo()?
+    let out: Vec<u8> = photo[..2].to_vec()
+    let comment: Vec<u8> = seq.repeat(120u8, 60_000) // b'x'
+    while out.len() <= bytes {
+        out.append_cloned([0xFFu8, 0xFE])
+        // 60,002, in two bytes, the big end first
+        let n = comment.len() + 2
+        out.append_cloned([(n / 256).to_u8(), (n % 256).to_u8()])
+        out.append_cloned(comment)
+    }
+    for b in photo[2..] { out.push(b) }
+    out
+}
+
+/// its rename says its name in its job in the same request, before its
+/// face: a job commit refused changes neither; one whose answer is lost
+/// is looked for at main, and goes on; asked again after a lost answer
+/// (its `was` no longer its title, and its title the one asked) it is
+/// done, its role left as it is
+/// each is made through code.storage's refused and lost commits: the fake's
+priv const LEVER_RENAMES: [str; 4] = [
+    "a rename whose job commit is refused fails (5xx), its face and its job as they were; asked again, both say the new name",
+    "a rename whose job commit landed and lost its answer is found at main and done: its name and job say it, its job served so; asked again with that `was` (and a role), done with nothing committed and its role as it was; another name with that `was` is 409",
+    "a rename whose commit landed while its answer and the read after it were lost fails, its job renamed and its name not; the next rename, to another name, says it in its job whole (never \"Rover Prime\")",
+    "a rename to a name its old title holds (\"Dr. Scout\" to \"Scout\"), its commit landed and its answer and the read after it lost: asked again, it is done, its job written once",
+]
+
+priv fn faces_path_of(agent_id: str, bytes: [u8]) -> str {
+    picture_path(agent_id, bytes)
+}
+
+// invalid through its face: refused, nothing changed
+priv fn faces_face(api: fragment.e2e.api.Api, agent: str, body: std.json.Value, keys: fragment.nip98.Keys) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "PUT", "/api/f/$agent/face", .Some(body.clone()))?
+}
+
+// an older CLI's rename (`fragment agent --name`, `fragment rename`; the
+// one a computer's image carries): `GET manifest` (its title its
+// face's, and a mark of the read), its fragment.json written back with
+// the new title, then a deploy. It renames it, back to a title git holds
+// already too; the same write again (its key) after a rename through
+// its face, a deploy writing no fragment.json, or the file written as
+// git holds it (its mark taken), rename nothing
+priv fn faces_old_rename(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, name: str, title: str, key: Option<str>) -> (std.json.Value, bool, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let m = api.signed(paul, "GET", "/api/f/$name/manifest", .None)?
+    // (one with no fragment.json is 404: such a CLI renames none)
+    if !(m.status == 200) { fail base.oops("$name's manifest: $m") }
+    let body = m.body.clone()
+    js.set(mut body, ["meta", "title"], js.of(title))
+    let files = js.obj([
+        ("message", js.text("its name")),
+        ("files", js.list([js.obj([("path", js.text("fragment.json")), ("text", js.of("${e2e.pretty(body)}\n"))])])),
+    ])
+    if key is .Some(key) {
+        js.put(mut files, "key", js.of(key))
+    }
+    let wrote = api.signed(paul, "POST", "/api/f/$name/files", .Some(files.clone()))?.status == 200
+    let done = wrote && api.signed(paul, "POST", "/api/f/$name/deploy", .Some(js.obj([])))?.status == 200
+    (js.at(js.at(m.body, "meta"), "title").clone(), done, files)
+}
+
+/// A Result as serde writes one: `{"Ok": …}`, or its failure's words in `{"Err": …}`.
+priv fn faces_said(said: Result<std.json.Value, base.Oops>) -> std.json.Value {
+    match said {
+        .Ok(v) => js.obj([("Ok", v.clone())]),
+        .Err(e) => js.obj([("Err", js.of("$e"))]),
+    }
+}
+
+priv fn faces_reface(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, name: str, title: str) -> bool needs { e2e.All } fails { base.Oops } {
+    api.signed(paul, "PUT", "/api/f/$name/face", .Some(js.obj([("title", js.of(title))])))?.status == 200
+}
+
+priv fn faces_title_of(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } {
+    js.at(row(api, paul, name), "title").clone()
+}
+
+// a stale one: its manifest read before a rename since (another older
+// CLI's, or one through its face), then its fragment.json and its job
+// written: refused whole (409), nothing of it committed, so its job and
+// its name still agree
+priv fn faces_read_manifest(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, agent: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(paul, "GET", "/api/f/$agent/manifest", .None)?
+    r.body
+}
+
+priv fn faces_old_write(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, agent: str, m: std.json.Value, title: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let body = m.clone()
+    js.set(mut body, ["meta", "title"], js.of(title))
+    let files = js.obj([
+        ("message", js.text("its name")),
+        ("files", js.list([js.obj([("path", js.text("fragment.json")), ("text", js.of("${e2e.pretty(body)}\n"))]), js.obj([("path", js.text("SOUL.md")), ("text", js.of("$title keeps notes.\n"))])])),
+    ])
+    api.signed(paul, "POST", "/api/f/$agent/files", .Some(files))?
+}
+
+priv fn faces_job_text(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, agent: str) -> str needs { e2e.All } {
+    ((try api.signed(paul, "GET", "/api/f/$agent/file?path=SOUL.md", .None)).map({ move r => r.text }).ok() ?? "")
+}
+
+priv fn faces_rename(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, agent: str, title: str, was: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(paul, "PUT", "/api/f/$agent/face", .Some(js.obj([("title", js.of(title)), ("was", js.of(was))])))?
+}
+
+priv fn faces_job_at(repo: str, s: fragment.e2e.Suite) -> str needs { e2e.All } fails { base.Oops } {
+    (s.fake()?.file_at(repo, "main", "SOUL.md").map({ move b => "${std.text.from_utf8_lossy(b)}" }) ?? "")
+}
+
+// its job named it (one an owner or the agent wrote): the rename says
+// the new name there too, in its own commit (Paul, 2026-10-27)
+priv fn faces_job(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, agent: str, text: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(paul, "POST", "/api/f/$agent/files", .Some(js.obj([
+    ("message", js.text("its job")),
+    ("files", js.list([js.obj([("path", js.text("SOUL.md")), ("text", js.of(text))])])),
+])))?
+}
+
+priv fn faces_job_now(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, agent: str) -> str needs { e2e.All } {
+    ((try api.signed(paul, "GET", "/api/f/$agent/file?path=SOUL.md", .None)).map({ move r => r.text }).ok() ?? "")
+}
+
+// its job as its computer's sync leaves it: on main, never deployed
+// (images/hermes/boot/src/sync.rs). Its page reads it there (`__file`,
+// main first for an agent), with no deploy; an app's file stays live's
+// until it deploys (Paul, 2026-10-27: his agent's page kept its first job)
+priv fn faces_write(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, name: str, path: str, text: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(paul, "POST", "/api/f/$name/files", .Some(js.obj([("message", js.text("a change")), ("files", js.list([js.obj([("path", js.of(path)), ("text", js.of(text))])]))])))?
+}
+
+priv fn faces_deploy(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, name: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(paul, "POST", "/api/f/$name/deploy", .Some(js.obj([])))?
+}
+
+priv fn faces_read(api: fragment.e2e.api.Api, session: str, name: str, path: str) -> str needs { e2e.All } fails { base.Oops } {
+    let cookie = fragment.e2e.lanes.signin.site_cookie(api, session, name)?
+    api.page(name, "__file?path=$path", .Some("fragment_site=$cookie"))?.text
+}
+
+priv fn faces_kind_is(became: str, s: fragment.e2e.Suite, api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, kind: str) -> bool needs { e2e.All } fails { base.Oops } {
+    let manifest = if kind == "agent" { js.obj([("kind", js.text("agent")), ("meta", js.obj([("title", js.text("Became"))]))]) } else { js.obj([("meta", js.obj([("title", js.text("Became"))]))]) }
+    let wrote = faces_write(api, paul, became, "fragment.json", "${std.json.encode(manifest)}")?.status == 200
+    wrote && faces_deploy(api, paul, became)?.status == 200 && s.eventually(WAIT, { => js.at(row(api, paul, became), "kind") == js.of(kind) })
+}
+
+priv fn faces_shows(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, became: str, orange_v: str) -> bool needs { e2e.All } {
+    (js.at(row(api, paul, became), "picture").as_str() is .Some(p) && p.ends_with("?v=$orange_v"))
+}
+
+// its role: the tag beside its name, on its owner's list as its name is
+// (Paul, 2026-10-30: one source, live everywhere), set through its face;
+// one of spaces takes it away, one too long is refused and the last
+// kept, and a role is an agent's alone
+priv fn faces_role(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, name: str, role: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(paul, "PUT", "/api/f/$name/face", .Some(js.obj([("role", js.of(role))])))?
+}
+
+pub fn faces(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("faces", [fragment.e2e.needs.Need.Computers]) {
+        return
+    }
+    let (orange, blue) = (picture(ORANGE)?, picture(BLUE)?)
+    let (paul, session) = fragment.e2e.lanes.templates.person(api)?
+    let (created, agent_id) = agent_of(s, api, paul, "faces-juniper", "Juniper")?
+    let agent = "${(js.at(created, "name").as_str() ?? "")}"
+    let label = (fragment.proto.split_fragment_name(agent).map({ move pair => let (l, _) = pair; "$l" }) ?? "")
+    // a chat of Paul's, where its page asks who is who
+    let chat = s.named(api, paul, "faces-chat")?
+    let r = api.create_with(paul, js.obj([("name", js.of(chat)), ("template", js.text("chat")), ("title", js.text("Garden"))]))?
+    if !(r.status == 200) { fail base.oops("the chat: $r") }
+    let cookie = fragment.e2e.lanes.signin.site_cookie(api, session, chat)?
+
+    // made: its title, no picture
+    let made = row(api, paul, agent)
+    let asked = people(api, chat, cookie, agent_id)
+    let none = fetched(api, "/api/identities/$agent_id/picture")?
+    s.ok(
+        "an agent fresh from the agent template shows by its fragment's title, with no picture (404 at its address)",
+        js.at(made, "title") == js.text("Juniper") && made.get_view("picture").is_none() && js.at(asked, "title") == js.text("Juniper") && js.at(asked, "name") == js.of(label) && js.at(asked, "picture").is_null() && none.status == 404,
+        js.obj([("row", js.of(made)), ("people", js.of(asked)), ("picture", js.of(none.status))]),
+    )
+
+    // renamed, and given a picture, as Settings and `fragment agent` do:
+    // its face, and its avatar.png on main, with no deploy (FIN-541): live
+    // never holds that commit (a fragment with no repo yet lands its
+    // template's own deploy first)
+    let (named, wrote) = set_face(api, paul, agent, .Some("Frank"), .Some(.Some(orange)), .Some("face-1"))?
+    let wrote = move wrote ?? fail base.oops("the face: $named")
+    let shown = faces_path_of(agent_id, orange)
+    let listed = s.eventually(WAIT, { =>
+        let r = row(api, paul, agent)
+        js.at(r, "title") == js.text("Frank") && js.at(r, "picture") == js.of(shown)
+    })
+    let live = js.at(js.at(api.status(paul, agent)?.body, "pins"), "live").clone()
+    s.ok(
+        "renamed through its face and given a picture by its avatar.png, at once: its owner's list (what the shell draws) names it and shows its picture's address, and its picture's commit was never deployed",
+        named.status == 200 && js.at(named.body, "title") == js.text("Frank") && wrote.status == 200 && listed && js.at(wrote.body, "commit").is_str() && js.of(live) != js.at(wrote.body, "commit"),
+        js.obj([
+            ("face", js.of(named.body)),
+            ("files", js.of(wrote.body)),
+            ("row", js.of(row(api, paul, agent))),
+            ("live", js.of(live)),
+        ]),
+    )
+    let asked = people(api, chat, cookie, agent_id)
+    s.ok(
+        "a chat's page is told so too (`__people`): its title and its picture, whole; its @name stays its label",
+        js.at(asked, "title") == js.text("Frank") && (js.at(asked, "picture").as_str() is .Some(p) && p.starts_with("http") && p.ends_with(shown)) && js.at(asked, "name") == js.of(label),
+        asked,
+    )
+    let got = fetched(api, shown)?
+    s.ok(
+        "its picture is served at its identity's address to anyone, the bytes main's read checked, as an image",
+        got.status == 200 && got.bytes == orange && got.header("content-type") == "image/png" && got.header("cache-control").contains("public"),
+        js.obj([("status", js.of(got.status)), ("type", js.of(got.header("content-type"))), ("bytes", js.of(got.bytes.len()))]),
+    )
+    let sheet = fragment.e2e.lanes.signin.with_session(api, "GET", "/share/$agent", session)?
+    s.ok(
+        "the share sheet names it so, with its picture",
+        sheet.status == 200 && sheet.text.contains("Frank") && sheet.text.contains("src=\"${shown.replace("&", "&amp;")}\""),
+        sheet,
+    )
+    // who has access to what asks the members of what someone else is in:
+    // the agent in Paul's chat, and Bob a viewer there for a moment (its own
+    // fragment is Paul's alone: FIN-544)
+    let (bob, _) = fragment.e2e.lanes.templates.person(api)?
+    let bob_id = api.identity(bob)?
+    let r = api.signed(paul, "PUT", "/api/f/$chat/members/$agent_id", .Some(js.obj([("role", js.text("editor"))])))?
+    if !(r.status == 200) { fail base.oops("the agent in the chat: $r") }
+    let r = api.share(chat, bob_id, "viewer")?
+    if !(r.status == 200) { fail base.oops("Bob, a viewer: $r") }
+    let access = api.signed(paul, "GET", "/api/access", .None)?
+    let member = js.items(js.at(access.body, "fragments")).find({ f => js.at(f, "name") == js.of(chat) }).and_then({ move f => js.array(js.at(f, "members"))?.find({ m => js.at(m, "principal") == js.of(agent_id) }) })
+    s.ok("who has access to what names it so too (its title, beside its label)", (member is .Some(m) && js.at(m, "title") == js.text("Frank") && js.at(m, "name") == js.of(label)), access)
+    let r = api.signed(paul, "DELETE", "/api/f/$chat/members/$bob_id", .None)?
+    if !(r.status == 200) { fail base.oops("Bob, out again: $r") }
+
+    // replay: the same change again, by its key or by its files, commits
+    // nothing new, and its face records no second change
+    let tip = js.at(wrote.body, "commit").clone()
+    let changes = events(api, paul, agent, "face.changed")
+    let (renamed, again) = set_face(api, paul, agent, .Some(" Frank "), .Some(.Some(orange)), .Some("face-1"))?
+    let (same, _) = set_face(api, paul, agent, .None, .Some(.Some(orange)), .None)?
+    let kept = row(api, paul, agent)
+    s.ok(
+        "the same change again (padded), under its key or as the same files, commits nothing new and writes no face.changed, and its name and picture's address stay",
+        renamed.status == 200 && (again is .Some(a) && js.at(a.body, "commit") == js.of(tip)) && js.at(same.body, "commit") == js.of(tip) && changes == 1 && events(api, paul, agent, "face.changed") == 1 && js.at(kept, "title") == js.text("Frank") && js.at(kept, "picture") == js.of(shown),
+        js.obj([
+            ("first", js.of(tip)),
+            ("same", js.of(same.body)),
+            ("events", js.of(fragment.e2e.lanes.site.event_kinds(api, paul, agent))),
+            ("row", js.of(kept)),
+        ]),
+    )
+
+    // invalid: written through the platform, refused before anything is committed
+    let big: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec()
+    big.append_cloned(seq.repeat(0u8, fragment.proto.limits.PICTURE_MAX_BYTES + 1 - big.len()))
+    let (large, _) = set_face(api, paul, agent, .None, .Some(.Some(big)), .None)?
+    let (text, _) = set_face(api, paul, agent, .None, .Some(.Some(b"hello, I am no picture")), .None)?
+    let unmoved = js.at(js.at(api.signed(paul, "GET", "/api/f/$agent/status", .None)?.body, "pins"), "main").clone()
+    s.ok(
+        "a picture past 256 KiB is 413 and one that is no picture 400, each naming avatar.png and why, and nothing is committed",
+        large.status == 413
+            && large.text.contains("avatar.png")
+            && large.text.contains("262144")
+            && text.status == 400
+            && text.text.contains("avatar.png is not a picture")
+            && unmoved == tip,
+        js.obj([("large", js.of("$large")), ("text", js.of("$text")), ("main", js.of(unmoved)), ("tip", js.of(tip))]),
+    )
+    let long = faces_face(api, agent, js.obj([("title", js.of(std.text.repeat("F", fragment.proto.limits.TITLE_MAX_CHARS + 1)))]), paul)?
+    let blank = faces_face(api, agent, js.obj([("title", js.text("   "))]), paul)?
+    let nothing = faces_face(api, agent, js.obj([]), paul)?
+    let pictured = faces_face(api, agent, js.obj([("picture", js.of(shown))]), paul)?
+    let stale = faces_face(api, agent, js.obj([("title", js.text("Fred")), ("was", js.text("Juniper"))]), paul)?
+    let kept = row(api, paul, agent)
+    s.ok(
+        "through its face, a title past 120 characters, one of only spaces, a change naming nothing or a picture are refused (400) saying why, and a rename whose `was` is no longer its title (409); its name and picture stay",
+        [long.clone(), blank.clone(), nothing.clone(), pictured.clone()].all({ r => r.status == 400 }) && stale.status == 409 && long.text.contains("1 to 120 characters") && js.at(kept, "title") == js.text("Frank") && js.at(kept, "picture") == js.of(shown),
+        js.obj([
+            ("long", js.of("$long")),
+            ("blank", js.of("$blank")),
+            ("nothing", js.of("$nothing")),
+            ("picture", js.of("$pictured")),
+            ("stale", js.of("$stale")),
+            ("row", js.of(kept)),
+        ]),
+    )
+    if s.hosted() {
+        s.skip("a picture pushed through git that is no picture shows none", "a preview's git is written through the platform's files route, which refuses it first (above)")
+    } else {
+        s.commit(created, [("avatar.png", .Some(b"<svg/>"))])?
+        let none = s.eventually(WAIT, { => row(api, paul, agent).get_view("picture").is_none() })
+        let served = fetched(api, "/api/identities/$agent_id/picture")?
+        s.ok(
+            "a picture pushed through git that is no picture shows none, saying why (`picture.refused`), and its name stays",
+            none && served.status == 404 && events(api, paul, agent, "picture.refused") == 1 && js.at(row(api, paul, agent), "title") == js.text("Frank"),
+            js.obj([("served", js.of(served.status)), ("row", js.of(row(api, paul, agent)))]),
+        )
+        set_face(api, paul, agent, .None, .Some(.Some(orange)), .None)?
+        if !(s.eventually(WAIT, { => js.at(row(api, paul, agent), "picture") == js.of(shown) })) { fail base.oops("its picture again") }
+    }
+    // someone else's agent: Bob, no member of it now, changes nothing
+    let (theirs, _) = set_face(api, bob, agent, .None, .Some(.Some(blue)), .None)?
+    let (renamed, _) = set_face(api, bob, agent, .Some("Bobbed"), .None, .None)?
+    let kept = row(api, paul, agent)
+    s.ok(
+        "someone else's agent: another person renames it or writes its picture, refused (403 or 404), its name and picture unchanged",
+        (theirs.status is 403 | 404) && (renamed.status is 403 | 404) && js.at(kept, "title") == js.text("Frank") && js.at(kept, "picture") == js.of(shown),
+        js.obj([("files", js.of("$theirs")), ("face", js.of("$renamed")), ("row", js.of(kept))]),
+    )
+    let nobody = fetched(api, "/api/identities/npub1nobody/picture")?
+    s.ok("an address that names no identity serves no picture (404)", nobody.status == 404, nobody)
+    // an app's avatar.png is a file like any other: only an agent's is its picture
+    let app = s.named(api, paul, "faces-app")?
+    s.create(api, paul, app)?
+    let r = api.signed(paul, "POST", "/api/f/$app/files", .Some(js.obj([
+        ("files", js.list([js.obj([("path", js.text("avatar.png")), ("text", js.text("not a picture, and no one's face"))])])),
+    ])))?
+    s.ok("an app's avatar.png is a file like any other (only an agent fragment's is a picture)", r.status == 200, r)
+
+    // a new picture is a new address; taken away, it is gone everywhere
+    let (fixed, _) = set_face(api, paul, agent, .None, .Some(.Some(blue)), .None)?
+    let renewed = faces_path_of(agent_id, blue)
+    let moved = s.eventually(WAIT, { => js.at(row(api, paul, agent), "picture") == js.of(renewed) })
+    let got = fetched(api, renewed)?
+    s.ok(
+        "a new picture is a new address, serving it",
+        fixed.status == 200 && moved && renewed != shown && got.status == 200 && got.bytes == blue,
+        js.obj([("row", js.of(row(api, paul, agent))), ("status", js.of(got.status))]),
+    )
+    let (gone, _) = set_face(api, paul, agent, .None, .Some(.None), .None)?
+    let removed = s.eventually(WAIT, { => row(api, paul, agent).get_view("picture").is_none() })
+    let asked = people(api, chat, cookie, agent_id)
+    let none = fetched(api, "/api/identities/$agent_id/picture")?
+    s.ok(
+        "its picture taken away (avatar.png deleted), no list, page or address shows one, and its name stays",
+        gone.status == 200 && removed && js.at(asked, "picture").is_null() && js.at(asked, "title") == js.text("Frank") && none.status == 404,
+        js.obj([("row", js.of(row(api, paul, agent))), ("people", js.of(asked)), ("picture", js.of(none.status))]),
+    )
+
+    let (read, done, sent) = faces_old_rename(api, paul, agent, "Gus", .Some("legacy-rename-1"))?
+    let first = read == js.text("Frank") && done && faces_title_of(api, paul, agent) == js.text("Gus")
+    let refaced = faces_reface(api, paul, agent, "Frank")?
+    let (_, again, _) = faces_old_rename(api, paul, agent, "Gus", .None)?
+    let again = refaced && again && faces_title_of(api, paul, agent) == js.text("Gus")
+    let replayed = faces_reface(api, paul, agent, "Frank")?
+        && api.signed(paul, "POST", "/api/f/$agent/files", .Some(sent))?.status == 200
+        && api.signed(paul, "POST", "/api/f/$agent/deploy", .Some(js.obj([])))?.status == 200
+        && faces_title_of(api, paul, agent) == js.text("Frank")
+    let unrelated = api.signed(paul, "POST", "/api/f/$agent/files", .Some(js.obj([
+        ("message", js.text("a note")),
+        ("files", js.list([js.obj([("path", js.text("notes.md")), ("text", js.text("a note\n"))])])),
+    ])))?.status == 200
+        && api.signed(paul, "POST", "/api/f/$agent/deploy", .Some(js.obj([])))?.status == 200
+        && faces_title_of(api, paul, agent) == js.text("Frank")
+    // (an app with a fragment.json of its own, as one that CLI renames has)
+    let app_manifest = api.signed(paul, "POST", "/api/f/$app/files", .Some(js.obj([
+        ("message", js.text("its manifest")),
+        ("files", js.list([js.obj([("path", js.text("fragment.json")), ("text", js.text("{}\n"))])])),
+    ])))?.status == 200
+    let app_first = app_manifest && faces_reface(api, paul, app, "Faces app")? && faces_old_rename(api, paul, app, "Garden app", .None)?.1 && faces_title_of(api, paul, app) == js.text("Garden app")
+    let app_back = faces_reface(api, paul, app, "Faces app")? && faces_old_rename(api, paul, app, "Garden app", .None)?.1 && faces_title_of(api, paul, app) == js.text("Garden app")
+    let raw = api.signed(paul, "GET", "/api/f/$app/file?path=fragment.json", .None)?.text
+    let rewritten: std.json.Value = (js.parse(raw) ?? std.json.Value.Null)
+    js.set(mut rewritten, ["meta", "description"], js.text("an app"))
+    let held = js.obj([
+        ("message", js.text("its manifest, as git holds it")),
+        ("files", js.list([js.obj([("path", js.text("fragment.json")), ("text", js.of(std.json.encode(rewritten)))])])),
+    ])
+    let raw_kept = faces_reface(api, paul, app, "Faces app")?
+        && api.signed(paul, "POST", "/api/f/$app/files", .Some(held))?.status == 200
+        && api.signed(paul, "POST", "/api/f/$app/deploy", .Some(js.obj([])))?.status == 200
+        && faces_title_of(api, paul, app) == js.text("Faces app")
+    s.ok(
+        "an older CLI's rename (its manifest read, fragment.json written back with the new title, deployed) renames an agent and an app, back to the title git holds after a rename through its face too; its same write again after a newer rename, a deploy writing no fragment.json, and the file written as git holds it rename nothing",
+        first && again && replayed && unrelated && app_first && app_back && raw_kept,
+        js.obj([
+            ("read", js.of(read)),
+            ("first", js.of(first)),
+            ("again", js.of(again)),
+            ("replayed", js.of(replayed)),
+            ("unrelated", js.of(unrelated)),
+            ("app", js.list([js.of(app_first), js.of(app_back), js.of(raw_kept)])),
+            ("row", js.of(row(api, paul, app))),
+            ("events", js.of(fragment.e2e.lanes.site.event_kinds(api, paul, agent))),
+        ]),
+    )
+    let (one, two) = (faces_read_manifest(api, paul, agent)?, faces_read_manifest(api, paul, agent)?)
+    let fresh = faces_old_write(api, paul, agent, one, "Gus")?
+    let after_other = faces_old_write(api, paul, agent, two, "Hal")?
+    let three = faces_read_manifest(api, paul, agent)?
+    let refaced = faces_reface(api, paul, agent, "Ivy")?
+    let after_face = faces_old_write(api, paul, agent, three, "Jo")?
+    let state = (faces_title_of(api, paul, agent), faces_job_text(api, paul, agent))
+    s.ok(
+        "an older CLI's stale rename (its read before another older CLI's, or a rename through its face) is refused whole (409): its job is not written, and its job and name still agree",
+        fresh.status == 200 && after_other.status == 409 && refaced && after_face.status == 409 && state == (js.text("Ivy"), "Ivy keeps notes.\n"),
+        js.obj([
+            ("fresh", js.of(fresh.status)),
+            ("other", js.of("$after_other")),
+            ("face", js.of("$after_face")),
+            ("state", js.two(state)),
+        ]),
+    )
+    if !(faces_reface(api, paul, agent, "Frank")?) { fail base.oops("renamed Frank after the stale ones") }
+
+    if !s.store_levers() {
+        for label in LEVER_RENAMES {
+            s.skip_lever(label, "refused commits, lost answers and the reads after them")
+        }
+    } else {
+        let repo = "${(js.at(api.status(paul, agent)?.body, "repo").as_str() ?? "")}"
+        let wrote = api.signed(paul, "POST", "/api/f/$agent/files", .Some(js.obj([
+            ("message", js.text("its job")),
+            ("files", js.list([js.obj([("path", js.text("SOUL.md")), ("text", js.text("Frank helps with research.\n"))])])),
+        ])))?.status == 200
+        s.fake()?.fail_commit_packs(true)
+        let refused = try faces_rename(api, paul, agent, "Gus", "Frank")
+        s.fake()?.fail_commit_packs(false)
+        let refused = refused?
+        let after_refused = (js.at(row(api, paul, agent), "title").clone(), faces_job_at(repo, s)?)
+        let retried = faces_rename(api, paul, agent, "Gus", "Frank")?
+        let after_retry = (js.at(row(api, paul, agent), "title").clone(), faces_job_at(repo, s)?)
+        s.ok(
+            LEVER_RENAMES[0],
+            wrote && refused.status >= 500 && after_refused == (js.text("Frank"), "Frank helps with research.\n") && retried.status == 200 && after_retry == (js.text("Gus"), "Gus helps with research.\n"),
+            js.obj([
+                ("refused", js.of("$refused")),
+                ("after", js.two(after_refused)),
+                ("retried", js.of("$retried")),
+                ("then", js.two(after_retry)),
+            ]),
+        )
+        s.fake()?.drop_commit_answers(repo, 1)
+        let lost = faces_rename(api, paul, agent, "Hal", "Gus")?
+        let served = api.signed(paul, "GET", "/api/f/$agent/file?path=SOUL.md", .None)?.text
+        let tip = s.fake()?.branch(repo, "main")
+        let replay = api.signed(paul, "PUT", "/api/f/$agent/face", .Some(js.obj([("title", js.text("Hal")), ("role", js.text("scribe")), ("was", js.text("Gus"))])))?
+        let stale = faces_rename(api, paul, agent, "Ivy", "Gus")?
+        let after = (js.at(row(api, paul, agent), "title").clone(), faces_job_at(repo, s)?, s.fake()?.branch(repo, "main"))
+        s.ok(
+            LEVER_RENAMES[1],
+            lost.status == 200 && served == "Hal helps with research.\n" && replay.status == 200 && stale.status == 409
+                && after == (js.text("Hal"), "Hal helps with research.\n", tip.clone()) && tip.is_some() && row(api, paul, agent).get_view("agentRole").is_none(),
+            js.obj([
+                ("lost", js.of("$lost")),
+                ("served", js.of(served)),
+                ("replay", js.of("$replay")),
+                ("stale", js.of("$stale")),
+                ("after", js.list([js.of(after.0), js.of(after.1), js.of(after.2)])),
+            ]),
+        )
+        let back = api.signed(paul, "PUT", "/api/f/$agent/face", .Some(js.obj([("title", js.text("Frank"))])))?
+        if !(back.status == 200 && faces_job_at(repo, s)? == "Frank helps with research.\n") { fail base.oops("renamed Frank again: $back") }
+        // its commit landed, its answer lost, and its job unread after: the
+        // rename fails, its job renamed and its face not; the next rename, to
+        // another name, finds the name that commit wrote and renames it whole
+        s.fake()?.drop_commit_answers(repo, 1)
+        s.fake()?.fail_read_after_lost_answer("SOUL.md")
+        let lost = try faces_rename(api, paul, agent, "Frank Prime", "Frank")
+        s.fake()?.fail_file_read(.None)
+        let lost = lost?
+        let between = (js.at(row(api, paul, agent), "title").clone(), faces_job_at(repo, s)?)
+        let other = faces_rename(api, paul, agent, "Rover", "Frank")?
+        s.ok(
+            LEVER_RENAMES[2],
+            lost.status >= 500 && between == (js.text("Frank"), "Frank Prime helps with research.\n") && other.status == 200 && faces_job_at(repo, s)? == "Rover helps with research.\n" && js.at(row(api, paul, agent), "title") == js.text("Rover"),
+            js.obj([("lost", js.of("$lost")), ("between", js.two(between)), ("other", js.of("$other")), ("job", js.of(faces_job_at(repo, s)?))]),
+        )
+        let back = api.signed(paul, "PUT", "/api/f/$agent/face", .Some(js.obj([("title", js.text("Frank"))])))?
+        if !(back.status == 200 && faces_job_at(repo, s)? == "Frank helps with research.\n") { fail base.oops("renamed Frank once more: $back") }
+        // a lost rename to a name its old title holds ("Dr. Scout" to "Scout"),
+        // its read lost too: asked again, it is done, its job written once
+        // (never "Use Scout's card")
+        let dr = faces_reface(api, paul, agent, "Dr. Scout")?
+        let first_job = "You are Nova, paul@example.com's default agent: research.\nUse Dr. Nova's card.\n"
+        let wrote = api.signed(paul, "POST", "/api/f/$agent/files", .Some(js.obj([
+            ("message", js.text("its job")),
+            ("files", js.list([js.obj([("path", js.text("SOUL.md")), ("text", js.of(first_job))])])),
+        ])))?.status == 200
+        s.fake()?.drop_commit_answers(repo, 1)
+        s.fake()?.fail_read_after_lost_answer("SOUL.md")
+        let lost = try faces_rename(api, paul, agent, "Scout", "Dr. Scout")
+        s.fake()?.fail_file_read(.None)
+        let lost = lost?
+        let between = faces_job_at(repo, s)?
+        let again = faces_rename(api, paul, agent, "Scout", "Dr. Scout")?
+        let renamed_once = "You are Scout, paul@example.com's default agent: research.\nUse Dr. Scout's card.\n"
+        s.ok(
+            LEVER_RENAMES[3],
+            dr && wrote && lost.status >= 500 && between == renamed_once && again.status == 200 && faces_job_at(repo, s)? == renamed_once && faces_title_of(api, paul, agent) == js.text("Scout"),
+            js.obj([("lost", js.of("$lost")), ("between", js.of(between)), ("again", js.of("$again")), ("job", js.of(faces_job_at(repo, s)?))]),
+        )
+        if !(faces_reface(api, paul, agent, "Frank")?) { fail base.oops("renamed Frank after the overlapping rename") }
+    }
+
+    // the CLI, as its person uses it (cli/GUIDE.md): `fragment agent
+    // --name` renames it and says its new name; every reader follows, its
+    // status's title too (what its computer's image reads it by), and
+    // `fragment access` names it by its name, never its label
+    let home = fragment.e2e.lanes.shell.cli_home(mut s, api, session, "faces-cli")?
+    if !(faces_job(api, paul, agent, "Frank keeps the garden; Frankly, Frank_ and frank are other words.\n")?.status == 200) { fail base.oops("its job written") }
+    let said = (try s.cli_json(api, home, ["agent", agent.clone(), "--name", "Frances", "--json"]))
+    let rewritten = faces_job_now(api, paul, agent)
+    s.ok(
+        "`fragment agent --name` says the new name where its job said the old one as a word, and nowhere else",
+        rewritten == "Frances keeps the garden; Frankly, Frank_ and frank are other words.\n",
+        rewritten,
+    )
+    let followed = s.eventually(WAIT, { => js.at(row(api, paul, agent), "title") == js.text("Frances") })
+    let status = js.at(api.status(paul, agent)?.body, "title").clone()
+    let asked = people(api, chat, cookie, agent_id)
+    s.ok(
+        "`fragment agent --name` renames it, saying its new name; its list row, its status (what its image reads) and a chat's page follow",
+        (said is .Ok(v) && js.at(v, "name") == js.text("Frances") && js.at(v, "changed") == js.yes(true)) && followed && status == js.text("Frances") && js.at(asked, "title") == js.text("Frances") && js.at(asked, "name") == js.of(label),
+        js.obj([("cli", faces_said(said)), ("status", js.of(status)), ("people", js.of(asked))]),
+    )
+    // Bob a viewer of the chat it is in again (its own fragment is Paul's alone)
+    let r = api.share(chat, bob_id, "viewer")?
+    if !(r.status == 200) { fail base.oops("Bob, a viewer again: $r") }
+    let out = s.cli(api, home, ["access"])?
+    let printed = "${std.text.from_utf8_lossy(out.stdout)}"
+    let r = api.signed(paul, "DELETE", "/api/f/$chat/members/$bob_id", .None)?
+    if !(r.status == 200) { fail base.oops("Bob, out again: $r") }
+    let line = printed.lines().find({ l => l.contains("Frances") || l.split("\t").any({ w => w.trim() == label }) })
+    s.ok("`fragment access` names it by its name, never its label", out.status.success() && (line is .Some(l) && l.contains("Frances")), printed)
+    // renamed before a rename said so in its job (Skyler's XP, once Bliss):
+    // the shell's first job of then ("You are <name>, <owner>'s default
+    // agent: …") still names it. Its owner's rename again, to the name it
+    // has, says it there; asked once more, nothing changes (replay)
+    let first = "You are Bliss, paul@example.com's default agent: the first one they talk to.\nBliss keeps the garden.\n"
+    if !(faces_job(api, paul, agent, first)?.status == 200) { fail base.oops("its old job written") }
+    let again = (try s.cli_json(api, home, ["agent", agent.clone(), "--name", "Frances", "--json"]))
+    let recovered = faces_job_now(api, paul, agent)
+    let tip = js.at(js.at(api.status(paul, agent)?.body, "pins"), "main").clone()
+    let replay = (try s.cli_json(api, home, ["agent", agent.clone(), "--name", "Frances", "--json"]))
+    let replayed = (faces_job_now(api, paul, agent), js.at(js.at(api.status(paul, agent)?.body, "pins"), "main").clone())
+    s.ok(
+        "an agent renamed before: its owner's rename again says its name where the shell's first job named it, and once more changes nothing",
+        again.is_ok() && recovered == "You are Frances, paul@example.com's default agent: the first one they talk to.\nFrances keeps the garden.\n" && replay.is_ok() && replayed == (recovered.clone(), tip.clone()),
+        js.obj([
+            ("recovered", js.of(recovered)),
+            ("replayed", js.of(replayed.0)),
+            ("tips", js.list([js.of(tip), js.of(replayed.1)])),
+        ]),
+    )
+    // `fragment agent --picture` writes its avatar.png, and `--no-picture`
+    // deletes it, each shown on its list with no deploy
+    let file = paths.join(s.dir("faces-cli-picture")?, "me.png")
+    files.write(file, orange) catch { e => fail base.oops("$e") }
+    let live_was = js.at(js.at(api.status(paul, agent)?.body, "pins"), "live").clone()
+    let set = (try s.cli_json(api, home, ["agent", agent.clone(), "--picture", "${file}", "--json"]))
+    let set_shows = s.eventually(WAIT, { => js.at(row(api, paul, agent), "picture") == js.of(shown) })
+    let unset = (try s.cli_json(api, home, ["agent", agent.clone(), "--no-picture", "--json"]))
+    let unset_shows = s.eventually(WAIT, { => row(api, paul, agent).get_view("picture").is_none() })
+    s.ok(
+        "`fragment agent --picture` gives it a picture, and `--no-picture` takes it away, each shown on its list, nothing deployed",
+        (set is .Ok(v) && js.at(v, "changed") == js.yes(true)) && set_shows && (unset is .Ok(v) && js.at(v, "changed") == js.yes(true)) && unset_shows && js.at(js.at(api.status(paul, agent)?.body, "pins"), "live") == js.of(live_was),
+        js.obj([("row", js.of(row(api, paul, agent)))]),
+    )
+    let (first, second) = ("You keep the garden.\n", "You keep the garden and the bees.\n")
+    let staged = faces_write(api, paul, agent, "SOUL.md", first)?.status == 200 && faces_deploy(api, paul, agent)?.status == 200 && faces_write(api, paul, agent, "SOUL.md", second)?.status == 200
+    let its_job = faces_read(api, session, agent, "SOUL.md")?
+    let (one, two) = ("the app's notes, deployed\n", "the app's notes, not yet\n")
+    let app_staged = faces_write(api, paul, app, "notes.md", one)?.status == 200 && faces_deploy(api, paul, app)?.status == 200 && faces_write(api, paul, app, "notes.md", two)?.status == 200
+    let apps = faces_read(api, session, app, "notes.md")?
+    s.ok(
+        "an agent's page reads its job as its computer leaves it, on main, with no deploy; an app's page reads its file from live until it deploys",
+        staged && its_job == second && app_staged && apps == one,
+        js.obj([("job", js.of(its_job)), ("app", js.of(apps))]),
+    )
+    let bare = s.named(api, paul, "faces-bare")?
+    let r = api.create_with(paul, js.obj([("name", js.of(bare)), ("template", js.text("agent"))]))?
+    if !(r.status == 200) { fail base.oops("an agent with no title: $r") }
+    s.owned(r.body, paul)?
+    let made = s.eventually(WAIT, { => js.at(row(api, paul, bare), "kind") == js.text("agent") })
+    let shown = row(api, paul, bare)
+    let status = js.at(api.status(paul, bare)?.body, "title").clone()
+    let said = (try s.cli_json(api, home, ["agent", bare.clone(), "--json"]))
+    let bare_label = "${fragment.proto.split_fragment_name(bare).map_or(bare, { move pair => let (l, _) = pair; l })}"
+    s.ok(
+        "an agent made with no title is untitled (its label shows, and `fragment agent` says it), never called by the template's word",
+        made && js.at(shown, "title").is_null() && status.is_null() && (said is .Ok(v) && js.at(v, "name") == js.of(bare_label)),
+        js.obj([("row", js.of(shown)), ("status", js.of(status))]),
+    )
+    // an app whose main holds an avatar.png, become an agent: its install
+    // shows that picture; an app again, none; an agent again, it again
+    let became = s.named(api, paul, "faces-became")?
+    let r = api.create_with(paul, js.obj([("name", js.of(became)), ("template", js.text("blank")), ("visibility", js.text("members"))]))?
+    if !(r.status == 200) { fail base.oops("an app to become an agent: $r") }
+    s.owned(r.body, paul)?
+    let pictured = api.signed(paul, "POST", "/api/f/$became/files", .Some(js.obj([
+        ("message", js.text("a picture")),
+        ("files", js.list([js.obj([("path", js.text("avatar.png")), ("base64", js.of(base64.encode(orange)))])])),
+    ])))?.status == 200
+        && faces_deploy(api, paul, became)?.status == 200
+    let as_app = row(api, paul, became).get_view("picture").is_none()
+    let orange_v = "${std.enc.hex_str(std.crypto.sha256(orange))[..12]}"
+    let as_agent = faces_kind_is(became, s, api, paul, "agent")? && faces_shows(api, paul, became, orange_v)
+    let app_again = faces_kind_is(became, s, api, paul, "app")? && row(api, paul, became).get_view("picture").is_none()
+    let agent_again = faces_kind_is(became, s, api, paul, "agent")? && faces_shows(api, paul, became, orange_v)
+    s.ok(
+        "an app whose main holds an avatar.png, become an agent, shows it at that install; an app again shows none; an agent again shows it again",
+        pictured && as_app && as_agent && app_again && agent_again,
+        js.obj([
+            ("steps", js.list([js.of(pictured), js.of(as_app), js.of(as_agent), js.of(app_again), js.of(agent_again)])),
+            ("row", js.of(row(api, paul, became))),
+        ]),
+    )
+    // its page's Open Graph title is its name, its fragment.json naming none
+    let page_wrote = faces_write(api, paul, app, "site/index.html", "<!doctype html><html><head></head><body>notes</body></html>")?.status == 200 && faces_deploy(api, paul, app)?.status == 200
+    let renamed = api.signed(paul, "PUT", "/api/f/$app/face", .Some(js.obj([("title", js.text("Garden notes"))])))?
+    let cookie = fragment.e2e.lanes.signin.site_cookie(api, session, app)?
+    let page = api.page(app, "", .Some("fragment_site=$cookie"))?
+    s.ok(
+        "an app renamed through its face: its page's Open Graph title and its tab's title are its new name",
+        page_wrote && renamed.status == 200 && page.status == 200 && page.text.contains(r#"og:title" content="Garden notes""#) && page.text.contains("<title>Garden notes</title>"),
+        page,
+    )
+    let given = faces_role(api, paul, agent, " project manager ")?.status == 200
+        && s.eventually(WAIT, { => js.at(row(api, paul, agent), "agentRole") == js.text("project manager") })
+        && js.at(api.status(paul, agent)?.body, "agentRole") == js.text("project manager")
+    let too_long = faces_role(api, paul, agent, std.text.repeat("r", fragment.proto.limits.ROLE_MAX_CHARS + 1))?
+    let kept = row(api, paul, agent)
+    let blank = faces_role(api, paul, agent, "   ")?.status == 200 && s.eventually(WAIT, { => row(api, paul, agent).get_view("agentRole").is_none() })
+    let chats = faces_role(api, paul, chat, "a chat")?
+    s.ok(
+        "its role, set through its face, shows on its owner's list beside its name, and on its status, trimmed; one past 48 characters is refused (400), the last kept; one of spaces takes it away; a chat's is refused (400)",
+        given && too_long.status == 400 && too_long.text.contains("48") && js.at(kept, "agentRole") == js.text("project manager") && blank && chats.status == 400 && row(api, paul, chat).get_view("agentRole").is_none(),
+        js.obj([
+            ("long", js.of("$too_long")),
+            ("kept", js.of(kept)),
+            ("row", js.of(row(api, paul, agent))),
+            ("chat", js.of("$chats")),
+        ]),
+    )
+
+}

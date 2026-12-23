@@ -1,0 +1,274 @@
+/// TLS for a client's stream: rustls' place. Blood's own `tls` does the
+/// protocol (TLS 1.3 alone, not audited); this moves its bytes.
+namespace net
+
+/// What an encrypted stream keeps, under one lock: a reader and a writer
+/// each hold it only while they work, never while they wait.
+struct Secured {
+    session: tls.Session,
+    /// Records come in and not opened, and text opened and not read.
+    rx: std.bytes.Bytes,
+    plain: std.bytes.Bytes,
+    /// Records sealed and not sent.
+    tx: std.bytes.Bytes,
+    ended: bool,
+}
+
+/// Whom a client believes: `RootCertStore`. `share()` it, `free()` it.
+pub struct Roots {
+    store: std.sync.Shared<tls.TrustStore>,
+}
+
+/// The machine's own (`rustls-tls-native-roots`), with `more` in PEM.
+pub fn Roots.system(more: [str]) -> Roots needs { task.All } fails { os.Error } {
+    let store = tls.TrustStore.system() catch { e => fail os.other("no native root CA certificates found: ${tls_says(e, "")}") }
+    with_more(move store, more)?
+}
+
+/// Only these, in PEM (`tls_built_in_root_certs(false)`).
+pub fn Roots.only(pems: [str]) -> Roots fails { os.Error } {
+    with_more(tls.TrustStore.new(), pems)?
+}
+
+priv fn with_more(move store: tls.TrustStore, pems: [str]) -> Roots fails { os.Error } {
+    for pem in pems {
+        let more = tls.TrustStore.from_pem(std.bytes.of_str(pem)) catch { e => fail os.other("invalid certificate: ${tls_says(e, "")}") }
+        for one in more.anchors {
+            let _ = try store.insert_der(one.der[0..one.der.len()])
+        }
+    }
+    Roots { store: std.sync.Shared.new(move store) }
+}
+
+pub fn Roots.share(r: Roots) -> Roots {
+    Roots { store: r.store.share() }
+}
+
+pub fn Roots.free(move r: Roots) {
+    let Roots { store } = move r
+    std.sync.Shared.release(move store)
+}
+
+/// rustls' words for why a session with `host` did not open, or broke.
+priv fn tls_says(e: tls.Error, host: str) -> str {
+    match e {
+        .Cert { fault, .. } => "invalid peer certificate: ${match fault {
+            .Expired => "certificate expired",
+            .NotYetValid => "certificate not valid yet",
+            .NameMismatch => "certificate not valid for name \"$host\"",
+            .CaAsLeaf => "Other(OtherError(CaUsedAsEndEntity))",
+            _ => variant(std.text.show(fault)),
+        }}",
+        .Alert { code, .. } => "received fatal alert: ${alert_says(code)}",
+        .Protocol { rule: .BadRecord, .. } => "received corrupt message of type InvalidContentType",
+        .Protocol { rule: .VersionDowngrade, .. } => "peer is incompatible: ServerTlsVersionIsDisabledByOurConfig",
+        .Protocol { rule, .. } => "peer misbehaved: ${variant(std.text.show(rule))}",
+        .Truncated { .. } => "tls handshake eof",
+        .Io { .. } => "tls input",
+    }
+}
+
+/// `Why.TooLarge` as `{:?}` has it.
+priv fn variant(shown: str) -> str {
+    match base.split_once(shown, ".") {
+        .Some((_, name)) => name.clone(),
+        .None => shown.clone(),
+    }
+}
+
+priv fn alert_says(code: u8) -> str {
+    match code {
+        10 => "UnexpectedMessage",
+        20 => "BadRecordMac",
+        22 => "RecordOverflow",
+        40 => "HandshakeFailure",
+        42 => "BadCertificate",
+        43 => "UnsupportedCertificate",
+        44 => "CertificateRevoked",
+        45 => "CertificateExpired",
+        46 => "CertificateUnknown",
+        47 => "IllegalParameter",
+        48 => "UnknownCA",
+        49 => "AccessDenied",
+        50 => "DecodeError",
+        51 => "DecryptError",
+        70 => "ProtocolVersion",
+        71 => "InsufficientSecurity",
+        80 => "InternalError",
+        90 => "UserCanceled",
+        109 => "MissingExtension",
+        112 => "UnrecognizedName",
+        116 => "CertificateRequired",
+        120 => "NoApplicationProtocol",
+        _ => "Unknown($code)",
+    }
+}
+
+priv fn broken_tls(e: tls.Error, host: str) -> os.Error {
+    os.error(.InvalidData, tls_says(e, host))
+}
+
+/// `TlsConnector::connect(name, stream)`: the stream encrypted, its peer
+/// proven to be `host`, before the stream's own deadline. A stream that
+/// fails is closed.
+pub fn Stream.secure(move s: Stream, host: str, roots: Roots) -> Stream needs { task.All } fails { os.Error } {
+    match move shake(s, host, roots) {
+        .Ok(secured) => {
+            s.secured.push_linear(std.sync.Mutex.new(move secured))
+            s
+        }
+        .Err(e) => {
+            s.close()
+            fail e
+        }
+    }
+}
+
+priv fn shake(s: Stream, host: str, roots: Roots) -> Result<Secured, os.Error> needs { task.All } {
+    let name = match (try tls.ServerName.parse(host)) {
+        .Ok(n) => n,
+        .Err(_) => return .Err(os.error(.InvalidInput, "invalid dns name")),
+    }
+    let random = match (try std.sys.Random.bytes(32)) {
+        .Ok(b) => b,
+        .Err(std.os.Errno { code }) => return .Err(os.of(code)),
+    }
+    let seed = [0u8; 32]
+    for i in 0..32 {
+        seed[i] = random[i]
+    }
+    let cfg = roots.store.with({ store => tls.ClientConfig { server_name: name.clone(), roots: store.clone() } })
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let piece = Vec.zeroed_u8(TLS_PIECE)
+    loop (hs: tls.TlsHandshake = tls.TlsHandshake.client(cfg, seed, std.sys.Clock.wall())) {
+        let went = try hs.step(mut rx, mut tx)
+        // a step that fails leaves the alert that says so
+        let sent = try s.write_raw(tx.view_of())
+        tx.clear()
+        match move went {
+            .Err(e) => return .Err(broken_tls(e, host)),
+            .Ok(.Established { session, .. }) => {
+                if sent is .Err(e) {
+                    session.abort()
+                    return .Err(e)
+                }
+                return .Ok(Secured { session: move session, rx: move rx, plain: std.bytes.Bytes.new(), tx: move tx, ended: false })
+            }
+            .Ok(.NeedMore { hs: waiting }) => {
+                let read = match sent {
+                    .Ok(_) => try s.read_raw(mut piece[0..TLS_PIECE]),
+                    .Err(e) => Result<u64, os.Error>.Err(e),
+                }
+                match read {
+                    .Ok(n) => {
+                        if n == 0 {
+                            let _ = waiting.abort()
+                            return .Err(os.error(.UnexpectedEof, "tls handshake eof"))
+                        }
+                        rx.push_bytes(piece[0..n])
+                        continue(move waiting)
+                    }
+                    .Err(e) => {
+                        let _ = waiting.abort()
+                        return .Err(e)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What is read from the socket, and sealed, at a time.
+priv const TLS_PIECE: u64 = 16_384
+priv const TLS_WAITING: u64 = 65_536
+
+/// Text there now, none at the peer's end; `WouldBlock` when none is.
+fn Secured.read(mut t: Secured, fd: std.os.Fd, most: u64) -> Vec<u8> needs { task.All } fails { os.Error } {
+    let piece: Vec<u8> = []
+    loop {
+        if t.plain.len() > 0 {
+            let n = std.num.min(t.plain.len(), most)
+            let out = t.plain.view_range(0, n).to_vec()
+            t.plain.consume(n)
+            return out
+        }
+        if t.ended {
+            return []
+        }
+        let opened = try t.session.open(mut t.rx, mut t.plain, mut t.tx)
+        if t.tx.len() > 0 {
+            // an answer to a new key, or the alert of a failure
+            let _ = try t.flush(fd)
+        }
+        match opened {
+            .Ok(.PeerClosed) => t.ended = true,
+            .Ok(.NeedMore) => {
+                if piece.is_empty() {
+                    piece = Vec.zeroed_u8(TLS_PIECE)
+                }
+                let n = std.os.recv(fd, mut piece[0..TLS_PIECE]) catch { std.os.Errno { code } => fail os.of(code) }
+                if n == 0 {
+                    t.ended = true
+                    t.session.mark_failed()
+                    fail os.error(.UnexpectedEof, "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof")
+                }
+                t.rx.push_bytes(piece[0..n])
+            }
+            .Ok(_) => {}
+            .Err(e) => {
+                t.ended = true
+                fail broken_tls(e, "")
+            }
+        }
+    }
+}
+
+/// Seals as much as may wait and sends what goes at once: how much was
+/// taken. `WouldBlock` when too much waits already.
+fn Secured.write(mut t: Secured, fd: std.os.Fd, bytes: [u8]) -> u64 needs { task.All } fails { os.Error } {
+    if t.tx.len() >= TLS_WAITING {
+        t.flush(fd)?
+    }
+    if t.tx.len() >= TLS_WAITING {
+        fail os.of(std.os.EAGAIN)
+    }
+    let n = std.num.min(bytes.len(), TLS_WAITING)
+    t.tx.reserve(tls.sealed_len(n))
+    match t.session.seal(bytes[0..n], mut t.tx) {
+        .Ok(_) => {}
+        .Err(_) => fail os.of(std.os.EPIPE),
+    }
+    t.flush(fd)?
+    n
+}
+
+/// Sends what waits, as far as it goes at once.
+fn Secured.flush(mut t: Secured, fd: std.os.Fd) needs { task.All } fails { os.Error } {
+    while t.tx.len() > 0 {
+        match (try std.os.send(fd, t.tx.view_of())) {
+            .Ok(n) => t.tx.consume(n),
+            .Err(std.os.Errno { code }) => {
+                if os.of(code).kind is .WouldBlock {
+                    return
+                }
+                fail os.of(code)
+            }
+        }
+    }
+}
+
+/// `flush`, and whether nothing waits after it.
+fn Secured.done(mut t: Secured, fd: std.os.Fd) -> bool needs { task.All } fails { os.Error } {
+    t.flush(fd)?
+    t.tx.len() == 0
+}
+
+/// Says the end, if it goes at once, and wipes the keys.
+fn Secured.free(move t: Secured, fd: std.os.Fd) needs { task.All } {
+    let _ = try t.flush(fd)
+    let Secured { session, tx, .. } = move t
+    let tail = move tx
+    session.close_notify(mut tail)
+    let _ = try std.os.send(fd, tail.view_of())
+}

@@ -1,0 +1,33 @@
+namespace fragment.core.computer.lifecycle.simulation
+
+/// Where the Rust's simulation ends
+/// (crates/core/src/computer/lifecycle/simulation.rs, printed by it on
+/// 2026-12-23): each seed's life as stored, and the SHA-256 of its life,
+/// its saves, its images and every interval metered, as stored, a line
+/// each. Blood's own: the same seed must end in the same bytes, so in the
+/// same transitions, order and awake time.
+priv const RUST_ENDS: [(u64, str, str); 8] = [
+    (1, r#"{"phase":{"phase":"starting","generation":320,"since_ms":1800354913960,"destroying":false},"generation":320,"keepalives":0,"tabs":0,"held_until_ms":1800355961116,"failures":1,"always_on":false,"metered_to_ms":1800354795801,"ready":false,"fell_back":true,"saving":null,"save_due_ms":null,"busy_since_ms":null,"save_asked_ms":1800352179043,"save_seq":100,"save_failures":0,"unsaved_since_ms":null,"restore_fallbacks":1,"failing":null,"unmetered":null,"worked_ms":1800352900599,"kept_ms":1800351418133,"owed_ms":1800353828846,"opened_ms":1800353413370,"used_since_ms":1800352313511,"tab_used_ms":1800352900599,"changed_ms":1800352900599,"saved_asked_ms":1800351418133}"#, "b2e1286520790cdd9d5234f7255d1a82a10267e8d0acf7619cb53ae6f7272a46"),
+    (2, r#"{"phase":{"phase":"asleep"},"generation":292,"keepalives":0,"tabs":0,"held_until_ms":1800361342245,"failures":1,"always_on":false,"metered_to_ms":1800357663807,"ready":false,"fell_back":false,"saving":null,"save_due_ms":null,"busy_since_ms":null,"save_asked_ms":1800356512062,"save_seq":119,"save_failures":0,"unsaved_since_ms":null,"restore_fallbacks":0,"failing":null,"unmetered":null,"worked_ms":1800357216335,"kept_ms":1800356512062,"owed_ms":1800358955690,"opened_ms":1800357364942,"used_since_ms":1800357216335,"tab_used_ms":1800357216335,"changed_ms":1800357216335,"saved_asked_ms":1800355230191}"#, "19db557052e689f80b3c70f39c08252968d7403a6dc21c89c3f8234037821108"),
+    (3, r#"{"phase":{"phase":"asleep","retry":[1800367166449,false]},"generation":314,"keepalives":0,"tabs":0,"held_until_ms":1800368064208,"failures":1,"always_on":false,"metered_to_ms":1800367161449,"ready":false,"fell_back":true,"saving":null,"save_due_ms":null,"busy_since_ms":null,"save_asked_ms":1800365741674,"save_seq":112,"save_failures":0,"unsaved_since_ms":null,"restore_fallbacks":0,"failing":null,"unmetered":null,"worked_ms":1800364753147,"kept_ms":1800365741674,"owed_ms":1800365437118,"opened_ms":1800365188315,"used_since_ms":1800364052402,"tab_used_ms":1800364052402,"changed_ms":1800364052402,"saved_asked_ms":1800365741674}"#, "a83a920ae48ba78bb6b94f8bb2a5dec7287ace5421c56266e16ed2ad667d926c"),
+    (4, r#"{"phase":{"phase":"asleep","retry":[1800357531699,true]},"generation":310,"keepalives":0,"tabs":0,"held_until_ms":1800358719034,"failures":2,"always_on":false,"metered_to_ms":1800357531699,"ready":false,"fell_back":true,"saving":null,"save_due_ms":null,"busy_since_ms":null,"save_asked_ms":1800357071117,"save_seq":119,"save_failures":0,"unsaved_since_ms":null,"restore_fallbacks":1,"failing":null,"unmetered":null,"worked_ms":1800349998812,"kept_ms":1800349033138,"opened_ms":1800355787521,"changed_ms":1800348949092,"saved_asked_ms":1800349033138}"#, "c6effafadc14323434eaaa97222c982f4dbfb5cdfd03619c8c66321f787a51e0"),
+    (5, r#"{"phase":{"phase":"starting","generation":334,"since_ms":1800362160411,"destroying":false},"generation":334,"keepalives":1,"tabs":0,"held_until_ms":1800362897244,"failures":2,"always_on":true,"metered_to_ms":1800361799766,"ready":false,"fell_back":true,"saving":null,"save_due_ms":null,"busy_since_ms":null,"save_asked_ms":1800359745827,"save_seq":79,"save_failures":0,"unsaved_since_ms":null,"restore_fallbacks":0,"failing":null,"unmetered":null,"worked_ms":0,"kept_ms":1800359745827,"opened_ms":1800362194815,"changed_ms":0,"saved_asked_ms":1800359745827}"#, "3be0ca120d11e312be2ed78ed69132a5f8c5a6ddba4578162486b397b647434b"),
+    (6, r#"{"phase":{"phase":"awake","generation":293,"since_ms":1800352078827},"generation":293,"keepalives":2,"tabs":0,"held_until_ms":1800352945349,"failures":0,"always_on":false,"metered_to_ms":1800352078827,"ready":true,"fell_back":false,"saving":null,"save_due_ms":null,"busy_since_ms":1800352078827,"save_asked_ms":1800352078827,"save_seq":130,"save_failures":0,"unsaved_since_ms":null,"restore_fallbacks":0,"failing":null,"unmetered":null,"worked_ms":1800352078827,"kept_ms":1800352078827,"opened_ms":1800351804585,"changed_ms":1800352078827,"saved_asked_ms":1800350493002}"#, "dc18c9bb24bd8b9f139ff2fdd5765e5463c69d36b43298cd052e0869e025dff7"),
+    (7, r#"{"phase":{"phase":"awake","generation":328,"since_ms":1800364623425},"generation":328,"keepalives":1,"tabs":1,"held_until_ms":1800366934222,"failures":1,"always_on":true,"metered_to_ms":1800365216844,"ready":false,"fell_back":true,"saving":null,"save_due_ms":null,"busy_since_ms":1800365617307,"save_asked_ms":1800364916147,"save_seq":108,"save_failures":0,"unsaved_since_ms":null,"restore_fallbacks":1,"failing":null,"unmetered":null,"worked_ms":0,"kept_ms":1800364916147,"opened_ms":1800365617307,"changed_ms":0,"saved_asked_ms":1800364916147}"#, "01866c7dadcc7030e422d9e4538c07fb018e92f5489036e75c88dbf061d5b0f8"),
+    (8, r#"{"phase":{"phase":"starting","generation":316,"since_ms":1800357719381,"destroying":false},"generation":316,"keepalives":0,"tabs":0,"held_until_ms":1800359349767,"failures":0,"always_on":true,"metered_to_ms":1800357443626,"ready":false,"fell_back":true,"saving":null,"save_due_ms":null,"busy_since_ms":null,"save_asked_ms":1800354584310,"save_seq":121,"save_failures":0,"unsaved_since_ms":null,"restore_fallbacks":0,"failing":null,"unmetered":null,"worked_ms":1800350886239,"kept_ms":1800354584310,"owed_ms":1800357665061,"opened_ms":1800355565397,"changed_ms":1800350886239,"saved_asked_ms":1800354584310}"#, "db659434de8a2b2ba4c9787fe9366a3cff201074ea2b94478155b3ddf92d9a52"),
+]
+
+/// What the eight seeds reached, as the Rust counts it (`reached`).
+priv const RUST_REACHED: [u32; 25] = [539, 334, 9, 3, 1618, 1881, 107, 2398, 1340, 2136, 349, 43, 581, 10, 7, 605, 241, 1301, 62, 161, 5, 7, 639, 62, 5]
+
+test "a seed ends where the rusts does byte for byte" {
+    let reached: Vec<u32> = seq.repeat(0u32, 25)
+    for (seed0, life, sha) in RUST_ENDS {
+        let end = seed_ends(seed0, mut reached)?
+        assert end.starts_with("$life\n") // seed {seed0}: its life
+        assert std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(end))) == sha // seed {seed0}: its saves, images and awake time too
+    }
+    for i in 0..25u64 {
+        assert reached[i] == RUST_REACHED[i] // what it reached, by its number
+    }
+}

@@ -1,0 +1,119 @@
+/// Checkpoints, a life's first head among them.
+namespace fpac_store
+
+/// What must land before this life may ship: a checkpoint of what it
+/// replayed (if anything), then its head. Answers the objects to put,
+/// in order (pages before their checkpoint), and the head to post
+/// once they have all landed.
+pub fn Store.prepare_head(mut me: Store) -> (Vec<Outgoing>, fpac_remote.Head) {
+    assert !me.head_posted
+    if me.opened.replayed > 0 {
+        let out = me.checkpoint_objects()
+        let cr: Option<fpac_remote.CheckpointRef> = match out[out.len() - 1].kind {
+            .Checkpoint(cr) => .Some(cr),
+            _ => base.broken("a replay leaves pages to write"),
+        }
+        return (out, fpac_remote.Head { epoch: me.epoch, checkpoint: cr, clean: false })
+    }
+    ([], fpac_remote.Head { epoch: me.epoch, checkpoint: me.checkpoint_ref, clean: false })
+}
+
+/// Whether a checkpoint would write anything.
+pub fn Store.checkpoint_due(me: Store) -> bool {
+    let pack: Option<fpac_format.PackRef> = if me.checkpoint is .Some(c) { c.pack } else { .None }
+    let crash_pack: Option<fpac_format.PackRef> = if me.checkpoint is .Some(c) { c.crash_pack } else { .None }
+    !me.pages_dirty.is_empty() || (me.pack.is_some() && pack != me.pack) || crash_pack != me.crash_pack
+}
+
+/// The objects of a checkpoint of what the map holds now (as of the
+/// last segment applied): the pages that changed, then the checkpoint
+/// (last). Put the pages, and only once all have landed the
+/// checkpoint; then call `checkpoint_landed`, and post the head.
+pub fn Store.checkpoint(mut me: Store) -> Vec<Outgoing> {
+    assert me.head_posted // a life's own checkpoints follow its head
+    me.checkpoint_objects()
+}
+
+priv fn Store.checkpoint_objects(mut me: Store) -> Vec<Outgoing> {
+    let n = me.next_checkpoint
+    me.next_checkpoint += 1
+    let pages: sorted.Map<u32, fpac_format.PageRef> = if me.checkpoint is .Some(c) { sorted.Map.of(seq.map(c.pages, { p => (p.page, p) })) } else { sorted.Map.new() }
+    let out: Vec<Outgoing> = []
+    let dirty = me.pages_dirty.list()
+    assert dirty.all({ p => !me.unloaded.contains(p) }) // a page is loaded before a checkpoint rewrites it
+    for p in dirty {
+        let lo = p.to_u64() * fpac_format.limits.PAGE_EXTENTS.to_u64()
+        let entries = seq.map(me.map.page(p.to_u64()), { x => ((x.0 - lo).to_u32(), x.1) })
+        let name = fpac_format.page_name(me.epoch, n, p)
+        let body = me.sealed_object(name, fpac_format.encode_page(p, entries))
+        let _ = pages.insert(p, fpac_format.PageRef { page: p, epoch: me.epoch, seq: n, sum: fpac_format.sha256(body) })
+        out.push(Outgoing { name, body, kind: Kind.Page })
+    }
+    let live: sorted.Set<fpac_format.SegId> = sorted.Set.new()
+    me.map.each({ _, l => if !l.is_zero() {
+        let _ = live.insert(l.seg)
+    } })
+    // pages not loaded may name any segment the last checkpoint listed:
+    // the list is a superset until every page is loaded (the cleaner,
+    // which reads every page, keeps it exact)
+    if !me.unloaded.is_empty() {
+        if me.checkpoint is .Some(c) {
+            for s in c.segments {
+                let _ = live.insert(s.0)
+            }
+        }
+    }
+    let segments: Vec<(fpac_format.SegId, [u8; 32])> = Vec.with_capacity(live.len())
+    for id in live.items_view() {
+        segments.push((id, base.must(me.segments.get(id), "every mapped segment's seal is known")))
+    }
+    assert segments.len() <= fpac_format.limits.LIVE_SEGMENTS_MAX.to_u64() // live segments past their limit: the cleaner's compaction is P5's
+    // the boot's own pages first, then those that check the packs this
+    // checkpoint names: the crash pack's, then the boot pack's (at most
+    // BOOT_PAGES_MAX in all; past it, a packed extent is read as a
+    // miss instead)
+    let boot_pages: sorted.Set<u32> = sorted.Set.of(seq.keep(me.boot_pages.items_view(), { p => pages.contains(p) }))
+    for p in seq.joined(me.crash_pack_pages.items_view(), me.pack_pages.items_view()) {
+        if boot_pages.len() == fpac_format.limits.BOOT_PAGES_MAX.to_u64() {
+            break
+        }
+        if pages.contains(p) {
+            let _ = boot_pages.insert(p)
+        }
+    }
+    let c = fpac_format.Checkpoint { epoch: me.epoch, seq: n, end: me.applied_end, volume_bytes: me.volume_bytes, pack: me.pack, crash_pack: me.crash_pack, pages: pages.values(), boot_pages: boot_pages.list(), segments }
+    // a sealed disk's checkpoint is readable and authenticated, not
+    // sealed: what it names is the platform's cleaner's to read
+    let name = fpac_format.checkpoint_name(me.epoch, n)
+    let plain = fpac_format.encode_checkpoint(c)
+    let body = if me.seal is .Some(s) { s.authenticate_object(name, plain) } else { plain }
+    let cr = fpac_remote.CheckpointRef { epoch: me.epoch, seq: n, sum: fpac_format.sha256(body) }
+    out.push(Outgoing { name, body, kind: Kind.Checkpoint(cr) })
+    out
+}
+
+/// A whole object (a page, a checkpoint) as stored: sealed under its
+/// name on a sealed disk.
+priv fn Store.sealed_object(me: Store, name: str, move plain: Vec<u8>) -> Vec<u8> {
+    if me.seal is .Some(s) { s.seal_object(name, plain) } else { plain }
+}
+
+/// A checkpoint landed (its pages before it): it is the one later
+/// checkpoints build on. The pages it wrote are clean.
+pub fn Store.checkpoint_landed(mut me: Store, objects: [Outgoing]) {
+    if objects.is_empty() {
+        base.broken<()>("a checkpoint's objects end with it")
+    }
+    let last = objects.len() - 1
+    let cr: fpac_remote.CheckpointRef = match objects[last].kind {
+        .Checkpoint(cr) => cr,
+        _ => base.broken("a checkpoint's objects end with it"),
+    }
+    let plain = base.sure(try verified_checkpoint(me, objects[last].name, objects[last].body), "a checkpoint we authenticated verifies")
+    let c = base.sure(try fpac_format.decode_checkpoint(plain), "a checkpoint we made decodes")
+    assert c.end == me.applied_end // a checkpoint lands before anything else is applied
+    me.pages_dirty = sorted.Set.new()
+    me.segments_landed_since = 0
+    me.checkpoint = .Some(c)
+    me.checkpoint_ref = .Some(cr)
+}

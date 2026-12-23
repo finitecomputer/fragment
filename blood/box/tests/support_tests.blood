@@ -1,0 +1,208 @@
+/// What the tests that run a box's `stack.run` as a child process share:
+/// a stand-in engine that records what it is asked, a release whose celld
+/// takes the box's settings, and a box's config.
+namespace fragment.box.tests
+
+/// The name of the engine's container of a computer of the node on
+/// `project`, as celld names one (devstack/celld_engine.blood `dev_node`
+/// and `container_prefix`, after the fork's): what dev's cleanup removes.
+fn computer_on(project: str) -> str needs { task.All } {
+    let canonical = base.sure((try files.canonicalize(project)), "the project's path")
+    let node = "dev-${hex_of(canonical)[..12]}"
+    "celld-${hex_of(node)[..6]}-computer-1"
+}
+
+priv fn hex_of(text: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+/// A stand-in for the sandcastle engine on `listener`: healthy, holding one
+/// computer of the running box's (`computer`) and an image builder of
+/// celld's whose celld is gone (its owner's label, as the fork's
+/// krun_build.rs writes it, naming a pid past `pid_max`), and recording
+/// every request it is sent. Ends when its task is cancelled.
+fn engine(listener: net.Listener, computer: str, asked: chan.Queue<str>) needs { task.All } {
+    while listener.accept() is .Some(came) {
+        let conn = base.sure(move came, "a caller")
+        let ask = request(conn)
+        let (status, body) = answer(ask, computer)
+        let _ = asked.send(ask)
+        let _ = try conn.write_all(std.bytes.of_str("HTTP/1.1 $status X\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n$body"))
+        conn.close()
+    }
+}
+
+/// The method and path of the request on `conn`, read whole before it is
+/// answered: a socket closed with bytes it never read resets its peer,
+/// which then may never see the answer (FIN-1146).
+priv fn request(conn: net.Stream) -> str needs { task.All } {
+    let got: Vec<u8> = []
+    let buf = Vec.zeroed_u8(8192)
+    let whole: Option<u64> = .None
+    // bounded: the request, whose end its head says
+    while got.len() < (whole ?? 1 << 20) {
+        let n = conn.read(mut buf) catch { _ => 0 }
+        if n == 0 { break }
+        got.push_bytes(buf[0..n])
+        if whole.is_none() && base.split_once(std.text.from_utf8_lossy(got), "\r\n\r\n") is .Some((head, _)) {
+            whole = .Some(head.len() + 4 + length_of(head))
+        }
+    }
+    let (first, _) = base.split_once(std.text.from_utf8_lossy(got), "\r\n") ?? ("", "")
+    let words = base.words(first)
+    if words.len() < 2 { "" } else { "${words[0]} ${words[1]}" }
+}
+
+/// What the head says of the body's length.
+priv fn length_of(head: str) -> u64 {
+    for line in std.text.lines(head) {
+        if base.split_once(line, ":") is .Some((name, value)) && std.text.eq_ignore_ascii_case(base.trimmed(name), "content-length") {
+            return nums.read_u64(base.trimmed(value)) ?? 0
+        }
+    }
+    0
+}
+
+priv fn answer(ask: str, computer: str) -> (u32, str) {
+    if ask == "GET /v1/health" { return (200, "{}") }
+    if ask == "GET /v1/containers" { return (200, "[{\"name\":\"$computer\"},{\"name\":\"celld-builder\"}]") }
+    if ask == "GET /v1/containers/celld-builder" { return (200, r#"{"name":"celld-builder","labels":{"celld-builder":"4194305-1"}}"#) }
+    if ask.starts_with("POST /v1/containers/") && ask.ends_with("/destroy") { return (200, "{}") }
+    (404, "{}")
+}
+
+/// All an engine was asked so far.
+fn all_of(asked: chan.Queue<str>) -> Vec<str> {
+    let all: Vec<str> = []
+    while asked.try_recv() is .Ok(ask) { all.push(ask) }
+    all
+}
+
+/// The file at `path`, holding `text`, of mode `mode`.
+fn wrote(path: str, text: str, mode: u32) needs { task.All } {
+    base.sure((try files.create_dir_all(base.must(paths.parent(path), "a folder"))), "make a folder")
+    base.sure((try files.write_text(path, text)), "write $path")
+    base.sure((try files.set_mode(path, mode)), "set the mode of $path")
+}
+
+/// A release at `root`: its manifest, and a celld that takes the box's
+/// settings and knows each it relies on (egress_tests.blood).
+fn release(root: str) -> fragment.box.release.Release needs { task.All } {
+    let dir = paths.join(root, "releases/r1")
+    wrote(paths.join(dir, "bin/celld"), r#"#!/bin/sh
+case "$CELLD_KEEP_CONTAINERS" in ""|0|1) ;; *) echo "CELLD_KEEP_CONTAINERS must be 0 or 1" >&2; exit 1;; esac
+case "$CELLD_MEMORY_MB" in "") ;; *[!0-9]*) echo "CELLD_MEMORY_MB: bad" >&2; exit 1;; esac
+case "$CELLD_EGRESS_SERVICES" in *:*) echo celld;; "") echo celld;; *) echo "CELLD_EGRESS_SERVICES: bad" >&2; exit 1;; esac
+"#, 0o755)
+    let manifest = fragment.box.release.Manifest {
+        version: "r1",
+        commit: std.text.repeat("c", 40),
+        arch: "x86_64",
+        schema: "s",
+        celld: "celld",
+        computer_image: .Some("ghcr.io/finitecomputer/fragment-hermes@sha256:${std.text.repeat("b", 64)}"),
+        door_image: .None,
+        trusted_images: [],
+        cli: .None,
+        files: sorted.Map.new(),
+    }
+    wrote(paths.join(dir, fragment.box.release.MANIFEST), std.json.encode(manifest), 0o644)
+    base.sure((try fragment.box.release.Release.at(dir)), "a release")
+}
+
+/// The box's config at `root`, written to its `config.json`: its state, the
+/// stand-in engine, and its identity door on `door_port`; every secret file
+/// it names, owner-only.
+fn config(root: str, door_port: u16) needs { task.All } {
+    for (f, value) in [("provider-secret", "s3cret"), ("model-key", "s3cret"), ("codestore-key.pem", fragment.fakes.codestorage.generate_org_key_pem())] {
+        wrote(paths.join(root, f), value, 0o600)
+    }
+    // two ports free at once: each held until both are read, so never one twice
+    let (one, other) = (port_held(), port_held())
+    let (platform, openbao) = (base.sure((try one.port()), "a port"), base.sure((try other.port()), "a port"))
+    one.close()
+    other.close()
+    let model = r#"{ "provider": "openai", "base_url": "https://models.example.net/v1", "key": "box-model-key", "model": "m", "price": { "input": 0, "output": 0 } }"#
+    wrote(paths.join(root, "config.json"), "{
+      \"state_dir\": \"$root/state\",
+      \"platform_url\": \"https://chat.example.net\",
+      \"fragments\": \"apps.example.net\",
+      \"door\": { \"public_url\": \"https://door.example.net\",
+                 \"provider\": { \"issuer\": \"https://idp.example.ts.net\", \"client_id\": \"c\", \"client_secret_file\": \"$root/provider-secret\" },
+                 \"vouched_domains\": [\"example.com\"] },
+      \"engine\": \"$root/engine.sock\",
+      \"models\": { \"cheap\": $model, \"medium\": $model, \"fallback\": $model, \"vision\": $model },
+      \"model_keys\": { \"box-model-key\": \"$root/model-key\" },
+      \"codestore\": { \"url\": \"http://127.0.0.1:8792\", \"org\": \"fragment-box\", \"key_file\": \"$root/codestore-key.pem\" },
+      \"ports\": { \"platform\": $platform, \"door\": $door_port, \"openbao\": $openbao }
+    }", 0o644)
+}
+
+/// A port of this machine's, held.
+fn port_held() -> net.Listener needs { task.All } {
+    base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a free port")
+}
+
+/// A fresh root for one test, canonical.
+fn root(prefix: str) -> str needs { task.All } {
+    let root = paths.join(os.temp_dir(), "$prefix-${fragment.devstack.random_hex(6)}")
+    base.sure((try files.create_dir_all(root)), "a root")
+    base.sure((try files.canonicalize(root)), "its path")
+}
+
+/// Runs the box at `root` once as a child, for a minute at most, and
+/// answers what it printed, its end last. Rust runs the test again, which
+/// calls `stack.run` and prints "run: refused: …"; the child here is
+/// `fragment-box run` itself, in its release's place, which says why it was
+/// refused on its stderr and exits 1.
+fn child(root: str) -> str needs { task.All } {
+    let at = paths.join(root, "releases/r1/bin/fragment-box")
+    let _ = base.sure((try files.copy(program(), at)), "the program in its release")
+    base.sure((try files.set_mode(at, 0o755)), "one that runs")
+    let ran = base.sure((try proc.Command.new(at).args(["run", "--config", paths.join(root, "config.json")]).output_within(os.secs(60))), "the child runs")
+    let out = ran ?? base.broken("the child ran past a minute")
+    let end = if out.status.code() == .Some(1) { "refused" } else { "ended" }
+    "${std.text.from_utf8_lossy(out.stdout)}run: $end: ${std.text.from_utf8_lossy(out.stderr)}"
+}
+
+/// Where `fragment-box` is, built once a run of the tests: whoever asks
+/// first builds it, and the others wait for it.
+priv fn program() -> str needs { task.All } {
+    let dir = paths.join(os.temp_dir(), "box-tests-${system.parent()}")
+    base.sure((try files.create_dir_all(dir)), "the tests' folder")
+    let at = paths.join(dir, "fragment-box")
+    let lock = base.sure((try files.Open { read: true, append: true, create: true, ..files.how() }.open(paths.join(dir, "lock"))), "a lock")
+    base.sure((try lock.lock()), "locked")
+    if !files.exists(at) {
+        // (a test runs in blood/)
+        let made = base.sure((try proc.Command.new("blood").args(["build", "fragment.box.main", "-o", "$at.new", "--dev"]).output()), "blood runs")
+        if !made.status.success() {
+            base.broken<()>("blood builds fragment-box: ${std.text.from_utf8_lossy(made.stderr)}")
+        }
+        base.sure((try files.rename("$at.new", at)), "in its place")
+    }
+    lock.close()
+    at
+}
+
+/// The box at `root` run once as a child beside the stand-in engine, which
+/// holds `computer`: what the run printed, and what the engine was asked.
+fn run_beside_engine(root: str, computer: str) -> (str, Vec<str>) needs { task.All } {
+    let listener = base.sure((try net.listen_unix(paths.join(root, "engine.sock"))), "the engine's socket")
+    let asked: chan.Queue<str> = chan.Queue.new(1000)
+    let out = scope {
+        let stands_in = fork { engine(listener, computer, asked) }
+        let out = child(root)
+        std.tasks.scope_token().cancel()
+        let _ = std.tasks.Task.join(move stands_in)
+        out
+    }
+    listener.close()
+    let all = all_of(asked)
+    asked.free()
+    (out, all)
+}
+
+fn assert_said(ok: bool, why: str) {
+    if !ok { base.broken<()>(why) }
+}

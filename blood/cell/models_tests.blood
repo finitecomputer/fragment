@@ -1,0 +1,13 @@
+/// What of a model call is reckoned without the runtime:
+/// `blood test cell -k "models:"`.
+namespace fragment.cell.models
+
+test "models: a person is named to a provider by their digest's start" {
+    // sha256, its first eight bytes (python's hashlib, 2026-12-23)
+    assert opaque("npub1a") == "da4f449e11998740"
+    assert opaque("org:org-0011223344556677") == "cc42fb833627042a"
+}
+
+test "models: a body's length is its JSON's bytes" {
+    assert encoded_len(js.parse(r#"{ "b": "é", "a": [1, 2] }"#)?) == r#"{"a":[1,2],"b":"é"}"#.len()
+}

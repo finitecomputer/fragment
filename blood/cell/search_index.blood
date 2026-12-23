@@ -1,0 +1,196 @@
+/// A fragment life's search index (docs/api.md, "A fragment's search"):
+/// one `SearchIndex` Durable Object a life, named by its scope
+/// (`fragment_core::searchable::scope`) and called by that fragment's
+/// supervisor alone (searchable.rs, through `routed::send`), which decides
+/// who reads and writes it, embeds, and forgets. This holds the rows and
+/// answers: each source's sections in chunks, their words (FTS5, by
+/// field) and vectors (`fragment_core::search_index`), and a search's two
+/// legs, fused.
+///
+/// An object of its own, not the supervisor's tables (FIN-310): a search
+/// is synchronous work (about 5 ms at 10k chunks, 65 ms at 100k), which
+/// here holds up only other searches of the same index, never its app;
+/// its storage is its own; and its life's end is one `deleteAll`.
+///
+/// A write is one transaction, so a search sees one revision of a source
+/// or the other. Each index holds the vectors of one space (the
+/// deployment's embeddings): a write in another clears it first, and its
+/// sources are written again by their apps (the supervisor logs it). The
+/// meaning leg reads every chunk's sign code from memory (`Resident`),
+/// read again after a write.
+///
+/// **Its end** (`end`: the life ended, ended.rs) releases its storage
+/// whole, then marks it ended, so a write sent before the end that lands
+/// after it writes nothing.
+///
+/// **Deleted text** leaves every answer in its write's transaction, and the
+/// words index's segments at the next fold (the alarm, `FOLD_AFTER_MS`
+/// after a removal: FTS5 `optimize`). SQLite's freed pages keep its bytes
+/// until reused (DO SQLite refuses `secure_delete` and `VACUUM`), and
+/// Cloudflare's point-in-time recovery keeps 30 days of every object's
+/// history: Paul's call, FIN-310 decision 4.
+namespace fragment.cell.search_index
+
+/// Chunks an index holds before the status says to split it into child
+/// fragments (FIN-310: a search stays under about 15 ms warm).
+pub const CHUNKS_SPLIT: u64 = 25_000
+/// Chunks an index holds at most: a write past it is refused (507).
+pub const CHUNKS_MAX: u64 = 50_000
+
+/// A source, whole, as the supervisor sends it: its chunks embedded
+/// (`vector`, base64 of a held vector's code then its int8, or none:
+/// a hash this index holds, or a deployment that embeds nothing).
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Write {
+    pub source: str,
+    pub revision: str,
+    pub replaces: Option<str>,
+    pub title: str,
+    pub at: Option<str>,
+    pub fields: sorted.Map<str, str>,
+    /// The space its vectors are in; none, the deployment embeds nothing.
+    pub space: Option<fragment.proto.search.Space>,
+    pub sections: Vec<WriteSection>,
+    /// Its writer's fence (`engine::admits`), if it sends one.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub fence: Option<u64>,
+}
+
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct WriteSection {
+    pub id: str,
+    pub heading: Option<str>,
+    pub context: Vec<str>,
+    pub at: Option<str>,
+    pub location: Option<fragment.proto.search.Location>,
+    pub chunks: Vec<WriteChunk>,
+}
+
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct WriteChunk {
+    pub body: str,
+    pub hash: str,
+    pub vector: Option<str>,
+}
+
+/// A held vector as a write carries it.
+pub fn held_b64(h: fragment.core.search_index.Held) -> str {
+    let bytes: Vec<u8> = seq.joined(h.code, h.q.map({ x => x.to_u8() }))
+    base64.encode(bytes)
+}
+
+/// What a write came to.
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum Wrote {
+    /// Written (`written` false: that revision was its already), in
+    /// `chunks`; `cleared`, the index held another space's and was
+    /// emptied first.
+    Written { written: bool, chunks: u64, cleared: bool },
+    /// `replaces` is not the source's revision now. Here and below,
+    /// `cleared` as above: a clear comes first, so a refused write may
+    /// follow one, and its writer is told so it writes every source again.
+    Conflict {
+        current: Option<str>,
+        @std.Json(default: true)
+        @shape.Serde(default: true)
+        cleared: bool,
+    },
+    /// A chunk sent without its vector is one the index no longer holds
+    /// (a write in between took it): sent again, embedded.
+    MissingVectors {
+        @std.Json(default: true)
+        @shape.Serde(default: true)
+        cleared: bool,
+    },
+    /// Past `max` (`CHUNKS_MAX`, or a test fleet's lower), with `chunks`
+    /// held.
+    Full {
+        chunks: u64,
+        max: u64,
+        @std.Json(default: true)
+        @shape.Serde(default: true)
+        cleared: bool,
+    },
+    /// Its writer's fence is below `fence`, the source's: nothing is
+    /// written (a newer write or delete of it was taken).
+    Fenced { fence: u64 },
+    /// Its life ended: nothing is written.
+    Ended,
+}
+
+@derive(shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Ask {
+    pub q: str,
+    pub limit: u64,
+    /// `hybrid`, `lexical` or `semantic`, as the supervisor resolved it.
+    pub mode: fragment.proto.search.Mode,
+    pub fields: sorted.Map<str, str>,
+    pub after: Option<str>,
+    pub before: Option<str>,
+    /// The question's float32 vector, base64, in `space`.
+    pub vector: Option<str>,
+    pub space: Option<fragment.proto.search.Space>,
+    /// Whether to say what it knows of the question's words, for a
+    /// question across fragments (`wire::WordStats`).
+    @shape.Serde(default: true, omit_empty: true)
+    pub words: bool,
+}
+
+impl std.Json for Ask {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("q", x.q)
+        o.field("limit", x.limit)
+        o.field("mode", x.mode)
+        o.field("fields", x.fields)
+        o.field("after", x.after)
+        o.field("before", x.before)
+        o.field("vector", x.vector)
+        o.field("space", x.space)
+        o.field_if(x.words, "words", x.words)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Ask.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Ask {
+            q: f.need("q")?,
+            limit: f.need("limit")?,
+            mode: f.need("mode")?,
+            fields: f.need("fields")?,
+            after: f.or("after", .None)?,
+            before: f.or("before", .None)?,
+            vector: f.or("vector", .None)?,
+            space: f.or("space", .None)?,
+            words: f.or("words", std.Default.default())?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Ask")
+    }
+}
+
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Page {
+    pub after: str,
+    pub limit: u64,
+}
+
+// The object: a Wasm module of its own in the cell's Worker (lib.rs,
+// "One Worker, several Wasm modules"), which the cell's own holds none of.

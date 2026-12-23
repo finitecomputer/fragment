@@ -1,0 +1,357 @@
+/// The streams of a child: `ChildStdin`, `ChildStdout`, their lines, and a
+/// whole run that a stop or a limit ends.
+namespace child
+
+/// One end of a pipe, whose other end a child has.
+pub struct Pipe {
+    fd: std.os.Fd,
+}
+
+priv fn Pipe.raw(p: Pipe) -> i32 {
+    p.fd.borrow().raw_fd()
+}
+
+fn drop_pipe(move p: Option<Pipe>) needs { task.All } {
+    match move p {
+        .Some(pipe) => pipe.close(),
+        .None => {}
+    }
+}
+
+/// `drop(pipe)`: the child reads the end.
+pub fn Pipe.close(move p: Pipe) needs { task.All } {
+    let Pipe { fd } = move p
+    std.os.close_quiet(move fd)
+}
+
+/// What is there now, 0 at its end; `WouldBlock` when nothing is.
+pub fn Pipe.try_read(p: Pipe, mut buf: [u8]) -> u64 needs { task.All } fails { os.Error } {
+    loop {
+        match (try std.os.Libc.read(p.raw(), mut buf)) {
+            .Ok(n) => return n.to_u64(),
+            .Err(std.os.Errno { code }) => if code != std.os.EINTR {
+                fail os.of(code)
+            }
+        }
+    }
+}
+
+/// `read` in a `select`.
+pub fn Pipe.poll_read(p: Pipe, mut w: task.Wait, mut buf: [u8]) -> Option<Result<u64, os.Error>> needs { task.All } {
+    match (try p.try_read(mut buf)) {
+        .Ok(n) => .Some(.Ok(n)),
+        .Err(e) => if e.kind is .WouldBlock {
+            w.readable(p.raw())
+            .None
+        } else {
+            .Some(.Err(e))
+        }
+    }
+}
+
+/// `read(&mut buf).await`: 0 at its end.
+pub fn Pipe.read(p: Pipe, mut buf: [u8]) -> u64 needs { task.All } fails { os.Error } {
+    loop {
+        match (try p.try_read(mut buf)) {
+            .Ok(n) => return n,
+            .Err(e) => if !(e.kind is .WouldBlock) {
+                fail e
+            }
+        }
+        net.ready(p.raw(), false, clock.NEVER)?
+    }
+}
+
+/// What goes in at once, maybe none of it (`WouldBlock`); `BrokenPipe` when
+/// the child has gone or closed its end.
+pub fn Pipe.try_write(p: Pipe, bytes: [u8]) -> u64 needs { task.All } fails { os.Error } {
+    loop {
+        match (try std.os.Libc.write(p.raw(), bytes)) {
+            .Ok(n) => return n.to_u64(),
+            .Err(std.os.Errno { code }) => if code != std.os.EINTR {
+                fail os.of(code)
+            }
+        }
+    }
+}
+
+/// `write_all(bytes).await`.
+pub fn Pipe.write_all(p: Pipe, bytes: [u8]) needs { task.All } fails { os.Error } {
+    p.write_by(bytes, clock.NEVER)?
+}
+
+/// `timeout(…, write_all(bytes))`: `TimedOut` when the child had not taken
+/// it all by then.
+pub fn Pipe.write_by(p: Pipe, bytes: [u8], until: u64) needs { task.All } fails { os.Error } {
+    let at = 0u64
+    while at < bytes.len() {
+        match (try p.try_write(bytes[at..bytes.len()])) {
+            .Ok(n) => at += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    fail e
+                }
+                net.ready(p.raw(), true, until)?
+            }
+        }
+    }
+}
+
+/// `BufReader::new(stdout).lines()`: a reader that hands on whole lines.
+pub struct Lines {
+    pipe: Pipe,
+    /// Read, and not handed on yet from `at` on; no line ends before
+    /// `looked`.
+    kept: Vec<u8>,
+    at: u64,
+    looked: u64,
+    ended: bool,
+    why: Option<os.Error>,
+}
+
+/// Its lines, each `max` bytes at most: a longer one is cut there and its
+/// rest comes as the next (`std.u64.MAX` for no bound, as in Rust).
+pub fn Pipe.lines(move p: Pipe) -> Lines {
+    Lines { pipe: move p, kept: [], at: 0, looked: 0, ended: false, why: .None }
+}
+
+/// `lines.next_line()` in a `select`: `.Some(.None)` at the end, which is
+/// also the first line that is no text and a read that fails (`failed`
+/// says so). A line comes without its `\n` and a `\r` before that; the last
+/// needs none.
+pub fn Lines.poll(mut l: Lines, max: u64, mut w: task.Wait) -> Option<Option<str>> needs { task.All } {
+    let buf: Vec<u8> = []
+    loop {
+        if l.whole(max) is .Some(line) {
+            return .Some(line)
+        }
+        if buf.is_empty() {
+            buf = Vec.filled<u8>(READ_BYTES, 0)
+        }
+        match l.pipe.poll_read(mut w, mut buf) {
+            .None => return .None,
+            .Some(.Ok(n)) => {
+                l.kept.push_bytes(buf[0..n])
+                l.ended = n == 0
+            }
+            .Some(.Err(e)) => {
+                l.ended = true
+                l.kept = []
+                l.at = 0
+                l.why = .Some(e)
+            }
+        }
+    }
+}
+
+priv const READ_BYTES: u64 = 8192
+
+/// The next line, once it is all there: `.Some(.None)` when none comes any
+/// more.
+priv fn Lines.whole(mut l: Lines, max: u64) -> Option<Option<str>> {
+    let have = l.kept.len()
+    let from = l.at
+    // (`have` when there is none)
+    let end = std.bytes.find_byte(l.kept, l.looked, have, 10)
+    let found = end < have
+    let cut = end - from > max
+    if !found && !cut && !l.ended {
+        l.looked = have
+        return .None
+    }
+    if from == have {
+        // only once it has ended
+        return .Some(.None)
+    }
+    let next = if found { end + 1 } else { end }
+    if cut {
+        end = std.num.max(whole_chars(l.kept[from..from + max]), 1) + from
+        next = end
+    } else if found && end > from && l.kept[end - 1] == 13 {
+        end -= 1
+    }
+    let line = try std.text.from_utf8_slice(l.kept[from..end])
+    l.pass(next)
+    if line is .Ok(text) {
+        return .Some(.Some(text))
+    }
+    l.pass(l.kept.len())
+    l.ended = true
+    l.why = .Some(os.error(.InvalidData, "stream did not contain valid UTF-8"))
+    .Some(.None)
+}
+
+/// `line` up to `to` has been handed on.
+priv fn Lines.pass(mut l: Lines, to: u64) {
+    l.at = to
+    if to == l.kept.len() {
+        l.kept = []
+        l.at = 0
+    } else if to >= KEEP_BYTES {
+        let rest: Vec<u8> = []
+        rest.push_bytes(l.kept[to..l.kept.len()])
+        l.kept = rest
+        l.at = 0
+    }
+    l.looked = l.at
+}
+
+priv const KEEP_BYTES: u64 = 65_536
+
+/// Where the last whole character of `b` ends, when more was cut off.
+priv fn whole_chars(b: [u8]) -> u64 {
+    let end = b.len()
+    // back over one that only began: at most its first three bytes
+    for back in 1..std.num.min(end, 3) + 1 {
+        let c = b[end - back]
+        if c & 0xc0 != 0x80 {
+            let long: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { 1 }
+            return if long > back { end - back } else { end }
+        }
+    }
+    end
+}
+
+/// `lines.next_line().await`: none at the end, or when this task is
+/// cancelled.
+pub fn Lines.next(mut l: Lines, max: u64) -> Option<str> needs { task.All } {
+    match task.select({ mut w => l.poll(max, mut w) }) {
+        .Some(got) => got,
+        .None => .None,
+    }
+}
+
+/// `next_line()`'s error, when one ended the lines.
+pub fn Lines.failed(l: Lines) -> Option<os.Error> {
+    l.why.clone()
+}
+
+pub fn Lines.close(move l: Lines) needs { task.All } {
+    let Lines { pipe, .. } = move l
+    pipe.close()
+}
+
+/// `timeout(…, cmd.kill_on_drop(true).output())`: none when it had not
+/// ended by `until` (`clock.NEVER` for no limit) or this task is cancelled,
+/// and it is killed then. A stream the command has no word for: its input
+/// is empty, the others are read.
+pub fn output(c: proc.Command, until: u64) -> Option<proc.Output> needs { task.All } fails { os.Error } {
+    let (input, _, _) = c.streams()
+    let quiet = if input is .None { c.clone().stdin(.Null) } else { c.clone() }
+    let kid = start(quiet, reading(c))?
+    ran(move kid, [], until)?
+}
+
+/// `stdin.write_all(input)`, `drop(stdin)` and `wait_with_output()`, at the
+/// same time: a child that ends without reading it all is no error, as
+/// `Command::output` has it. With `until` as in `output`.
+pub fn output_of(c: proc.Command, input: [u8], until: u64) -> Option<proc.Output> needs { task.All } fails { os.Error } {
+    let how = reading(c)
+    how.stdin = true
+    let kid = start(c, how)?
+    ran(move kid, input, until)?
+}
+
+priv fn reading(c: proc.Command) -> How {
+    let (_, out, err) = c.streams()
+    How { stdout: out is .None, stderr: err is .None }
+}
+
+priv fn ran(move kid: Child, input: [u8], until: u64) -> Option<proc.Output> needs { task.All } fails { os.Error } {
+    let run = Run { stdin: kid.take_stdin(), out: kid.take_stdout(), err: kid.take_stderr(), stdout: [], stderr: [] }
+    let went = try run.streams(input, until)
+    let Run { stdin, out, err, stdout, stderr } = move run
+    drop_pipe(move stdin)
+    drop_pipe(move out)
+    drop_pipe(move err)
+    let status: Option<proc.Status> = if went is .Ok(true) { kid.wait_until(until) } else { .None }
+    if status is .None {
+        kid.signal(KILL)
+    }
+    kid.free()
+    let _ = went?
+    if status is .Some(s) {
+        .Some(proc.Output { status: s, stdout, stderr })
+    } else {
+        .None
+    }
+}
+
+/// A child's streams, each none once it is done with, and what they said.
+struct Run {
+    stdin: Option<Pipe>,
+    out: Option<Pipe>,
+    err: Option<Pipe>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// All of `input` in and both outputs to their ends: false when `until` or
+/// a stop came first.
+priv fn Run.streams(mut r: Run, input: [u8], until: u64) -> bool needs { task.All } fails { os.Error } {
+    let buf = Vec.filled<u8>(65_536, 0)
+    let sent = 0u64
+    loop {
+        let fds: Vec<(i32, bool)> = []
+        let done = true
+        if r.stdin is .Some(p) {
+            done = false
+            if sent == input.len() {
+                // nothing more for it
+            } else {
+                match (try p.try_write(input[sent..input.len()])) {
+                    .Ok(n) => {
+                        sent += n
+                        fds.push((p.raw(), true))
+                    }
+                    .Err(e) => if e.kind is .WouldBlock {
+                        fds.push((p.raw(), true))
+                    } else if e.kind is .BrokenPipe {
+                        // it wants no more
+                        sent = input.len()
+                    } else {
+                        fail e
+                    }
+                }
+            }
+        }
+        if !done && sent == input.len() {
+            drop_pipe(std.mem.replace(mut r.stdin, .None))
+        }
+        let out_over = hears(r.out, mut buf, mut r.stdout, mut fds)?
+        if out_over {
+            drop_pipe(std.mem.replace(mut r.out, .None))
+        }
+        let err_over = hears(r.err, mut buf, mut r.stderr, mut fds)?
+        if err_over {
+            drop_pipe(std.mem.replace(mut r.err, .None))
+        }
+        if r.stdin is .None && r.out is .None && r.err is .None {
+            return true
+        }
+        if !(task.any_ready(fds, until) is .Ready) {
+            return false
+        }
+    }
+}
+
+/// One read of a child's output: whether that was its end. Else its file is
+/// one to wait for.
+priv fn hears(p: Option<Pipe>, mut buf: Vec<u8>, mut into: Vec<u8>, mut fds: Vec<(i32, bool)>) -> bool needs { task.All } fails { os.Error } {
+    let .Some(pipe) = p else {
+        return false
+    }
+    match (try pipe.try_read(mut buf)) {
+        .Ok(n) => {
+            if n == 0 {
+                return true
+            }
+            into.push_bytes(buf[0..n])
+        }
+        .Err(e) => if !(e.kind is .WouldBlock) {
+            fail e
+        }
+    }
+    fds.push((pipe.raw(), false))
+    false
+}

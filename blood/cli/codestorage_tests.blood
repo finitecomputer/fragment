@@ -1,0 +1,193 @@
+namespace fragment.cli.codestorage
+
+priv fn cs_for(mock: fragment.fakes.codestorage.CodeStorage, repo: str) -> CodeStorage needs { fcli.All } fails { CsError } {
+    let host = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+    CodeStorage.connect(host, repo, Wants.Write)?
+}
+
+priv fn author() -> Author {
+    Author.writer("deadbeef")
+}
+
+priv fn upsert(path: str, bytes: [u8]) -> Change {
+    Change.Upsert { path: base.sure((try fragment.proto.RepoPath.parse(path)), "a repo path"), bytes: bytes.to_vec() }
+}
+
+/// The idempotency triple on the raw commit path, per the engineering
+/// style: success, replay-same-parent, conflicting-parent.
+test "commit triple success replay conflict" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("base.txt", b"base".to_vec())])
+            let cs = cs_for(mock, "t--k3x9")?
+            let head0 = base.must(cs.branch_head(MAIN)?, "a head")
+
+            // 1. success: expected parent matches -> new tip, old content kept
+            let tip1 = cs.commit(.Some(head0.clone()), "one", author(), [upsert("a.txt", b"A")])?
+            assert tip1 != head0
+            assert cs.read_file("base.txt", MAIN)? == b"base"
+
+            // 2. replay-same-parent: retrying with the SAME expected parent
+            //    after our own commit moved the tip is a 409 — the server saw
+            //    a different current tip (our own commit). A duplicate commit
+            //    is impossible; the caller converges by re-diffing.
+            let err = base.refusal((try cs.commit(.Some(head0), "one-again", author(), [upsert("a.txt", b"A")])))
+            assert (err is .CasRejected { .. }) // got: {err}
+            assert base.must(cs.branch_head(MAIN)?, "a head") == tip1 // replay committed nothing
+
+            // 3. conflicting-parent: a competitor's tip makes our stale
+            //    expected parent wrong — same rejection, distinct cause
+            let tip2 = cs.commit(.Some(tip1.clone()), "competitor", author(), [upsert("b.txt", b"B")])?
+            let err = base.refusal((try cs.commit(.Some(tip1), "ours", author(), [upsert("a.txt", b"A2")])))
+            assert (err is .CasRejected { .. }) // got: {err}
+            assert base.must(cs.branch_head(MAIN)?, "a head") == tip2
+
+            // 4. landing on the fresh tip works (the bounded-retry behavior)
+            let tip3 = cs.commit(.Some(tip2.clone()), "ours", author(), [upsert("a.txt", b"A2")])?
+            assert cs.read_file("a.txt", MAIN)? == b"A2"
+            assert cs.read_file("b.txt", MAIN)? == b"B"
+            assert tip3 != tip2
+        })
+    }
+}
+
+/// Goal: a commit pack that landed but lost its answer is not sent
+/// again. Method: the fake applies the next pack and drops its answer;
+/// the client reports an unknown outcome after exactly one pack, and
+/// the commit is on the branch.
+test "a commit whose answer is lost is not resent" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("base.txt", b"base".to_vec())])
+            let cs = cs_for(mock, "t--k3x9")?
+            let head0 = base.must(cs.branch_head(MAIN)?, "a head")
+            mock.drop_commit_answers("t--k3x9", 1)
+            let err = base.refusal((try cs.commit(.Some(head0.clone()), "one", author(), [upsert("a.txt", b"A")])))
+            assert (err is .OutcomeUnknown(_)) // got: {err}
+            assert mock.commit_pack_count() == 1 // sent once
+            assert base.must(cs.branch_head(MAIN)?, "a head") != head0 // and it landed
+            assert cs.read_file("a.txt", MAIN)? == b"A"
+        })
+    }
+}
+
+test "commit deletes and oversized chunking" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("small.txt", b"s".to_vec())])
+            let cs = cs_for(mock, "t--k3x9")?
+            let head = base.must(cs.branch_head(MAIN)?, "a head")
+            // a body bigger than one 4 MiB chunk exercises the chunker
+            let big = seq.repeat(7u8, fragment.core.codestorage.CHUNK_MAX + 1024)
+            let tip = cs
+                .commit(.Some(head), "big", author(), [upsert("huge.bin", big), Change.Delete { path: fragment.proto.RepoPath.parse("small.txt")? }])?
+            assert !tip.is_empty()
+            assert cs.read_file("huge.bin", MAIN)?.len() == fragment.core.codestorage.CHUNK_MAX + 1024
+            assert (try cs.read_file("small.txt", MAIN)).is_err() // deleted remotely
+        })
+    }
+}
+
+test "list files paginates" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock => // page_size = 2 in the mock
+            let files: Vec<(str, Vec<u8>)> = [n for n in 0..5].map({ i => ("f$i.txt", seq.repeat(7u8, i + 1)) })
+            mock.seed_repo("t--k3x9", files)
+            let cs = cs_for(mock, "t--k3x9")?
+            let listed = cs.list_files(MAIN)?
+            assert listed.refused.is_empty()
+            let listed = listed.entries
+            let paths: Vec<str> = listed.map({ f => f.path.as_str() })
+            paths.sort()
+            assert paths == ["f0.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt"]
+            assert base.must(seq.find(listed, { f => f.path.as_str() == "f3.txt" }), "f3.txt").size == 4
+            assert listed.all({ f => fragment.core.codestorage.is_sha(f.last_commit_sha) }) // every entry names its commit
+        })
+    }
+}
+
+test "first commit creates branch without expected" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            let cs = cs_for(mock, "fresh--k3x9")?; // a repo with no branches at all
+            assert cs.branch_head(MAIN)?.is_none()
+            let tip = cs.commit(.None, "root", author(), [upsert("root.txt", b"r")])?
+            assert base.must(cs.branch_head(MAIN)?, "a head") == tip
+            assert cs.read_file("root.txt", MAIN)? == b"r"
+        })
+    }
+}
+
+test "rollback flow" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("v1.txt", b"1".to_vec())])
+            let cs = cs_for(mock, "t--k3x9")?
+            // live at main's second commit, where a deploy leaves it (the
+            // platform moves live: POST …/deploy)
+            let tip1 = base.must(cs.branch_head(MAIN)?, "a head")
+            let live2 = cs.commit(.Some(tip1.clone()), "v2", author(), [upsert("v2.txt", b"2")])?
+            mock.set_branch("t--k3x9", LIVE, live2)
+            // rollback: restore live to tip1 (an ancestor) with CAS on live
+            let restored = cs.restore_live(tip1, live2, "rollback", author())?
+            assert restored != live2
+            assert base.must(cs.branch_head(LIVE)?, "a head") == restored
+            // rollback to something not in history -> 412
+            let fake = std.text.repeat("f", 40)
+            let err = base.refusal((try cs.restore_live(fake, restored, "bad", author())))
+            assert (err is .Precondition(_)) // got: {err}
+            // deploy history: live's commits, newest first
+            let history = cs.list_commits(LIVE, 10)?
+            assert !history.is_empty()
+            assert history[0].sha == restored
+        })
+    }
+}
+
+test "a rollback with a stale expected live is cas rejected" {
+    provide { fcli.Host } {
+        // live moved since the SHA the rollback read -> 409 target_moved,
+        // nothing applied
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("v1.txt", b"1".to_vec())])
+            let cs = cs_for(mock, "t--k3x9")?
+            let tip1 = base.must(cs.branch_head(MAIN)?, "a head")
+            let tip2 = cs.commit(.Some(tip1.clone()), "v2", author(), [upsert("v2.txt", b"2")])?
+            mock.set_branch("t--k3x9", LIVE, tip2)
+            let err = base.refusal((try cs.restore_live(tip1, tip1, "rollback", author())))
+            assert (err is .CasRejected { .. }) // got: {err}
+            assert base.must(cs.branch_head(LIVE)?, "a head") == tip2
+        })
+    }
+}
+
+/// Goal: a held client mints again when its token nears its expiry or
+/// has served its reuse (one token while it lasts, and a new one after
+/// a refusal: watch's a_refused_token_is_minted_again_by_the_next_pass).
+/// Method: count the fake's storage-token route across gets, with a
+/// lifetime shorter than the margin, and with a token a minute old.
+test "a held client mints again only near expiry or when refused" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a", b"1".to_vec())])
+            fragment.cli.mockcs.serving(fragment.cli.mockcs.with_token_ttl(TOKEN_REMINT_BEFORE_EXPIRY_MS / 1000 / 2), { short =>
+                short.seed_repo("t--k3x9", [("a", b"1".to_vec())])
+                let host = fragment.cli.api.Client.new(short.url, fragment.cli.auth.fixed(7))
+                let held = Held.new("t--k3x9", Wants.Write)
+                assert held.get(host)?.branch_head(MAIN)?.is_some()
+                assert held.get(host)?.branch_head(MAIN)?.is_some()
+                assert short.take_requests("").get("GET storage-token") == .Some(2) // a token inside the margin is minted again
+            })
+
+            // a token a minute old is minted again, though it has long left:
+            // a removed editor's watcher pushes for at most that long
+            let host = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+            let held = Held.new("t--k3x9", Wants.Write)
+            assert held.get(host)?.branch_head(MAIN)?.is_some()
+            let connected = base.must(held.client, "connected")
+            held.client = .Some(CodeStorage { minted_at_ms: connected.minted_at_ms - TOKEN_REUSE_MAX_MS, ..connected })
+            assert held.get(host)?.branch_head(MAIN)?.is_some()
+            assert mock.take_requests("").get("GET storage-token") == .Some(2) // a token past its reuse is minted again
+        })
+    }
+}

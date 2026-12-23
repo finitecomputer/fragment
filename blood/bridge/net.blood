@@ -1,0 +1,199 @@
+/// The plumbing every side of the bridge shares: a server's answers, a
+/// WebSocket upgrade from a request, a WebSocket client, and the jittered
+/// backoff every reconnect waits (lesson 5). Plain TCP only:
+/// the guest reaches the platform's hosts over HTTP, and the computer's
+/// intercepts do the rest (docs/computers.md).
+namespace fragment.bridge.net
+
+/// The frame bounds every socket keeps.
+pub fn ws_config() -> wsock.Limits {
+    wsock.Limits { message_bytes: fragment.bridge.limits.FRAME_MAX_BYTES, frame_bytes: fragment.bridge.limits.FRAME_MAX_BYTES }
+}
+
+/// A plain answer.
+pub fn respond(status: u16, content_type: str, body: str) -> http.Response {
+    http.respond(status, content_type, std.bytes.of_str(body))
+}
+
+pub fn json_answer(status: u16, value: std.json.Value) -> http.Response {
+    respond(status, "application/json", value.encode())
+}
+
+/// `{error, message}`, as the platform answers a refusal.
+pub fn refusal(status: u16, error: str, message: str) -> http.Response {
+    json_answer(status, js.obj([("error", js.of(error)), ("message", js.of(message))]))
+}
+
+/// Whether a request asks to become a WebSocket.
+pub fn is_upgrade(req: http.Request) -> bool {
+    header_has(req, "connection", "upgrade") && header_has(req, "upgrade", "websocket")
+}
+
+priv fn header_has(req: http.Request, name: str, want: str) -> bool {
+    (req.header(name) ?? "").split(",").any({ p => std.text.eq_ignore_ascii_case(base.trim(p), want) })
+}
+
+/// Accepts a WebSocket upgrade: the socket, its 101 sent. None when the
+/// request is no upgrade. The handler answers `http.sent()` after either
+/// it took the socket.
+pub fn accept_ws(mut call: http.Call) -> Option<wsock.Socket> needs { bridge.All } {
+    if !is_upgrade(call.request) || call.request.header("sec-websocket-key").is_none() {
+        return .None
+    }
+    match move wsock.accept(mut call, http.headers(), ws_config()) {
+        .Some(ws) => .Some(move ws),
+        .None => {
+            fragment.bridge.log.event("ws.upgrade_failed", js.obj([("error", js.text("the connection went"))]))
+            .None
+        }
+    }
+}
+
+/// A base URL's parts: `http://host[:port][/prefix]`.
+@derive(Eq)
+pub struct Base {
+    pub host: str,
+    pub port: u16,
+    pub prefix: str,
+}
+
+pub fn Base.parse(url: str) -> Base fails { base.Oops } {
+    let rest = ((try url.strip_prefix("http://")).ok() ?? fail base.oops("$url: only http:// is spoken here (the computer's intercepts add TLS)"))
+    let (authority, prefix) = match (try rest.find("/")).ok() {
+        .Some(i) => (rest[..i].clone(), base.trim_end(rest[i..], "/")),
+        .None => (rest.clone(), ""),
+    }
+    let (host, port) = match base.rsplit_once(authority, ":") {
+        .Some((h, p)) => (h, ints.u16_radix(p, 10) catch { _ => fail base.oops("$url: a bad port") }),
+        .None => (authority.clone(), 80u16),
+    }
+    if host.is_empty() {
+        fail base.oops("$url: no host")
+    }
+    Base { host: "$host", port, prefix: "$prefix" }
+}
+
+/// The `Host` header for it.
+pub fn Base.authority(me: Base) -> str {
+    if me.port == 80 {
+        me.host.clone()
+    } else {
+        "${me.host}:${me.port}"
+    }
+}
+
+pub fn Base.url(me: Base, path: str) -> str {
+    assert path.starts_with("/") // paths are absolute: {path}
+    "http://${me.authority()}${me.prefix}$path"
+}
+
+/// Why a WebSocket did not open.
+@derive(Eq)
+pub enum WsError {
+    /// The platform answered the upgrade with this 4xx: it does not serve
+    /// the route (one before it), or not to this caller. Asking again
+    /// changes nothing.
+    Refused { status: u16, why: str },
+    /// Anything else (unreached, a 5xx, no answer in time): asking again
+    /// may pass.
+    Failed(str),
+}
+
+impl Show for WsError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Refused { why, .. } | .Failed(why) => out.push(why),
+        }
+    }
+}
+
+/// Opens a WebSocket client to `base` + `path`, with `headers`.
+pub fn connect_ws(at: Base, path: str, headers: [(str, str)]) -> wsock.Socket needs { bridge.All } fails { base.Oops } {
+    open_ws(at, path, headers) catch { e => fail base.oops("$e") }
+}
+
+/// `connect_ws`, saying why it did not open.
+pub fn open_ws(at: Base, path: str, headers: [(str, str)]) -> wsock.Socket needs { bridge.All } fails { WsError } {
+    let url = "ws://${base.last_part(at.url(path), "http://")}"
+    let more = http.headers()
+    for (name, value) in headers {
+        // `HeaderValue::from_str`: visible ASCII, spaces and tabs
+        if !std.bytes.of_str(value).all({ b => (b >= 32 && b < 127) || b == 9 }) {
+            fail WsError.Failed("a header value that is not text")
+        }
+        more.set(name, value)
+    }
+    let until = clock.after(os.ms(fragment.bridge.limits.WS_OPEN_TIMEOUT_MS))
+    let tcp = net.connect(at.host, at.port, until) catch { e =>
+        // the platform unreached: counted for its next read of the view
+        fail unreached(url, "$e", until)
+    }
+    wsock.connect_over(move tcp, url, more, ws_config(), until) catch { e =>
+        match e {
+            .Refused { status, .. } if status >= 400 && status < 500 => fail WsError.Refused { status, why: "$url: $e" },
+            _ => {
+                if clock.now() >= until { fail unreached(url, "$e", until) }
+                fail WsError.Failed("$url: $e")
+            }
+        }
+    }
+}
+
+/// The platform unreached: counted for its next read of the view.
+priv fn unreached(url: str, e: str, until: u64) -> WsError needs { bridge.All } {
+    let why = if clock.now() >= until { "$url: no answer in ${fragment.bridge.limits.WS_OPEN_TIMEOUT_MS} ms" } else { "$url: $e" }
+    fragment.bridge.reach.failed(why)
+    WsError.Failed(why)
+}
+
+/// Waits until `stop` is true (or this task is cancelled). In a `select`,
+/// `stop.is(true, w)` says the same.
+pub fn stopped(stop: chan.Watch<bool>) needs { bridge.All } {
+    let _ = stop.wait_for({ s => s })
+}
+
+/// A number from the clock and a counter, for jitter (not for secrets).
+pub fn jitter_seed() -> u64 needs { bridge.All } {
+    let n = bridge.look({ s => s.jitter.fetch_add(0x9e37_79b9_7f4a_7c15u64, .Relaxed) })
+    let t = (try ints.u64(os.now_ns())).ok() ?? 0
+    let x = n ^ t ^ os.pid().to_u64().rotate_left(32)
+    // xorshift64*
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+}
+
+/// The waits between reconnects: doubling from `RECONNECT_MS_MIN` to
+/// `RECONNECT_MS_MAX`, each a uniform 0.5–1.5 of the step (lesson 5).
+pub struct Backoff {
+    priv step_ms: u64,
+}
+
+impl std.Default for Backoff {
+    fn default() -> Backoff {
+        Backoff { step_ms: fragment.bridge.limits.RECONNECT_MS_MIN }
+    }
+}
+
+/// The next wait, in ms.
+pub fn Backoff.next_ms(mut me: Backoff) -> u64 needs { bridge.All } {
+    let step = me.step_ms
+    me.step_ms = std.num.min((me.step_ms * 2), fragment.bridge.limits.RECONNECT_MS_MAX)
+    let wait = step / 2 + jitter_seed() % (step + 1)
+    assert wait >= step / 2 && wait <= step + step / 2 // a wait stays within its jitter
+    wait
+}
+
+/// A connection held: the next failure waits the least again.
+pub fn Backoff.reset(mut me: Backoff) {
+    me.step_ms = fragment.bridge.limits.RECONNECT_MS_MIN
+}
+
+/// Waits its next wait: false once the bridge stops.
+pub fn Backoff.wait(mut me: Backoff, stop: chan.Watch<bool>) -> bool needs { bridge.All } {
+    let until = clock.after(os.ms(me.next_ms()))
+    task.select({ mut w =>
+        if stop.is(true, w) { .Some(false) } else if w.at(until) { .Some(true) } else { .None }
+    }) ?? false
+}

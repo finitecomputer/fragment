@@ -1,0 +1,7 @@
+/// The machine as Rust's std shows it: files, processes and clocks, with
+/// Rust's names, order of steps and error words, over Blood's std.os.
+/// `needs { os.All }` in a function, `provide { os.Host }` in a root.
+Package { name: "fragment.os", deps: [Dep { name: "fragment.base", source: .Path { path: "../base" } }], ffi: Ffi { symbols: ["getenv", "chmod", "lchown", "chown", "fchown", "flock", "readlink", "mkfifo", "geteuid", "close", "openat", "readlinkat", "fstat", "unlinkat", "mkdirat", "renameat", "fchownat", "posix_spawn_file_actions_addchdir_np", "getgid", "getppid", "os_*"],
+    // not `common`: the cell depends on this package through core, and its
+    // Wasm starts no children
+    macos: Link { c_sources: ["c/child.c", "c/system.c"] }, linux: Link { c_sources: ["c/child.c", "c/system.c"] } } }

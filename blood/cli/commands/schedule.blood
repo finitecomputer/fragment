@@ -1,0 +1,122 @@
+/// Scheduled records and routines. Each command's flags and its help, which `clap` prints
+/// (`commands/all.blood` has the list), and what the CLI reads of them.
+namespace commands
+
+pub enum ScheduleCmd {
+    Add(ScheduleAddArgs),
+    Edit { args: Vec<str>, cron: Option<str>, channel: Option<str>, record: Option<str>, routine: Option<str>, chat: Option<str>, new_chat: Option<str>, home: bool },
+    List { fragment: Option<str> },
+    Fire { args: Vec<str>, force: bool },
+    Rm { args: Vec<str> },
+    Pause { args: Vec<str> },
+    Resume { args: Vec<str> },
+}
+
+/// The command named, with what it was given.
+pub fn ScheduleCmd.read(of: (str, clap.Matches)) -> ScheduleCmd {
+    let (name, m) = of
+    match name {
+        "add" => .Add(ScheduleAddArgs.read(m)),
+        "edit" => .Edit { args: m.all("args"), cron: m.maybe("cron"), channel: m.maybe("channel"), record: m.maybe("record"), routine: m.maybe("routine"), chat: m.maybe("chat"), new_chat: m.maybe("new_chat"), home: m.flag("home") },
+        "list" => .List { fragment: m.maybe("fragment") },
+        "fire" => .Fire { args: m.all("args"), force: m.flag("force") },
+        "rm" => .Rm { args: m.all("args") },
+        "pause" => .Pause { args: m.all("args") },
+        "resume" => .Resume { args: m.all("args") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+pub struct ScheduleAddArgs {
+    pub fragment: Option<str>,
+    pub cron: str,
+    pub channel: Option<str>,
+    pub record: Option<str>,
+    pub routine: Option<str>,
+    pub chat: Option<str>,
+    pub new_chat: Option<str>,
+    pub when_fragment: Option<str>,
+    pub when_op: Option<str>,
+    pub when_field: Option<str>,
+    pub when_input: Option<str>,
+}
+
+fn ScheduleAddArgs.read(m: clap.Matches) -> ScheduleAddArgs {
+    ScheduleAddArgs {
+        fragment: m.maybe("fragment"),
+        cron: m.text("cron"),
+        channel: m.maybe("channel"),
+        record: m.maybe("record"),
+        routine: m.maybe("routine"),
+        chat: m.maybe("chat"),
+        new_chat: m.maybe("new_chat"),
+        when_fragment: m.maybe("when_fragment"),
+        when_op: m.maybe("when_op"),
+        when_field: m.maybe("when_field"),
+        when_input: m.maybe("when_input"),
+    }
+}
+
+fn schedule() -> clap.Command {
+    clap.command("schedule", "A fragment's scheduled records: at each minute a cron names (UTC), it appends a record to one of its channels, as itself, which its channel triggers, pages and the computers following it take from there (an agent's routine is one on its own `tasks`). Editors add and change them, viewers list them; on an agent's computer the fragment is the agent's own unless named")
+        .sub(schedule_add())
+        .sub(schedule_edit())
+        .sub(schedule_list())
+        .sub(schedule_fire())
+        .sub(schedule_rm())
+        .sub(schedule_pause())
+        .sub(schedule_resume())
+}
+
+fn schedule_add() -> clap.Command {
+    clap.command("add", "Add one: at each minute --cron names (UTC), the fragment appends --record to --channel, as itself; or, an agent's routine, it asks the agent --routine in --chat, as its owner (the record `{kind: \"routine\", text, chat}` on its `tasks`), or, with no --chat, in its owner's home: the chat where it reaches them as it fires (their SimpleX when they chose it). The same one added again is that one")
+        .arg(clap.maybe_word("fragment", "The fragment (on an agent's computer, the agent's own unless named)"))
+        .arg(clap.value("cron", "CRON", "When: five fields in UTC, minute hour day month weekday (weekdays by name: `mon-fri`), at most every 15 minutes: \"0 * * * *\" every hour, \"30 8 * * mon-fri\" weekdays at 08:30 UTC").needed())
+        .arg(clap.value("channel", "CHANNEL", "The channel it appends to (one that takes posts)").not_with(["routine", "chat"]).with(["record"]))
+        .arg(clap.value("record", "RECORD", "The record's body, as JSON (at most 4 KiB)").with(["channel"]))
+        .arg(clap.value("routine", "ROUTINE", "An agent's routine: what it is to do each time"))
+        .arg(clap.value("chat", "CHAT", "An agent's routine: the chat it is done in, one the agent is in; none, its owner's home (where it reaches them as it fires)").not_with(["new_chat"]).with(["routine"]))
+        .arg(clap.value("new-chat", "TITLE", "An agent's routine: create a new dedicated chat with this title (with the agent added) so recurring runs stay out of your home chat").not_with(["chat"]).with(["routine"]))
+        .arg(clap.value("when-target", "WHEN_FRAGMENT", "Optional pre-fire guard: target fragment name (<label>--<suffix>); omit to query this fragment itself").fills("when_fragment").also("when-fragment").with(["when_op", "when_field"]))
+        .arg(clap.value("when-op", "WHEN_OP", "Optional pre-fire guard: declared query operation name to check before firing (skips tick with zero wakeup when falsy)").with(["when_field"]))
+        .arg(clap.value("when-field", "WHEN_FIELD", "Optional pre-fire guard: dotted JSON field path in the query answer (e.g. `pending` or `due`)").with(["when_op"]))
+        .arg(clap.value("when-input", "WHEN_INPUT", "Optional pre-fire guard: JSON object input for the query (default `{}`)").with(["when_op", "when_field"]))
+}
+
+fn schedule_edit() -> clap.Command {
+    clap.command("edit", "Edit one in place: change its cadence, routine text, target chat, or record")
+        .arg(clap.word("args", "[FRAGMENT] ID").repeats().takes(1, 2).shown_as(["FRAGMENT", "ID"]))
+        .arg(clap.value("cron", "CRON", "New cron expression (five fields in UTC, at most every 15 minutes)"))
+        .arg(clap.value("channel", "CHANNEL", "New channel (for non-routine schedules)").not_with(["routine", "chat", "new_chat", "home"]))
+        .arg(clap.value("record", "RECORD", "New record body as JSON (for non-routine schedules)").not_with(["routine", "chat", "new_chat", "home"]))
+        .arg(clap.value("routine", "ROUTINE", "Updated routine instructions (keeps the existing chat unless --chat/--new-chat/--home is given)"))
+        .arg(clap.value("chat", "CHAT", "Move a routine to this chat (bare label or full name)").not_with(["new_chat", "home"]))
+        .arg(clap.value("new-chat", "TITLE", "Create a new dedicated chat with this title and move the routine there").not_with(["chat", "home"]))
+        .arg(clap.flag("home", "Move a routine back to its owner's home chat (clears its pinned chat)"))
+}
+
+fn schedule_list() -> clap.Command {
+    clap.command("list", "List them: each one's id, schedule, channel and record")
+        .arg(clap.maybe_word("fragment", "The fragment (on an agent's computer, the agent's own unless named)"))
+}
+
+fn schedule_fire() -> clap.Command {
+    clap.command("fire", "Trigger a scheduled record immediately between cron ticks")
+        .arg(clap.word("args", "[FRAGMENT] ID").repeats().takes(1, 2).shown_as(["FRAGMENT", "ID"]))
+        .arg(clap.flag("force", "Bypass a `when` guard's field truthiness check (live access checks still apply)"))
+}
+
+fn schedule_rm() -> clap.Command {
+    clap.command("rm", "Remove one: it fires no more")
+        .arg(clap.word("args", "[FRAGMENT] ID").repeats().takes(1, 2).shown_as(["FRAGMENT", "ID"]))
+}
+
+fn schedule_pause() -> clap.Command {
+    clap.command("pause", "Pause one: it fires no more until resumed")
+        .arg(clap.word("args", "[FRAGMENT] ID").repeats().takes(1, 2).shown_as(["FRAGMENT", "ID"]))
+}
+
+fn schedule_resume() -> clap.Command {
+    clap.command("resume", "Resume one: from its next minute (none it missed)")
+        .arg(clap.word("args", "[FRAGMENT] ID").repeats().takes(1, 2).shown_as(["FRAGMENT", "ID"]))
+}

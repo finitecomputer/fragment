@@ -1,0 +1,247 @@
+/// The managed skills' installs against a platform's API.
+namespace fragment.hermes_boot.skills
+
+/// The fragment list and a skills fragment's files, as the platform
+/// answers an agent acting for its owner (`for`); `listed` says whether
+/// the owner has the skills fragment.
+priv struct Fake {
+    priv files: sorted.Map<str, (str, Vec<u8>)>,
+    priv down: bool,
+    priv listed: bool,
+}
+
+priv fn Fake.answers(me: Fake, req: http.Request) -> http.Response {
+    if me.down {
+        return fragment.bridge.net.refusal(503, "unavailable", "down")
+    }
+    assert req.header("x-fragment-agent") == .Some("juniper--k3x9") // as the agent
+    let q = req.query() ?? ""
+    assert q.split("&").any({ kv => kv == "for=npub1paul" }) // acting for its owner: {q}
+    let path = req.path()
+    if req.method == "GET" && path == "/api/fragments" {
+        let list: Vec<std.json.Value> = []
+        if me.listed {
+            list.push(entry("skills--z8w6", "skills"))
+        }
+        list.push(entry("garden--k3x9", "app"))
+        return fragment.bridge.net.json_answer(200, js.obj([("fragments", js.list(list))]))
+    }
+    if !me.listed && path.starts_with("/api/f/skills--z8w6/") {
+        return fragment.bridge.net.refusal(404, "not_found", "no such fragment")
+    }
+    if req.method == "GET" && path == "/api/f/skills--z8w6/files" {
+        let list = seq.map(me.files.entries_view(), { e => js.obj([("path", js.of(e.0)), ("size", js.of(e.1.1.len())), ("lastCommitSha", js.of(e.1.0))]) })
+        return fragment.bridge.net.json_answer(200, js.obj([("files", js.list(list))]))
+    }
+    if req.method == "GET" && path == "/api/f/skills--z8w6/file" {
+        let p = seq.find_map(q.split("&"), { kv => (try kv.strip_prefix("path=")).ok() }) ?? ""
+        return match me.files.get(std.text.replace(p, "%2F", "/")) {
+            .Some((_, b)) => http.respond(200, "text/markdown", b),
+            .None => fragment.bridge.net.refusal(404, "not_found", "no such file"),
+        }
+    }
+    fragment.bridge.net.refusal(404, "not_found", path)
+}
+
+priv fn entry(name: str, kind: str) -> std.json.Value {
+    js.obj([("name", js.of(name)), ("role", js.text("editor")), ("kind", js.of(kind)), ("owned", js.yes(true))])
+}
+
+/// An agent and its owner's skills fragment behind the fake API.
+priv struct World {
+    priv listener: net.Listener,
+    priv stop: chan.Watch<bool>,
+    priv fake: std.sync.Mutex<Fake>,
+    priv api: fragment.bridge.api.Api,
+    priv agent: fragment.bridge.runtime.Agent,
+    priv root: str,
+}
+
+priv fn World.new(name: str, listed: bool) -> World needs { bridge.All } {
+    fragment.bridge.log.set_quiet(true)
+    let listener = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a socket")
+    let port = base.sure((try listener.port()), "its port")
+    let api = base.sure((try fragment.bridge.api.Api.new("http://127.0.0.1:$port")), "its API")
+    let agent = fragment.bridge.runtime.Agent { fragment: "juniper--k3x9", identity: "npub1j", name: "Juniper", owner: "npub1paul", credentials: [], key: .None, runtime: .None, claude: std.Default.default() }
+    let root = paths.join(os.temp_dir(), "hermes-boot-$name-${os.pid()}")
+    let _ = try files.remove_dir_all(root)
+    World { listener: move listener, stop: chan.Watch.new(false), fake: std.sync.Mutex.new(Fake { files: sorted.Map.new(), down: false, listed }), api: move api, agent, root }
+}
+
+priv fn World.answers(me: World) needs { bridge.All } {
+    http.serve(me.listener, me.stop, http.Limits {}, { mut call => me.answer(call.request) })
+}
+
+priv fn World.answer(me: World, req: http.Request) -> http.Response {
+    me.fake.with({ mut f => f.answers(req) })
+}
+
+/// An install as the agent for its owner, while the API is served.
+priv fn World.tried(me: World, dir: str, manifest: str, chosen: str) -> Result<Done, InstallError> needs { bridge.All } {
+    let _ = me.stop.set(false)
+    scope {
+        let serving = fork { me.answers() }
+        let done = try install(me.api, me.agent, "npub1paul", dir, manifest, chosen)
+        let _ = me.stop.set(true)
+        std.tasks.Task.join_ok(move serving)
+        done
+    }
+}
+
+priv fn World.installs(me: World, dir: str, manifest: str, chosen: str) -> Done needs { bridge.All } {
+    base.sure(me.tried(dir, manifest, chosen), "an install")
+}
+
+priv fn World.put(me: World, path: str, version: str, text: str) {
+    me.fake.with({ mut f => { let _ = f.files.insert(path.clone(), (version.clone(), std.bytes.of_str(text))) } })
+}
+
+priv fn World.drops(me: World, path: str) {
+    me.fake.with({ mut f => { let _ = f.files.remove(path) } })
+}
+
+priv fn World.set(me: World, down: bool, listed: bool) {
+    me.fake.with({ mut f => {
+        f.down = down
+        f.listed = listed
+    } })
+}
+
+priv fn World.free(move me: World) needs { bridge.All } {
+    let World { listener, stop, fake, api, agent: _, root } = move me
+    let _ = fake.into_inner()
+    listener.close()
+    stop.free()
+    api.free()
+    let _ = try files.remove_dir_all(root)
+}
+
+priv fn read(path: str) -> str needs { bridge.All } {
+    base.sure((try files.read_to_string(path)), "$path is read")
+}
+
+/// One of the profile's dirs as its config names it, under the test's root.
+priv fn at(root: str, d: str) -> str {
+    paths.join(root, d.strip_prefix("/") ?? d)
+}
+
+priv fn finds(own: str, external: [str]) -> sorted.Map<str, str> needs { bridge.All } {
+    base.sure((try hermes_finds(own, external)), "its skills' dirs are read")
+}
+
+/// The view settled as the boot does: whether the platform's skill is in it.
+priv fn settles(managed: str, manifest: str, platform: str, view: str) -> bool needs { bridge.All } {
+    base.sure((try settle_platform(managed, manifest, platform, view)), "the view is settled")
+}
+
+/// Goal: an install against the files route writes the managed set, a
+/// change of it is followed, and what went is removed; a platform that
+/// does not answer changes nothing installed. Method: a fake API with
+/// an owner's skills fragment; the install runs as the agent for its owner.
+test "an install follows the skills fragment" {
+    provide { bridge.Host } {
+        let w = World.new("skills", true)
+        w.put("skills/research/arxiv-finite/SKILL.md", "release:a", "---\nname: arxiv-finite\n---\n")
+        w.put("skills/grill-me/SKILL.md", "release:g", "---\nname: grill-me\n---\n")
+        w.put("fragment.json", "c1", "{}")
+        w.put("optional/hermes/creative/excalidraw.on", "c2", "on\n")
+        let root = w.root.clone()
+        let (dir, manifest) = (paths.join(root, "managed"), paths.join(root, "sync/managed.json"))
+        let chosen = paths.join(root, "sync/optional.json")
+
+        let d = w.installs(dir, manifest, chosen)
+        assert d.fragment == .Some("skills--z8w6") && d.fetched == 2 && d.skills == 2 && d.optional == 1
+        assert files.exists(paths.join(dir, "research/arxiv-finite/SKILL.md")) && !files.exists(paths.join(dir, "fragment.json"))
+        assert load_set(chosen) == sorted.Set.of(["creative/excalidraw"]) // its switches, saved
+        assert !files.exists(paths.join(dir, "optional")) // a switch is no managed file
+        let replay = w.installs(dir, manifest, chosen)
+        assert (replay.fetched, replay.removed) == (0, 0) // settled
+        // a file gone from under the manifest is fetched again
+        base.sure((try files.remove_file(paths.join(dir, "grill-me/SKILL.md"))), "it is done")
+        let repaired = w.installs(dir, manifest, chosen)
+        assert repaired.fetched == 1
+        assert files.exists(paths.join(dir, "grill-me/SKILL.md"))
+
+        // the release changes one skill and drops the other
+        w.put("skills/research/arxiv-finite/SKILL.md", "release:a2", "---\nname: arxiv-finite\n---\nnew\n")
+        w.drops("skills/grill-me/SKILL.md")
+        let d = w.installs(dir, manifest, chosen)
+        assert d.fetched == 1 && d.removed == 1 && d.skills == 1
+        assert read(paths.join(dir, "research/arxiv-finite/SKILL.md")).ends_with("new\n")
+        assert !files.exists(paths.join(dir, "grill-me")) // its directory goes with its last file
+
+        // switched off
+        w.drops("optional/hermes/creative/excalidraw.on")
+        w.put("optional/hermes/research/llm-wiki.on", "c3", "on\n")
+        let _ = w.installs(dir, manifest, chosen)
+        assert load_set(chosen) == sorted.Set.of(["research/llm-wiki"])
+
+        // the platform down: nothing installed changes, the switches neither
+        w.set(true, true)
+        assert (w.tried(dir, manifest, chosen)).is_err()
+        assert files.exists(paths.join(dir, "research/arxiv-finite/SKILL.md"))
+        assert load_set(chosen) == sorted.Set.of(["research/llm-wiki"])
+        w.free()
+    }
+}
+
+/// Goal: the platform skill is every profile's unless a managed skill
+/// takes its name. Valid: with no skills fragment it is the `fragment`
+/// Hermes finds; a managed `fragment` shadows it (the platform skill
+/// leaves the view). Invalid: both in the external dirs, Hermes finds
+/// no `fragment` at all. Replay: the managed one gone, it is found
+/// again, as it was written. Method: the managed set installed against
+/// the fake API, the view settled after each install as the boot does,
+/// and Hermes' rule over a profile's own dir and `EXTERNAL_DIRS`.
+test "the platform skill is there with no skills fragment and a managed one shadows it" {
+    provide { bridge.Host } {
+        let w = World.new("platform", false)
+        let root = w.root.clone()
+        let (own, manifest) = (paths.join(root, "profile/skills"), paths.join(root, "sync/managed.json"))
+        let chosen = paths.join(root, "sync/optional.json")
+        // the profile's dirs as its config names them, under the test's root
+        let external: Vec<str> = seq.map(EXTERNAL_DIRS, { d => at(root, d) })
+        let (managed, platform, view) = (at(root, MANAGED_DIR), at(root, PLATFORM_DIR), at(root, PLATFORM_VIEW))
+        let skill = base.sure((try platform_skill(cli_skill())), "the platform skill")
+        base.sure((try write_platform_skill(platform, skill)), "it is written")
+        base.sure((try files.create_dir_all(paths.join(own, "garden-notes"))), "it is done")
+        base.sure((try files.write_text(paths.join(own, "garden-notes/SKILL.md"), "---\nname: garden-notes\n---\n")), "it is done")
+
+        // no skills fragment: no managed skills, the platform's `fragment`
+        let d = w.installs(managed, manifest, chosen)
+        assert d.fragment == .None && d.skills == 0
+        assert settles(managed, manifest, platform, view) // shown
+        let found = finds(own, external)
+        assert found.get("fragment") == .Some(paths.join(view, PLATFORM_PATH)) // {found:?}
+        assert found.contains("garden-notes")
+
+        // the skills fragment appears, holding a `fragment` of its own: it wins
+        w.set(false, true)
+        w.put("skills/fragment/SKILL.md", "release:f", "---\nname: fragment\ndescription: The managed one.\n---\n")
+        w.put("skills/grill-me/SKILL.md", "release:g", "---\nname: grill-me\n---\n")
+        let d = w.installs(managed, manifest, chosen)
+        assert d.fragment == .Some("skills--z8w6") && d.skills == 2
+        // invalid: both beside each other in one rank, Hermes finds neither
+        assert finds(own, external).get("fragment") == .None // ambiguous
+        assert !settles(managed, manifest, platform, view) // shadowed
+        assert files.is_dir(view) && !files.exists(paths.join(view, PLATFORM_PATH)) // the view stays, without it
+        let found = finds(own, external)
+        assert found.get("fragment") == .Some(paths.join(managed, "fragment/SKILL.md")) // the managed one shadows it: {found:?}
+        assert found.contains("grill-me") && found.contains("garden-notes")
+        assert !settles(managed, manifest, platform, view) // replay: still shadowed
+
+        // the managed one gone: the platform's again, untouched
+        w.drops("skills/fragment/SKILL.md")
+        let d = w.installs(managed, manifest, chosen)
+        assert (d.removed, d.skills) == (1, 1)
+        assert settles(managed, manifest, platform, view)
+        assert finds(own, external).get("fragment") == .Some(paths.join(view, PLATFORM_PATH))
+        assert read(paths.join(view, PLATFORM_PATH)) == skill // the image's, as written
+        assert read(paths.join(platform, PLATFORM_PATH)) == skill // no install touches it
+        // an agent's own `fragment` wins over the platform's (its own rank)
+        base.sure((try files.create_dir_all(paths.join(own, "fragment"))), "it is done")
+        base.sure((try files.write_text(paths.join(own, "fragment/SKILL.md"), "---\nname: fragment\n---\n")), "it is done")
+        assert finds(own, external).get("fragment") == .Some(paths.join(own, "fragment/SKILL.md"))
+        w.free()
+    }
+}

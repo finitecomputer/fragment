@@ -1,0 +1,339 @@
+/// The Workers' own wrangler configs, rendered from the deployment's and
+/// the checked-in ones.
+namespace fragment.xtask.deploy
+
+/// The platform Worker's config, rendered from the deployment's and the
+/// checked-in one (`root`'s `cell/`), its store secrets bound by name in
+/// the store `store_id`. No value of a secret is in it.
+pub fn worker_config(d: Deployment, n: Names, store_id: str, release: Release, root: str) -> std.json.Value needs { os.All, rusqlite.Raw } fails { base.Oops } {
+    let bound = bound_for(d, n.label_suffix)?
+    let project = paths.join(root, "cell")
+    let cell = fragment.devstack.read_config(project)?
+    let schema = schema_id(cell)?
+    if js.object(cell).is_none() { fail base.oops("cell/wrangler.jsonc is an object") }
+    let _ = js.drop(mut cell, "build")
+    js.put(mut cell, "name", js.text(n.cell))
+    js.put(mut cell, "main", js.text(paths.join(root, "cell/entry.mjs")))
+    // the release's files the build wrote (build.rs), uploaded with the
+    // Worker: from the config written under target/deploy, by its path
+    let assets = js.at(cell, "assets")
+    if js.object(assets).is_none() { fail base.oops("cell/wrangler.jsonc names the cell's Static Assets") }
+    let dir = js.at(assets, "directory").as_str() ?? fail base.oops("the cell's Static Assets name their directory")
+    js.put(mut assets, "directory", js.text(paths.join(project, dir)))
+    js.put(mut cell, "assets", assets)
+    js.put(mut cell, "workers_dev", js.yes(false))
+    js.put(mut cell, "preview_urls", js.yes(false))
+    // logs, never traces: a trace records each fetch's URL and query
+    // (Cloudflare's spans and attributes), and a job's fetch carries a
+    // secret filled into its URL (docs/secrets.md). Pinned off, so a
+    // compatibility date that turns tracing on with `enabled` (Cloudflare's
+    // stated plan) cannot start keeping them (#814). Cloudflare's own
+    // record of each request only where the deployment asks for it
+    // (`request_logs`); our own lines always.
+    js.put(mut cell, "observability", js.obj([
+        ("enabled", js.yes(true)),
+        ("logs", js.obj([("enabled", js.yes(true)), ("invocation_logs", js.yes(d.request_logs))])),
+        ("traces", js.obj([("enabled", js.yes(false))])),
+    ]))
+    js.put(mut cell, "routes", js.list(n.routes.map({ r => js.obj([("pattern", js.text(r.pattern)), ("zone_name", js.text(r.zone))]) })))
+    js.put(mut cell, "workflows", js.list([js.obj([("name", js.text(n.jobs)), ("binding", js.text("JOBS")), ("class_name", js.text("Job"))])]))
+    let buckets: Vec<std.json.Value> = [js.obj([("binding", js.text("BLOBS")), ("bucket_name", js.text(n.bucket))])]
+    if d.migrations.is_some() {
+        buckets.push(js.obj([("binding", js.text("STAGE")), ("bucket_name", js.text(n.stage))]))
+    }
+    js.put(mut cell, "r2_buckets", js.list(buckets))
+    js.put(mut cell, "queues", queues_of(cell, n)?)
+    match containers_of(cell, d, root)? {
+        .Some(containers) => js.put(mut cell, "containers", containers),
+        .None => { let _ = js.drop(mut cell, "containers") }
+    }
+    js.put(mut cell, "vars", cell_vars(d, n, release, schema)?)
+    if cell.get_view("secrets_store_secrets").is_some() { fail base.oops("cell/wrangler.jsonc binds no secrets of its own: a deployment's are bound here") }
+    js.put(mut cell, "secrets_store_secrets", fragment.devstack.store.bindings_json(store_id, bound.cell()))
+    // its `ADMIN` and `CLEANER` bindings name this deployment's Workers, never another's
+    let admin = fragment.devstack.read_admin_config(project)?
+    fragment.devstack.pair_admin(mut cell, mut admin, n.admin)?
+    let cleaner = fragment.devstack.read_cleaner_config(project)?
+    fragment.devstack.pair_cleaner(mut cell, mut cleaner, n.cleaner)?
+    if !d.preview_oauth.is_empty() {
+        let suffix = n.label_suffix ?? ""
+        let branch = (try suffix.strip_prefix("--")).ok() ?? fail base.oops("expected a Branch Preview")
+        let services = js.array(js.at(cell, "services")) ?? fail base.oops("expected service bindings")
+        services.push(js.obj([
+            ("binding", js.text("PREVIEW_CALLBACKS")),
+            ("service", js.text("fragment-branch-connections")),
+            ("entrypoint", js.text("Register")),
+            ("props", js.obj([("branch", js.text(branch))])),
+        ]))
+        js.put(mut cell, "services", js.list(services))
+    }
+    cell
+}
+
+/// Every queue the checked-in config names, renamed for this deployment.
+priv fn queues_of(cell: std.json.Value, n: Names) -> std.json.Value fails { base.Oops } {
+    let queues = js.at(cell, "queues")
+    for list in ["producers", "consumers"] {
+        let named: Vec<std.json.Value> = []
+        for q in js.array(js.at(queues, list)) ?? fail base.oops("cell/wrangler.jsonc lists its queues") {
+            let q = q.clone()
+            js.put(mut q, "queue", renamed(js.at(q, "queue"), n)?)
+            if !js.at(q, "dead_letter_queue").is_null() {
+                js.put(mut q, "dead_letter_queue", renamed(js.at(q, "dead_letter_queue"), n)?)
+            }
+            named.push(q)
+        }
+        js.put(mut queues, list, js.list(named))
+    }
+    queues
+}
+
+priv fn renamed(q: std.json.Value, n: Names) -> std.json.Value fails { base.Oops } {
+    match q.as_str() {
+        .Some("fragment-deliveries") => js.text(n.deliveries),
+        .Some("fragment-deliveries-dead") => js.text(n.dead),
+        .Some("fragment-ledger") => js.text(n.ledger),
+        other => fail base.oops("cell/wrangler.jsonc names a queue this deploy does not know: ${base.quoted_some(other)}"),
+    }
+}
+
+/// The deployment's own images in place of the e2e's stubs, or none: one
+/// built from the tree, or kept at its digest.
+fn containers_of(cell: std.json.Value, d: Deployment, root: str) -> Option<std.json.Value> fails { base.Oops } {
+    let listed = js.array(js.at(cell, "containers")) ?? fail base.oops("cell/wrangler.jsonc lists its containers")
+    // the SimpleX door's container, taken out to be put back with the
+    // deployment's own image, or left out: the computers' is the first
+    let (doors, others) = seq.parted(listed, { x => js.word(x, "class_name") == DOOR_CLASS })
+    let door = seq.first(doors) ?? fail base.oops("cell/wrangler.jsonc names the SimpleX door's container")
+    let kept: Vec<std.json.Value> = []
+    if d.computers is .Some(computers) {
+        // or they would be deployed with nothing to run them
+        if others.is_empty() { fail base.oops("cell/wrangler.jsonc names the computers' container") }
+        for (i, x) in seq.numbered(others) {
+            let container = x.clone()
+            if i == 0 {
+                js.put(mut container, "images", js.obj(seq.map(computers.images.entries_view(), { pair => (pair.0.clone(), image_of(pair.1, root)) })))
+                // no setting wrangler applies to its container application after
+                // the Worker's upload (observability, ssh, flags): a deploy
+                // whose Worker is live finishes without them (rollout.rs)
+                if strange_keys(container) is .Some(keys) { fail base.oops("cell/wrangler.jsonc's container names $keys: one with settings wrangler applies after the upload is no deploy rollout.rs finishes") }
+            }
+            kept.push(container)
+        }
+    }
+    if d.doors is .Some(own) {
+        let door = door.clone()
+        js.put(mut door, "images", js.obj([("door", image_of(own.image, root))]))
+        if strange_keys(door) is .Some(keys) { fail base.oops("cell/wrangler.jsonc's door container names $keys: one with settings wrangler applies after the upload is no deploy rollout.rs finishes") }
+        kept.push(door)
+    }
+    if d.computers.is_none() && d.doors.is_none() { return .None }
+    .Some(js.list(kept))
+}
+
+/// An image as wrangler reads it: a build's paths from the root.
+priv fn image_of(image: Image, root: str) -> std.json.Value {
+    let i = js.of(image)
+    if image is .Built(b) {
+        js.put(mut i, "dockerfile", js.text(paths.join(root, b.dockerfile)))
+        js.put(mut i, "build_context", js.text(paths.join(root, b.build_context)))
+    }
+    i
+}
+
+/// A container's keys, when one is none a deploy finishes.
+priv fn strange_keys(container: std.json.Value) -> Option<str> {
+    let keys = js.members(container).map({ pair => pair.0.clone() })
+    if keys.all({ k => k == "class_name" || k == "scheduling_policy" || k == "images" }) { return .None }
+    .Some(sh.quoted_all(keys))
+}
+
+/// The cell's variables, whole.
+priv fn cell_vars(d: Deployment, n: Names, release: Release, schema: str) -> std.json.Value fails { base.Oops } {
+    let v = js.obj([
+        ("FRAGMENT_DEPLOY_ID", js.text(release.id)),
+        ("FRAGMENT_DEPLOYED_AT", js.text("${release.deployed_at}")),
+        // read back by the next deploy, which goes back to this release only at its schema (rollout.rs)
+        ("FRAGMENT_SCHEMA", js.text(schema)),
+        ("FRAGMENT_HOST_SUFFIX", js.text(n.suffix)),
+        ("FRAGMENT_PLATFORM_URL", js.text("https://${n.platform_host}")),
+        ("CODESTORAGE_ORG", js.text(d.codestorage.org)),
+    ])
+    if release.cli_version is .Some(version) { js.put(mut v, "FRAGMENT_CLI_VERSION", js.text(version)) }
+    if n.label_suffix is .Some(s) { js.put(mut v, "FRAGMENT_HOST_LABEL_SUFFIX", js.text(s)) }
+    if n.repo_prefix is .Some(p) { js.put(mut v, "CODESTORAGE_REPO_PREFIX", js.text(p)) }
+    if d.codestorage.api is .Some(api) { js.put(mut v, "CODESTORAGE_API_URL", js.text(api)) }
+    for (name, value) in js.members(config_vars(d)?) { js.put(mut v, name, value.clone()) }
+    if egress_allow(d, n)? is .Some(allow) { js.put(mut v, "FRAGMENT_EGRESS_ALLOW", js.text(allow)) }
+    // the account whose logs the glance reads, with the key bound beside
+    // it, and this deployment's Worker, whose lines alone it counts
+    if d.observability_read.is_some() {
+        js.put(mut v, "FRAGMENT_ACCOUNT_ID", js.text(d.account_id))
+        js.put(mut v, "FRAGMENT_WORKER_NAME", js.text(n.cell))
+    }
+    vars_fit(v)?
+    v
+}
+
+/// The cell's variables its deployment's config alone says: all but its
+/// release's, its names' (`Names`), its egress allowlist (checked against
+/// them) and its logs' account. `checked` writes them too, so a config
+/// whose variable Cloudflare would refuse is refused before it merges.
+pub fn config_vars(d: Deployment) -> std.json.Value fails { base.Oops } {
+    let v = js.obj([])
+    if !d.operators.is_empty() { js.put(mut v, "FRAGMENT_OPERATORS", js.text(std.text.join(d.operators, ","))) }
+    if !d.allowed_emails.is_empty() {
+        let emails = fragment.core.registry.allowlist.normalize_list(d.allowed_emails) catch { e => fail base.oops("allowed_emails: $e") }
+        js.put(mut v, "FRAGMENT_ALLOWED_EMAILS", js.text(std.text.join(emails, ",")))
+    }
+    if d.migrations is .Some(m) {
+        if fragment.core.npub.parse(m.mover).is_none() { fail base.oops("migrations.mover is the mover's npub, not ${base.quoted(m.mover)}") }
+        if m.cutoff_ms is .Some(c) && c <= 0 { fail base.oops("migrations.cutoff_ms is ms since the epoch") }
+        js.put(mut v, "FRAGMENT_MIGRATIONS_MOVER", js.text(m.mover))
+        if m.cutoff_ms is .Some(c) { js.put(mut v, "FRAGMENT_MIGRATIONS_CUTOFF_MS", js.text("$c")) }
+    }
+    if d.ai_gateway is .Some(g) { js.put(mut v, "AI_GATEWAY_ID", js.text(g)) }
+    if d.default_plan is .Some(p) { js.put(mut v, "FRAGMENT_DEFAULT_PLAN", js.text(p)) }
+    if d.support_url is .Some(u) { js.put(mut v, "FRAGMENT_SUPPORT_URL", js.text(u)) }
+    if d.changelog_fragment is .Some(c) { js.put(mut v, "FRAGMENT_CHANGELOG_FRAGMENT", js.text(base.trim(c))) }
+    if d.upload_max_bytes is .Some(n) { js.put(mut v, "FRAGMENT_UPLOAD_MAX_BYTES", js.text("$n")) }
+    if d.platform_agents { js.put(mut v, "FRAGMENT_PLATFORM_AGENTS", js.text("on")) }
+    if d.mail_from is .Some(f) { js.put(mut v, "FRAGMENT_MAIL_FROM", js.text(base.trim(f))) }
+    if d.stripe is .Some(s) {
+        if s.portal is .Some(p) { js.put(mut v, "FRAGMENT_STRIPE_PORTAL", js.text(p)) }
+        if s.tax == .Some(false) { js.put(mut v, "FRAGMENT_STRIPE_TAX", js.text("off")) }
+    }
+    if models_of(d)?.0 is .Some(models) { js.put(mut v, "FRAGMENT_MODELS", js.text("${std.json.encode(models)}")) }
+    if d.computers is .Some(computers) { computer_vars(mut v, computers) }
+    // the catalog in parts, each a variable's (`catalog::part_var`)
+    let (catalog, _) = catalog_of(d)?
+    if !d.preview_oauth.is_empty() {
+        let callbacks = js.obj([])
+        for name in d.preview_oauth {
+            if !(catalog.get(name) is .Some(p) && p.connection_oauth.is_some()) { fail base.oops("preview_oauth needs a configured OAuth connection: $name") }
+            if callbacks.get_view(name).is_some() { fail base.oops("duplicate preview_oauth provider: $name") }
+            js.put(mut callbacks, name, js.text(fragment.xtask.deploy.preview.shared_callback(name)))
+        }
+        js.put(mut v, "FRAGMENT_PREVIEW_CALLBACKS", js.text("${std.json.encode(callbacks)}"))
+    }
+    let parts = catalog.parts(fragment.devstack.models.WORKER_VAR_MAX_BYTES) catch { e => fail base.oops("providers: $e") }
+    for (i, part) in seq.numbered(parts) { js.put(mut v, fragment.core.catalog.part_var(i + 1), js.text(part)) }
+    if d.price_book_version is .Some(version) { js.put(mut v, "FRAGMENT_PRICE_BOOK_VERSION", js.text("$version")) }
+    if d.connectors is .Some(c) { js.put(mut v, "FRAGMENT_CONNECTORS", js.text(std.json.encode(c))) }
+    // no door's container deployed (`worker_config`), so the cell offers no
+    // SimpleX (cell/src/config.rs `doors`)
+    if d.doors.is_none() { js.put(mut v, "FRAGMENT_DOORS", js.text("off")) }
+    if d.private_homes is .Some(h) {
+        let listed = "${std.json.encode(js.list(h.homes.clone()))}"
+        let _ = fragment.core.private_home.parse_homes(listed) catch { e => fail base.oops("private_homes.homes: $e") }
+        js.put(mut v, "FRAGMENT_PRIVATE_HOMES", js.text(listed))
+    }
+    vars_fit(v)?
+    v
+}
+
+priv fn computer_vars(mut v: std.json.Value, computers: Computers) {
+    js.put(mut v, "FRAGMENT_COMPUTER_IMAGE", js.text(computers.default_image))
+    js.put(mut v, "FRAGMENT_COMPUTER_PIN", js.text(CLOUDFLARE_PIN))
+    if computers.unsaved_max_ms is .Some(ms) { js.put(mut v, "FRAGMENT_COMPUTER_UNSAVED_MAX_MS", js.text("$ms")) }
+    if !computers.disks.is_empty() { js.put(mut v, "FRAGMENT_COMPUTER_DISKS", js.text(std.text.join(computers.disks, ","))) }
+    if computers.disk_cleaner == .Some(DiskCleaner.Delete) { js.put(mut v, "FRAGMENT_DISK_CLEANER", js.text("delete")) }
+}
+
+/// Each of a Worker's variables within `WORKER_VAR_MAX_BYTES`, or the first
+/// past it refused, named: Cloudflare refuses the upload (code 10054).
+pub fn vars_fit(vars: std.json.Value) fails { base.Oops } {
+    let most = fragment.devstack.models.WORKER_VAR_MAX_BYTES
+    for (name, value) in js.members(vars) {
+        let bytes = match value.as_str() {
+            .Some(s) => s.len(),
+            .None => "${std.json.encode(value)}".len(),
+        }
+        if bytes > most {
+            fail base.oops("the Worker variable $name is $bytes bytes, past the $most one may hold (Cloudflare's limit is 5 KB a variable: developers.cloudflare.com/workers/platform/limits)")
+        }
+    }
+}
+
+/// The admin Worker's config (cell/wrangler.admin.jsonc), rendered beside
+/// the cell's (`cell`, `worker_config`'s): the cell's objects, bound in the
+/// cell's script (devstack `pair_admin`), and the cell's variables whole,
+/// its release among them, so the objects admit its calls and its
+/// settings are the cell's (cell/src/config.rs reads both from one set);
+/// no route, no workers.dev or preview URL: the cell's binding alone
+/// reaches it. Its store secrets (`Bound::admin`: the logs' read key) are
+/// bound in the store `store_id`, and are the cell's no more.
+pub fn cell_for_pairing(cell: std.json.Value) -> std.json.Value {
+    let own = cell.clone()
+    if js.array(js.at(cell, "services")) is .Some(services) {
+        js.put(mut own, "services", js.list(services.filter({ s => !(js.word(s, "binding") == "PREVIEW_CALLBACKS" && js.word(s, "service") == "fragment-branch-connections" && js.word(s, "entrypoint") == "Register") })))
+    }
+    own
+}
+
+pub fn admin_config(d: Deployment, cell: std.json.Value, n: Names, store_id: str, root: str) -> std.json.Value needs { os.All } fails { base.Oops } {
+    let cell = cell_for_pairing(cell)
+    let project = paths.join(root, "cell")
+    let admin = fragment.devstack.read_admin_config(project)?
+    fragment.devstack.pair_admin(mut cell, mut admin, n.admin)?
+    let main = js.at(admin, "main").as_str() ?? fail base.oops("cell/wrangler.admin.jsonc names its main")
+    js.put(mut admin, "main", js.text(paths.join(project, main)))
+    js.put(mut admin, "workers_dev", js.yes(false))
+    js.put(mut admin, "preview_urls", js.yes(false))
+    js.put(mut admin, "observability", js.at(cell, "observability"))
+    js.put(mut admin, "vars", js.at(cell, "vars"))
+    if js.object(js.at(admin, "vars")).is_none() || js.object(js.at(admin, "observability")).is_none() { fail base.oops("the cell's config is rendered first") }
+    let bound = bound_for(d, n.label_suffix)?
+    if !bound.admin().is_empty() {
+        js.put(mut admin, "secrets_store_secrets", fragment.devstack.store.bindings_json(store_id, bound.admin()))
+    }
+    admin
+}
+
+/// The disks' cleaner Worker's config (cell/wrangler.cleaner.jsonc), rendered
+/// beside the cell's (`cell`, rendered first): the cell's compatibility date
+/// and its blobs' bucket alone (devstack `pair_cleaner`), and its logs as
+/// the cell's. No route, variable or secret: it reads none.
+pub fn cleaner_config(cell: std.json.Value, n: Names, root: str) -> std.json.Value needs { os.All } fails { base.Oops } {
+    let cell = cell_for_pairing(cell)
+    let project = paths.join(root, "cell")
+    let cleaner = fragment.devstack.read_cleaner_config(project)?
+    fragment.devstack.pair_cleaner(mut cell, mut cleaner, n.cleaner)?
+    let main = js.at(cleaner, "main").as_str() ?? fail base.oops("cell/wrangler.cleaner.jsonc names its main")
+    js.put(mut cleaner, "main", js.text(paths.join(project, main)))
+    js.put(mut cleaner, "workers_dev", js.yes(false))
+    js.put(mut cleaner, "preview_urls", js.yes(false))
+    js.put(mut cleaner, "observability", js.at(cell, "observability"))
+    if js.object(js.at(cleaner, "observability")).is_none() { fail base.oops("the cell's config is rendered first") }
+    cleaner
+}
+
+/// The admin Worker as a first deploy uploads it, before the cell binds
+/// it: Cloudflare refuses a binding to a Worker that does not exist, the
+/// cell's to the admin and the admin's to the cell's classes alike, so on
+/// a deployment that has no admin Worker yet (a new one; one deployed
+/// before it was split) it is made with no object binding, and the cell's
+/// deploy may then bind it. Its routes fail until the deploy binds its
+/// objects, after the cell's.
+pub fn admin_bare(admin: std.json.Value) -> std.json.Value {
+    let bare = admin.clone()
+    let _ = js.drop(mut bare, "durable_objects")
+    bare
+}
+
+/// The Worker secrets the admin Worker is given beside the cell's: a
+/// preview's test secret alone, so that the admin, as the cell, knows a
+/// test fleet (`Config::test_hooks`): its mail to an e2e person's address
+/// goes nowhere rather than to the real provider (cell/src/mail.rs). The
+/// Stripe endpoint's secret is the cell's alone: no admin route reads it.
+pub fn admin_worker_secrets(cell: std.json.Value) -> std.json.Value {
+    js.obj(js.members(cell).filter({ pair => pair.0 == "FRAGMENT_TEST_SECRET" }))
+}
+
+/// Whether the account has a Worker named `script` (its deployments read).
+pub fn script_exists(api: fragment.xtask.cloudflare.Api, script: str) -> bool needs { task.All } fails { base.Oops } {
+    let (status, body) = api.call("GET", "/workers/scripts/$script/deployments", .None)?
+    if status == 404 { return false }
+    if status == 200 && js.is_true(body, "success") { return true }
+    fail base.oops("the Worker $script's deployments: ${fragment.xtask.cloudflare.errors(status, body)}")
+}

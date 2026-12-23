@@ -1,0 +1,2168 @@
+/// The `Fragment` supervisor: one Durable Object per fragment. It owns the
+/// fragment's identity, members, visibility, secrets, file-plane pins, and
+/// code record, and it answers every call into the app. The router has
+/// already verified the caller; it hands over a `Routed` (routed.rs: the
+/// fragment's name, the URL the request arrived on, how its site was
+/// addressed, and who is asking) in headers only it sets, decoded once
+/// here into a `Caller`. On the control API the router resolved who is
+/// asking; on the site it did not, and the fragment resolves them only
+/// where its answer depends on it (`identified`, `reader`). Calls from
+/// inside the platform (calls.rs, and a computer's routes below) are
+/// answered before that decode: they carry no caller.
+///
+/// Routes (inner paths; the router maps the public ones onto them):
+///
+///   POST   /create                        create (the signer owns it)
+///   DELETE /delete                        delete (owner)
+///   GET    /api/status                    viewer
+///   GET    /api/manifest                  viewer: fragment.json at main
+///   GET    /api/members                   viewer
+///   PUT    /api/members/<id|npub>         owner (a key names the identity holding it)
+///   DELETE /api/members/<id|npub>         owner, or the member themselves
+///   POST   /api/invites  GET /api/invites  DELETE /api/invites/<email>   owner (decision 48)
+///   PUT    /api/visibility                owner
+///   POST   /api/rotate                    owner
+///   PUT    /api/secrets/<KEY>  GET /api/secrets  DELETE /api/secrets/<KEY>   editor
+///   GET    /api/storage-token             editor; ?access=read: a member, viewer and up
+///   POST   /api/refresh                   editor
+///   GET    /api/files  /api/file?path=   viewer
+///   PUT    /api/blobs/<sha256>            editor (the body, streamed and hashed)
+///   GET|HEAD /api/blobs/<sha256>          viewer
+///   GET    /api/events?since=|tail=       viewer
+///   GET    /api/channels  /api/channels/<channel>?after=   viewer; the channel's reader
+///   POST   /api/channels/<channel>        the channel's post role ({id, body}: the platform appends)
+///   PUT    /api/channels/<channel>/draft  the channel's post role ({turn, text}: shown live, never stored)
+///   POST   /api/ops/<operation>           the operation's role (a job answers its run)
+///   GET    /api/runs?status=&op=  /api/runs/<id>   viewer
+///   POST   /api/replay  POST /api/pause   editor
+///   GET    /api/triggers                  viewer
+///   GET /api/schedules   viewer; POST /api/schedules  PUT|DELETE /api/schedules/<id>   editor (schedules.rs)
+///   POST   /api/inbox                     the inbox token (no signature)
+///   *      /serve/<path>                  the site, `__files`, `__file`, `__op`, `__watch`
+///   PUT    /api/cap                       owner: the fragment's monthly cap on the owner's ledger (meter.rs)
+///   GET    /api/card                      viewer: the preview card's JPEG (card.rs)
+///   POST   /api/card  PUT /api/card       editor: a shot again; an upload as the card (card.rs)
+///   POST   <calls.rs's paths>             the platform's typed calls (`calls::HEADER`), a run's
+///                                         Workflow's and the app facet's capabilities' among them;
+///                                         never routed from outside
+namespace fragment.cell.fragment
+
+/// The alarm fires no sooner than this after it is armed …
+pub const ALARM_SOON_MS: i64 = 50
+/// … or than this after it failed.
+pub const ALARM_RETRY_MS: i64 = 30_000
+/// The longest a due card's shot waits for queued runs to start first
+/// (`fragment_core::alarm::card_waits`).
+pub const CARD_WAIT_MAX_MS: i64 = 10_000
+
+// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
+pub struct FragmentCell {
+    pub state: worker.State,
+    pub raw: worker.JsValue,
+    pub env: worker.Env,
+    /// The isolate's settings (config.rs: built once per isolate).
+    pub cfg: fragment.cell.config.Config,
+    /// Serializes pin refreshes: two refreshes racing could leave the older head pinned.
+    pub plane: worker.Mutex,
+    /// Serializes `seed`: a create's, a writer's and the alarm's would each
+    /// take the same step, and the second commit, changing nothing, is
+    /// refused (publish.rs). Its stage is in its rows, not here
+    /// (`fragment_core::seed`).
+    pub seeding: worker.Mutex,
+    /// Serializes an agent's renames: each reads its job, commits it and
+    /// sets its face (members.rs `face_put`).
+    pub renaming: worker.Mutex,
+    pub rate: worker.RefCell<fragment.core.ratelimit.Rate>,
+    /// Whether this activation has swept its pending mutations.
+    pub swept: worker.RefCell<bool>,
+    /// Whether this activation has had its woke trigger's chance (jobs.rs
+    /// `woke_chance`): started, or found none declared.
+    pub woke: worker.RefCell<bool>,
+    /// The ledger ids a call or a sweep is settling now (channels.rs).
+    pub settling: fragment.cell.lanes.Lanes,
+    /// The search sources a write or a forget is sending now
+    /// (searchable.rs): one at a time a source.
+    pub search_sending: fragment.cell.lanes.Lanes,
+    /// How the app facet starts (ops.rs `app_loader`).
+    pub app: fragment.cell.js.AppLoader,
+    /// Test fleets only: the facet start the `facet-calls` lever counts
+    /// capability calls for, and how many it has made.
+    pub facet_calls: worker.RefCell<(u32, u64)>,
+    /// What this activation knows of its live sockets (live.rs).
+    pub live: worker.RefCell<fragment.cell.live.LiveMemory>,
+    /// The minute it last set the alarm to close a request count for.
+    pub meter_armed: worker.RefCell<i64>,
+    /// The open minute's request count (meter.rs `count_request`), as the
+    /// storage's key-value API holds it: not read yet (`None`), none, or
+    /// one.
+    pub meter_open: worker.RefCell<Option<Option<fragment.cell.meter.OpenCount>>>,
+    /// A record woke an idle search cursor, and the alarm is not armed for
+    /// it yet (search.rs `log_search`; `after_answer` arms it).
+    pub search_woke: worker.RefCell<bool>,
+    /// A list's row was queued (members.rs `index_change`), or a record
+    /// moved what its members' lists show (listed.rs `listed_send`):
+    /// `after_answer` sends the rows queued, and arms the alarm for a send
+    /// that waits.
+    pub listed_moved: worker.RefCell<bool>,
+    /// What a write leaves for after its answer is asked for, and has not
+    /// begun (`later`).
+    pub later_asked: worker.RefCell<bool>,
+    /// A test fleet's `hold-install` lever (ops.rs): whether a pending
+    /// install waits (plane.rs `install_pending`), and whether one is
+    /// waiting now. In memory: a life's end, which remakes its storage,
+    /// leaves it as the test set it.
+    pub test_hold_install: worker.RefCell<(bool, bool)>,
+    /// A test fleet's `hold-launch` lever (ops.rs): whether a launch's
+    /// batch, made, waits before it is written (jobs.rs `launch_queued`),
+    /// and whether one is waiting now. In memory, as `test_hold_install`.
+    pub test_hold_launch: worker.RefCell<(bool, bool)>,
+    /// A test fleet's `hold-card` lever (ops.rs): whether the alarm's pass
+    /// waits where it chooses its card's shot (`on_alarm`), and whether one
+    /// is waiting now. In memory, as `test_hold_install`.
+    pub test_hold_card: worker.RefCell<(bool, bool)>,
+    /// A launch is under way (`launch_queued`): one at a time, without an
+    /// await before its `createBatch`; another finding one leaves its runs
+    /// queued for the alarm's next pass.
+    pub launching: worker.RefCell<bool>,
+    /// The code version and UTC day it last noted a dynamic worker for.
+    pub dw_noted: worker.RefCell<Option<(str, i64)>>,
+    /// Its schema as it started (schema.rs): ready, or refused.
+    pub schema: fragment.cell.schema.Schema,
+}
+
+pub fn FragmentCell.new(state: worker.State, env: worker.Env) -> FragmentCell needs { worker.Host } {
+    let raw = state.raw()
+    let sql = state.storage().sql()
+    let schema = fragment.cell.schema.Schema.start(raw, sql.clone(), fragment.core.migrate.FRAGMENT, "${state.id()}")
+    let cfg = fragment.cell.config.Config.from_env(env)
+    let rate = provide { fragment.cell.random.Drawn(worker.random_bytes(16)) } {
+        fragment.core.ratelimit.Rate.new(fragment.proto.limits.PUBLIC_CALLS_PER_MIN, fragment.proto.limits.PUBLIC_CALLS_PER_MIN_FRAGMENT)
+    }
+    let app = fragment.cell.js.AppLoader.new()
+    FragmentCell {
+        state,
+        raw,
+        env,
+        cfg,
+        plane: worker.Mutex.new(),
+        seeding: worker.Mutex.new(),
+        renaming: worker.Mutex.new(),
+        rate: worker.RefCell.new(rate),
+        swept: worker.RefCell.new(false),
+        woke: worker.RefCell.new(false),
+        facet_calls: worker.RefCell.new((0, 0)),
+        settling: fragment.cell.lanes.Lanes.new(),
+        search_sending: fragment.cell.lanes.Lanes.new(),
+        app,
+        live: worker.RefCell.new(std.Default.default()),
+        meter_armed: worker.RefCell.new(-1),
+        meter_open: worker.RefCell.new(.None),
+        search_woke: worker.RefCell.new(false),
+        listed_moved: worker.RefCell.new(false),
+        later_asked: worker.RefCell.new(false),
+        test_hold_install: worker.RefCell.new((false, false)),
+        test_hold_launch: worker.RefCell.new((false, false)),
+        test_hold_card: worker.RefCell.new((false, false)),
+        launching: worker.RefCell.new(false),
+        dw_noted: worker.RefCell.new(.None),
+        schema,
+    }
+}
+
+pub fn FragmentCell.fetch(me: FragmentCell, req: worker.Request) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    if fragment.cell.routed.refused(req, me.cfg.deploy_id)? is .Some(refused) {
+        return refused
+    }
+    if fragment.cell.routed.probed(req, me.schema)? is .Some(probed) {
+        return probed
+    }
+    match (try me.route(req)) {
+        .Ok(resp) => resp,
+        .Err(e) => e.response()?,
+    }
+}
+
+pub fn FragmentCell.alarm(me: FragmentCell) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    // Queued runs' Workflows start first, before anything here calls out
+    // (`launch_queued`; xtask/src/guards.rs holds this order). The alarm
+    // begins with a fresh subrequest budget, and a Workflow keeps the
+    // budget of the call that made it.
+    me.launch_queued()
+    if me.schema.refused() {
+        // a delete's cleanup goes on, refused or not: it ends in its
+        // storage's release, which makes the fragment current (ended.rs)
+        me.drain_ended()
+        let due = base.flat((try me.ended_due_at()).ok())
+        me.schema.refused_alarm(me.state, due)?
+        return worker.Response.ok("")?
+    }
+    if (try me.on_alarm()) is .Err(e) {
+        me.event("alarm.failed", e.message(), js.obj([("code", shape.of(e.code))]))
+        // Whatever is due, a failing alarm tries again no sooner than
+        // this, so a lasting failure never spins.
+        let _ = try me.arm(.None, ALARM_RETRY_MS)
+    }
+    worker.Response.ok("")?
+}
+
+pub fn FragmentCell.websocket_message(me: FragmentCell, ws: worker.WebSocket, message: worker.WebSocketIncomingMessage) needs { worker.Host } fails { base.Oops } {
+    let .String(s) = message else { return }
+    if me.state.get_tags(ws).any({ t => t == "live" }) {
+        me.live_message(ws, s)
+    } else if ((try js.parse(s)) is .Ok(v) && js.at(v, "type") == js.text("ping")) {
+        ws.send_with_str(r#"{"type":"pong"}"#)?
+    }
+
+}
+
+pub fn FragmentCell.websocket_close(me: FragmentCell, ws: worker.WebSocket, code: u64, move reason: str, _clean: bool) needs { worker.Host } fails { base.Oops } {
+    if me.state.get_tags(ws).any({ t => t == "live" }) {
+        me.live_closed(ws)
+    }
+    let code = if code == 1005 || code == 1006 { 1000 } else { code.to_u16() }
+    let _ = try ws.close(.Some(code), .Some(reason))
+
+}
+
+pub fn FragmentCell.websocket_error(me: FragmentCell, _ws: worker.WebSocket, _error: base.Oops) needs { worker.Host } fails { base.Oops } {
+
+}
+
+/// An `events` record's body as `event` writes it.
+@derive(std.Json, shape.Serde)
+pub struct EventBody {
+    @std.Json(raw: true)
+    @shape.Serde(raw: true)
+    pub summary: str,
+    @std.Json(raw: true)
+    @shape.Serde(raw: true)
+    pub data: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct EventView {
+    pub id: i64,
+    pub at: i64,
+    pub kind: str,
+    @std.Json(raw: true)
+    @shape.Serde(raw: true)
+    pub summary: str,
+    @std.Json(raw: true)
+    @shape.Serde(raw: true)
+    pub data: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Events {
+    pub events: Vec<EventView>,
+}
+
+/// Who is calling, as the router established it (`Routed`, less the name).
+pub struct Caller {
+    /// Who signed, or whose session this is (`None`: anonymous, or not
+    /// resolved yet): an identity always with its kind, and the key when
+    /// one signed.
+    pub signed: Option<fragment.cell.routed.Signed>,
+    /// A site request's signer or session, not resolved yet (`signed` is
+    /// `None` meanwhile). Until `identified` resolves it the caller reads
+    /// as anonymous, which never sees more than who they are would.
+    pub unresolved: Option<fragment.cell.routed.Credential>,
+    /// The URL the request arrived on: canonical URLs, cookies, and the
+    /// query string derive from it.
+    pub url: std.url.Url,
+    /// A site request (`/serve/…`): its page's, not the API's.
+    pub site: bool,
+}
+
+/// Someone the platform resolved itself, with no request of theirs at
+/// hand (a live socket's identity asked again): signed, as themselves.
+pub fn Caller.of(signed: fragment.cell.routed.Signed) -> Caller {
+    Caller { signed: .Some(signed.clone()), unresolved: .None, url: base.sure((try std.url.parse("https://fragment.internal/")), "a URL"), site: false }
+}
+
+/// The caller's identity (an npub), when someone signed or has a session.
+pub fn Caller.principal(me: Caller) -> Option<str> {
+    me.signed.clone().map({ move s => s.identity.id })
+}
+
+/// The key it signed with (64 hex).
+pub fn Caller.key(me: Caller) -> Option<str> {
+    me.signed.clone().and_then({ move s => s.key })
+}
+
+pub fn Caller.kind(me: Caller) -> Option<fragment.proto.IdentityKind> {
+    me.signed.clone().map({ move s => s.identity.kind })
+}
+
+/// The first of the URL's query pairs named `k`, decoded (Rust's closure
+/// `query` in `route`).
+priv fn Caller.query(me: Caller, k: str) -> Option<str> {
+    forms.of_url(me.url).find({ pair => pair.0 == k }).map({ move pair => pair.1 })
+}
+
+/// An agent's owner.
+pub fn Caller.owner(me: Caller) -> Option<str> {
+    me.signed.clone().and_then({ move s => s.identity.owner })
+}
+
+/// The fragment's `meta` rows, one variant per key: every read and write
+/// names its row here, so each key is spelled once (`key`).
+@derive(Copy, Eq)
+pub enum MetaKey {
+    /// `<label>--<suffix>`, written when a create claims it.
+    Name,
+    /// When a create in progress claimed the name (the claim expires).
+    ClaimedAt,
+    /// When the fragment was created, its incarnation: a fragment exists
+    /// once it has this row, written last.
+    CreatedAt,
+    /// The identity that created it.
+    Owner,
+    /// The fragment's own key.
+    Npub,
+    /// Its secret key, sealed for this cell.
+    FragmentSecret,
+    Visibility,
+    /// The share link's token.
+    ViewToken,
+    InboxToken,
+    /// Its code.storage repo.
+    Repo,
+    /// Set beside `Repo` when the repo is named by this life's own key,
+    /// read by nothing in this release: a release before FIN-1176's, rolled
+    /// back to, deletes only a repo so marked. Goes by 2026-12-31, once
+    /// production runs this release (docs/technical-debt-ledger.md, "A
+    /// fragment still marks a repo named by its life's key").
+    RepoOfLife,
+    /// Its app facet's name, `app@<incarnation>`: each life of a name has
+    /// its own app database (`app_facet`).
+    AppFacet,
+    /// The latest members index change (members.rs).
+    IndexVersion,
+    /// When the next pass runs (a day after the last, or within the poll
+    /// interval while the fragment is busy: plane.rs `busy`).
+    PollAt,
+    /// A queued run's Workflow could not be started: queued runs wait
+    /// until then to be tried again (`runs_due_at`).
+    LaunchRetryAt,
+    /// When the pins last may have fallen behind the repo: a storage token
+    /// was minted for it, or a move failed to follow (plane.rs `may_lag`).
+    OutsideAt,
+    /// A template still to commit (publish.rs).
+    TemplatePending,
+    /// The title a copied template's fragment starts with
+    /// (`TemplatePending`'s), stamped into its `fragment.json`.
+    TemplateTitle,
+    /// The commits the cell pins (plane.rs).
+    PinMain,
+    PinLive,
+    /// When a request first asked code.storage for the pins (plane.rs
+    /// `ensure_pins`); after it, moves arrive by refresh or poll.
+    PinsCheckedAt,
+    /// The commit main's manifest was read from.
+    MainReadAt,
+    /// The commit live's code was installed from.
+    LiveReadAt,
+    /// `fragment.json` at main, as JSON text.
+    ManifestMain,
+    /// The live manifest's `meta`, as JSON text: a page's Open Graph tags.
+    MetaLive,
+    /// The live manifest's `files` (`FilesDecl`), as JSON text: its page as
+    /// the files view, and that view's layer (FIN-372).
+    FilesLive,
+    /// The live manifest's `immutable`, with the commit it was read from
+    /// (`site::Declared`, JSON): the site's paths kept for good, beside
+    /// that commit's tree alone (site.rs `declared_immutable`, FIN-391).
+    ImmutableLive,
+    /// Per woke trigger's operation, the main commit its last triggered run
+    /// started at (JSON, op → commit or null): what a wake compares main's
+    /// head against before it starts anything (jobs.rs `woke_due`).
+    WokeCovered,
+    /// The blessed template live runs and its release (`<name>@<release>`,
+    /// blessed.rs in crates/templates), when it names one.
+    Blessed,
+    /// What its members' lists show of it (`{kind, title?, role?,
+    /// picture?}`): its title and an agent's role are kept here alone, set
+    /// at its making and through its face route (members.rs `face_put`).
+    Face,
+    /// An agent fragment's picture as main's last move read it (`<sha256>
+    /// <type> <commit>`, plane.rs `read_picture`): what `calls::Picture`
+    /// answers.
+    Picture,
+    /// An agent's rename whose job commit's answer was lost, and the
+    /// renames before it the job may hold: a JSON array of `[name, sha256
+    /// of the job it wrote]`. The next takes a name for an old one only
+    /// while its job is the one that rename wrote (members.rs `job_says`).
+    Renaming,
+    /// The marks `GET manifest` gave its editors with the title each read
+    /// showed (a JSON array of `[mark, title]`, at most `TITLE_READS_MAX`,
+    /// newest last): a write of `fragment.json` naming one is an older CLI
+    /// renaming it (plane.rs `title_from_read`; the debt ledger).
+    TitleRead,
+    /// The channels that list records, their kinds, fields and read
+    /// roles, as the rows last carried them (listed.rs `listed_fence`).
+    Listed,
+    /// When a listed record last sent its readers' rows (ms), and the send
+    /// waiting for its gap's end (`<at> <role>`; listed.rs `listed_send`).
+    ListedSentAt,
+    ListedDue,
+    /// The channels its people's search holds, as the rows last named
+    /// them (search.rs `search_fence`): a JSON array of names.
+    Searched,
+    /// Whether this life may have written its search index (searchable.rs):
+    /// set before its first upsert is sent. Unset, a search answers
+    /// `indexed: false` waking no index; set, a push's deletes are
+    /// forgotten, and the life's end ends its index.
+    Search,
+    /// Why live's code was not installed.
+    CodeError,
+    /// When the blob collection runs next.
+    BlobsGcAt,
+    /// The fragment's VAPID key, sealed (push.rs).
+    Vapid,
+    /// The prefix of each postable channel's running total of body bytes
+    /// (channels.rs `posted_key`: `posted_bytes:<channel>`).
+    PostedBytes,
+    /// Test fleets only: a shorter ledger window (`/test/fragment ledger`).
+    TestLedgerMs,
+    /// Test fleets only: how many more queue sends fail (`fail-deliveries`).
+    TestFailDeliveries,
+    /// Test fleets only: how many more outbox writes fail (`fail-outbox`).
+    TestFailOutbox,
+    /// Test fleets only: how many more trigger steps fail (`fail-triggers`).
+    TestFailTriggers,
+    /// Test fleets only: how many more step answers are lost on their way
+    /// back to the Workflow, after the step was performed (`drop-effects`).
+    TestDropEffects,
+    /// Test fleets only: while set, an advance after a run's first step
+    /// waits (`hold-advances`), naming its run in `TestAdvanceHeld`.
+    TestHoldAdvances,
+    /// Test fleets only: while set, the alarm sends no list row
+    /// (`hold-rows`): what a list shows was sent by a request.
+    TestHoldRows,
+    /// Test fleets only: the capability calls each start of the app facet
+    /// may make (`facet-calls`), as Cloudflare spends a facet's subrequests.
+    TestFacetCalls,
+    /// Test fleets only: fewer records a postable channel keeps
+    /// (`posted-kept`), so a lane reaches the trim without 100,000 posts.
+    TestPostedKept,
+    /// Test fleets only: fewer bytes a postable channel keeps (`posted-bytes`).
+    TestPostedBytes,
+    TestAdvanceHeld,
+    /// Test fleets: while set, a wake with something due waits before it
+    /// reads the ledger (jobs.rs `held_woke`), at most `TEST_HOLD_MAX_MS`.
+    TestHoldWoke,
+    /// Test fleets: set while a wake waits there, until it has decided
+    /// (`woke-held`).
+    TestWokeHeld,
+    /// Test fleets: while set, a live socket's upgrade waits after who it
+    /// is was asked (live.rs `held_live`), at most `TEST_HOLD_MAX_MS`.
+    TestHoldLive,
+    /// Test fleets: set while an upgrade waits there (`live-held`).
+    TestLiveHeld,
+    /// Test fleets: while set, this agent fragment refuses its places'
+    /// word on its turns (runs_on.rs `turns_in`), as one that does not
+    /// answer (`refuse-turns`).
+    TestRefuseTurns,
+    /// Test fleets: a shorter time an ask holds its agent unclaimed here
+    /// (asks.rs `ask_unclaimed_ms`, the `unclaimed` lever).
+    TestUnclaimedMs,
+    /// Where this agent fragment's agent runs (`fragment_core::host`):
+    /// one of its owner's computers, or the platform (runs_on.rs).
+    Host,
+    /// The bytes the platform keeps for its agent while that is its host
+    /// (its runtime object's storage), as its last answer said: counted
+    /// with this fragment's own (meter.rs `sample_storage`).
+    HostBytes,
+    /// The agent identity its own key holds, once it ran on a host.
+    AgentIdentity,
+    /// What this agent may use of its owner's (`fragment_core::grants`):
+    /// set by its owner in person, through their computer (runs_on.rs), or
+    /// taken once from that computer's row from before the move. None:
+    /// every provider they have, each connection's default account.
+    Grants,
+    /// Its door's public key (`<door> <64 hex>`), registered by a link its
+    /// owner started, gone once they unlink (fragment_core::door).
+    Door,
+    /// The link ticket made last, until redeemed or past its time
+    /// (`<door> <nonce> <exp>`).
+    DoorTicket,
+    /// A connector fragment's binding as one of its owner's agent's doors
+    /// (`<door> <agent fragment>`), set and cleared by its owner in person
+    /// (doors.rs; fragment_core::door::Hosted).
+    DoorActor,
+    /// The installed code's `inbox` (`InboxDecl::stored`: `<header>
+    /// <SECRET>`, else its JSON): its inbox takes a delivery only by that
+    /// secret, its inbox token admits nothing, and it may answer
+    /// (fragment_core::manifest::InboxDecl).
+    InboxSecret,
+    /// The blessed connector template it was made from (`blessed::
+    /// CONNECTORS`), while it runs no other code: no one but its owner edits
+    /// it, and only then may it be a door (doors.rs).
+    DoorTemplate,
+    /// A connector that ran other code since (plane.rs), for good: what its
+    /// owner's Vault lent it as one is not the new code's to send (jobs.rs
+    /// `lent`), as its own secrets went then.
+    Unmade,
+    /// Its owner's row was told its reach (`Sharing.reach`, reach.rs).
+    ReachTold,
+    /// Test fleets only: how many more paid AI steps fail just after their
+    /// call was paid and kept (`fail-after-paid`), so the step is retried.
+    TestFailAfterPaid,
+    /// Test fleets only: how many more video steps lose their model's
+    /// answer before it is kept (`lose-video-answers`), as a restart or a
+    /// broken try would, so the step is tried again without it.
+    TestLoseVideoAnswers,
+    /// Test fleets only: how many more meter acknowledgements are lost
+    /// (`fail-meter-acks`), so the queue delivers their batch again.
+    TestFailMeterAcks,
+    /// The last minute whose request count was closed into a row (meter.rs).
+    MeterClosed,
+    /// The last minute whose open request count was folded into its row
+    /// (meter.rs `fold_open`): a count at or below it is never folded again.
+    MeterFolded,
+    /// When storage was last sampled (meter.rs).
+    StorageSampledAt,
+    /// The preview card and its schedule (card.rs: `fragment_core::card::Cards`, as JSON).
+    Cards,
+    /// Test fleets only: how many more card shots open a page nothing
+    /// serves, so they fail (`fail-cards`).
+    TestFailCards,
+    /// Test fleets only: how many more card shots find the fragment gone
+    /// members only between their look at it and their page's load, as an
+    /// owner restricting it then makes it (`members-while-shot`).
+    TestMembersWhileShot,
+    /// Test fleets only: how many more fetches that send one of its blobs
+    /// find its door unlinked between their read of the blob and their
+    /// request, as its owner unlinking it then makes it (`unlink-while-read`).
+    TestUnlinkWhileRead,
+    /// Test fleets only: how many more calls into its search index fail
+    /// before they are sent (`fail-search-index`): the index out of reach.
+    TestFailSearchIndex,
+    /// Test fleets only: how many more `calls::VisibilityOf` reads fail
+    /// (`fail-signin-visibility`).
+    TestFailSigninVisibility,
+    /// Test fleets only: the connector policy its doors ask in place of the
+    /// deployment's (`connectors`), so a run turns one off and on again.
+    TestConnectors,
+    /// Its icon's SHA-256: one of its blobs, a PNG (icon.rs).
+    Icon,
+    /// When its last icon makings started (ms, a JSON array, oldest
+    /// first): the hour's are counted (`fragment_core::icon::admit`).
+    IconMakings,
+    /// Set once someone whose ask was not its owner's wrote its code, or
+    /// was given a token that writes it (`stamp_others`): its code is then
+    /// no longer its owner's alone, so it reads none of their other apps
+    /// (`job.read`, FIN-615 PR 16b), even once no one else is in it.
+    OthersWrote,
+}
+
+pub fn MetaKey.key(move me: MetaKey) -> str {
+    match me {
+        .Name => "name",
+        .ClaimedAt => "claimed_at",
+        .CreatedAt => "created_at",
+        .AppFacet => "app_facet",
+        .Owner => "owner",
+        .Npub => "npub",
+        .FragmentSecret => "fragment_secret",
+        .Visibility => "visibility",
+        .ViewToken => "view_token",
+        .InboxToken => "inbox_token",
+        .Repo => "repo",
+        .RepoOfLife => "repo_of_life",
+        .IndexVersion => "index_version",
+        .PollAt => "poll_at",
+        .LaunchRetryAt => "launch_retry_at",
+        .OutsideAt => "outside_at",
+        .TemplatePending => "template_pending",
+        .TemplateTitle => "template_title",
+        .PinMain => "pin_main",
+        .PinLive => "pin_live",
+        .PinsCheckedAt => "pins_checked_at",
+        .MainReadAt => "main_read_at",
+        .LiveReadAt => "live_read_at",
+        .ManifestMain => "manifest_main",
+        .MetaLive => "meta_live",
+        .FilesLive => "files_live",
+        .ImmutableLive => "immutable_live",
+        .WokeCovered => "woke_covered",
+        .Blessed => "blessed",
+        .Face => "face",
+        .Picture => "picture",
+        .Renaming => "renaming",
+        .TitleRead => "title_read",
+        .Listed => "listed",
+        .ListedSentAt => "listed_sent_at",
+        .ListedDue => "listed_due",
+        .Searched => "searched",
+        .Search => "search",
+        .CodeError => "code_error",
+        .BlobsGcAt => "blobs_gc_at",
+        .Vapid => "vapid",
+        .PostedBytes => "posted_bytes",
+        .TestLedgerMs => "test_ledger_ms",
+        .TestFailDeliveries => "test_fail_deliveries",
+        .TestFailOutbox => "test_fail_outbox",
+        .TestFailTriggers => "test_fail_triggers",
+        .TestDropEffects => "test_drop_effects",
+        .TestHoldAdvances => "test_hold_advances",
+        .TestHoldRows => "test_hold_rows",
+        .TestFacetCalls => "test_facet_calls",
+        .TestPostedKept => "test_posted_kept",
+        .TestPostedBytes => "test_posted_bytes",
+        .TestAdvanceHeld => "test_advance_held",
+        .TestHoldWoke => "test_hold_woke",
+        .TestWokeHeld => "test_woke_held",
+        .TestHoldLive => "test_hold_live",
+        .TestLiveHeld => "test_live_held",
+        .TestRefuseTurns => "test_refuse_turns",
+        .TestUnclaimedMs => "test_unclaimed_ms",
+        .Host => "host",
+        .HostBytes => "host_bytes",
+        .AgentIdentity => "agent_identity",
+        .Grants => "grants",
+        .Door => "door",
+        .DoorTicket => "door_ticket",
+        .DoorActor => "door_actor",
+        .InboxSecret => "inbox_secret",
+        .DoorTemplate => "door_template",
+        .Unmade => "unmade",
+        .ReachTold => "reach_told",
+        .TestFailAfterPaid => "test_fail_after_paid",
+        .TestLoseVideoAnswers => "test_lose_video_answers",
+        .TestFailMeterAcks => "test_fail_meter_acks",
+
+        .MeterClosed => "meter_closed",
+        .MeterFolded => "meter_folded",
+        .StorageSampledAt => "storage_sampled_at",
+        .Cards => "cards",
+        .TestFailCards => "test_fail_cards",
+        .TestMembersWhileShot => "test_members_while_shot",
+        .TestUnlinkWhileRead => "test_unlink_while_read",
+        .TestFailSearchIndex => "test_fail_search_index",
+        .TestFailSigninVisibility => "test_fail_signin_visibility",
+        .TestConnectors => "test_connectors",
+        .Icon => "icon",
+        .IconMakings => "icon_makings",
+        .OthersWrote => "others_wrote",
+    }
+}
+
+/// The pin of `which`, one of `plane::REFS`.
+pub fn MetaKey.pin(which: str) -> MetaKey {
+    match which {
+        "main" => MetaKey.PinMain,
+        "live" => MetaKey.PinLive,
+        other => base.broken("$other is not a pinned ref"),
+    }
+}
+
+/// The commit what follows `which` was read from (plane.rs `follow`).
+pub fn MetaKey.read_at(which: str) -> MetaKey {
+    match which {
+        "main" => MetaKey.MainReadAt,
+        "live" => MetaKey.LiveReadAt,
+        other => base.broken("$other is not a pinned ref"),
+    }
+}
+
+/// A created fragment's facts as one request reads them (`facts`): the
+/// `meta` rows its routes consult, in one statement. It is that request's
+/// snapshot and is never kept, so nothing invalidates it: a handler that
+/// writes one of these rows and reads it back in the same request
+/// (create, rotate, visibility) reads `meta` directly, and `ensure_pins`
+/// updates the pins it moves.
+pub struct Facts {
+    pub name: str,
+    pub visibility: fragment.proto.Visibility,
+    pub view_token: str,
+    /// Its repo at code.storage: `None` until its first writer's seed makes
+    /// it, a blessed template's (`seed::Making::SeedsLater`).
+    pub repo: Option<str>,
+    pub pin_main: Option<str>,
+    pub pin_live: Option<str>,
+    /// Whether a request has asked code.storage for the pins yet.
+    pub pins_checked: bool,
+}
+
+/// The pin of `which`, one of `plane::REFS`.
+pub fn Facts.pin(me: Facts, which: str) -> Option<str> {
+    match which {
+        "main" => me.pin_main,
+        "live" => me.pin_live,
+        other => base.broken("$other is not a pinned ref"),
+    }
+}
+
+pub fn Facts.set_pin(mut me: Facts, which: str, pin: Option<str>) {
+    match which {
+        "main" => me.pin_main = pin.clone(),
+        "live" => me.pin_live = pin.clone(),
+        other => base.broken("$other is not a pinned ref"),
+    }
+}
+
+pub fn missing(key: MetaKey) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.host("a created fragment has no ${key.key()}")
+}
+
+pub fn not_created() -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, fragment.proto.NOT_CREATED)
+}
+
+/// Whether a standing is the caller's own (a membership, or an agent
+/// member's owner), not a share link or a visibility floor.
+pub fn as_themselves(standing: fragment.core.permit.Standing) -> bool {
+    standing.member.is_some() || standing.owns_member_agent
+}
+
+/// The caller's role for `action`, or the refusal and why
+/// (`permit::decide`), over the visibility and standing a request read once.
+pub fn decide(visibility: fragment.proto.Visibility, standing: fragment.core.permit.Standing, action: fragment.core.permit.Action) -> fragment.proto.Role fails { fragment.cell.error.CellError } {
+    match fragment.core.permit.decide(fragment.core.permit.Facts { visibility, standing, action }) {
+        .Allow(role) => role,
+        // what is dangerous asks on a card first (owner_ask.rs `confirm_first`), and
+        // its route's own `require` refuses an agent still
+        .Ask(_) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "its owner confirms this, on a card"),
+        .Refuse(refusal) => fail fragment.cell.error.CellError.new(if refusal.sign_in { fragment.proto.ErrorCode.Unauthenticated } else { fragment.proto.ErrorCode.Forbidden }, refusal.message()),
+    }
+}
+
+pub fn body_json<T: shape.Serde>(req: worker.Request) -> T needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.json_body(req.bytes() catch { e => fail e.cell() })?
+}
+
+/// The internal call `path` with `body` on fragment `name` (`computer/…`
+/// from a computer's routes and egress).
+pub fn ask(env: worker.Env, name: str, path: str, body: std.json.Value) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // its keys sorted, as a `Value` holds them: callers store it and pass it on
+    js.sorted(fragment.cell.routed.ask_object(env, "FRAGMENT", name, path, body)?)
+}
+
+/// Asks fragment `name` `call` (calls.rs): its answer, read as the call's
+/// type, or its refusal as it named it (`routed::call`).
+pub fn call<A: shape.Serde, C: fragment.cell.routed.Call<A> + shape.Serde>(env: worker.Env, name: str, call: C) -> A needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert fragment.cell.routed.routed_under(fragment.cell.routed.Call.path(call), "/call/") // a fragment's calls are its own routes
+    fragment.cell.routed.call(env, "FRAGMENT", name, call)?
+}
+
+/// `call`, its answer passed on as the fragment made it, unread: its
+/// status, headers and body (`routed::pass`).
+pub fn pass<A, C: fragment.cell.routed.Call<A> + shape.Serde>(env: worker.Env, name: str, call: C) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert fragment.cell.routed.routed_under(fragment.cell.routed.Call.path(call), "/call/") // a fragment's calls are its own routes
+    fragment.cell.routed.pass(env, "FRAGMENT", name, call)?
+}
+
+pub fn decode_segment(s: str) -> str {
+    (seq.first(forms.pairs(base.bytes("x=${s.replace("+", "%2B")}"))).map({ move pair => let (_, v) = pair; v.clone() }) ?? std.Default.default())
+}
+
+pub fn FragmentCell.sql(me: FragmentCell) -> worker.SqlStorage needs { worker.Host } {
+    me.state.storage().sql()
+}
+
+pub fn FragmentCell.rows(me: FragmentCell, q: str, move binds: Vec<worker.SqlStorageValue>) -> Vec<std.json.Value> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cursor = me.sql().exec(q, binds) catch { e => fail e.cell() }
+    cursor.to_array<std.json.Value>() catch { e => fail e.cell() }
+}
+
+/// Rows decoded into `T`: a row that does not fit is a host fault.
+pub fn FragmentCell.typed<T: shape.Serde>(me: FragmentCell, q: str, move binds: Vec<worker.SqlStorageValue>) -> Vec<T> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cursor = me.sql().exec(q, binds) catch { e => fail e.cell() }
+    cursor.to_array<T>() catch { e => fail e.cell() }
+}
+
+pub fn FragmentCell.exec(me: FragmentCell, q: str, move binds: Vec<worker.SqlStorageValue>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.sql().exec(q, binds) catch { e => fail e.cell() }
+
+}
+
+pub fn FragmentCell.meta(me: FragmentCell, key: MetaKey) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let got = me.metas([key])?
+    let value = got[0].clone()
+    value
+}
+
+/// Several `meta` rows in one statement, in the order `keys` names them.
+pub fn FragmentCell.metas(me: FragmentCell, keys: Vec<MetaKey>) -> Vec<Option<str>> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let marks = std.text.join(seq.repeat("?", keys.len()), ", ")
+    let rows: Vec<MetasRow> = me.typed("SELECT key, value FROM meta WHERE key IN ($marks)", keys.map({ k => k.key().bound() }))?
+    assert rows.len() <= keys.len() // meta.key is the primary key
+    let out: Vec<Option<str>> = seq.repeat(Option<str>.None, keys.len())
+    for row in rows {
+        let i = base.must(keys.find_index({ k => k.key() == row.key }), "the IN list answers only the keys it names")
+        out[i] = .Some(row.value.clone())
+    }
+    out
+}
+
+pub fn FragmentCell.set_meta(me: FragmentCell, key: MetaKey, value: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [key.key().bound(), value.bound()])?
+}
+
+pub fn FragmentCell.del_meta(me: FragmentCell, key: MetaKey) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec("DELETE FROM meta WHERE key = ?", [key.key().bound()])?
+}
+
+/// A meta value every created fragment has.
+pub fn FragmentCell.must(me: FragmentCell, key: MetaKey) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (me.meta(key)? ?? fail missing(key))
+}
+
+/// The app facet's name: this life's (`MetaKey::AppFacet`).
+pub fn FragmentCell.app_facet(me: FragmentCell) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.must(MetaKey.AppFacet)?
+}
+
+pub fn FragmentCell.count(me: FragmentCell, q: str) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (me.rows(q, [])?.get_view(0).and_then({ move r => js.at(r, "n").as_u64() }) ?? 0)
+}
+
+/// Appends to the audit trail: the `events` channel, written by the platform.
+pub fn FragmentCell.event(me: FragmentCell, kind: str, summary: str, move data: std.json.Value) needs { worker.Host } {
+    let summary: str = base.first_chars(summary, 500)
+    let _ = try me.append("events", "platform", fragment.proto.Author.Platform, kind, js.obj([("summary", shape.of(summary)), ("data", shape.of(data))]), .None)
+}
+
+/// The fragment's name, or 404 when it was never created (or was deleted).
+pub fn FragmentCell.name(me: FragmentCell) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let got = me.metas([MetaKey.CreatedAt, MetaKey.Name])?
+    match (got[0].is_some(), got[1].clone()) {
+        (true, .Some(name)) => name,
+        (true, .None) => fail missing(MetaKey.Name),
+        (false, _) => fail not_created(),
+    }
+}
+
+/// The fragment's facts for one request (`Facts`), or 404 when it was
+/// never created (or was deleted): one statement.
+pub fn FragmentCell.facts(me: FragmentCell) -> Facts needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let got = me.metas([
+        MetaKey.CreatedAt,
+        MetaKey.Name,
+        MetaKey.Visibility,
+        MetaKey.ViewToken,
+        MetaKey.Repo,
+        MetaKey.PinMain,
+        MetaKey.PinLive,
+        MetaKey.PinsCheckedAt,
+    ])?
+    let (created_at, name, visibility, view_token) = (got[0].clone(), got[1].clone(), got[2].clone(), got[3].clone())
+    let (repo, pin_main, pin_live, pins_checked_at) = (got[4].clone(), got[5].clone(), got[6].clone(), got[7].clone())
+    if created_at.is_none() {
+        fail not_created()
+    }
+    let visibility = (visibility ?? fail missing(MetaKey.Visibility))
+    Facts {
+        name: (name ?? fail missing(MetaKey.Name)),
+        visibility: me.served_visibility(visibility)?,
+        view_token: (view_token ?? fail missing(MetaKey.ViewToken)),
+        repo,
+        pin_main,
+        pin_live,
+        pins_checked: pins_checked_at.is_some(),
+    }
+}
+
+pub fn FragmentCell.visibility(me: FragmentCell) -> fragment.proto.Visibility needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.served_visibility(me.must(MetaKey.Visibility)?)?
+}
+
+/// The visibility its owner set (`stored`) as this deployment serves it
+/// (`permit::Shareable::served`): the one every decision, page and
+/// answer reads. A private home's is members only, whatever was set.
+pub fn FragmentCell.served_visibility(me: FragmentCell, stored: str) -> fragment.proto.Visibility fails { fragment.cell.error.CellError } {
+    me.cfg.shareable.served(FragmentCell.set_visibility_of(stored)?)
+}
+
+/// The visibility its owner set, before the deployment's sharing: what
+/// the owner's list row keeps (members.rs), which the list serves as
+/// its deployment does as it reads the row (principal.rs `listed`), so
+/// the row is right whichever way `FRAGMENT_SHARING` goes. No decision
+/// reads it: they read `facts()` and `visibility()`.
+pub fn FragmentCell.visibility_as_set(me: FragmentCell) -> fragment.proto.Visibility needs { worker.Host } fails { fragment.cell.error.CellError } {
+    FragmentCell.set_visibility_of(me.must(MetaKey.Visibility)?)?
+}
+
+pub fn FragmentCell.set_visibility_of(stored: str) -> fragment.proto.Visibility fails { fragment.cell.error.CellError } {
+    (fragment.proto.Visibility.parse(stored) ?? fail fragment.cell.error.CellError.host("stored visibility ${base.quoted(stored)}"))
+}
+
+/// Whether `who` is its owner (`permit::owner_is`).
+pub fn FragmentCell.owned_by(me: FragmentCell, who: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.core.permit.owner_is(who, me.must(MetaKey.Owner)?)
+}
+
+pub fn FragmentCell.member_role(me: FragmentCell, principal: str) -> Option<fragment.proto.Role> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT role FROM members WHERE principal = ?", [principal.bound()])?
+    seq.first(rows).and_then({ move r => js.at(r, "role").as_str() }).and_then({ move x => fragment.proto.Role.parse(x) })
+}
+
+/// What the caller brings, in one statement (`permit::Standing`): the
+/// membership of whom it asks for (an agent's owner, named in `for`;
+/// else the signer), or an agent of theirs that is a member (they read
+/// what it reads); an agent's own membership and its person's; and
+/// whether this is a connector, and the caller its owner in person. The
+/// rules over them are `permit::decide`'s alone. A request reads it
+/// once and decides with it as often as it asks.
+pub fn FragmentCell.standing(me: FragmentCell, caller: Caller, link: bool) -> fragment.core.permit.Standing needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(signed) = caller.signed else {
+        return fragment.core.permit.Standing { link, ..fragment.core.permit.Standing.default() }
+    }
+    let asker = (signed.acting_for ?? signed.identity.id)
+    let person = signed.identity.owner
+    if signed.acting_for.is_some() && person.is_none() {
+        fail fragment.cell.error.CellError.host("an agent acting for someone has no owner")
+    }
+    let rows: Vec<StandingRow> = me.typed(
+        "SELECT (SELECT role FROM members WHERE principal = ?) AS role, EXISTS (SELECT 1 FROM members WHERE owner = ?) AS agent, (SELECT role FROM members WHERE principal = ?) AS own_role, (SELECT role FROM members WHERE principal = ?) AS person_role, (SELECT value FROM meta WHERE key = ?) AS door, (SELECT value FROM meta WHERE key = ?) AS owner",
+        [
+            asker.bound(),
+            asker.bound(),
+            signed.identity.id.bound(),
+            (person ?? std.Default.default()).bound(),
+            MetaKey.DoorTemplate.key().bound(),
+            MetaKey.Owner.key().bound(),
+        ],
+    )?
+    let row = base.must(seq.first(rows), "a SELECT without FROM answers one row")
+    let (member, person_role) = (row.role.and_then({ move x => fragment.proto.Role.parse(x) }), row.person_role.and_then({ move x => fragment.proto.Role.parse(x) }))
+    // read only on a connector, where it lifts the viewer ceiling
+    let owner_in_person = match (row.door, row.owner) {
+        (.None, _) => false,
+        (.Some(_), .Some(owner)) => signed.owner_in_person(owner),
+        (.Some(_), .None) => fail missing(MetaKey.Owner),
+    }
+    fragment.core.permit.Standing {
+        member,
+        owns_member_agent: member.is_none() && row.agent != 0,
+        link,
+        signed: true,
+        cap: signed.acting_for.clone().map({ move _ => fragment.core.permit.Cap { agent: row.own_role.and_then({ move x => fragment.proto.Role.parse(x) }), owner: person_role } }),
+        held: signed.identity.held,
+        // its person is a member here, not its owner (members.rs `entity_of`)
+        beside_person: (person_role is .Some(r) && r != fragment.proto.Role.Owner),
+        connector: row.door.is_some(),
+        owner_in_person,
+        // read only on a connector, of an agent signing as itself
+        door_agent: row.door.is_some() && signed.acting_for.is_none() && signed.identity.kind == fragment.proto.IdentityKind.Agent && (me.door_member()? is .Some((id, _)) && id == fragment.core.npub.display(signed.identity.id)),
+    }
+}
+
+/// Whom a request acts as here: as the router named it, but an
+/// agent's for its owner where its owner holds no membership and it
+/// holds one is its own (`permit::acts_as_itself`): from here it reads,
+/// acts and is named as the agent alone, as if it had signed without
+/// `for`, so an app is never told its owner with the agent's role.
+/// Anyone else who asked it is themselves here, never the agent (FIN-720).
+pub fn FragmentCell.as_whom(me: FragmentCell, signed: Option<fragment.cell.routed.Signed>) -> Option<fragment.cell.routed.Signed> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(signed) = signed else { return .None }
+    let .Some(owner) = signed.acting_for.clone().filter({ _ => signed.other_asker().is_none() }) else { return .Some(signed.clone()) }
+    let rows: Vec<AsWhomRow> = me.typed(
+        "SELECT (SELECT role FROM members WHERE principal = ?) AS owner, (SELECT role FROM members WHERE principal = ?) AS agent",
+        [owner.bound(), signed.identity.id.bound()],
+    )?
+    let row = base.must(seq.first(rows), "a SELECT without FROM answers one row")
+    if fragment.core.permit.acts_as_itself(row.owner.and_then({ move x => fragment.proto.Role.parse(x) }), row.agent.and_then({ move x => fragment.proto.Role.parse(x) })) {
+        signed.acting_for = .None
+    }
+    .Some(signed.clone())
+}
+
+/// Whether the caller sees the fragment as themselves (a member, or an
+/// agent's owner), not by its link or its visibility: their sockets are
+/// tagged `p:<id>` and close when that standing is revoked.
+pub fn FragmentCell.has_standing(me: FragmentCell, caller: Caller) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    as_themselves(me.standing(caller, false)?)
+}
+
+/// The caller's role for reading, or the refusal: `needs` is the weakest
+/// role that may read.
+pub fn FragmentCell.require(me: FragmentCell, caller: Caller, link: bool, needs: fragment.proto.Role) -> fragment.proto.Role needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.admit(me.facts()?, caller, link, needs)?
+}
+
+/// `require` over facts the request already read. A route that decides
+/// more than once reads its standing itself and calls `decide`.
+pub fn FragmentCell.admit(me: FragmentCell, facts: Facts, caller: Caller, link: bool, needs: fragment.proto.Role) -> fragment.proto.Role needs { worker.Host } fails { fragment.cell.error.CellError } {
+    decide(facts.visibility, me.standing(caller, link)?, fragment.core.permit.Action.Read(needs))?
+}
+
+/// The caller with who they are resolved: a site request's credential,
+/// asked of the registry here, once (a stale session is nobody; a key
+/// no one holds is 401; a registry that cannot answer is 503). Any
+/// other caller as it came.
+///
+/// A session of another life of the name (one made again while the
+/// registry answered among them) is nobody's here (`signed_here`), and
+/// signs in again; one from before lives were kept names none, so a
+/// life made while the registry answered drops it too.
+pub fn FragmentCell.identified(me: FragmentCell, caller: Caller, name: str) -> Caller needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(credential) = caller.unresolved.clone() else { return caller.clone() }
+    let life = me.meta(MetaKey.CreatedAt)?
+    let signed = credential.clone().resolve(me.env, name)?
+    let signed = signed.filter({ _ => base.flat((try me.meta(MetaKey.CreatedAt)).ok()) == life })
+    let signed = me.signed_here(signed)?
+    Caller { signed, unresolved: .None, url: caller.url.clone(), site: caller.site }
+}
+
+/// `signed` as this life takes it: a site session's identity only while
+/// the session names this life (`fragment_core::site_signin::its_life`;
+/// none once it ended, or before it began); any other as it came.
+pub fn FragmentCell.signed_here(me: FragmentCell, signed: Option<fragment.cell.routed.Signed>) -> Option<fragment.cell.routed.Signed> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(signed) = signed else { return .None }
+    if signed.life.is_none() {
+        return .Some(signed.clone())
+    }
+    let here = me.life_of()?
+    if here is .Some(here) && fragment.core.site_signin.its_life(signed.life, here) { .Some(signed.clone()) } else { .None }
+}
+
+/// The caller of a read that answers alike for everyone who may see
+/// the fragment with `needs` (a page, a file: `public`; a blob:
+/// `viewer`): who they are is resolved only when the anonymous standing
+/// may not read, since no one sees less than that
+/// (`permit::decide` only adds to it). A refusal is the
+/// resolved caller's (401 or 403).
+///
+/// Asking the registry lets other requests run meanwhile (a deploy's
+/// pin move among them), so `facts` are read again after it: the
+/// answer's tree rows and the pin it streams from are one snapshot.
+pub fn FragmentCell.reader(me: FragmentCell, mut facts: Facts, caller: Caller, link: bool, needs: fragment.proto.Role) -> Caller needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if caller.unresolved.is_some() && (try me.admit(facts, caller, link, needs)).is_ok() {
+        return caller.clone()
+    }
+    let resolved = caller.unresolved.is_some()
+    let caller = me.identified(caller, facts.name)?
+    if resolved {
+        facts = me.facts()?
+    }
+    me.admit(facts, caller, link, needs)?
+    caller
+}
+
+/// What a value this fragment seals names (keys.rs): it opens only here.
+pub fn FragmentCell.scope(me: FragmentCell) -> str needs { worker.Host } {
+    fragment.cell.keys.scope("Fragment", me.state)
+}
+
+/// The signer's identity.
+pub fn FragmentCell.caller_id(me: FragmentCell, caller: Caller) -> str fails { fragment.cell.error.CellError } {
+    (caller.principal() ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "sign the request"))
+}
+
+/// Before a commit to its code lands (files.rs `commit_in`: the files
+/// API, a job's or mutation's files, an AI step's) or a token that
+/// writes its repo is minted: unless the write is at its owner's ask,
+/// its code is no longer its owner's alone (`MetaKey::OthersWrote`, kept
+/// for good; FIN-615 PR 16b). `writer` signs it; `asker`, whom an agent
+/// acts for. Its owner's ask is theirs in person, their own agent's for
+/// them or as itself, or its own code's (its key: a trigger's, a cron's).
+pub fn FragmentCell.stamp_others(me: FragmentCell, writer: str, asker: Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // one with no owner reads no one's apps (`job.read`)
+    let .Some(owner) = me.meta(MetaKey.Owner)?.map({ move o => fragment.core.npub.display(o) }) else { return }
+    let owners = match asker {
+        .Some(asker) => fragment.core.npub.display(asker) == owner,
+        .None => if fragment.core.npub.display(writer) == owner || writer == me.own_key()? { true } else {
+            let rows: Vec<StampOthersRow> = me.typed("SELECT owner FROM members WHERE principal = ? AND kind = 'agent'", [writer.bound()])?
+            (seq.first(rows).and_then({ move r => r.owner }) is .Some(o) && fragment.core.npub.display(o) == owner)
+        }
+    }
+    if owners {
+        return
+    }
+    me.set_meta(MetaKey.OthersWrote, "1")?
+}
+
+/// Its schema made current, else refused; and one from before
+/// `Sharing.reach` tells its owner's row once (reach.rs), which fails
+/// no request.
+pub fn FragmentCell.ready(me: FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.schema.ready()?
+    if (try me.reach_told()) is .Err(e) {
+        worker.console_error("its owner's row was not told its reach: ${fragment.cell.error.named(e.code)}")
+    }
+
+}
+
+/// A call from inside the platform (calls.rs), read as the type its
+/// path names.
+pub fn FragmentCell.called(me: FragmentCell, path: str, body: [u8]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if path == fragment.cell.fragment.calls.FragmentLever.PATH && me.cfg.test_hooks {
+        let body = fragment.cell.routed.decode<fragment.cell.fragment.calls.FragmentLever>(path, body)?.v0
+        // its schema's levers answer on a fragment that refuses its
+        // schema, as does the look at its ended lives' cleanup
+        if js.at(body, "op").as_str().filter({ op => op.starts_with("schema") }) is .Some(op) {
+            let shape = base.either(js.at(body, "shape").as_str(), js.at(body, "step").as_str())
+            return fragment.cell.json_response.json_response(fragment.cell.schema.fragment_lever(me.raw, me.sql(), "${me.state.id()}", op, shape)?)?
+        }
+        if js.at(body, "op") != js.text("ended") {
+            me.schema.ready()?
+        }
+        return fragment.cell.json_response.json_response(me.test_fragment(body)?)?
+    }
+    // a fragment that refuses its schema still ends: a wipe's end
+    // removes everything (schema.rs)
+    match path {
+        at if at == fragment.cell.fragment.calls.WipeOwned.PATH => return fragment.cell.routed.reply(me.wipe_owned(fragment.cell.routed.decode<fragment.cell.fragment.calls.WipeOwned>(fragment.cell.fragment.calls.WipeOwned.PATH, body)?)?)?,
+        at if at == fragment.cell.fragment.calls.WipeMembership.PATH => return fragment.cell.routed.reply(me.wipe_membership(fragment.cell.routed.decode<fragment.cell.fragment.calls.WipeMembership>(fragment.cell.fragment.calls.WipeMembership.PATH, body)?)?)?,
+        _ => {}
+    }
+    me.ready()?
+    // the app facet's capabilities: each call one of its subrequests,
+    // to a fragment that is
+    if seq.has(fragment.cell.fragment.calls.CAPABILITIES, path) {
+        if me.facet_calls_lever()? is .Some(limit) {
+            // the runtime's refusal, not the platform's: unmarked, so the
+            // app reads its words, as it reads Cloudflare's own throw
+            return limit.unmarked_response() catch { e => fail e.cell() }
+        }
+        me.name()?
+    }
+    match path {
+        at if at == fragment.cell.fragment.calls.KeysLever.PATH && me.cfg.test_hooks => {
+            // this cell's own sealing: the e2e checks that what one
+            // fragment seals another cannot open
+            let fragment.cell.fragment.calls.KeysLever { v0: body } = fragment.cell.routed.decode<fragment.cell.fragment.calls.KeysLever>(fragment.cell.fragment.calls.KeysLever.PATH, body)?
+            let answer = match (js.at(body, "op").as_str(), js.at(body, "plaintext").as_str(), js.at(body, "sealed").as_str()) {
+                (.Some("seal"), .Some(text), _) => js.obj([("sealed", shape.of(fragment.cell.keys.seal(me.env, me.scope(), base.bytes(text))?))]),
+                (.Some("open"), _, .Some(sealed)) => js.obj([("plaintext", shape.of(std.text.from_utf8_lossy(fragment.cell.keys.open(me.env, me.scope(), sealed)?.plaintext)))]),
+                _ => fail fragment.cell.error.CellError.invalid("op is seal {plaintext} or open {sealed}"),
+            }
+            fragment.cell.json_response.json_response(answer)?
+        }
+        at if at == fragment.cell.fragment.calls.VisibilityOf.PATH => {
+            me.test_countdown(MetaKey.TestFailSigninVisibility, "its visibility was not read")?
+            let f = me.facts()?
+            let direct_page = match me.meta(MetaKey.Blessed)? {
+                .Some(installed) => {
+                    let t = base.split_once(installed, "@").map_or(installed.clone(), { move pair => pair.0 })
+                    fragment.templates.blessed.first_page(t, "site/index.html").is_some()
+                }
+                .None => false,
+            }
+            fragment.cell.routed.reply(fragment.cell.fragment.calls.FrameTarget { visibility: f.visibility, direct_page })?
+        }
+        at if at == fragment.cell.fragment.calls.Picture.PATH => me.picture()?,
+        at if at == fragment.cell.fragment.calls.DoorCheck.PATH => {
+            me.door_check(fragment.cell.routed.decode<fragment.cell.fragment.calls.DoorCheck>(fragment.cell.fragment.calls.DoorCheck.PATH, body)?)?
+            fragment.cell.routed.reply(fragment.cell.error.Nothing {})?
+        }
+        at if at == fragment.cell.fragment.calls.DoorActor.PATH => fragment.cell.routed.reply(me.door_actor(fragment.cell.routed.decode<fragment.cell.fragment.calls.DoorActor>(fragment.cell.fragment.calls.DoorActor.PATH, body)?)?)?,
+        at if at == fragment.cell.fragment.calls.FaceOf.PATH => fragment.cell.routed.reply(me.face_of()?)?,
+        at if at == fragment.cell.fragment.calls.LifeOf.PATH => fragment.cell.routed.reply(me.life_of()?)?,
+        at if at == fragment.cell.fragment.calls.TargetCheck.PATH => fragment.cell.routed.reply(me.target_check(fragment.cell.routed.decode<fragment.cell.fragment.calls.TargetCheck>(fragment.cell.fragment.calls.TargetCheck.PATH, body)?)?)?,
+        at if at == fragment.cell.fragment.calls.LendOf.PATH => fragment.cell.routed.reply(me.lend_here(fragment.cell.routed.decode<fragment.cell.fragment.calls.LendOf>(fragment.cell.fragment.calls.LendOf.PATH, body)?)?)?,
+        at if at == fragment.cell.fragment.calls.AskFor.PATH => fragment.cell.routed.reply(me.ask_for(fragment.cell.routed.decode<fragment.cell.fragment.calls.AskFor>(fragment.cell.fragment.calls.AskFor.PATH, body)?)?)?,
+        at if at == fragment.cell.fragment.calls.PostAsk.PATH => fragment.cell.routed.reply(me.post_ask(fragment.cell.routed.decode<fragment.cell.fragment.calls.PostAsk>(fragment.cell.fragment.calls.PostAsk.PATH, body)?)?)?,
+        at if at == fragment.cell.fragment.calls.LendAnswer.PATH => {
+            me.lend_answer(fragment.cell.routed.decode<fragment.cell.fragment.calls.LendAnswer>(fragment.cell.fragment.calls.LendAnswer.PATH, body)?)?
+            fragment.cell.routed.reply(fragment.cell.error.Nothing {})?
+        }
+        at if at == fragment.cell.fragment.calls.TurnsIn.PATH => {
+            me.turns_in(fragment.cell.routed.decode<fragment.cell.fragment.calls.TurnsIn>(fragment.cell.fragment.calls.TurnsIn.PATH, body)?)?
+            fragment.cell.routed.reply(fragment.cell.error.Nothing {})?
+        }
+        at if at == fragment.cell.fragment.calls.ReachOf.PATH => fragment.cell.routed.reply(me.reach_of()?)?,
+        at if at == fragment.cell.fragment.calls.AgentMade.PATH => {
+            me.agent_with_person(fragment.cell.routed.decode<fragment.cell.fragment.calls.AgentMade>(fragment.cell.fragment.calls.AgentMade.PATH, body)?)?
+            fragment.cell.routed.reply(fragment.cell.error.Nothing {})?
+        }
+        at if at == fragment.cell.fragment.calls.AgentJoined.PATH => fragment.cell.routed.reply(me.agent_joined(fragment.cell.routed.decode<fragment.cell.fragment.calls.AgentJoined>(fragment.cell.fragment.calls.AgentJoined.PATH, body)?)?)?,
+        at if at == fragment.cell.fragment.calls.AgentWake.PATH => fragment.cell.routed.reply(me.agent_wake(fragment.cell.routed.decode<fragment.cell.fragment.calls.AgentWake>(fragment.cell.fragment.calls.AgentWake.PATH, body)?)?)?,
+        at if at == fragment.cell.fragment.calls.InviteAnswer.PATH => {
+            let answer: fragment.cell.fragment.calls.InviteAnswer = fragment.cell.routed.decode<fragment.cell.fragment.calls.InviteAnswer>(fragment.cell.fragment.calls.InviteAnswer.PATH, body)?
+            let claimed: Option<fragment.cell.fragment.calls.Claimed> = match answer.yes {
+                true => .Some(me.claim_invite(answer)?),
+                false => { me.decline_invite(answer)?; .None }
+            }
+            fragment.cell.routed.reply(claimed)?
+        }
+        at if at == fragment.cell.fragment.calls.Report.PATH => {
+            me.delivery_report(fragment.cell.routed.decode<fragment.cell.fragment.calls.Report>(fragment.cell.fragment.calls.Report.PATH, body)?)?
+            fragment.cell.routed.reply(fragment.cell.error.Nothing {})?
+        }
+        at if at == fragment.cell.fragment.calls.Deliverable.PATH => fragment.cell.routed.reply(me.deliverable(fragment.cell.routed.decode<fragment.cell.fragment.calls.Deliverable>(fragment.cell.fragment.calls.Deliverable.PATH, body)?)?)?,
+        at if at == fragment.cell.fragment.calls.Acked.PATH => {
+            me.meter_acked(fragment.cell.routed.decode<fragment.cell.fragment.calls.Acked>(fragment.cell.fragment.calls.Acked.PATH, body)?)?
+            fragment.cell.routed.reply(fragment.cell.error.Nothing {})?
+        }
+        at if at == fragment.cell.fragment.calls.Whose.PATH => fragment.cell.routed.reply(me.whose(fragment.cell.routed.decode<fragment.cell.fragment.calls.Whose>(fragment.cell.fragment.calls.Whose.PATH, body)?.principal)?)?,
+        at if at == fragment.cell.fragment.calls.Routine.PATH => {
+            me.move_routine(fragment.cell.routed.decode<fragment.cell.fragment.calls.Routine>(fragment.cell.fragment.calls.Routine.PATH, body)?)?
+            fragment.cell.routed.reply(fragment.cell.error.Nothing {})?
+        }
+        at if at == fragment.cell.fragment.calls.JobAdvance.PATH => fragment.cell.routed.reply(me.job_advance(fragment.cell.routed.decode<fragment.cell.fragment.calls.JobAdvance>(fragment.cell.fragment.calls.JobAdvance.PATH, body)?)?)?,
+        at if at == fragment.cell.fragment.calls.JobEffect.PATH => fragment.cell.routed.reply(me.job_effect(fragment.cell.routed.decode<fragment.cell.fragment.calls.JobEffect>(fragment.cell.fragment.calls.JobEffect.PATH, body)?)?)?,
+        at if at == fragment.cell.fragment.calls.JobFinish.PATH => {
+            me.job_finish(fragment.cell.routed.decode<fragment.cell.fragment.calls.JobFinish>(fragment.cell.fragment.calls.JobFinish.PATH, body)?)?
+            fragment.cell.routed.reply(fragment.cell.error.Nothing {})?
+        }
+        at if at == fragment.cell.fragment.calls.FilesRead.PATH => me.files_read(fragment.cell.routed.decode<fragment.cell.fragment.calls.FilesRead>(fragment.cell.fragment.calls.FilesRead.PATH, body)?.path)?,
+        at if at == fragment.cell.fragment.calls.FilesList.PATH => fragment.cell.routed.reply(me.list_main(fragment.cell.routed.decode<fragment.cell.fragment.calls.FilesList>(fragment.cell.fragment.calls.FilesList.PATH, body)?.prefix)?)?,
+        at if at == fragment.cell.fragment.calls.FilesStat.PATH => fragment.cell.routed.reply(me.stat_main(fragment.cell.routed.decode<fragment.cell.fragment.calls.FilesStat>(fragment.cell.fragment.calls.FilesStat.PATH, body)?.path)?)?,
+        at if at == fragment.proto.search.Upsert.PATH => me.app_upsert(fragment.cell.routed.decode<fragment.proto.search.Upsert>(fragment.proto.search.Upsert.PATH, body)?)?,
+        at if at == fragment.proto.search.Delete.PATH => me.search_remove(fragment.cell.routed.decode<fragment.proto.search.Delete>(fragment.proto.search.Delete.PATH, body)?)?,
+        at if at == fragment.proto.search.Query.PATH => me.app_query(fragment.cell.routed.decode<fragment.proto.search.Query>(fragment.proto.search.Query.PATH, body)?)?,
+        at if at == fragment.cell.fragment.calls.SearchStatus.PATH => me.search_state()?,
+        _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no call $path"),
+    }
+}
+
+pub fn FragmentCell.route(me: FragmentCell, req: worker.Request) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let path = req.path()
+    if req.headers().has(fragment.cell.fragment.calls.HEADER) catch { e => fail e.cell() } {
+        let body = req.bytes() catch { e => fail e.cell() }
+        return me.called(path, body)?
+    }
+    // a fragment that refuses its schema still ends: its owner's
+    // delete removes everything (schema.rs)
+    if !(req.method() == worker.Method.Delete && path == "/delete") {
+        me.ready()?
+    }
+    if (try path.strip_prefix("/computer/")).ok() is .Some(route) {
+        // Only a computer's routes and egress set the header; the router never passes it.
+        if (req.headers().get(fragment.cell.computer.INTERNAL_HEADER) catch { e => fail e.cell() }).is_none() {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $path")
+        }
+        if route == "grants" {
+            return fragment.cell.json_response.json_response(me.grants(req.bytes() catch { e => fail e.cell() })?)?
+        }
+        let route = "$route"
+        let body = req.bytes() catch { e => fail e.cell() }
+        return fragment.cell.json_response.json_response(me.runs_on(route, body)?)?
+    }
+    // Every route below is the router's: decoded once, from headers only it sets.
+    let fragment.cell.routed.Routed { name: routed_name, url, signed, credential } = fragment.cell.routed.Routed.from_headers(req.headers())?
+    if (req.headers().get(fragment.cell.address.IDENTITY_HEADER) catch { e => fail e.cell() }) is .Some(expected) {
+        if me.meta(MetaKey.Npub)? != .Some(expected) || me.meta(MetaKey.CreatedAt)?.is_none() {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "the app at this address has ended")
+        }
+    }
+    if (req.headers().get(fragment.cell.jobs.EXPECTED_LIFE_HEADER) catch { e => fail e.cell() }) is .Some(expected_life) {
+        if me.meta(MetaKey.Npub)? != .Some(expected_life) || me.meta(MetaKey.CreatedAt)?.is_none() {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "this target fragment was recreated since the grant was made; re-grant access to it")
+        }
+    }
+    // a site session the router resolved for another life of the name
+    // (one made again since) is nobody's here
+    let signed = me.signed_here(signed)?
+    let caller = Caller { signed: me.as_whom(signed)?, unresolved: credential, url, site: path.starts_with("/serve/") }
+    // every request the router hands a fragment is its owner's to pay for
+    me.count_request()
+    me.meter_soon()
+    // a fragment on a blessed template runs the release this build
+    // serves (decision 40): one installed from an older release (the
+    // platform deployed since) installs again first, its code included
+    if (try me.blessed_current()) is .Err(e) {
+        me.event("blessed.install-failed", e.message(), js.obj([("code", shape.of(e.code))]))
+    }
+    // its woke trigger, once this activation, for a person or an agent
+    me.woke_chance(caller, routed_name)
+    if (try path.strip_prefix("/serve/")).ok() is .Some(rest) {
+        let rest = "$rest"
+        return me.serve(req, caller, routed_name, rest)?
+    }
+    // the router resolves who is asking on every route but the site's
+    if caller.unresolved.is_some() {
+        fail fragment.cell.error.CellError.host("the router left the caller of $path unresolved")
+    }
+    let segments: Vec<str> = base.cut_start(path, "/").split("/").map({ x => decode_segment(x) })
+    let segs: Vec<str> = segments.map({ x => x.clone() })
+    match (req.method(), routes.of(segs)) {
+        (.Post, .At("create", .End)) => {
+            let body: fragment.proto.CreateFragment = body_json(req)?
+            if body.name != routed_name {
+                fail fragment.cell.error.CellError.host("the router addressed a different fragment than the body names")
+            }
+            me.create(caller, body)?
+        }
+        (.Delete, .At("delete", .End)) => me.delete(caller)?,
+        // a question the platform embedded once, for many fragments:
+        // the router maps no outside path here (searchable.rs)
+        (.Post, .At("search", .At("asked", .End))) => {
+            let asked = body_json(req)?
+            me.search_asked(caller, asked)?
+        }
+        // whether the caller may read it, and no more: what a sign-in
+        // asks before it mints a member's redemption (auth.rs
+        // `mint_for`); the router maps no outside path here
+        // and the life that knows them, which their mint names
+        (.Get, .At("signin", .At("known", .End))) => fragment.cell.json_response.json_response(js.obj([("role", shape.of(me.require(caller, false, fragment.proto.Role.Viewer)?)), ("life", shape.of(me.life_key()?))]))?,
+        // whom someone asking for access asks (auth/ask.rs); the
+        // router maps no outside path here either
+        (.Get, .At("signin", .At("asking", .End))) => me.may_ask_route(caller)?,
+        (.Post, .At("signin", .At("ask", .End))) => {
+            let body = body_json(req)?
+            me.ask_access(caller, body)?
+        }
+        (.Get, .At("api", .At("status", .End))) => me.status(caller)?,
+        (.Get, .At("api", .At("grants", .End))) => me.grants_api(caller)?,
+        (.Put, .At("api", .At("grants", .End))) => {
+            let body = body_json(req)?
+            me.put_grant_api(caller, body)?
+        }
+        (.Delete, .At("api", .At("grants", .At(target, .At(op, .End))))) => me.delete_grant_api(caller, target, op)?,
+        (.Get, .At("api", .At("address", .End))) => me.address(caller)?,
+        (.Put, .At("api", .At("address", .End))) => {
+            let body = body_json(req)?
+            me.claim_address(caller, body)?
+        }
+        (.Get, .At("api", .At("manifest", .End))) => me.manifest(caller)?,
+        (.Get, .At("api", .At("members", .End))) => me.members(caller)?,
+        (.Put, .At("api", .At("members", .At(who, .End)))) => {
+            let body = body_json(req)?
+            me.set_member(caller, who, body)?
+        }
+        (.Delete, .At("api", .At("members", .At(who, .End)))) => me.remove_member(caller, who)?,
+        (.Put, .At("api", .At("members", .At(agent, .At("lend", .End))))) => {
+            let lend: fragment.proto.Lend = body_json(req)?
+            me.set_lend(caller, agent, lend)?
+        }
+        (.Post, .At("api", .At("invites", .End))) => {
+            let body = body_json(req)?
+            me.create_invite(caller, body)?
+        }
+        (.Get, .At("api", .At("invites", .End))) => me.invites(caller)?,
+        (.Delete, .At("api", .At("invites", .At(email, .End)))) => me.revoke_invite(caller, email)?,
+        (.Put, .At("api", .At("cap", .End))) => {
+            let body = body_json(req)?
+            me.put_cap(caller, body)?
+        }
+        (.Put, .At("api", .At("visibility", .End))) => {
+            let body = body_json(req)?
+            me.set_visibility(caller, body)?
+        }
+        (.Post, .At("api", .At("rotate", .End))) => {
+            let bytes = req.bytes() catch { e => fail e.cell() }
+            let body: std.json.Value =
+                if bytes.is_empty() { js.obj([]) } else { js.parse_bytes(bytes) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") } }
+            me.rotate(caller, body)?
+        }
+        (.Put, .At("api", .At("secrets", .At(key, .End)))) => {
+            let bytes = req.bytes() catch { e => fail e.cell() }
+            me.put_secret(caller, key, bytes)?
+        }
+        (.Get, .At("api", .At("secrets", .End))) => me.list_secrets(caller)?,
+        (.Get, .At("api", .At("door", .End))) => fragment.cell.json_response.json_response(me.door_binding(caller)?)?,
+        (.Post, .At("api", .At("door", .End))) => {
+            let bytes = req.bytes() catch { e => fail e.cell() }
+            let body = js.parse_bytes(bytes) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            fragment.cell.json_response.json_response(me.bind_door(caller, body)?)?
+        }
+        (.Delete, .At("api", .At("secrets", .At(key, .End)))) => me.delete_secret(caller, key)?,
+        (.Get, .At("api", .At("storage-token", .End))) => {
+            let access = fragment.proto.StorageAccess.parse(caller.query("access")) catch { e => fail fragment.cell.error.CellError.invalid(e.says) }
+            me.storage_token(caller, access)?
+        }
+        (.Post, .At("api", .At("refresh", .End))) => {
+            // the ref its writer moved, or both (fragment_proto::Refresh)
+            let sent = req.bytes() catch { e => fail e.cell() }
+            let refs = fragment.proto.Refresh.refs_of(sent) catch { e => fail fragment.cell.error.CellError.invalid(e.says) }
+            me.refresh(caller, refs)?
+        }
+        (.Get, .At("api", .At("files", .End))) => me.files(caller)?,
+        (.Post, .At("api", .At("files", .End))) => {
+            let body = body_json(req)?
+            me.write_files_api(caller, body)?
+        }
+        (.Post, .At("api", .At("deploy", .End))) => {
+            let bytes = req.bytes() catch { e => fail e.cell() }
+            let body: std.json.Value =
+                if bytes.is_empty() { js.obj([]) } else { js.parse_bytes(bytes) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") } }
+            me.deploy_api(caller, body)?
+        }
+        (.Get, .At("api", .At("card", .End))) => me.card_api(caller, req)?,
+        (.Post, .At("api", .At("card", .End))) => me.again_card(caller)?,
+        (.Put, .At("api", .At("card", .End))) => {
+            let bytes = req.bytes() catch { e => fail e.cell() }
+            me.upload_card(caller, bytes)?
+        }
+        (.Put, .At("api", .At("face", .End))) => {
+            let body = body_json(req)?
+            me.face_put(caller, body)?
+        }
+        // comments on its pages (comments.rs): its members, signed in
+        (.Get, .At("api", .At("comments", .End))) => me.comments_api(caller)?,
+        (.Post, .At("api", .At("comments", .End))) => {
+            let body = body_json(req)?
+            me.add_comment(caller, body)?
+        }
+        (.Put, .At("api", .At("comments", .At(id, .End)))) => {
+            let body = body_json(req)?
+            me.set_comment(caller, id, body)?
+        }
+        (.Delete, .At("api", .At("comments", .At(id, .End)))) => me.delete_comment(caller, id)?,
+        (.Get, .At("api", .At("icon", .End))) => me.icon_get(caller, req)?,
+        (.Put, .At("api", .At("icon", .End))) => me.icon_put(caller, req)?,
+        (.Delete, .At("api", .At("icon", .End))) => me.icon_delete(caller)?,
+        (.Post, .At("api", .At("icon", .At("make", .End)))) => {
+            let bytes = req.bytes() catch { e => fail e.cell() }
+            let body: std.json.Value =
+                if bytes.is_empty() { js.obj([]) } else { js.parse_bytes(bytes) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") } }
+            me.icon_make(caller, body)?
+        }
+        (.Get, .At("api", .At("file", .End))) => me.file(caller, (caller.query("path") ?? std.Default.default()))?,
+        (.Get, .At("api", .At("events", .End))) => me.events(caller, (caller.query("since").and_then({ move s => nums.read_i64(s) }) ?? 0), caller.query("tail"))?,
+        (.Get, .At("api", .At("channels", .End))) => me.channels(caller, caller.query("joined"))?,
+        (.Get, .At("api", .At("channels", .At(channel, .End)))) => {
+            let (after, before, limit) = fragment.cell.channels.page_query(caller.url)?
+            me.channel(caller, channel, after, before, limit)?
+        }
+        (.Get, .At("api", .At("channels", .At(channel, .At("newest", .End))))) => me.newest_api(caller, channel)?,
+        (.Post, .At("api", .At("channels", .At(channel, .End)))) => {
+            let body = body_json(req)?
+            let channel = "$channel"
+            me.post_api(caller, channel, body)?
+        }
+        (.Post, .At("api", .At("channels", .At(channel, .At("held", .End))))) => {
+            let body = body_json(req)?
+            let channel = "$channel"
+            me.held_api(caller, channel, body)?
+        }
+        (.Put, .At("api", .At("channels", .At(channel, .At("draft", .End))))) => {
+            let body = body_json(req)?
+            let channel = "$channel"
+            me.draft_api(caller, channel, body)?
+        }
+        (.Post, .At("api", .At("ops", .At(op, .End)))) => {
+            let body = body_json(req)?
+            let op = "$op"
+            let hops = ((req.headers().get(fragment.cell.jobs.HOPS_HEADER) catch { e => fail e.cell() }).and_then({ move h => nums.read_u32(h) }) ?? 0)
+            let internal = (req.headers().get(fragment.cell.jobs.EXPECTED_LIFE_HEADER) catch { e => fail e.cell() }).is_some()
+            me.api_op(caller, op, body, false, hops, internal)?
+        }
+        (.Post, .At("api", .At("reads", .At(op, .End)))) => {
+            let body = body_json(req)?
+            let op = "$op"
+            me.api_op(caller, op, body, true, 0, false)?
+        }
+        (.Put, .At("api", .At("blobs", .At(sha, .End)))) => {
+            let sha = "$sha"
+            me.put_blob(caller, sha, req)?
+        }
+        (method, .At("api", .At("blobs", .At(sha, .End)))) if (method is .Get | .Head) => {
+            let range = req.headers().get("range") catch { e => fail e.cell() }
+            me.get_blob(caller, sha, method == worker.Method.Head, range)?
+        }
+        (.Get, .At("api", .At("runs", .End))) => {
+            let limit = (caller.query("limit").and_then({ move s => nums.read_u32(s) }) ?? 30)
+            me.runs_api(caller, caller.query("status"), caller.query("op"), limit.to_u64())?
+        }
+        (.Get, .At("api", .At("runs", .At(id, .End)))) => me.run_api(caller, id)?,
+        (.Post, .At("api", .At("replay", .End))) => {
+            let body = body_json(req)?
+            me.replay(caller, body)?
+        }
+        (.Post, .At("api", .At("pause", .End))) => {
+            let body = body_json(req)?
+            me.pause(caller, body)?
+        }
+        (.Get, .At("api", .At("triggers", .End))) => me.triggers_api(caller)?,
+        // its scheduled records (schedules.rs): viewers list, editors change
+        (.Get, .At("api", .At("schedules", .End))) => me.schedules_api(caller)?,
+        (.Post, .At("api", .At("schedules", .End))) => {
+            let body = body_json(req)?
+            me.add_schedule(caller, body)?
+        }
+        (.Put, .At("api", .At("schedules", .At(id, .End)))) => {
+            let body = body_json(req)?
+            let id = "$id"
+            me.set_schedule(caller, id, body)?
+        }
+        (.Post, .At("api", .At("schedules", .At(id, .At("fire", .End))))) => {
+            let bytes = req.bytes() catch { e => fail e.cell() }
+            let body: fragment.proto.FireSchedule =
+                if bytes.is_empty() { std.Default.default() } else { shape.decode_bytes(bytes) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") } }
+            let id = "$id"
+            me.fire_schedule(caller, id, body)?
+        }
+        (.Delete, .At("api", .At("schedules", .At(id, .End)))) => me.remove_schedule(caller, id)?,
+        // its app's database, for its owner (export.rs)
+        (.Get, .At("api", .At("database", .End))) => me.database(caller, caller.query("table"), caller.query("offset"))?,
+        (.Post, .At("api", .At("search", .End))) => {
+            let q = body_json(req)?
+            me.search_query(caller, q)?
+        }
+        (.Post, .At("api", .At("search", .At("upsert", .End)))) => {
+            let up = body_json(req)?
+            me.search_upsert(caller, up)?
+        }
+        (.Post, .At("api", .At("search", .At("delete", .End)))) => {
+            let d = body_json(req)?
+            me.search_delete(caller, d)?
+        }
+        (.Get, .At("api", .At("search", .At("sources", .End)))) => me.search_sources(caller, caller.query("after"), caller.query("limit"))?,
+        (.Get, .At("api", .At("search", .At("status", .End)))) => me.search_status(caller)?,
+        (.Post, .At("api", .At("subscriptions", .End))) => {
+            let bytes = req.bytes() catch { e => fail e.cell() }
+            let body = js.parse_bytes(bytes) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            me.subscribe(caller, body)?
+        }
+        (.Get, .At("api", .At("subscriptions", .End))) => me.subscriptions(caller)?,
+        (.Delete, .At("api", .At("subscriptions", .At(id, .End)))) => me.unsubscribe(caller, id)?,
+        // a delivery, or (`quiet`) its door's question before it stops
+        (.Post, .At("api", .At("inbox", quiet))) if quiet is .End || quiet is .At("quiet", .End) => {
+            // its code's inbox, else its inbox token
+            let given = match me.meta(MetaKey.InboxSecret)? {
+                .Some(stored) => fragment.cell.jobs.Admits.Code {
+                    inbox: fragment.core.manifest.InboxDecl.from_stored(stored) catch { e => fail fragment.cell.error.CellError.host("$e") },
+                    headers: req.headers().copied(),
+                },
+                .None => fragment.cell.jobs.Admits.Token(match req.headers().get("x-fragment-inbox-token") catch { e => fail e.cell() } {
+                    .Some(t) => t,
+                    .None => (caller.query("t") ?? std.Default.default()),
+                }),
+            }
+            let hops = ((req.headers().get(fragment.cell.jobs.HOPS_HEADER) catch { e => fail e.cell() }).and_then({ move h => nums.read_u32(h) }) ?? 0)
+            let body = req.bytes() catch { e => fail e.cell() }
+            match quiet is .End {
+                true => me.inbox(given, hops, body)?,
+                false => me.inbox_quiet(given, body)?,
+            }
+        }
+        _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route ${req.method()} $path"),
+    }
+}
+
+pub fn FragmentCell.create(me: FragmentCell, caller: Caller, body: fragment.proto.CreateFragment) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let owner = "${me.caller_id(caller)?}"
+    if !fragment.proto.valid_fragment_name(body.name) {
+        fail fragment.cell.error.CellError.invalid("a fragment's name is <label>--<suffix> (docs/api.md, Names)")
+    }
+    // the create door checked it (lib.rs); a fragment no host reaches is never made
+    fragment.core.names.host_fits(body.name, me.cfg.host_label_suffix()) catch { e => fail fragment.cell.error.CellError.invalid(e.says) }
+    if body.template.clone().filter({ t => fragment.cell.publish.template(t).is_none() && fragment.templates.blessed.template(t).is_none() }) is .Some(t) {
+        let names: Vec<str> = seq.joined(seq.map(fragment.templates.CATALOG, { t => t.name.clone() }), seq.map(fragment.templates.blessed_names.BLESSED, { t => t.clone() }))
+        fail fragment.cell.error.CellError.invalid("no template ${base.quoted(t)}; the templates are ${std.text.join(names, ", ")}")
+    }
+    if body.title is .Some(title) {
+        if body.template.is_none() {
+            fail fragment.cell.error.CellError.invalid("a title is a template's fragment's, its first fragment.json's; others say theirs in fragment.json")
+        }
+        if base.trim(title).is_empty() || seq.chars(title).len() > fragment.proto.limits.TITLE_MAX_CHARS {
+            fail fragment.cell.error.CellError.invalid("a title is 1 to ${fragment.proto.limits.TITLE_MAX_CHARS} characters")
+        }
+    }
+    // a visibility the deployment shares beyond is refused before
+    // anything is made (a private home's: reach.rs `beyond_members`)
+    if body.visibility is .Some(v) {
+        fragment.cell.reach.beyond_members(me.cfg, v)?
+    }
+    // a connector's only editor is its owner (doors.rs `connector_role`):
+    // its agent at its making, an editor, is refused before anything is
+    let connector = (body.template is .Some(t) && seq.has(fragment.templates.blessed.CONNECTORS, t))
+    if connector && body.agent.is_some() {
+        fail fragment.cell.error.CellError.invalid("a connector has no editor but its owner: make it without its agent, then add the agent as a viewer")
+    }
+    let making = match body.template {
+        .None => fragment.core.seed.Making.Plain,
+        // the release's code: its repo comes at its first file
+        .Some(t) if fragment.templates.blessed.template(t).is_some() => fragment.core.seed.Making.SeedsLater,
+        .Some(_) => fragment.core.seed.Making.SeedsNow,
+    }
+    // Claim the name before the first await: a concurrent create for the
+    // same name reaches this same object and must see it taken.
+    // A claim left by a create that crashed mid-flight lapses.
+    let claim_at = fragment.cell.js.now_ms()
+    let stage = me.stage()?
+    let claimed = match (try fragment.core.seed.step(stage, fragment.core.seed.Event.Claim { at: claim_at })) {
+        .Ok((claimed, _)) => claimed,
+        .Err(.Taken) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.AlreadyExists, "fragment ${body.name} already exists"),
+        .Err(other) => fail fragment.cell.publish.refused(other),
+    }
+    me.set_meta(MetaKey.Name, body.name)?
+    me.set_meta(MetaKey.ClaimedAt, "$claim_at")?
+    // what it waited on, for its client (`Server-Timing`, after the router's)
+    let laps = fragment.cell.js.Laps.start()
+    // Run independent preparation awaits concurrently (identity check,
+    // blessed manifest read, key generation, and forgetting any prior
+    // life's sign-ins), checking errors in order before committing.
+    let made = try me.prepared(body, owner, making, mut laps)
+    // every await of its making is above: what follows is written in
+    // one turn, its owner's row and its agent's together, so no list
+    // row (this request's, `after_answer`'s, the alarm's) goes out
+    // before either is in
+    let Prepared { agent, repo, fragment_npub, sealed, face } = match move made {
+        .Ok(r) => r,
+        .Err(e) => {
+            me.del_meta(MetaKey.Name)?
+            me.del_meta(MetaKey.ClaimedAt)?
+            fail e
+        }
+    }
+    let now = fragment.cell.js.now_ms()
+    // none asked: its template's, as this deployment serves it (a
+    // private home's new app is members only)
+    let visibility = (body.visibility ?? me.cfg.shareable.served(fragment.proto.Visibility.made_from(body.template)))
+    assert me.cfg.shareable.allows(visibility) // a fragment is made only with what its deployment allows
+    let (view_token, inbox_token) = (fragment.cell.js.random_hex(12), fragment.cell.js.random_hex(16))
+    let poll_at = "${(now + me.cfg.poll_interval_ms)}"
+    let created_at = "$now"
+    if repo is .Some(repo) {
+        me.set_meta(MetaKey.Repo, repo)?
+        // for a rollback alone (`MetaKey::RepoOfLife`)
+        me.set_meta(MetaKey.RepoOfLife, "1")?
+    }
+    for (k, v) in [
+        (MetaKey.Owner, owner.clone()),
+        (MetaKey.Npub, fragment_npub.clone()),
+        (MetaKey.FragmentSecret, sealed),
+        (MetaKey.Visibility, visibility.as_str()),
+        (MetaKey.ViewToken, view_token.clone()),
+        (MetaKey.InboxToken, inbox_token.clone()),
+        (MetaKey.IndexVersion, "0"),
+        (MetaKey.PollAt, poll_at),
+        (MetaKey.AppFacet, "${fragment.cell.js.APP_FACET}@$created_at"),
+        // written last: a fragment exists once it has created_at
+        (MetaKey.CreatedAt, created_at.clone()),
+    ] {
+        me.set_meta(k, v)?
+    }
+    me.exec(
+        "INSERT INTO members (principal, role, added_by, added_at, kind, owner) VALUES (?, 'owner', ?, ?, ?, ?)",
+        [
+            owner.bound(),
+            owner.bound(),
+            .Integer(now),
+            caller.kind().map({ move k => k.as_str() }).bound(),
+            caller.owner().bound(),
+        ],
+    )?
+    if body.template is .Some(t) {
+        me.set_meta(MetaKey.TemplatePending, t)?
+        // a connector's: its owner's alone to edit from its making (doors.rs)
+        if seq.has(fragment.templates.blessed.CONNECTORS, t) {
+            me.set_meta(MetaKey.DoorTemplate, t)?
+        }
+        if body.title is .Some(title) {
+            me.set_meta(MetaKey.TemplateTitle, base.trim(title))?
+        }
+    }
+    if face is .Some(face) {
+        me.set_meta(MetaKey.Face, face)?
+    }
+    me.index_change(owner, .Some(fragment.proto.Role.Owner))?
+    // its agent, an editor in the same turn as its owner (members.rs
+    // `join_own_agent`), before the install below awaits: every list
+    // row of it names that agent
+    if agent is .Some(target) {
+        me.join_own_agent(target)?
+    }
+    // its making is written: the stage its rows say is the one its
+    // machine says, and what follows is that step's effects, in order
+    let (made, effects) = fragment.core.seed.step(claimed, fragment.core.seed.Event.Made { making, agent: agent.is_some() }) catch { e => fail fragment.cell.publish.refused(e) }
+    assert me.stage()? == made // a making's rows say the stage it made
+    let shown = (repo ?? "made after this answer")
+    me.event("create", "fragment ${body.name} created by $owner (repo $shown)", js.obj([("repo", shape.of(repo)), ("key", shape.of(caller.key().map({ move k => fragment.core.npub.display(k) })))]))
+    for effect in effects {
+        match effect {
+            // a template that seeds after the answer runs from the
+            // release meanwhile; failing that, its seed's install does.
+            // Under the plane's lock, as every install is (plane.rs
+            // `install_pending`): a delete waits for it, and a writer's
+            // seed installs live wholly before or after it; asked again
+            // under the lock, this life is still the fragment's
+            .InstallFromRelease => {
+                let installed = me.install_made(body.name, created_at)?
+                if installed is .Err(e) {
+                    me.event("template.failed", "its template did not install from the release: ${e.message()}", js.obj([("code", shape.of(e.code))]))
+                }
+                laps.lap("install")
+            }
+            .FlushIndex => {
+                me.flush_index()
+                laps.lap("list")
+            }
+            // its seed, from its commit on (publish.rs `seed`): one that
+            // did not land is retried by the alarm, and whichever seed
+            // lands it tells its agents they joined
+            .Commit => {
+                if (try me.seed(fragment.core.seed.Event.Write, .None)) is .Err(e) {
+                    me.event("template.failed", e.message(), js.obj([("code", shape.of(e.code))]))
+                }
+                laps.lap("seed")
+            }
+            // its agent's computer told it joined (an outbox the alarm
+            // retries), as after a `PUT members/{agent}`
+            .TellJoined => {
+                me.flush_joined()
+                laps.lap("joined")
+            }
+            // `soon`: its seed after the answer is its alarm's, due at
+            // once (a pending template keeps it busy after: plane.rs
+            // `busy`), which a restart keeps
+            .Arm { soon } => {
+                match soon {
+                    true => me.schedule_by(fragment.cell.js.now_ms())?,
+                    false => me.schedule()?,
+                }
+                laps.lap("alarm")
+            }
+            .EnsureRepo | .Deploy | .Land => base.broken<()>("a making's own effects begin its seed at its commit"),
+        }
+    }
+    let created = fragment.cell.json_response.json_response(fragment.proto.Created {
+        name: body.name.clone(),
+        npub: fragment_npub,
+        owner: owner.clone(),
+        visibility,
+        view_token,
+        inbox_token,
+        // a blessed template's: empty until its first file makes it
+        repo: (repo ?? std.Default.default()),
+        canonical: me.cfg.canonical(caller.url, body.name),
+    })?
+    laps.stamp(created) catch { e => fail e.cell() }
+}
+
+/// What a making waits for before its rows are written: Rust's `made`.
+priv struct Prepared {
+    agent: Option<fragment.proto.Identity>,
+    repo: Option<str>,
+    fragment_npub: str,
+    sealed: str,
+    face: Option<str>,
+}
+
+/// Rust's block `made` in `create`: all its awaits. Whatever fails here,
+/// `create` lets the name go again.
+priv fn FragmentCell.prepared(me: FragmentCell, body: fragment.proto.CreateFragment, owner: str, making: fragment.core.seed.Making, mut laps: fragment.cell.js.Laps) -> Prepared needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (((agent, id_ms), (face, mf_ms)), ((key, key_ms), (forgotten, fg_ms))) = worker.join(
+        { => worker.join({ =>
+            let at = fragment.cell.js.now_ms()
+            let res = try me.agent_asked(body, owner)
+            (res, fragment.cell.js.now_ms() - at)
+        }, { =>
+            let at = fragment.cell.js.now_ms()
+            let res = try me.first_face(body)
+            (res, fragment.cell.js.now_ms() - at)
+        }) },
+        { => worker.join({ =>
+            let at = fragment.cell.js.now_ms()
+            let res = try fragment.cell.keys.nostr_keypair(me.env, me.scope())
+            (res, fragment.cell.js.now_ms() - at)
+        }, { =>
+            let at = fragment.cell.js.now_ms()
+            let res = try fragment.cell.ask_registry<fragment.cell.error.Nothing, fragment.cell.registry.calls.ForgetSite>(me.env, fragment.cell.registry.calls.ForgetSite { fragment: body.name.clone(), ended: .None })
+            (res, fragment.cell.js.now_ms() - at)
+        }) },
+    )
+    if body.agent.is_some() {
+        laps.took("identity", id_ms)
+    }
+    if body.template.is_some() {
+        laps.took("manifest", mf_ms)
+    }
+    laps.took("key", key_ms)
+    laps.took("signins", fg_ms)
+    let agent = agent?
+    let face = face?
+    let (pubkey, sealed) = key?
+    let fragment_npub = fragment.core.npub.encode(pubkey)
+    // its repo, unless its template's seed makes it after the answer
+    let repo: Option<str> = match making.repo_first() {
+        true => {
+            let repo = fragment.cell.cs.Cs.new(me.cfg.codestorage(), me.env).ensure_repo(fragment.cell.publish.repo_name(me.cfg, body.name, fragment_npub)?)?
+            laps.lap("repo")
+            .Some(repo)
+        }
+        false => .None,
+    }
+    // no sign-in of an earlier life of the name's carries into this
+    // one (`fragment_core::site_signin`): the registry forgot them
+    // above; a registry that could not answer makes nothing
+    let _ = forgotten?
+    Prepared { agent, repo, fragment_npub, sealed, face }
+}
+
+/// Installs a life just made from the release, under the plane's lock.
+/// A life that ended meanwhile is the making's own failure; an install
+/// that did not land is said, and `create` goes on.
+priv fn FragmentCell.install_made(me: FragmentCell, name: str, created_at: str) -> Result<(), fragment.cell.error.CellError> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let held = me.plane.lock()
+    defer held.release()
+    if me.meta(MetaKey.CreatedAt)? != .Some(created_at.clone()) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "$name ended while it was made")
+    }
+    try me.install_pending()
+}
+
+/// Rust's `agent_fut` in `create`.
+priv fn FragmentCell.agent_asked(me: FragmentCell, body: fragment.proto.CreateFragment, owner: str) -> Option<fragment.proto.Identity> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match body.agent {
+        .Some(who) => .Some(me.own_agent(who, owner)?),
+        .None => .None,
+    }
+}
+
+/// Rust's `face_fut` in `create`.
+priv fn FragmentCell.first_face(me: FragmentCell, body: fragment.proto.CreateFragment) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(t) = body.template else { return .None }
+    let blessed: Option<fragment.core.manifest.Manifest> = match (try fragment.cell.assets.blessed_manifest(me.env, t)) {
+        .Ok(.Ok(m)) => .Some(m),
+        _ => .None,
+    }
+    if (blessed is .Some(m) && m.kind() == fragment.proto.FragmentKind.Agent) && (body.visibility is .Some(v) && v != fragment.proto.Visibility.Members) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, fragment.cell.alone.AGENT)
+    }
+    let (kind, title): (fragment.proto.FragmentKind, Option<str>) = match blessed {
+        .Some(m) => (m.kind(), m.title()),
+        .None => (fragment.proto.FragmentKind.App, .None),
+    }
+    let given = body.title.clone().map({ move x => base.trim(x) })
+    .Some(fragment.cell.members.face(kind, base.either(given, title), .None, .None, false))
+}
+
+/// Ends the fragment's life at once and answers once one round of its
+/// members' lists has been told, its owner's first: the alarm tells
+/// the rest and deletes the app's database and the blobs (ended.rs).
+pub fn FragmentCell.delete(me: FragmentCell, caller: Caller) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // an agent's, for its owner or its asker, asks them to confirm it
+    me.confirm_first(caller, fragment.core.permit.Danger.Delete, .None)?
+    // a life ends between the plane's steps, never inside one: a
+    // refresh or install in flight (a seed's, publish.rs) finishes in
+    // this life, which its end then clears, and never writes its pins,
+    // tree or code into the next; asked again under the lock, which
+    // another end may have taken first
+    let (name, ended, life_key) = me.delete_locked(caller)?
+    me.tell_ended(.Some(ended.owner.clone()))
+    me.forget_invites(name, ended.life)
+    me.forget_signins(name, life_key)
+    me.forget_grants(ended.owner.clone(), name, life_key)
+    me.schedule()?
+    fragment.cell.json_response.json_response(js.obj([("ok", js.yes(true)), ("deleted", shape.of(name))]))?
+}
+
+/// `delete`'s steps under the plane's lock.
+priv fn FragmentCell.delete_locked(me: FragmentCell, caller: Caller) -> (str, fragment.cell.ended.Ended, str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let held = me.plane.lock()
+    defer held.release()
+    let name = me.name()?
+    let _ = me.require(caller, false, fragment.proto.Role.Owner)?
+    let life_key = me.life_key()?
+    (name, me.end_life()?, life_key)
+}
+
+/// The ended life's grants in its owner's Vault (FIN-678): any to its
+/// name from before lives were kept become this life's (vault.rs
+/// `ended`), so the name made again binds none. An owner who is no
+/// person has no Vault. Best effort, as the invites' forget: a Vault
+/// that does not hear it leaves such a grant for the next life of the
+/// name to bind, as master's release would have given it.
+pub fn FragmentCell.forget_grants(me: FragmentCell, owner: str, name: str, life: str) needs { worker.Host } {
+    if !fragment.core.npub.is_identity(owner) {
+        return
+    }
+    if (try fragment.cell.vault.ended(me.env, owner, name, life)) is .Err(e) {
+        worker.console_error("$name: its ended life's Vault grants were not marked (${fragment.cell.error.named(e.code)})")
+    }
+}
+
+/// The ended life's site sessions, their redemptions and its people's
+/// yeses go now (`fragment_core::site_signin`): those naming `life`, its
+/// key, never a newer life's. A registry that does not answer leaves
+/// them for the name's next create, or their own end; none acts for
+/// another life meanwhile.
+pub fn FragmentCell.forget_signins(me: FragmentCell, name: str, life: str) needs { worker.Host } {
+    let forget = fragment.cell.registry.calls.ForgetSite { fragment: "$name", ended: .Some("$life") }
+    if (try fragment.cell.ask_registry<fragment.cell.error.Nothing, fragment.cell.registry.calls.ForgetSite>(me.env, forget)) is .Err(e) {
+        worker.console_error("$name: its ended life's sign-ins were not forgotten by the registry (${fragment.cell.error.named(e.code)})")
+    }
+}
+
+pub fn FragmentCell.code_status(me: FragmentCell) -> fragment.proto.CodeStatus needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT sha, loader_id FROM code WHERE id = 1", [])?
+    fragment.proto.CodeStatus { sha: rows.get_view(0).map({ move r => "${base.must(js.at(r, "sha").as_str(), "code's columns are TEXT")}" }), id: rows.get_view(0).map({ move r => "${base.must(js.at(r, "loader_id").as_str(), "code's columns are TEXT")}" }), operations: me.operations()?, error: me.meta(MetaKey.CodeError)? }
+}
+
+pub fn FragmentCell.status(me: FragmentCell, caller: Caller) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let facts = me.facts()?
+    let role = decide(facts.visibility, me.standing(caller, false)?, fragment.core.permit.Action.Read(fragment.proto.Role.Viewer))?
+    let got = me.metas([MetaKey.Npub, MetaKey.Owner, MetaKey.InboxToken])?
+    let (npub, owner, inbox_token) = (got[0].clone(), got[1].clone(), got[2].clone())
+    fragment.cell.json_response.json_response(fragment.proto.FragmentStatus {
+        kind: me.kind()?,
+        title: me.title()?,
+        agent_role: me.agent_role()?,
+        npub: (npub ?? fail missing(MetaKey.Npub)),
+        owner: fragment.core.npub.display((owner ?? fail missing(MetaKey.Owner))),
+        role,
+        visibility: facts.visibility,
+        // empty until its repo is made (`seed::Making::SeedsLater`)
+        repo: (facts.repo ?? std.Default.default()),
+        pins: fragment.proto.Pins { main: facts.pin_main, live: facts.pin_live },
+        counts: fragment.proto.Counts {
+            files: me.count("SELECT COUNT(*) AS n FROM tree WHERE ref = 'main'")?,
+            events: me.count("SELECT COUNT(*) AS n FROM records WHERE channel = 'events'")?,
+            members: me.count("SELECT COUNT(*) AS n FROM members")?,
+        },
+        code: me.code_status()?,
+        // the share link is its owner's to give (and their agent's, sharing for them): a member asks them
+        view_token: base.then(me.shares(caller), { => facts.view_token }),
+        // it stays its owner's and their agents' while it has reach (reach.rs)
+        reach: me.reaches()?,
+        // why its link and public stay shut: what its share sheet offers
+        link_shut: me.link_shut()?,
+        // and, here, that nothing is shared beyond its members (a home's)
+        members_only_here: me.cfg.shareable == fragment.core.permit.Shareable.MembersOnly,
+        inbox_token: if role >= fragment.proto.Role.Editor { .Some((inbox_token ?? fail missing(MetaKey.InboxToken))) } else { .None },
+        urls: fragment.proto.Urls { canonical: me.cfg.canonical(caller.url, facts.name), platform: me.cfg.platform(), inbox: me.cfg.inbox() },
+        blob_min_bytes: .Some(fragment.core.blob.BLOB_MIN_BYTES),
+        page: me.cards()?.page,
+        name: facts.name,
+    })?
+}
+
+/// The `events` channel in the shape `fragment events` reads: the page
+/// after `since`, or with `tail` the newest `tail` events (oldest first
+/// either way). Without `tail`, a log longer than one page never
+/// showed its recent events to `fragment events --tail`.
+pub fn FragmentCell.events(me: FragmentCell, caller: Caller, since: i64, tail: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Viewer)?
+    let (after, limit) = match tail {
+        .None => (since, fragment.proto.limits.EVENTS_PAGE),
+        .Some(t) => {
+            let n = nums.read_u64(t).filter({ n => (n >= 1 && n <= fragment.proto.limits.EVENTS_PAGE) })
+            let .Some(n) = n else { fail fragment.cell.error.CellError.invalid("tail is 1-${fragment.proto.limits.EVENTS_PAGE}") }
+            if since != 0 {
+                fail fragment.cell.error.CellError.invalid("since or tail, not both")
+            }
+            let oldest = me.rows(
+                "SELECT MIN(seq) AS seq FROM (SELECT seq FROM records WHERE channel = 'events' ORDER BY seq DESC LIMIT ?)",
+                [.Integer(n.to_i64())],
+            )?
+            (oldest.get_view(0).and_then({ move r => js.at(r, "seq").as_i64() }).map_or(0i64, { move seq => seq - 1 }), n)
+        }
+    }
+    let records = me.read_channel("events", after, limit)?
+    let events = Vec.with_capacity(records.len())
+    for r in records {
+        // the platform's own body, `{summary, data}`, taken apart without building it
+        let body: EventBody = fragment.cell.json_text<EventBody>(r.body) catch { e => fail fragment.cell.error.CellError.host("event ${r.seq}: $e") }
+        events.push(EventView { id: r.seq, at: r.at, kind: r.kind.clone(), summary: body.summary.clone(), data: body.data.clone() })
+    }
+    fragment.cell.json_response.json_response(Events { events })?
+}
+
+/// After queued runs' starts (`alarm`), the alarm runs an ended life's
+/// cleanup (ended.rs) whether or not a life was made since; then the
+/// life's index, search, joined and delivery outboxes, due schedules
+/// (the code's and its records'), and the pass: the trims, the poll
+/// backstop (while the pins may lag), the blob collection, running runs
+/// checked, and the storage sample. The next pass is a day away, or
+/// within the poll interval while the fragment is busy (`arm`), and
+/// soon when runs were queued meanwhile (`launch_due_at`): a run queued
+/// while this pass works waits for its end. Last, a preview card due is
+/// shot (card.rs), unless runs were queued meanwhile: they start first,
+/// in the next pass. Then it re-arms.
+pub fn FragmentCell.on_alarm(me: FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.drain_ended()
+    if me.meta(MetaKey.CreatedAt)?.is_none() {
+        // what an ended life still has to clean, if anything
+        return me.schedule()?
+    }
+    // an invite that ran out waits no more, and its owner's list is told
+    // in this pass's flush (`arm` wakes the alarm at each one's expiry)
+    if (try me.drop_spent_invites()) is .Err(e) {
+        me.event("invites.drop-failed", e.message(), js.obj([("code", shape.of(e.code))]))
+    }
+    // a listed send that waited for its gap's end queues its rows for this flush
+    if (try me.listed_send_due()) is .Err(e) {
+        me.event("listed.send-failed", e.message(), js.obj([("code", shape.of(e.code))]))
+    }
+    // test fleets: `hold-rows` keeps its rows for a request to send
+    if !(me.cfg.test_hooks && me.meta(MetaKey.TestHoldRows)?.is_some()) {
+        me.flush_index()
+    }
+    me.flush_search()
+    me.search_forget_due()
+    // a template still to land that the release does not run takes its
+    // next step (publish.rs `seed`); one it runs waits for its first
+    // writer, and asks code.storage nothing here
+    if (try me.seed(fragment.core.seed.Event.Alarm, .None)) is .Err(e) {
+        me.event("template.failed", e.message(), js.obj([("code", shape.of(e.code))]))
+    }
+    // after its seed: an agent's notice waits until its template is in
+    // (`Stage::joins_wait`)
+    me.flush_joined()
+    me.flush_asks()
+    me.drain_deliveries()
+    if (try me.flush_meters(false)) is .Err(e) {
+        me.event("meter.flush-failed", e.message(), js.obj([("code", shape.of(e.code))]))
+    }
+    // Settles pending mutations that are due; one that fails waits for
+    // its own next try and never fails the alarm.
+    me.sweep_due()?
+    me.fire_cron()?
+    let poll_at: i64 = (me.meta(MetaKey.PollAt)?.and_then({ move s => nums.read_i64(s) }) ?? 0)
+    if poll_at <= fragment.cell.js.now_ms() {
+        me.trim_audit()?
+        me.trim_runs()?
+        me.trim_writes()?
+        if me.pins_may_lag()? {
+            me.poll()
+        }
+        if (try me.collect_blobs()) is .Err(e) {
+            me.event("blobs.collect-failed", e.message(), js.obj([("code", shape.of(e.code))]))
+        }
+        me.reconcile_runs()
+        if (try me.sample_storage(false)) is .Err(e) {
+            me.event("meter.sample-failed", e.message(), js.obj([("code", shape.of(e.code))]))
+        }
+        let quiet = std.num.max(fragment.cell.plane.QUIET_PASS_MS, me.cfg.poll_interval_ms)
+        me.set_meta(MetaKey.PollAt, "${(fragment.cell.js.now_ms() + quiet)}")?
+    }
+    if me.cfg.test_hooks {
+        me.held_card()
+    }
+    // A run queued while this pass worked starts before a card's shot
+    // (a browser's seconds, which an object's next alarm waits for): the
+    // shot waits for the next pass, armed at once, which starts the run
+    // first (`launch_queued`), for at most CARD_WAIT_MAX_MS of its due.
+    if !fragment.core.alarm.card_waits(me.launch_waiting()?, me.card_due_at()?, fragment.cell.js.now_ms(), CARD_WAIT_MAX_MS) {
+        if (try me.drain_card()) is .Err(e) {
+            me.event("card.drain-failed", e.message(), js.obj([("code", shape.of(e.code))]))
+        }
+    }
+    me.schedule()?
+}
+
+/// Arms the alarm for the earliest due work.
+pub fn FragmentCell.schedule(me: FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.arm(.None, ALARM_SOON_MS)?
+}
+
+/// Arms the alarm for the earliest due work, or `at` if that is sooner.
+pub fn FragmentCell.schedule_by(me: FragmentCell, at: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.arm(.Some(at), ALARM_SOON_MS)?
+}
+
+/// What a write leaves for after its answer (`after_answer`): its
+/// records' deliveries, the runs it queued, the alarm for search. Asked
+/// for any number of times before it begins, it runs once.
+pub fn FragmentCell.later(me: FragmentCell) needs { worker.Host } {
+    if me.later_asked.replace(true) {
+        return
+    }
+    me.state.wait_until(fragment.cell.fragment.Job.AfterAnswer)
+}
+
+/// After the answer: the delivery outbox drained (a computer's wakes
+/// among it), the alarm armed for queued runs (`arm_launch`) and for a
+/// search cursor a record woke, none of which the answer waits on. Each
+/// is the alarm's too (the outbox's rows and a woken cursor stay due,
+/// queued runs stay queued), so whatever this cuts short or fails is
+/// late, never lost. One line says where it waited, when it did anything.
+pub fn FragmentCell.after_answer(me: FragmentCell) needs { worker.Host } {
+    // a turn of its own: written in the answer's, its writes would join
+    // the answer's commit, and the answer would wait on them
+    worker.Delay.from(std.time.millis(0))
+    // a write from here on asks again: this run may read before it
+    me.later_asked.set(false)
+    let laps = fragment.cell.js.Laps.start()
+    let searched = me.search_woke.replace(false)
+    if searched {
+        if (try me.schedule()) is .Err(e) {
+            worker.console_error(shape.text(js.obj([("event", js.text("search.arm-failed")), ("code", shape.of(e.code))])))
+        }
+    }
+    laps.lap("search")
+    // a row queued, or a record that moved what lists show: the rows
+    // go now, not at the alarm's next pass (what this round leaves, and
+    // a send that waits for its gap's end, the alarm sends)
+    let listed = me.listed_moved.replace(false)
+    if listed {
+        me.flush_index()
+        if (try me.schedule()) is .Err(e) {
+            worker.console_error(shape.text(js.obj([("event", js.text("listed.arm-failed")), ("code", shape.of(e.code))])))
+        }
+    }
+    laps.lap("listed")
+    // side by side: a wake waits on its computer's start, and a launch
+    // waits on no wake
+    let t0 = fragment.cell.js.now_ms()
+    let ((drained, drain_ms), (launched, launch_ms)) = worker.join(
+        { => (me.drain_deliveries(), fragment.cell.js.now_ms() - t0) },
+        { => (me.arm_launch(), fragment.cell.js.now_ms() - t0) },
+    )
+    laps.took("drain", drain_ms)
+    laps.took("launch", launch_ms)
+    if searched || listed || launched || drained.queued + drained.woken > 0 {
+        laps.log("later", js.obj([
+            ("fragment", shape.of((try me.name()).ok())),
+            ("listed", shape.of(listed)),
+            ("queued", shape.of(drained.queued)),
+            ("woken", shape.of(drained.woken)),
+            ("armed", shape.of(launched)),
+        ]))
+    }
+}
+
+/// Arms the alarm for the earliest due work (or `also`), but no sooner
+/// than `min_ms` from now. A busy fragment's next pass comes within the
+/// poll interval: a pass further off is brought in (plane.rs `busy`).
+pub fn FragmentCell.arm(me: FragmentCell, also: Option<i64>, min_ms: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let ended = me.ended_due_at()?
+    let got = me.metas([MetaKey.CreatedAt, MetaKey.PollAt])?
+    let (created_at, poll_at) = (got[0].clone(), got[1].clone())
+    if created_at.is_none() {
+        // no life: an ended one's cleanup is all that comes due
+        if ended is .Some(at) {
+            let at = std.num.max(at, fragment.cell.js.now_ms() + min_ms)
+            me.state.storage().set_alarm(worker.ScheduledTime.new(worker.Date.at(at))) catch { e => fail e.cell() }
+        }
+        return
+    }
+    let soon = fragment.cell.js.now_ms() + me.cfg.poll_interval_ms
+    let poll_at: i64 = (poll_at.and_then({ move s => nums.read_i64(s) }) ?? soon)
+    if poll_at > soon && me.busy()? {
+        poll_at = soon
+        me.set_meta(MetaKey.PollAt, "$poll_at")?
+    }
+    let outbox = me.rows("SELECT MIN(next_at) AS at FROM index_outbox", [])?.get_view(0).and_then({ move r => js.at(r, "at").as_i64() })
+    let due = [outbox, me.listed_due_at()?, me.search_due_at()?, me.search_forget_due_at()?, me.joined_due_at()?, me.asks_due_at()?, me.runs_due_at()?, me.pending_due_at()?, me.outbox_due_at()?, me.meter_due_at()?, me.card_due_at()?, me.invites_due_at()?, ended, also]
+
+    let now = fragment.cell.js.now_ms()
+    let at = std.num.max(seq.filter_map(due, { x => x.clone() }).fold(poll_at, { a, b => std.num.min(a, b) }), now + min_ms)
+    // an alarm still to come that is sooner stays (`alarm::to_set`)
+    let .Some(at) = fragment.core.alarm.to_set(me.state.storage().get_alarm() catch { e => fail e.cell() }, at, now, min_ms) else { return }
+    me.state.storage().set_alarm(worker.ScheduledTime.new(worker.Date.at(at))) catch { e => fail e.cell() }
+
+}
+
+/// Closes the change feeds of one principal (a revoked member) or of
+/// every share-link holder (`view`).
+pub fn FragmentCell.close_sockets(me: FragmentCell, tag: str, reason: str) needs { worker.Host } {
+    for ws in me.state.get_websockets_with_tag(tag) {
+        let _ = try ws.close(.Some(fragment.cell.live.ACCESS_ENDED), .Some(reason.clone()))
+    }
+}
+
+@derive(std.Json, shape.Serde)
+pub struct MetasRow {
+    pub key: str,
+    pub value: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct StandingRow {
+    pub role: Option<str>,
+    pub agent: i64,
+    pub own_role: Option<str>,
+    pub person_role: Option<str>,
+    pub door: Option<str>,
+    pub owner: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct AsWhomRow {
+    pub owner: Option<str>,
+    pub agent: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct StampOthersRow {
+    pub owner: Option<str>,
+}

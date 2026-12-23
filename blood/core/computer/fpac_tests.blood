@@ -1,0 +1,208 @@
+namespace fragment.core.computer.fpac
+
+priv fn head(epoch: u64, ck: Option<(u64, u64, u8)>, clean: bool) -> Head {
+    Head { epoch, checkpoint: ck.map({ move pair => let (e, s, b) = pair; CheckpointRef { epoch: e, seq: s, sum: [b; 32] } }), clean }
+}
+
+// Goal: a head has one spelling, and every other spelling is refused.
+// Method: each form encoded and decoded back; signs, leading zeros,
+// uppercase hex, short sums, extra words and numbers past the bound.
+test "a head has one spelling" {
+    for h in [head(7, .None, false), head(7, .None, true), head(9, .Some((7, 3, 0xab)), false), head(9, .Some((9, 1, 0x01)), true)] {
+        assert Head.decode(h.encode()) == .Some(h) // {}
+    }
+    let sum = std.text.repeat("ab", 32)
+    for bad in [
+        "",
+        "0 - - -",
+        "07 - - -",
+        "+7 - - -",
+        "7 - - - dirty",
+        "7 - -",
+        "9 7 3 ${std.text.upper(sum)}",
+        "9 7 3 ${sum[..62]}",
+        "9 07 3 $sum",
+        "9 7 3 $sum  clean",
+        "${HEAD_NUMBER_MAX + 1} - - -",
+        "9 - 3 $sum",
+    ] {
+        assert Head.decode(bad) == .None // {bad:?}
+    }
+    assert Head.decode("$HEAD_NUMBER_MAX - - -").is_some() // the largest number is a number
+}
+
+// Goal: the head is posted by the life that runs, or, while none runs,
+// by the platform's compaction until a start comes after it; never by
+// an old life whose container outlived its end. Method: each case.
+test "a head is posted by the running life or the compaction until a wake" {
+    assert poster(.Some(7), 7, .None) == .Some(7) // the running life
+    assert poster(.Some(8), 8, .Some(7)) == .Some(8) // a wake after the compaction: the wake's alone
+    assert poster(.None, 7, .Some(7)) == .Some(7) // asleep, the compaction minted last
+    assert poster(.None, 8, .Some(7)) == .None // a start came since (and ended): the compaction is fenced
+    assert poster(.None, 7, .None) == .None // asleep: no life posts, not even the last one's container
+}
+
+// Goal: the platform moves the head only by the head's rules: FPAC's
+// conformance cases 13-19, and every refusal `decide` names. Method:
+// each case against the head it follows.
+test "the head moves only by its rules" {
+    // 13: this life's first head is taken
+    assert decide(.None, 5, head(5, .None, false)) == Decision.Take
+    // 14: the same head again is the same
+    assert decide(.Some(head(5, .None, false)), 5, head(5, .None, false)) == Decision.Same
+    // 15: a later checkpoint of this life is taken
+    let first = head(5, .Some((5, 1, 1)), false)
+    assert decide(.Some(head(5, .None, false)), 5, first) == Decision.Take
+    assert decide(.Some(first), 5, head(5, .Some((5, 2, 2)), false)) == Decision.Take
+    // 16: the same checkpoint with another body is refused
+    assert decide(.Some(first), 5, head(5, .Some((5, 1, 9)), false)) == Decision.Refuse("the same checkpoint with another body")
+    // 17: the same checkpoint marked clean (a sleep) is taken
+    assert decide(.Some(first), 5, head(5, .Some((5, 1, 1)), true)) == Decision.Take
+    // 18: a clean head never loses its mark
+    assert decide(.Some(head(5, .Some((5, 1, 1)), true)), 5, first) == Decision.Refuse("a clean head loses its mark")
+    // 19: a head from a life that isn't running is refused
+    assert decide(.None, 6, head(5, .None, false)) == Decision.Refuse("only the running life posts a head")
+    // and the rest of its refusals
+    assert decide(.None, 5, head(5, .Some((6, 1, 1)), false)) == Decision.Refuse("a checkpoint from a later life")
+    assert decide(.Some(head(6, .None, false)), 5, head(5, .None, false)) == Decision.Refuse("an earlier life's head")
+    assert decide(.Some(first), 5, head(5, .None, false)) == Decision.Refuse("a life's head loses its checkpoint")
+    assert decide(.Some(head(5, .None, false)), 5, head(5, .Some((4, 1, 1)), false)) == Decision.Refuse("a life's head goes back to another life's checkpoint")
+    assert decide(.Some(head(5, .Some((5, 2, 2)), false)), 5, first) == Decision.Refuse("a checkpoint older than the head's")
+    // a new life may name any checkpoint, its old head's or none
+    assert decide(.Some(head(5, .Some((5, 2, 2)), true)), 6, head(6, .Some((5, 2, 2)), false)) == Decision.Take
+    // a life that shipped nothing sleeps cleanly
+    assert decide(.Some(head(6, .None, false)), 6, head(6, .None, true)) == Decision.Take
+}
+
+// Goal: the route names only FPAC's objects, and knows each one's life.
+// Method: valid names, and each way a name breaks the grammar.
+test "an object name is its grammar" {
+    assert object_epoch("e1/s1") == .Some(1)
+    assert object_epoch("e123/m4-0.x") == .Some(123)
+    for bad in ["", "e0/s1", "e01/s1", "e1", "e1/", "e1/S1", "e1/1s", "x1/s1", "e1/s_1", "e1/s1/x", "e123456789012345678901/s1"] {
+        assert object_epoch(bad) == .None // {bad:?}
+    }
+    assert object_epoch("e1/s${std.text.repeat("1", NAME_BYTES_MAX)}") == .None // past its length
+}
+
+// Goal: a disk's prefix is its computer's own, and nothing else names
+// one. Method: a computer id, and ids that are not.
+test "a status is read as its daemon writes it" {
+    // a v0.1.0 daemon's line, cut to what the sleep reads and a few beside
+    let line = r#"{"epoch":7,"dirty_extents":2,"unshipped_extents":3,"misses":41,"fetch_retries":1,"fenced":false}"#
+    assert Status.read(line) == .Some(Status { unshipped_bytes: 3 * EXTENT_BYTES, misses: 41, refetches: 1, checkpoints: .None })
+    assert Status.read("$line\n") == Status.read(line) // as `fpac status` prints it
+    // its checkpoints, where its daemon counts them
+    let counted = r#"{"epoch":7,"unshipped_extents":0,"misses":2,"fetch_retries":0,"checkpoints":3}"#
+    assert Status.read(counted).and_then({ move s => s.checkpoints }) == .Some(3)
+    for bad in ["", "fpac status: No such file or directory", r#"{"misses":1,"fetch_retries":0}"#, r#"{"unshipped_extents":-1,"misses":1,"fetch_retries":0}"#, r#"{"unshipped_extents":18446744073709551615,"misses":1,"fetch_retries":0}"#] {
+        assert Status.read(bad) == .None // {bad}
+    }
+}
+
+priv fn ck(e: u64, s: u64) -> Option<CheckpointRef> {
+    .Some(CheckpointRef { epoch: e, seq: s, sum: [7; 32] })
+}
+
+test "a head that will not open falls back to the one before or a new disk" {
+    let older = Head { epoch: 3, checkpoint: ck(3, 9), clean: true }
+    let newer = Head { epoch: 4, checkpoint: ck(4, 2), clean: false }
+    let claim = Head { epoch: 1, checkpoint: .None, clean: false }
+    // a disk a life came up on: what shipped is someone's
+    assert fallback(.Some(newer), .Some(older), Unopened.Unusable, true) == Fallback.To(older) // the head before it
+    assert fallback(.Some(newer), .None, Unopened.Unusable, true) == Fallback.Nowhere // a checkpointed head with none before: a failed start, its files kept
+    assert fallback(.Some(claim), .None, Unopened.Blank, true) == Fallback.Fresh // a first life's claim, its device blank: a new disk again
+    assert fallback(.Some(claim), .Some(Head { epoch: 0, checkpoint: .None, clean: false }), Unopened.Blank, true) == Fallback.Fresh // blank, and no head it had a checkpoint: new again at once
+    assert fallback(.Some(claim), .None, Unopened.Unusable, true) == Fallback.Nowhere // a claim whose segments would not open (corrupt, not blank): never a new disk over what shipped
+    assert fallback(.Some(newer), .None, Unopened.Blank, true) == Fallback.Nowhere // a checkpointed head is never blank: its files kept
+    assert fallback(.Some(claim), .None, Unopened.Unmountable, true) == Fallback.Nowhere // a filesystem that would not mount on a disk that came up: its files kept
+    assert fallback(.Some(newer), .Some(older), Unopened.Unmountable, true) == Fallback.Nowhere // never rolled back past: a mount's error may pass, and the newest head is someone's (Codex on #1552)
+    assert fallback(.Some(Head { epoch: 5, checkpoint: .None, clean: false }), .Some(older), Unopened.Unusable, true) == Fallback.To(older) // a claim with a head before it: that one
+    assert fallback(.None, .None, Unopened.Unusable, true) == Fallback.Nowhere // no head: a new disk that would not make, a failed start
+    // a disk no life came up on holds nothing of anyone's: a format
+    // cut short (Codex on #1552), or any head of it that will not open,
+    // is a new disk again, its open's own checkpoint whatever it names
+    assert fallback(.Some(claim), .None, Unopened.Unmountable, false) == Fallback.Fresh // a format cut short: a new disk
+    assert fallback(.Some(Head { epoch: 2, checkpoint: ck(2, 1), clean: false }), .Some(claim), Unopened.Unmountable, false) == Fallback.Fresh // its replay's checkpoint, still nothing of anyone's
+    assert fallback(.Some(claim), .None, Unopened.Unusable, false) == Fallback.Fresh
+    assert fallback(.Some(claim), .None, Unopened.Blank, false) == Fallback.Fresh
+    assert fallback(.None, .None, Unopened.Unmountable, false) == Fallback.Nowhere // no head: nothing to start over from
+}
+
+test "a disks sleep keeps its container for its final flush within the unsaved bound" {
+    // the bound: the unsaved one, never under its exit wait nor past the cap
+    assert flush_kept_ms(30 * 60_000) == 30 * 60_000 // valid: the deployment's
+    assert flush_kept_ms(45_000) == fragment.core.computer.limits.DISK_EXIT_WAIT_MS // a short bound keeps its exit wait (a flush's own time)
+    assert flush_kept_ms(0) == fragment.core.computer.limits.DISK_EXIT_WAIT_MS
+    assert flush_kept_ms(i64.MAX) == FLUSH_KEPT_MAX_MS // past the cap: the cap
+    // each wait: its exit wait, never past what is kept
+    let kept = 30 * 60_000
+    assert flush_wait_ms(1_000, 1_000, kept) == fragment.core.computer.limits.DISK_EXIT_WAIT_MS // the first, its whole exit wait
+    assert flush_wait_ms(1_000, 1_000 + kept - 10_000, kept) == 10_000 // near the end, only what is left
+    assert flush_wait_ms(1_000, 1_000 + kept, kept) == 0 // past it: no wait, it goes
+    assert flush_wait_ms(1_000, i64.MAX, kept) == 0 // no overflow
+    assert flush_wait_ms(i64.MAX, i64.MAX, kept) == 0 // saturates, never overflows
+    // the guest outwaits the platform's look and destroy, within the idle cap
+    assert guest_flush_ms(kept) > kept + fragment.core.computer.limits.STOP_LOOK_MS + fragment.core.computer.limits.DISK_EXIT_WAIT_MS
+    assert guest_flush_ms(flush_kept_ms(i64.MAX)) <= IDLE_TIMEOUT_MAX_MS
+}
+
+priv fn kept_within(since: i64, kept: i64, now: i64, flushed: bool) -> bool {
+    flush_wait_ms(since, now, flush_keeps_ms(kept, flushed)) > 0
+}
+
+/// Goal (FIN-1194): a stop whose final flush landed keeps its
+/// container no longer than its exit wait, whatever the unsaved bound;
+/// one whose flush has not keeps it to that bound (FIN-783). Valid (a
+/// landed flush, its exit wait passed: it goes), invalid (unlanded:
+/// kept), replay (a look after its flush landed late: it goes at once),
+/// restart (what it keeps comes from its signal's time and its head,
+/// both stored: a new isolate decides the same).
+test "a stop whose final flush landed keeps its container no longer than its exit wait" {
+    let kept = flush_kept_ms(30 * 60_000)
+    let since = 1_000
+    assert flush_keeps_ms(kept, false) == kept // unlanded: the unsaved bound
+    assert flush_keeps_ms(kept, true) == fragment.core.computer.limits.DISK_EXIT_WAIT_MS // landed: its exit wait
+    assert flush_keeps_ms(fragment.core.computer.limits.DISK_EXIT_WAIT_MS, true) == fragment.core.computer.limits.DISK_EXIT_WAIT_MS // a start that recorded no bound keeps its exit wait either way
+    // its first wait is its whole exit wait, its head not yet clean or clean already
+    assert flush_wait_ms(since, since, flush_keeps_ms(kept, false)) == fragment.core.computer.limits.DISK_EXIT_WAIT_MS
+    assert flush_wait_ms(since, since, flush_keeps_ms(kept, true)) == fragment.core.computer.limits.DISK_EXIT_WAIT_MS
+    // within its exit wait both keep it; past it, only an unlanded flush
+    assert kept_within(since, kept, since + fragment.core.computer.limits.DISK_EXIT_WAIT_MS - 1, true) && kept_within(since, kept, since + fragment.core.computer.limits.DISK_EXIT_WAIT_MS - 1, false)
+    assert !kept_within(since, kept, since + fragment.core.computer.limits.DISK_EXIT_WAIT_MS, true) // valid: landed, its exit wait passed, it goes
+    assert kept_within(since, kept, since + fragment.core.computer.limits.DISK_EXIT_WAIT_MS, false) // invalid: unlanded, kept (FIN-783)
+    assert kept_within(since, kept, since + kept - 1, false) && !kept_within(since, kept, since + kept, false) // unlanded: kept to the bound, no longer
+    // a flush that lands late (its store back): the next look, it goes
+    assert !kept_within(since, kept, since + 10 * 60_000, true) // replay: landed late, gone at the next look
+    // a look after its wait passed waits for nothing more
+    assert flush_wait_ms(since, since + 10 * 60_000, flush_keeps_ms(kept, true)) == 0
+}
+
+test "a guests wait is of a kept bound alone" {
+    provide { std.test.TrapChild } { std.test.expect_trap_msg("guest_flush_ms", { => let _ = guest_flush_ms(1_000) }) } // a kept bound
+}
+
+test "on a disk only the running lifes read is heard" {
+    assert read_is_running_lifes(true, .Some(3), .Some(3)) // valid: the life that runs
+    assert !read_is_running_lifes(true, .Some(2), .Some(3)) // a read in flight from the start before
+    assert !read_is_running_lifes(true, .Some(3), .None) // none runs
+    assert !read_is_running_lifes(true, .None, .Some(3)) // a read that names no life
+    assert !read_is_running_lifes(true, .None, .None)
+    assert read_is_running_lifes(false, .None, .Some(3)) // off a disk, every read
+    assert read_is_running_lifes(false, .None, .None)
+}
+
+test "a wipe lists its disk again once any put taken has landed" {
+    assert wipe_settle_left(1_000, 1_000) == WIPE_SETTLE_MS
+    assert wipe_settle_left(1_000, 1_000 + WIPE_SETTLE_MS - 1) == 1
+    assert wipe_settle_left(1_000, 1_000 + WIPE_SETTLE_MS) == 0
+    assert wipe_settle_left(1_000, i64.MAX) == 0 // long past
+    assert wipe_settle_left(i64.MAX, i64.MAX - 1) > 0 // no overflow
+}
+
+test "a disk lives under its computer" {
+    assert disk_prefix("computer:17c33cdf88c6d1d8f58b7a0f") == .Some("disks/17c33cdf88c6d1d8f58b7a0f/")
+    for bad in ["17c33cdf88c6d1d8f58b7a0f", "computer:17C33CDF88C6D1D8F58B7A0F", "computer:17c33", "computer:../17c33cdf88c6d1d8f58b7a"] {
+        assert disk_prefix(bad) == .None // {bad:?}
+    }
+}

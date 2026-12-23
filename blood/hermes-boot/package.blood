@@ -1,0 +1,13 @@
+/// images/hermes/boot: the Hermes image's boot.
+Package {
+    name: "fragment.hermes_boot",
+    entry: "fragment.hermes_boot.main",
+    deps: [
+        Dep { name: "fragment.base", source: .Path { path: "../base" } },
+        Dep { name: "fragment.os", source: .Path { path: "../os" }, allow_ffi: true },
+        Dep { name: "fragment.native", source: .Path { path: "../native" }, allow_ffi: true },
+        Dep { name: "fragment.formats", source: .Path { path: "../formats" } },
+        Dep { name: "fragment.bridge", source: .Path { path: "../bridge" }, allow_ffi: true },
+    ],
+    ffi: Ffi {},
+}

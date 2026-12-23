@@ -1,0 +1,94 @@
+/// A late card answer's journal read (cards.rs): bounded in pages, bytes
+/// and records, and complete or refused: a captured seq window must be
+/// contiguous, so a short page is never read as an empty past.
+namespace fragment.bridge.history
+
+/// What a late card answer's read found (driver.rs `card_history`): `work`
+/// back to the card's turn's start, `chat` back to before the card, and
+/// that turn's cause when it read.
+@derive(Eq)
+pub struct Journal {
+    pub work: Vec<fragment.bridge.records.Record>,
+    pub chat: Vec<fragment.bridge.records.Record>,
+    pub cause: Option<fragment.bridge.records.Record>,
+}
+
+@derive(Copy, Eq)
+pub enum Unavailable {
+    /// Past a bound: a busy chat's card further back than a read goes.
+    Budget,
+    Gap,
+    Corrupt,
+    Missing,
+    /// No answer, or the platform's own failure (a deploy's 503): read
+    /// again from the cursor after a wait, never final.
+    Read,
+}
+
+pub fn Unavailable.why(move me: Unavailable) -> str {
+    match me {
+        .Budget => "past the read's bounds",
+        .Gap => "a gap in the journal",
+        .Corrupt => "a record that is not what the bridge writes",
+        .Missing => "a record it needs is not there",
+        .Read => "the journal did not answer",
+    }
+}
+
+pub fn Unavailable.from_api_error(error: fragment.bridge.api.ApiError) -> Unavailable {
+    match error {
+        e if e.retryable() => Unavailable.Read,
+        .TooLarge => Unavailable.Budget,
+        .Decode(_) => Unavailable.Corrupt,
+        _ => Unavailable.Missing,
+    }
+}
+
+/// One lookup's bounds, shared by its metadata, `work`, `chat` and a cause
+/// in another channel.
+pub struct Budget {
+    priv pages: u64,
+    priv bytes: u64,
+    priv records: u64,
+}
+
+impl std.Default for Budget {
+    fn default() -> Budget {
+        Budget { pages: fragment.bridge.limits.HISTORY_PAGES_MAX, bytes: fragment.bridge.limits.HISTORY_BYTES_MAX, records: fragment.bridge.limits.HISTORY_RECORDS_MAX }
+    }
+}
+
+/// One call: what its body may be, at most.
+pub fn Budget.request(mut me: Budget) -> u64 fails { Unavailable } {
+    me.pages = (me.pages.checked_sub(1) ?? fail Unavailable.Budget)
+    if me.bytes == 0 {
+        fail Unavailable.Budget
+    }
+    std.num.min(me.bytes, fragment.bridge.limits.ANSWER_MAX_BYTES)
+}
+
+pub fn Budget.bytes(mut me: Budget, bytes: u64) fails { Unavailable } {
+    me.bytes = (me.bytes.checked_sub(bytes) ?? fail Unavailable.Budget)
+
+}
+
+/// A page asked for the records after `after`, covering through `upto`
+/// with no gap (newer ones may follow in the same page).
+pub fn Budget.page(mut me: Budget, records: [fragment.bridge.records.Record], channel: str, after: u64, upto: u64) fails { Unavailable } {
+    if records.len() > fragment.bridge.limits.NOTE_PAGE_RECORDS.to_u64() {
+        fail Unavailable.Corrupt
+    }
+    me.records = (me.records.checked_sub(records.len()) ?? fail Unavailable.Budget)
+    let expected = (after.checked_add(1) ?? fail Unavailable.Corrupt)
+    for r in records {
+        if r.channel != channel || r.seq != expected {
+            fail Unavailable.Gap
+        }
+        expected = (expected.checked_add(1) ?? fail Unavailable.Corrupt)
+    }
+    if expected <= upto {
+        fail Unavailable.Gap
+    }
+
+}
+

@@ -1,0 +1,500 @@
+/// The box's one config file (`/etc/fragment-box/box.jsonc` by
+/// convention): JSON with `//` comments, keys as in `Raw`, checked whole
+/// before anything starts, so a box that runs meets nothing malformed
+/// later. Secrets are never in it: it names the files that hold them, each
+/// owner-only (refused otherwise).
+///
+/// ```jsonc
+/// {
+///   "state_dir": "/var/lib/fragment-box",
+///   "platform_url": "https://chat.example.net",
+///   "fragments": "apps.example.net",
+///   "door": {
+///     "public_url": "https://door.example.net",
+///     "provider": { "issuer": "https://idp.example.ts.net", "client_id": "…",
+///                   "client_secret_file": "/etc/fragment-box/provider-secret" },
+///     "vouched_domains": ["example.com"]
+///   },
+///   "engine": "/var/lib/sandcastle/engine.sock",
+///   "models": { "cheap": { "provider": "openai", "base_url": "https://…/v1", "key": "model-key", "model": "…" } },
+///   "model_keys": { "model-key": "/etc/fragment-box/model-key" },
+///   "codestore": { "url": "http://127.0.0.1:8792", "org": "fragment-box",
+///                  "key_file": "/etc/fragment-box/codestore-key.pem" },
+///   "connections": { "google": { "client_id": "…",
+///                                "client_secret_file": "/etc/fragment-box/google-oauth-secret" } },
+///   // optional: webhooks from outside, to apps' inboxes alone
+///   "public_inbox": { "url": "https://inbox.example-tailnet.ts.net" },
+///   // optional: the messengers people may use; absent, SimpleX, and
+///   // Slack with the public inbox
+///   "messengers": ["simplex", "slack"]
+/// }
+/// ```
+namespace fragment.box.config
+
+/// The config file at most, and each secret file it names.
+pub const FILE_BYTES_MAX: u64 = 1 << 20
+/// The most operators a config names beside the box's own key.
+pub const OPERATORS_MAX: u64 = 16
+/// An OAuth client's id, at most (Salesforce's consumer keys are 85).
+pub const CLIENT_ID_MAX_BYTES: u64 = 512
+
+/// The ports the box's services listen on, on loopback: the platform's
+/// (its front door, which the TLS proxy in front of the box sends
+/// requests to), the identity door's (the same proxy's, for the door's
+/// name) and OpenBao's. Nothing but the TLS proxy is ever pointed at the
+/// first two.
+@derive(Copy, Eq)
+pub struct Ports {
+    pub platform: u16,
+    pub door: u16,
+    pub openbao: u16,
+}
+
+impl std.Default for Ports {
+    fn default() -> Ports {
+        Ports { platform: 8790, door: 8804, openbao: 8802 }
+    }
+}
+
+/// A port left out is its default's; one no field knows is refused.
+impl std.Json for Ports {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("platform", x.platform)
+        o.field("door", x.door)
+        o.field("openbao", x.openbao)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Ports.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let usual = Ports.default()
+        let x = Ports { platform: f.or("platform", usual.platform)?, door: f.or("door", usual.door)?, openbao: f.or("openbao", usual.openbao)? }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        Ports.default()
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Raw {
+    priv state_dir: str,
+    priv platform_url: str,
+    priv fragments: str,
+    priv door: RawDoor,
+    @std.Json(default: true)
+    priv operators: Vec<str>,
+    priv engine: str,
+    priv models: std.json.Value,
+    @std.Json(default: true)
+    priv model_keys: sorted.Map<str, str>,
+    @std.Json(default: true)
+    priv computer_image: Option<str>,
+    priv codestore: RawStore,
+    @std.Json(default: true)
+    priv connections: sorted.Map<str, RawConnection>,
+    @std.Json(default: true)
+    priv ports: Ports,
+    @std.Json(default: true)
+    priv public_inbox: Option<RawInbox>,
+    @std.Json(default: true)
+    priv messengers: Option<Vec<str>>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RawInbox {
+    priv url: str,
+}
+
+/// A connection the box offers (docs/self-host/connections.md): a row the
+/// release ships (`deploy/providers/<row>.jsonc`), named by its file, and
+/// the org's own OAuth app at that provider.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RawConnection {
+    priv client_id: str,
+    priv client_secret_file: str,
+    @std.Json(default: true)
+    priv accounts_max: Option<u8>,
+    @std.Json(default: true)
+    priv note: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RawDoor {
+    priv public_url: str,
+    priv provider: fragment.identity_door.config.ProviderFile,
+    @std.Json(default: true)
+    priv vouched_domains: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RawStore {
+    priv url: str,
+    priv org: str,
+    priv key_file: str,
+}
+
+/// The code store apps' source lives in (code.storage's contract: the
+/// box's own, beside it, or code.storage itself): its API, its org, and
+/// the file of the org's signing key (PKCS#8 P-256, in PEM). A box runs
+/// no stand-in for one: a config without it is refused.
+pub struct Store {
+    pub url: str,
+    pub org: str,
+    pub key_file: str,
+}
+
+/// The box's config, checked.
+pub struct Config {
+    /// Where everything the box makes lives (`State`), absolute.
+    pub state_dir: str,
+    /// The platform's origin, as people's browsers reach it.
+    pub platform_url: str,
+    /// Fragments are served at `<name>.<fragments>`.
+    pub fragments: str,
+    pub door_url: str,
+    pub provider: fragment.identity_door.config.ProviderFile,
+    pub vouched_domains: Vec<str>,
+    /// npubs who may wipe people and grant credit, beside the box's own
+    /// operator key (`State::operator_key`).
+    pub operators: Vec<str>,
+    /// The sandcastle engine's socket: computers are its microVMs.
+    pub engine: str,
+    /// The cell's `FRAGMENT_MODELS`, rendered as a deploy renders a
+    /// config's (`fragment_devstack::models::cell`), and each slot's key:
+    /// its secret's name and the file holding its value.
+    pub models: str,
+    pub model_keys: Vec<ModelKey>,
+    /// Slots left on Workers AI, which no box has: each call to one fails.
+    pub workers_ai_slots: Vec<str>,
+    /// A registry reference new computers run, pinned by its digest, in
+    /// place of the release's own (`Manifest::computer_image`).
+    pub computer_image: Option<str>,
+    pub codestore: Store,
+    /// The connections it offers, by row: each kept in its people's Vaults
+    /// and refreshed by the box (FIN-883).
+    pub connections: Vec<Connection>,
+    pub ports: Ports,
+    /// The public inbox (`fragment_devstack::public_inbox`), when its
+    /// operator turned it on: off, the box takes nothing from outside its
+    /// tailnet.
+    pub public_inbox: Option<PublicInbox>,
+    /// The messengers its people may use (connectors' ids), as its config
+    /// names them, checked, or today's when it names none
+    /// (`fragment_devstack::celld::messengers`): its cell's connectors are
+    /// the default's of these alone.
+    pub messengers: Vec<str>,
+}
+
+/// A connection the box offers: its row (a file the release ships), the
+/// org's OAuth client's id, the file holding its secret, and what the
+/// config sets of the row's own (`accounts_max`, `note`).
+@derive(Eq)
+pub struct Connection {
+    pub row: str,
+    pub client_id: str,
+    pub secret_file: str,
+    pub accounts_max: Option<u8>,
+    pub note: Option<str>,
+}
+
+/// Its secret's name in the box's store, as devstack binds a
+/// connection's (`Fleet::connection_secret_values`).
+pub fn Connection.secret_name(me: Connection) -> str {
+    "fragment-${me.row}-oauth-secret"
+}
+
+/// Its reference in a deployment's `providers` (devstack::rows), its
+/// secret's name beside its client's id.
+pub fn Connection.reference(me: Connection) -> std.json.Value {
+    let r = js.obj([("row", js.of(me.row)), ("key", js.of(me.secret_name())), ("client_id", js.of(me.client_id))])
+    if me.accounts_max is .Some(n) {
+        js.put(mut r, "accounts_max", js.of(n))
+    }
+    if me.note is .Some(note) {
+        js.put(mut r, "note", js.of(note))
+    }
+    r
+}
+
+/// The public inbox: the origin webhook senders reach it at (Tailscale
+/// Funnel's name for the box's `inbox` node), which hands each request to
+/// the proxy's socket in the state directory (`State::public_inbox`).
+@derive(Eq)
+pub struct PublicInbox {
+    pub url: str,
+}
+
+/// The public inbox's socket, in the state directory.
+pub const PUBLIC_INBOX_SOCKET: str = "public-inbox.sock"
+
+/// A slot's key: its secret's name in the box's store, and the file the
+/// operator keeps its value in.
+@derive(Eq)
+pub struct ModelKey {
+    pub slot: str,
+    pub name: str,
+    pub file: str,
+}
+
+/// A file of the operator's, bounded; holding a secret, owner-only.
+pub fn read_file(path: str, secret: bool) -> str needs { os.All } fails { base.Oops } {
+    let meta = files.metadata(path) catch { e => fail base.within(e, "read $path") }
+    if !meta.is_file() { fail base.oops("$path is not a file") }
+    if meta.len > FILE_BYTES_MAX { fail base.oops("$path is past $FILE_BYTES_MAX bytes") }
+    if secret && meta.mode & 0o077 != 0 {
+        fail base.oops("$path holds a secret and others may read it: chmod 600 it")
+    }
+    files.read_to_string(path) catch { e => fail base.within(e, "read $path") }
+}
+
+/// A secret file's value: its text, trimmed, never empty.
+pub fn read_secret(path: str) -> str needs { os.All } fails { base.Oops } {
+    let value = base.trim(read_file(path, true)?)
+    if value.is_empty() { fail base.oops("$path is empty") }
+    value
+}
+
+/// A host name as a URL keeps it: lower case labels of letters, digits and
+/// `-`, at least two of them, at most 253 bytes.
+priv fn dns_name(name: str) -> bool {
+    name.len() <= 253
+        && name.contains(".")
+        && name.split(".").all({ l => label(l) })
+}
+
+/// One label of a name.
+priv fn label(l: str) -> bool {
+    l.len() >= 1 && l.len() <= 63 && std.bytes.of_str(l).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' }) && !l.starts_with("-") && !l.ends_with("-")
+}
+
+/// Whether `host` is this machine's own (a box tried on one machine).
+priv fn loopback(host: str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") { return true }
+    match (try std.sys.IpAddr.parse(host)) {
+        .Ok(.V4(ip)) => ip.octets()[0] == 127,
+        .Ok(.V6(ip)) => ip == std.sys.Ipv6Addr.LOCALHOST,
+        .Err(_) => false,
+    }
+}
+
+/// An origin people reach: https on a name, or http on this machine's own
+/// (a box tried on one machine), no path, query or credentials. Its host.
+priv fn origin(field: str, raw: str) -> str fails { base.Oops } {
+    let (scheme, host) = url_parts(raw) ?? fail base.oops("$field: ${base.quoted(raw)} is an https:// origin (no path)")
+    match scheme {
+        "https" => {}
+        "http" if loopback(host) => {}
+        _ => fail base.oops("$field: ${base.quoted(raw)} is https (http only on this machine's own names: localhost)"),
+    }
+    host
+}
+
+/// `scheme://host[:port]` (a trailing `/` allowed): the scheme and the
+/// host, lower case.
+priv fn url_parts(raw: str) -> Option<(str, str)> {
+    let (scheme, after) = base.split_once(raw, "://")?
+    let rest = base.cut_end(after, "/")
+    if rest.is_empty() || std.bytes.of_str(rest).any({ b => b == '/' || b == '?' || b == '#' || b == '@' }) {
+        return .None
+    }
+    let named = match base.rsplit_once(rest, ":") {
+        .Some((h, port)) => {
+            if (nums.read_u16(port) ?? 0) == 0 { return .None }
+            h
+        }
+        .None => rest,
+    }
+    let host = std.text.ascii_lower_str(named)
+    if dns_name(host) || loopback(host) { .Some((scheme, host)) } else { .None }
+}
+
+/// Whether `host` is one label under `suffix`: an app's address.
+priv fn app_host(host: str, suffix: str) -> bool {
+    let tail = ".$suffix"
+    if !host.ends_with(tail) { return false }
+    let label = host[..host.len() - tail.len()]
+    !label.is_empty() && !label.contains(".")
+}
+
+/// The config in the file at `path`, checked; the secret files it names
+/// are read (and so checked) as the box starts.
+pub fn Config.read(path: str) -> Config needs { os.All } fails { base.Oops } {
+    let text = read_file(path, false)?
+    Config.parse(text) catch { e => fail base.within(e, "the box's config, $path") }
+}
+
+pub fn Config.parse(text: str) -> Config fails { base.Oops } {
+    let raw: Raw = js.decode<Raw>(fragment.devstack.strip_comments(text)) catch { e => fail base.oops("JSON with // comments, keys as docs/self-host.md's box config names them: ${js.says(e)}") }
+    if !paths.is_absolute(raw.state_dir) { fail base.oops("state_dir is an absolute path, not ${raw.state_dir}") }
+    if !paths.is_absolute(raw.engine) { fail base.oops("engine is the absolute path of the sandcastle engine's socket, not ${raw.engine}") }
+    let platform = origin("platform_url", raw.platform_url)?
+    let door = origin("door.public_url", raw.door.public_url)?
+    let fragments = std.text.ascii_lower_str(base.trim_end(raw.fragments, "."))
+    if !(dns_name(fragments) || loopback(fragments)) { fail base.oops("fragments is the name apps are served under (`<name>.<fragments>`), not ${base.quoted(raw.fragments)}") }
+    if !(platform != door) { fail base.oops("the platform and the door are two names: $platform is both") }
+    // an app named as the platform's or the door's first label would
+    // never be reached: neither is one label under the apps' name
+    for (field, host) in [("platform_url", platform.clone()), ("door.public_url", door.clone())] {
+        if !(!app_host(host, fragments)) { fail base.oops("$field: $host is an app's address under $fragments: give it a name outside it") }
+    }
+    let _ = fragment.identity_door.person.Vouched.new(raw.door.vouched_domains) catch { e => fail base.oops("door.vouched_domains: $e") }
+    if !(raw.operators.len() <= OPERATORS_MAX) { fail base.oops("operators: at most $OPERATORS_MAX") }
+    for o in raw.operators {
+        if !(fragment.core.npub.parse(o).is_some()) { fail base.oops("operators: ${base.quoted(o)} is no npub") }
+    }
+    let ports = raw.ports
+    let all = [ports.platform, ports.door, ports.openbao]
+    for i in 0..all.len() {
+        let p = all[i]
+        if p == 0 { fail base.oops("ports: each is a port, 1 to 65535") }
+        if seq.has(all[..i], p) { fail base.oops("ports: $p is named twice") }
+    }
+    let (models, keys) = fragment.devstack.models.cell(raw.models, false) catch { e => fail base.within(e, "models") }
+    let model_keys: Vec<ModelKey> = []
+    for (slot, name) in move keys {
+        if !(fragment.devstack.store.valid_name(name)) { fail base.oops("models: the slot $slot's key ${base.quoted(name)} is a secret's name: 1 to 64 letters, digits, - and _") }
+        let file = raw.model_keys.get(name) ?? fail base.oops("models: the slot $slot calls with the key ${base.quoted(name)}: name its file in model_keys")
+        if !paths.is_absolute(file) { fail base.oops("model_keys.$name: an absolute path, not $file") }
+        model_keys.push(ModelKey { slot, name, file })
+    }
+    for name in raw.model_keys.keys() {
+        if !(model_keys.any({ k => k.name == name })) { fail base.oops("model_keys.$name: no slot of models calls with it") }
+    }
+    let on_workers_ai = workers_ai_slots(models)
+    if raw.computer_image is .Some(image) {
+        if !pinned_reference(image) { fail base.oops("computer_image: a registry reference pinned by its digest (`<name>@sha256:<64 hex>`), or an image the engine holds (`celld-image:<64 hex>`), not ${base.quoted(image)}") }
+    }
+    let s = raw.codestore.clone()
+    if (try origin("codestore.url", s.url)) is .Err(_) {
+        local_origin(s.url) catch { e => fail base.within(e, "codestore.url") }
+    }
+    if !(fragment.devstack.codestore.valid_org(s.org)) { fail base.oops("codestore.org: 1 to ${fragment.devstack.codestore.ORG_BYTES_MAX} letters, digits, - and _, not ${base.quoted(s.org)}") }
+    if !paths.is_absolute(s.key_file) { fail base.oops("codestore.key_file: an absolute path, not ${s.key_file}") }
+    let codestore = Store { url: base.trim_end(s.url, "/"), org: s.org, key_file: s.key_file }
+    let connections: Vec<Connection> = []
+    for (row, c) in raw.connections.pairs() {
+        let field = "connections.$row"
+        if !row_name(row) { fail base.oops("$field: a connection is named by its row's file (deploy/providers/<row>.jsonc): lower case letters, digits and -") }
+        if !(c.client_id.len() >= 1 && c.client_id.len() <= CLIENT_ID_MAX_BYTES && std.bytes.of_str(c.client_id).all({ b => base.is_graphic(b) })) { fail base.oops("$field.client_id: the OAuth app's client id, as its provider shows it (no spaces)") }
+        if !paths.is_absolute(c.client_secret_file) { fail base.oops("$field.client_secret_file: an absolute path, not ${c.client_secret_file}") }
+        if c.accounts_max is .Some(n) {
+            if !(n >= 1 && n <= fragment.core.catalog.ACCOUNTS_MAX) { fail base.oops("$field.accounts_max: 1 to ${fragment.core.catalog.ACCOUNTS_MAX}") }
+        }
+        connections.push(Connection { row: row.clone(), client_id: c.client_id.clone(), secret_file: c.client_secret_file.clone(), accounts_max: c.accounts_max, note: c.note.clone() })
+    }
+    // one store name, one value: a model key named as a connection's
+    // secret would bind two
+    for c in connections {
+        let its_secret = c.secret_name()
+        if model_keys.any({ k => k.name == its_secret }) { fail base.oops("models: the key ${base.quoted(c.secret_name())} is connections.${c.row}'s secret's name in the box's store: give the model key another name") }
+    }
+    let public_inbox: Option<PublicInbox> = match raw.public_inbox {
+        .None => .None,
+        .Some(i) => {
+            let host = origin("public_inbox.url", i.url)?
+            if !(host != platform && host != door) { fail base.oops("public_inbox.url: $host is the platform's or the door's name: the public inbox has a name of its own (its Tailscale node's)") }
+            if !(!app_host(host, fragments) && host != fragments) { fail base.oops("public_inbox.url: $host is an app's address under $fragments: give it a name outside it") }
+            let socket = paths.join(raw.state_dir, PUBLIC_INBOX_SOCKET)
+            if socket.len() > fragment.devstack.public_inbox.SOCKET_PATH_MAX { fail base.oops("public_inbox: its socket, $socket, is longer than a Unix socket's path may be: a shorter state_dir") }
+            // as a browser writes an origin (lower case, no default
+            // port), which is how the cell takes `FRAGMENT_INBOX_URL`:
+            // any other spelling would stop it serving
+            let parsed = base.url(i.url) catch { e => fail base.oops("public_inbox.url: $e") }
+            let url = base.origin(parsed)
+            if !fragment.core.frames.is_origin(url) { fail base.oops("public_inbox.url: ${base.quoted(i.url)} is no origin a browser could name") }
+            .Some(PublicInbox { url })
+        }
+    }
+    let named = raw.messengers.clone() ?? []
+    let messengers = fragment.devstack.celld.messengers(if raw.messengers.is_some() { .Some(named[..]) } else { .None }, public_inbox.is_some())?
+    Config {
+        state_dir: raw.state_dir.clone(),
+        platform_url: base.trim_end(raw.platform_url, "/"),
+        fragments,
+        door_url: base.trim_end(raw.door.public_url, "/"),
+        provider: raw.door.provider.clone(),
+        vouched_domains: raw.door.vouched_domains.clone(),
+        operators: raw.operators.clone(),
+        engine: raw.engine.clone(),
+        models: models.encode(),
+        model_keys,
+        workers_ai_slots: on_workers_ai,
+        computer_image: raw.computer_image.clone(),
+        codestore,
+        connections,
+        ports,
+        public_inbox,
+        messengers,
+    }
+}
+
+/// Where the door listens: loopback, its port.
+pub fn Config.door_listen(me: Config) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(me.ports.door)
+}
+
+/// A row's name, as its file is named (`devstack::rows`).
+priv fn row_name(name: str) -> bool {
+    name.len() >= 1 && name.len() <= 64 && std.bytes.of_str(name).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+}
+
+/// An external store on this machine (`http://127.0.0.1:<port>`): a store
+/// the box's operator runs beside it.
+priv fn local_origin(raw: str) fails { base.Oops } {
+    let (scheme, host) = url_parts(raw) ?? fail base.oops("an http(s) origin")
+    if !(scheme == "http" && loopback(host)) { fail base.oops("https, or http on this machine") }
+}
+
+/// An image pinned to its content: a registry reference pinned by its
+/// digest (`<name>@sha256:<64 lower hex>`), which the engine pulls; or one
+/// the engine already holds by celld's content key
+/// (`celld-image:<64 lower hex>`), loaded from an image archive.
+pub fn pinned_reference(image: str) -> bool {
+    if (try image.strip_prefix("celld-image:")) is .Ok(key) {
+        return hex64(key)
+    }
+    match base.rsplit_once(image, "@sha256:") {
+        .Some((name, digest)) => !name.is_empty() && !base.any_char(name, { c => std.text.is_whitespace(c) }) && hex64(digest),
+        .None => false,
+    }
+}
+
+/// 64 lower-case hex digits: a SHA-256 as an image's reference writes it.
+pub fn hex64(d: str) -> bool {
+    d.len() == 64 && std.bytes.of_str(d).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// The slots a rendered `models` leaves on Workers AI (its `slots`, its
+/// embeddings, and a transcription slot named there: one named nowhere
+/// transcribes nothing), by name.
+priv fn workers_ai_slots(models: std.json.Value) -> Vec<str> {
+    let found: Vec<str> = []
+    for (name, r) in js.members(js.at(models, "slots")) {
+        if on_workers_ai(r) { found.push(name.clone()) }
+    }
+    let embeddings = fragment.core.embed.EMBEDDINGS
+    let named = js.object(models) ?? sorted.Map.new()
+    if !named.contains(embeddings) || on_workers_ai(js.at(models, embeddings)) {
+        found.push(embeddings.clone())
+    }
+    let transcription = fragment.core.transcribe.TRANSCRIPTION
+    if on_workers_ai(js.at(models, transcription)) {
+        found.push(transcription.clone())
+    }
+    found
+}
+
+priv fn on_workers_ai(row: std.json.Value) -> bool {
+    js.word(row, "provider") == "workers_ai"
+}
+

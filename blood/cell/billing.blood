@@ -1,0 +1,408 @@
+/// Buying seats through Stripe on the platform's API (docs/billing.md,
+/// "Stripe"; docs/api.md, Billing): Checkout for a person's own seat, its
+/// return, the portal for card and invoices, and Stripe's webhook. Every
+/// subscription the platform writes is fetched from Stripe first, never
+/// taken from what it was handed; the registry keeps the copy
+/// (registry/billing.rs) and pushes what it means to each holder.
+namespace fragment.cell.billing
+
+/// A Checkout's life, past Stripe's least (30 minutes) by a minute.
+priv const CHECKOUT_TTL_S: i64 = 31 * 60
+
+@derive(shape.Serde)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct Buy {
+    /// The seat's kind: the one sold when none is named; any other is 400.
+    @shape.Serde(or: "SeatAlwaysOn")
+    priv kind: fragment.proto.org.SeatKind,
+    @shape.Serde(default: true)
+    priv trial_code: Option<str>,
+}
+
+impl std.Json for Buy {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("kind", x.kind)
+        o.field("trialCode", x.trial_code)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Buy.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Buy {
+            kind: f.or("kind", fragment.proto.org.SeatKind.sold())?,
+            trial_code: f.or("trialCode", std.Default.default())?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Buy")
+    }
+}
+
+/// The Checkout's metadata key for the trial code it redeems.
+priv const META_TRIAL: str = "fragment_trial"
+
+@derive(std.Json, shape.Serde)
+priv struct Checkout {
+    priv url: str,
+    priv session: str,
+    /// The page to open, `url` again (FIN-458: an action's answer names
+    /// the page to open, as a notice's Buy credit does; docs/api.md).
+    priv open: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Portal {
+    priv url: str,
+    /// The page to open, `url` again (FIN-458: a notice's Payment and
+    /// invoices opens it; docs/api.md).
+    priv open: str,
+}
+
+priv fn by(env: worker.Env, req: worker.Request, url: std.url.Url, bytes: [u8]) -> fragment.cell.registry.calls.By needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if fragment.cell.names_for(req, url)? {
+        fail fragment.cell.error.CellError.invalid(fragment.cell.FOR_HONORED)
+    }
+    match fragment.cell.caller(env, req, url, fragment.nip98.Payload.of(bytes))? {
+        .Key(k) => fragment.cell.registry.calls.By.Key(k),
+        .Session(t) => fragment.cell.registry.calls.By.Session(t),
+    }
+}
+
+/// The seat's monthly price, found by its lookup key, as decision 25 has
+/// it: active, USD, monthly, at its amount. Anything else is a deployment
+/// whose Stripe is not set up as `xtask stripe check` wants it.
+priv fn price(stripe: fragment.cell.stripe.Stripe) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let key = fragment.core.stripe.SEAT_LOOKUP_KEY
+    let found: fragment.core.stripe.List<fragment.core.stripe.Price> = stripe.get("/v1/prices?lookup_keys[]=$key&active=true")?
+    let p = (seq.first(found.data) ?? fail fragment.cell.error.CellError.host("Stripe has no active price $key: run `cargo xtask stripe setup`"))
+    if p.unit_amount != .Some(fragment.core.stripe.SEAT_CENTS) || p.currency != .Some("usd") {
+        fail fragment.cell.error.CellError.host("Stripe's price $key is not $$${fragment.core.stripe.SEAT_CENTS / 100} a month in USD")
+    }
+    p.id
+}
+
+/// Who a Checkout bills: the org's own customer when it buys again, its
+/// address kept current by Stripe's tax; else the buyer's email, for which
+/// Checkout makes a customer, kept as the new org's once paid (the
+/// registry's copy of its subscription). Never another org's, and none is
+/// made before a payment (the audit's H1).
+priv fn billed(move form: fragment.core.stripe.Form, customer: Option<str>, email: str, tax: bool) -> fragment.core.stripe.Form {
+    match customer {
+        .Some(c) => {
+            let form = form.push("customer", c)
+            if tax {
+                return form.push("customer_update[address]", "auto")
+            }
+            form
+        }
+        .None => form.push("customer_email", email).clone(),
+    }
+}
+
+/// `POST /api/billing/checkout {kind?, trialCode?}`: a Checkout for the
+/// asker's own seat (the one sold, `seat_always_on`): a new org of one,
+/// made once it is paid, or their org that buys again (its paid seats, on
+/// its own customer); with a trial code, Stripe's trial of its days, no
+/// card asked.
+priv fn checkout(env: worker.Env, cfg: fragment.cell.config.Config, by: fragment.cell.registry.calls.By, buy: Buy) -> Checkout needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let stripe_cfg = cfg.stripe()?
+    let expires_at_s = fragment.cell.js.now_ms() / 1000 + CHECKOUT_TTL_S
+    let plan = fragment.cell.ask_registry<fragment.cell.registry.billing.CheckoutPlan, fragment.cell.registry.billing.CheckoutBegin>(env, fragment.cell.registry.billing.CheckoutBegin { by: by.clone(), kind: buy.kind, trial: buy.trial_code.clone(), until_ms: expires_at_s * 1000 })?
+    let made = (try session_of(env, cfg, stripe_cfg, plan, expires_at_s))
+    // a Checkout that never was (Stripe refused it, or it failed before a
+    // session the person could open) takes its part out of the trial's held
+    // place at once, rather than in CHECKOUT_TTL_S; the place goes if no
+    // other Checkout of theirs holds it (one made, maybe open on Stripe's
+    // page, or one still under way keeps it)
+    if made is .Err(e) && plan.hold is .Some(attempt) {
+        if (try fragment.cell.ask_registry<fragment.cell.error.Nothing, fragment.cell.registry.trials.TrialRelease>(env, fragment.cell.registry.trials.TrialRelease { person: plan.person.clone(), attempt: attempt.clone() })) is .Err(again) {
+            // its place is held until the Checkout's own expiry, as before
+            worker.console_error(shape.text(js.obj([("trial_release", shape.of(attempt)), ("after", shape.of(e.code)), ("failed", shape.of(again.code))])))
+        }
+    }
+    made?
+}
+
+/// The Stripe Checkout for `plan` (`checkout`'s), or why not.
+priv fn session_of(env: worker.Env, cfg: fragment.cell.config.Config, stripe_cfg: fragment.cell.config.StripeConfig, plan: fragment.cell.registry.billing.CheckoutPlan, expires_at_s: i64) -> Checkout needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let kind = plan.kind
+    let stripe = fragment.cell.stripe.client(env, cfg.stripe)?
+    let deployment = cfg.stripe_deployment()
+    let price = price(stripe)?
+    let platform = cfg.platform()
+    // back to the shell's welcome, which applies it and makes their first
+    // agent (or, with chats of their own, goes home)
+    let form = fragment.core.stripe.Form.new()
+        .push("mode", "subscription")
+        .push("client_reference_id", plan.org.clone())
+        .push("line_items[0][price]", price)
+        .push("line_items[0][quantity]", "${plan.quantity}")
+        .push("success_url", "$platform/welcome?checkout={CHECKOUT_SESSION_ID}")
+        .push("cancel_url", "$platform/welcome?checkout=canceled")
+        .push("expires_at", "$expires_at_s")
+        .push("metadata[${fragment.core.stripe.META_DEPLOYMENT}]", deployment)
+        .push("metadata[${fragment.core.stripe.META_ORG}]", plan.org.clone())
+        .push("metadata[${fragment.core.stripe.META_PERSON}]", plan.person.clone())
+        .push("metadata[${fragment.core.stripe.META_KIND}]", kind.as_str())
+        .push("subscription_data[metadata][${fragment.core.stripe.META_DEPLOYMENT}]", deployment)
+        .push("subscription_data[metadata][${fragment.core.stripe.META_ORG}]", plan.org.clone())
+    form = match plan.trial {
+        // a trial: Stripe's days and no card asked (Alex, 2026-10-23). A card
+        // added in the portal before the end is charged then; with none, the
+        // end cancels it, and its person pays again at a Checkout of the seat
+        // (Billing's Pay again). No discount on top
+        .Some(t) => form
+            .push("payment_method_collection", "if_required")
+            .push("subscription_data[trial_period_days]", "${t.days}")
+            .push("subscription_data[trial_settings][end_behavior][missing_payment_method]", "cancel")
+            .push("metadata[$META_TRIAL]", t.id.clone()),
+        .None => form.push("payment_method_collection", "always").push("allow_promotion_codes", "true"),
+    }
+    if stripe_cfg.tax {
+        form = form.push("automatic_tax[enabled]", "true")
+    }
+    form = billed(form, plan.customer, plan.email, stripe_cfg.tax)
+    let attempt = std.enc.hex_str(fragment.cell.js.random_bytes(8))
+    let session: fragment.core.stripe.CheckoutSession = stripe.post("/v1/checkout/sessions", form, "fragment-checkout-${plan.org}-$attempt")?
+    let url = (session.url ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "Stripe made a Checkout with no URL"))
+    Checkout { open: url.clone(), url, session: session.id }
+}
+
+/// `POST /api/billing/packs {member?}`: a Checkout for a $25 credit pack
+/// (decision 55), for the buyer's own ledger or an org member's.
+priv fn pack(env: worker.Env, cfg: fragment.cell.config.Config, by: fragment.cell.registry.calls.By, member: Option<str>) -> Checkout needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let stripe_cfg = cfg.stripe()?
+    let plan = fragment.cell.ask_registry<fragment.cell.registry.billing.PackPlan, fragment.cell.registry.billing.PackBegin>(env, fragment.cell.registry.billing.PackBegin { by: by.clone(), member: member.clone() })?
+    let stripe = fragment.cell.stripe.client(env, cfg.stripe)?
+    let found: fragment.core.stripe.List<fragment.core.stripe.Price> = stripe.get("/v1/prices?lookup_keys[]=${fragment.core.stripe.PACK_LOOKUP_KEY}&active=true")?
+    let price = (seq.first(found.data) ?? fail fragment.cell.error.CellError.host("Stripe has no active price ${fragment.core.stripe.PACK_LOOKUP_KEY}: run `cargo xtask stripe setup`"))
+    if price.unit_amount != .Some(fragment.core.stripe.PACK_CENTS) || price.currency != .Some("usd") {
+        fail fragment.cell.error.CellError.host("Stripe's price ${fragment.core.stripe.PACK_LOOKUP_KEY} is not $$${fragment.core.stripe.PACK_CENTS / 100} in USD")
+    }
+    let platform = cfg.platform()
+    let deployment = cfg.stripe_deployment()
+    let form = fragment.core.stripe.Form.new()
+        .push("mode", "payment")
+        .push("client_reference_id", plan.org.clone())
+        .push("line_items[0][price]", price.id)
+        .push("line_items[0][quantity]", "1")
+        .push("success_url", "$platform/settings?pack={CHECKOUT_SESSION_ID}")
+        .push("cancel_url", "$platform/settings?pack=canceled")
+        .push("expires_at", "${(fragment.cell.js.now_ms() / 1000 + CHECKOUT_TTL_S)}")
+        .push("metadata[${fragment.core.stripe.META_DEPLOYMENT}]", deployment)
+        .push("metadata[${fragment.core.stripe.META_ORG}]", plan.org.clone())
+        .push("metadata[${fragment.core.stripe.META_PERSON}]", plan.person.clone())
+        .push("metadata[${fragment.core.stripe.META_BUYER}]", plan.buyer.clone())
+        .push("metadata[${fragment.core.stripe.META_PACK}]", "${(fragment.core.stripe.PACK_CENTS / 100)}")
+    if stripe_cfg.tax {
+        form = form.push("automatic_tax[enabled]", "true")
+    }
+    // the org's customer for its last payer; anyone else's, or a comped
+    // org's, is made on the buyer's email (registry/billing.rs `pack_begin`)
+    form = billed(form, plan.customer, plan.email, stripe_cfg.tax)
+    let attempt = std.enc.hex_str(fragment.cell.js.random_bytes(8))
+    let session: fragment.core.stripe.CheckoutSession = stripe.post("/v1/checkout/sessions", form, "fragment-pack-${plan.org}-$attempt")?
+    let url = (session.url ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "Stripe made a Checkout with no URL"))
+    Checkout { open: url.clone(), url, session: session.id }
+}
+
+/// A paid pack's credit on its person's ledger, once by its Checkout.
+priv fn pack_paid(env: worker.Env, session: fragment.core.stripe.CheckoutSession) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let person = match session.metadata.get_view(fragment.core.stripe.META_PERSON) {
+        .Some(person) if fragment.core.npub.is_identity(person) => person.to_owned(),
+        _ => fail fragment.cell.error.CellError.host("${session.id} names no person to grant"),
+    }
+    let grant = fragment.proto.ledger.GrantCredit {
+        id: "pack:${session.id}",
+        micros: fragment.core.stripe.PACK_MICROS,
+        by: "stripe",
+        why: "a $$${fragment.core.stripe.PACK_CENTS / 100} credit pack (Stripe Checkout ${session.id})",
+    }
+    fragment.cell.ledger.ask<fragment.cell.ledger.Done, fragment.proto.ledger.GrantCredit>(env, person, grant) catch { e => fail fragment.cell.error.CellError.new(e.code, "$person's ledger: ${e.message}") }
+    true
+}
+
+/// The subscription `id`, fetched from Stripe, as the registry keeps it.
+priv fn fetched(stripe: fragment.cell.stripe.Stripe, id: str) -> (fragment.core.stripe.Subscription, fragment.cell.registry.billing.SubscriptionCopy) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let sub = stripe.get<fragment.core.stripe.Subscription>("/v1/subscriptions/$id")?
+    let copy = fragment.cell.registry.billing.SubscriptionCopy.from_snapshot(sub.snapshot() catch { e => fail fragment.cell.error.CellError.host("$e") })
+    (sub, copy)
+}
+
+/// A completed Checkout of a seat (its return, or its webhook): the
+/// subscription it made, fetched, and its buyer's seat. One of another
+/// deployment's, or that is not yet complete, changes nothing.
+priv fn checked_out(env: worker.Env, cfg: fragment.cell.config.Config, stripe: fragment.cell.stripe.Stripe, session: fragment.core.stripe.CheckoutSession) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.stripe.ours(session.metadata, cfg.stripe_deployment()) || session.status != .Some("complete") {
+        return false
+    }
+    if session.mode == "payment" && session.metadata.contains(fragment.core.stripe.META_PACK) {
+        return match session.payment_status {
+            .Some("paid") => pack_paid(env, session)?,
+            _ => false,
+        }
+    }
+    if session.mode != "subscription" {
+        return false
+    }
+    let (org, person) = ((session.metadata.get(fragment.core.stripe.META_ORG) ?? fail fragment.cell.error.CellError.host("${session.id} has no ${fragment.core.stripe.META_ORG}")), (session.metadata.get(fragment.core.stripe.META_PERSON) ?? fail fragment.cell.error.CellError.host("${session.id} has no ${fragment.core.stripe.META_PERSON}")))
+    let kind = (fragment.proto.org.SeatKind.parse((session.metadata.get_view(fragment.core.stripe.META_KIND) ?? fail fragment.cell.error.CellError.host("${session.id} has no ${fragment.core.stripe.META_KIND}"))) ?? fail fragment.cell.error.CellError.host("${session.id}'s kind is no seat's"))
+    let sub_id = (session.subscription ?? fail fragment.cell.error.CellError.host("${session.id} completed with no subscription"))
+    let (sub, copy) = fetched(stripe, sub_id)?
+    if sub.metadata.get_view(fragment.core.stripe.META_ORG) != .Some(org) {
+        fail fragment.cell.error.CellError.host("$sub_id names another org than its Checkout ${session.id}")
+    }
+    let trial = session.metadata.get(META_TRIAL)
+    fragment.cell.ask_registry<fragment.cell.registry.billing.Applied, fragment.cell.registry.billing.ApplyCheckout>(env, fragment.cell.registry.billing.ApplyCheckout { session: session.id.clone(), org, person, kind, subscription: copy, trial })?.applied
+}
+
+/// A live subscription of this deployment's names an org the registry has
+/// no row of: its Checkout's completion never reached the platform (its
+/// webhook lost, its return never made). The Checkout that made it is
+/// looked up and applied as its completion would be; with none to find, it
+/// is canceled after a grace (registry/billing.rs `CancelOrphan`), so no
+/// card pays for an org that is not there.
+priv fn orphaned(env: worker.Env, cfg: fragment.cell.config.Config, stripe: fragment.cell.stripe.Stripe, org: str, subscription: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let found: fragment.core.stripe.List<fragment.core.stripe.CheckoutSession> = stripe.get("/v1/checkout/sessions?subscription=$subscription&limit=1")?
+    match seq.first(found.data) {
+        .Some(session) => checked_out(env, cfg, stripe, session)?,
+        .None => {
+            worker.console_log(shape.text(js.obj([("stripe-orphan", shape.of(subscription)), ("org", shape.of(org))])))
+            fragment.cell.ask_registry<fragment.cell.registry.billing.Applied, fragment.cell.registry.billing.CancelOrphan>(env, fragment.cell.registry.billing.CancelOrphan { subscription: "$subscription", org: "$org" })?.applied
+        }
+    }
+}
+
+/// `POST /api/billing/sessions/<id>`: the Checkout's return. The buyer
+/// has their seat as they land, whatever the webhook's timing.
+priv fn returned(env: worker.Env, cfg: fragment.cell.config.Config, req: worker.Request, url: std.url.Url, bytes: [u8], id: str) -> fragment.proto.org.MySeat needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = fragment.cell.signer(env, req, url, bytes)?
+    let stripe = fragment.cell.stripe.client(env, cfg.stripe)?
+    if !id.starts_with("cs_") || id.len() > 255 {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no Checkout $id")
+    }
+    let session: fragment.core.stripe.CheckoutSession = stripe.get("/v1/checkout/sessions/$id")?
+    // another's Checkout is none of the asker's (a pack's is its buyer's)
+    let theirs = match session.metadata.get(fragment.core.stripe.META_BUYER) {
+        .Some(buyer) => Option.Some(buyer),
+        .None => session.metadata.get(fragment.core.stripe.META_PERSON),
+    }
+    if theirs != .Some(who.identity.id.clone()) || !fragment.core.stripe.ours(session.metadata, cfg.stripe_deployment()) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no Checkout $id")
+    }
+    checked_out(env, cfg, stripe, session)?
+    let by = match who.key {
+        .Some(k) => fragment.cell.registry.calls.By.Key(k.clone()),
+        .None => fragment.cell.registry.calls.By.Identity(who.identity.id.clone()),
+    }
+    fragment.cell.ask_registry<fragment.cell.registry.orgs.Mined, fragment.cell.registry.orgs.Mine>(env, fragment.cell.registry.orgs.Mine { by })?.mine
+}
+
+/// `POST /api/billing/portal`: Stripe's portal for the org the asker
+/// admins: card, invoices, billing address, and cancel at period end.
+priv fn portal(env: worker.Env, cfg: fragment.cell.config.Config, by: fragment.cell.registry.calls.By) -> Portal needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let customer = fragment.cell.ask_registry<fragment.cell.registry.billing.Customer, fragment.cell.registry.billing.CustomerOf>(env, fragment.cell.registry.billing.CustomerOf { by: by.clone() })?.customer
+    let stripe = fragment.cell.stripe.client(env, cfg.stripe)?
+    let form = fragment.core.stripe.Form.new().push("customer", customer).push("return_url", "${cfg.platform()}/settings")
+    if cfg.stripe()?.portal is .Some(p) {
+        form = form.push("configuration", p.clone())
+    }
+    let s: Session = stripe.post("/v1/billing_portal/sessions", form, "fragment-portal-${std.enc.hex_str(fragment.cell.js.random_bytes(8))}")?
+    Portal { open: s.url.clone(), url: s.url }
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Session {
+    priv url: str,
+}
+
+/// `/api/billing/…`: a person's.
+pub fn route(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, rest: [str]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let bytes = fragment.cell.read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+    match (req.method(), routes.of(rest)) {
+        (.Post, .At("checkout", .End)) => {
+            let buy: Buy = shape.decode_bytes<Buy>(bytes) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            let by = by(env, req, url, bytes)?
+            fragment.cell.json_response.json_answer(checkout(env, cfg, by, buy)?)?
+        }
+        (.Post, .At("sessions", .At(id, .End))) => fragment.cell.json_response.json_answer(returned(env, cfg, req, url, bytes, id)?)?,
+        (.Post, .At("packs", .End)) => {
+            let b: Buying = shape.decode_bytes<Buying>(bytes) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            let by = by(env, req, url, bytes)?
+            fragment.cell.json_response.json_answer(pack(env, cfg, by, b.member)?)?
+        }
+        (.Post, .At("portal", .End)) => {
+            let by = by(env, req, url, bytes)?
+            fragment.cell.json_response.json_answer(portal(env, cfg, by)?)?
+        }
+        (m, _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $m /api/billing/${std.text.join(rest.to_vec(), "/")}"),
+    }
+}
+
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+priv struct Buying {
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv member: Option<str>,
+}
+
+/// `POST /api/stripe/webhook`: Stripe's events, signed with this
+/// deployment's endpoint's secret. Anything not this deployment's is
+/// answered and dropped (finite-mono's, another preview's); what is, is
+/// fetched again from Stripe and written. A failure answers 5xx, and
+/// Stripe sends it again.
+pub fn webhook(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    cfg.stripe()?
+    let bytes = fragment.cell.read_body(req, fragment.core.stripe.WEBHOOK_BODY_MAX_BYTES)?
+    let secret = fragment.cell.keys.stripe_webhook_secret(env)?
+    let signature = req.headers().get("stripe-signature") catch { e => fail e.cell() }
+    fragment.core.stripe.verify(signature, bytes, secret, fragment.cell.js.now_ms() / 1000) catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, e.message()) }
+    let event: fragment.core.stripe.Event = shape.decode_bytes<fragment.core.stripe.Event>(bytes) catch { e => fail fragment.cell.error.CellError.invalid("an event: ${js.says(e)}") }
+    let deployment = cfg.stripe_deployment()
+    let handled = match event.kind {
+        "checkout.session.completed" => {
+            let session: fragment.core.stripe.CheckoutSession = shape.decode_bytes<fragment.core.stripe.CheckoutSession>(base.bytes(event.data.object)) catch { e => fail fragment.cell.error.CellError.invalid("a session: ${js.says(e)}") }
+            match fragment.core.stripe.ours(session.metadata, deployment) {
+                true => {
+                    let stripe = fragment.cell.stripe.client(env, cfg.stripe)?
+                    checked_out(env, cfg, stripe, session)?
+                }
+                false => false,
+            }
+        }
+        "customer.subscription.created" | "customer.subscription.updated" | "customer.subscription.deleted" => {
+            let named: Named = shape.decode_bytes<Named>(base.bytes(event.data.object)) catch { e => fail fragment.cell.error.CellError.invalid("a subscription: ${js.says(e)}") }
+            match (fragment.core.stripe.ours(named.metadata, deployment), named.metadata.get(fragment.core.stripe.META_ORG)) {
+                (true, .Some(org)) => {
+                    let stripe = fragment.cell.stripe.client(env, cfg.stripe)?
+                    let (_, copy) = fetched(stripe, named.id)?
+                    let live = (fragment.core.org.Status.parse(copy.status) is .Some(s) && !s.is_ended())
+                    let a = fragment.cell.ask_registry<fragment.cell.registry.billing.Applied, fragment.cell.registry.billing.ApplySubscription>(env, fragment.cell.registry.billing.ApplySubscription { org: org.clone(), subscription: copy, at: .Some(event.created) })?
+                    match a.orphan && live {
+                        true => orphaned(env, cfg, stripe, org, named.id)?,
+                        false => a.applied,
+                    }
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+    worker.console_log(shape.text(js.obj([("stripe-event", shape.of(event.id)), ("type", shape.of(event.kind)), ("applied", shape.of(handled))])))
+    fragment.cell.json_response.json_answer(js.obj([("received", js.yes(true)), ("applied", shape.of(handled))]))?
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Named {
+    priv id: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv metadata: sorted.Map<str, str>,
+}

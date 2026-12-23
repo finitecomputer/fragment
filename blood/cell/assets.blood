@@ -1,0 +1,85 @@
+/// The release's files in the Worker's Static Assets (`ASSETS`,
+/// cell/wrangler.jsonc): the templates, the shell's and browser files and the agent
+/// docs, each named by its SHA-256. The cell carries only their index
+/// (crates/templates, made by its build), so an isolate holds a file's
+/// bytes only while it reads one, and none of them in its memory from the
+/// start; `cargo xtask build` writes the files beside the Worker
+/// (`fragment_templates::write_assets`), and a deploy uploads them with it.
+///
+/// Nothing is served from the assets but by the router: `run_worker_first`
+/// hands every request to the cell, which reads `ASSETS` only here, each
+/// file by the hash its own index names.
+namespace fragment.cell.assets
+
+/// A file's asset, its answer checked.
+priv fn fetch(env: worker.Env, f: fragment.templates.File) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let files = env.assets("ASSETS") catch { e => fail e.cell() }
+    let resp = files.fetch("https://assets.invalid/${f.sha256}", .None) catch { e => fail e.cell() }
+    match resp.status_code() {
+        200 => resp,
+        404 => fail fragment.cell.error.CellError.host("the release's ${f.path} (${f.sha256}) is not among its Static Assets: a cell build writes them (cargo xtask build)"),
+        s => fail fragment.cell.error.CellError.host("the release's ${f.path} from its Static Assets: $s"),
+    }
+}
+
+/// A file's bytes, checked against its size and hash.
+pub fn read(env: worker.Env, f: fragment.templates.File) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let found = fetch(env, f)?
+    let bytes = found.bytes() catch { e => fail e.cell() }
+    if bytes.len() != f.size || std.enc.hex_str(std.crypto.sha256(bytes)) != f.sha256 {
+        fail fragment.cell.error.CellError.host("the release's ${f.path} in its Static Assets is not the bytes its index names (${f.sha256})")
+    }
+    bytes
+}
+
+/// Files' bytes, read side by side, in their order.
+pub fn read_all(env: worker.Env, files: [fragment.templates.File]) -> Vec<Vec<u8>> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let read = worker.join_all(files, { f => try read(env, f) })
+    let bytes = Vec.with_capacity(read.len())
+    for r in move read { bytes.push(r?) }
+    bytes
+}
+
+/// A blessed template's manifest, read from the release, or why it is no
+/// manifest a fragment on it runs (it names no blessed template, or the
+/// template's does not parse).
+pub fn blessed_manifest(env: worker.Env, name: str) -> Result<fragment.core.manifest.Manifest, base.Oops> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let file = match (try fragment.templates.blessed.manifest_file(name)) {
+        .Ok(f) => f,
+        .Err(why) => return .Err(why),
+    }
+    try fragment.templates.blessed.manifest(name, read(env, file)?)
+}
+
+/// A file's bytes as an answer with `headers`, streamed from the assets
+/// (never held whole), its length its size.
+pub fn body(env: worker.Env, f: fragment.templates.File, headers: worker.Headers) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let body = fetch(env, f)?.into_body()
+    headers.set("content-length", "${f.size}") catch { e => fail e.cell() }
+    (worker.Response.from_body(body) catch { e => fail e.cell() }).with_headers(headers)
+}
+
+/// An agent doc (`/llms.txt`, `/llms-full.txt`), as plain text with its
+/// blanks filled for this deployment: its platform, and a fragment's
+/// origin on it (`fragment_templates::agent_doc`). Revalidated by the
+/// hash of the file and what filled it (`no-cache`), a 304 answered before
+/// any read; a few dozen KiB read and filled otherwise.
+pub fn agent_doc(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, f: fragment.templates.File) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (platform, frag) = (cfg.platform(), cfg.outside_origin("<name>"))
+    let filled = std.crypto.sha256("${f.sha256}\n$platform\n$frag")
+    let etag = "\"${std.enc.hex_str(filled)[..16]}\""
+    if fragment.cell.serve.not_modified(req, etag, "no-cache")? is .Some(resp) {
+        return resp
+    }
+    let text = std.text.from_utf8(read(env, f)?) catch { _ => fail fragment.cell.error.CellError.host("the release's ${f.path} is not UTF-8") }
+    let text = fragment.templates.agent_doc(text, platform, frag)
+    let h = worker.Headers.new()
+    h.set("content-type", "text/plain; charset=utf-8") catch { e => fail e.cell() }
+    h.set("cache-control", "no-cache") catch { e => fail e.cell() }
+    h.set("etag", etag) catch { e => fail e.cell() }
+    if req.method() == worker.Method.Head {
+        h.set("content-length", "${text.len()}") catch { e => fail e.cell() }
+        return (worker.Response.empty() catch { e => fail e.cell() }).with_headers(h)
+    }
+    (worker.Response.ok(text) catch { e => fail e.cell() }).with_headers(h)
+}

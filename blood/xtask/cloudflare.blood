@@ -1,0 +1,52 @@
+/// Cloudflare's API for one account, as a deploy asks it beside wrangler:
+/// with wrangler's own token (`CLOUDFLARE_API_TOKEN`), never printed.
+/// Image preparations (prepare.rs), the Worker's deployments and versions,
+/// and its Computer's container application (rollout.rs, deploy.rs).
+namespace fragment.xtask.cloudflare
+
+priv const API: str = "https://api.cloudflare.com/client/v4"
+
+/// It holds no connection (Rust's kept a client): each call dials its own,
+/// so an `Api` is plain data with nothing to close.
+pub struct Api {
+    pub account: str,
+    priv token: str,
+}
+
+/// The API for `account`, with wrangler's token (`CLOUDFLARE_API_TOKEN`,
+/// as a deploy's wrangler and the Image workflow's are given it).
+pub fn Api.from_env(account: str) -> Api needs { task.All } fails { base.Oops } {
+    let token = os.env("CLOUDFLARE_API_TOKEN").filter({ t => !base.trim(t).is_empty() }) ?? fail base.oops("CLOUDFLARE_API_TOKEN is not set: a deploy asks Cloudflare's API with wrangler's token (its images' preparation, its Worker's deployments) beside wrangler")
+    Api { account: account.clone(), token: base.trim(token) }
+}
+
+/// One call: `path` under the account (`/workers/…`, `/containers/…`),
+/// its status and JSON (`Null` when it sent none), or why it got no
+/// answer at all.
+pub fn Api.call(me: Api, method: str, path: str, body: Option<std.json.Value>) -> (u16, std.json.Value) needs { task.All } fails { base.Oops } {
+    assert path.starts_with("/") // an account's path, not {path:?}
+    me.request(method, "/accounts/${me.account}$path", body)?
+}
+
+pub fn Api.zone_read(me: Api, path: str) -> std.json.Value needs { task.All } fails { base.Oops } {
+    if !(path.starts_with("/zones?") || path.starts_with("/zones/")) { fail base.oops("expected zone query") }
+    let (status, body) = me.request("GET", path, .None)?
+    if !(status == 200 && js.is_true(body, "success")) { fail base.oops("reading the preview routes: ${errors(status, body)}") }
+    js.at(body, "result")
+}
+
+priv fn Api.request(me: Api, method: str, path: str, body: Option<std.json.Value>) -> (u16, std.json.Value) needs { task.All } fails { base.Oops } {
+    let url = "$API$path"
+    let req = http.ask(method, url).bearer(me.token).per_call(os.secs(30))
+    if body is .Some(body) {
+        req = req.header("content-type", "application/json").with(js.bytes_of(body))
+    }
+    let resp = sh.ask(req, http.Options {}) catch { e => fail base.oops("Cloudflare's API did not answer: $e") }
+    (resp.status, js.parse_bytes(resp.body) ?? .Null)
+}
+
+/// An answer's errors, as people read them: `<status>: <message> (<code>); …`.
+pub fn errors(status: u16, body: std.json.Value) -> str {
+    let listed = js.items(js.at(body, "errors")).map({ e => "${(js.at(e, "message").as_str() ?? "?")} (${js.at(e, "code").encode()})" })
+    if listed.is_empty() { "$status" } else { "$status: ${std.text.join(listed, "; ")}" }
+}

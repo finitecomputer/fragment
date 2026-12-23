@@ -1,0 +1,193 @@
+/// PEM as the Rust crates `pem-rfc7468` 0.7 and `base64ct` read and write it:
+/// the strict grammar of RFC 7468, lines of 64 characters, padded base64.
+/// The characters of a key's text are turned into bits without a branch or
+/// a table lookup on them. UNAUDITED: see package.blood.
+namespace fragment.crypto
+
+/// A key that is refused, in the Rust crates' words.
+@derive(Eq)
+pub struct BadKey { pub says: str }
+
+impl std.Show for BadKey {
+    fn show(e: BadKey, mut out: str) { out.push(e.says) }
+}
+
+priv const PEM_BEGIN: str = "-----BEGIN "
+priv const PEM_END: str = "-----END "
+priv const PEM_DASHES: str = "-----"
+priv const PEM_WIDTH: u64 = 64
+
+priv enum PemError { Base64Encoding, Base64Length, Headers, Label, Preamble, Before, After }
+
+priv fn pem_says(e: PemError) -> str {
+    match e {
+        .Base64Encoding => "PEM Base64 error: invalid Base64 encoding",
+        .Base64Length => "PEM Base64 error: invalid Base64 length",
+        .Headers => "PEM headers disallowed by RFC7468",
+        .Label => "PEM type label invalid",
+        .Preamble => "PEM preamble contains invalid data (NUL byte)",
+        .Before => "PEM error in pre-encapsulation boundary",
+        .After => "PEM error in post-encapsulation boundary",
+    }
+}
+
+/// Whether `part` stands in `text` at `at`.
+priv fn pem_at(text: [u8], at: u64, part: [u8]) -> bool {
+    at <= text.len() && text.len() - at >= part.len() && text[at..at + part.len()] == part
+}
+
+/// Where the line break at `at` ends: `at` itself when there is none.
+priv fn pem_eol(text: [u8], at: u64) -> u64 {
+    if at >= text.len() { return at }
+    if text[at] == '\n' { return at + 1 }
+    if text[at] != '\r' { return at }
+    if at + 1 < text.len() && text[at + 1] == '\n' { at + 2 } else { at + 1 }
+}
+
+/// Where `text[..end]` ends without the one line break it may close with.
+priv fn pem_trim_eol(text: [u8], end: u64) -> u64 {
+    if end == 0 || end > text.len() { return end }
+    if text[end - 1] == '\r' { return end - 1 }
+    if text[end - 1] != '\n' { return end }
+    if end >= 2 && text[end - 2] == '\r' { end - 2 } else { end - 1 }
+}
+
+/// The start of the `-----BEGIN ` that opens the text or one of its lines.
+priv fn pem_start(text: [u8]) -> u64 fails { PemError } {
+    if pem_at(text, 0, std.bytes.of_str(PEM_BEGIN)) { return 0 }
+    for i in 0..text.len() {
+        if text[i] == 0 { fail PemError.Preamble }
+        if text[i] == '\n' && pem_at(text, i + 1, std.bytes.of_str(PEM_BEGIN)) { return i + 1 }
+    }
+    fail PemError.Preamble
+}
+
+/// Where the label that starts at `from` ends: printable, single spaces.
+priv fn pem_label_end(text: [u8], from: u64) -> u64 fails { PemError } {
+    let blank = false
+    let at = from
+    while at < text.len() && text[at] != '-' {
+        let c = text[at]
+        if c > 0x20 && c < 0x7f { blank = false }
+        else if at != from && (c == ' ' || c == '\t') && !blank { blank = true }
+        else { fail PemError.Label }
+        at += 1
+    }
+    at
+}
+
+/// The label and the bytes of a PEM text.
+priv fn pem_decode(text: [u8]) -> (str, Vec<u8>) fails { PemError } {
+    let from = pem_start(text)? + PEM_BEGIN.len()
+    let label_end = pem_label_end(text, from)?
+    if !pem_at(text, label_end, std.bytes.of_str(PEM_DASHES)) { fail PemError.Label }
+    let after = label_end + PEM_DASHES.len()
+    let body = pem_eol(text, after)
+    if body == after { fail PemError.Label }
+    let label = text[from..label_end]
+    let end = pem_trim_eol(text, text.len())
+    if end < body + PEM_DASHES.len() || !pem_at(text[0..end], end - PEM_DASHES.len(), std.bytes.of_str(PEM_DASHES)) { fail PemError.Before }
+    end -= PEM_DASHES.len()
+    if end < body + label.len() || text[end - label.len()..end] != label { fail PemError.After }
+    end -= label.len()
+    if end < body + PEM_END.len() || text[end - PEM_END.len()..end] != std.bytes.of_str(PEM_END) { fail PemError.After }
+    end -= PEM_END.len()
+    let stop = pem_trim_eol(text, end)
+    if stop == end || stop < body { fail PemError.After }
+    let headers = std.bytes.find_byte(text, 0, text.len, ':') < text.len()
+    let bytes = pem_base64(text[body..stop]) catch { e => fail if headers && e is .Base64Encoding { PemError.Headers } else { e } }
+    let named = std.bytes.to_str(label) ?? fail PemError.Label
+    (named, bytes)
+}
+
+/// Base64 in lines of 64 characters, the last of them at most that.
+priv fn pem_base64(text: [u8]) -> Vec<u8> fails { PemError } {
+    let packed: Vec<u8> = Vec.new()
+    let at: u64 = 0
+    while at < text.len() {
+        if text.len() - at <= PEM_WIDTH {
+            packed.push_bytes(text[at..pem_trim_eol(text, text.len())])
+            break
+        }
+        packed.push_bytes(text[at..at + PEM_WIDTH])
+        let next = pem_eol(text, at + PEM_WIDTH)
+        if next == at + PEM_WIDTH { fail PemError.Base64Encoding }
+        at = next
+    }
+    if packed.is_empty() { fail PemError.Base64Length }
+    let out = b64_decode(packed)
+    std.mem.volatile_zero_slice(mut packed[..])
+    out ?? fail PemError.Base64Encoding
+}
+
+/// The six bits a character stands for, or -1: ranges, not a table.
+priv fn b64_bits(c: u8) -> i32 {
+    let s = c.to_i32()
+    let v: i32 = -1
+    v += (((0x40 - s) & (s - 0x5b)) >> 8) & (s - 64)
+    v += (((0x60 - s) & (s - 0x7b)) >> 8) & (s - 70)
+    v += (((0x2f - s) & (s - 0x3a)) >> 8) & (s + 5)
+    v += (((0x2a - s) & (s - 0x2c)) >> 8) & 63
+    v += (((0x2e - s) & (s - 0x30)) >> 8) & 64
+    v
+}
+
+/// The character six bits stand for.
+priv fn b64_char(bits: u32) -> u8 {
+    let s = bits.to_i32() & 63
+    let v: i32 = s + 0x41
+    v += ((25 - s) >> 8) & 6
+    v -= ((51 - s) >> 8) & 75
+    v -= ((61 - s) >> 8) & 15
+    v += ((62 - s) >> 8) & 3
+    v.to_u8()
+}
+
+/// Padded base64: whole groups of four, zero bits left over.
+priv fn b64_decode(text: [u8]) -> Option<Vec<u8>> {
+    let n = text.len()
+    if n % 4 != 0 { return .None }
+    if n == 0 { return .Some(Vec.new()) }
+    let pad: u64 = if text[n - 1] != '=' { 0 } else if text[n - 2] != '=' { 1 } else { 2 }
+    let out: Vec<u8> = Vec.with_capacity(n / 4 * 3)
+    let bad: i32 = 0
+    let at: u64 = 0
+    while at < n {
+        let last = at + 4 == n
+        let word: u32 = 0
+        for k in 0..4 {
+            let v = if last && k + pad >= 4 { 0 } else { b64_bits(text[at + k]) }
+            bad |= v >> 8
+            word = (word << 6) | (v & 63).to_u32()
+        }
+        out.push((word >> 16 & 255).to_u8())
+        if !(last && pad == 2) { out.push((word >> 8 & 255).to_u8()) } else { bad |= 0 - (word >> 8 & 255).to_i32() }
+        if !(last && pad >= 1) { out.push((word & 255).to_u8()) } else { bad |= 0 - (word & 255).to_i32() }
+        at += 4
+    }
+    if bad != 0 { return .None }
+    .Some(out)
+}
+
+/// PEM text of `der`, its lines ended by LF.
+priv fn pem_encode(label: str, der: [u8]) -> str {
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(std.bytes.of_str("-----BEGIN $label-----\n"))
+    let column: u64 = 0
+    let at: u64 = 0
+    while at < der.len() {
+        let left = der.len() - at
+        let b1 = if left > 1 { der[at + 1].to_u32() } else { 0u32 }
+        let b2 = if left > 2 { der[at + 2].to_u32() } else { 0u32 }
+        let word = der[at].to_u32() << 16 | b1 << 8 | b2
+        if column == PEM_WIDTH { out.push('\n'); column = 0 }
+        out.push(b64_char(word >> 18 & 63))
+        out.push(b64_char(word >> 12 & 63))
+        out.push(if left > 1 { b64_char(word >> 6 & 63) } else { '=' })
+        out.push(if left > 2 { b64_char(word & 63) } else { '=' })
+        column += 4
+        at += 3
+    }
+    out.push_bytes(std.bytes.of_str("\n-----END $label-----\n"))
+    std.text.from_utf8_lossy(out)
+}

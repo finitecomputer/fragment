@@ -1,0 +1,135 @@
+/// The door's one-time codes: what `authorize` hands the browser, and
+/// `authenticate` takes back once, from the client it was issued to.
+///
+/// A code is 32 bytes from the OS's generator, shown as hex, and kept here
+/// by its SHA-256 alone (a memory dump holds no code that still works). It
+/// is good for `CODE_TTL`, once: the first exchange that names it takes it
+/// out, whatever that exchange is then told, so a replay (a callback sent
+/// again, a code read from a log) finds nothing. It is bound to its client:
+/// another client's exchange takes it and is refused, so it is never good
+/// after that either.
+///
+/// **In memory alone, by design.** A restart forgets every code: a sign-in
+/// under way at that moment fails at the platform's callback, which says
+/// to start again (the platform answers 400 "start again" to the door's
+/// `invalid_grant`), and no code outlives the process that issued it, so
+/// none can be replayed after a restart either. A sign-in takes a second;
+/// keeping codes on disk would buy nothing but a replay window.
+///
+/// At most `CODES_MAX` are held at once (codes issued in the last
+/// `CODE_TTL`, taken or not); past it, the oldest goes. A tailnet member
+/// asking `authorize` in a loop can push out another's code that way, which
+/// the other's callback answers with "start again".
+namespace fragment.identity_door.codes
+
+/// How long a code is good: the browser's redirect and the platform's
+/// exchange take a second; ten minutes is OAuth's ceiling (RFC 6749 §4.1.2).
+/// In nanoseconds, as `clock.now()` tells the time.
+pub const CODE_TTL: u64 = 120 * 1_000_000_000
+/// The most codes held at once (each a few hundred bytes).
+pub const CODES_MAX: u64 = 4096
+/// A code's bytes, from the OS's generator.
+pub const CODE_BYTES: u64 = 32
+// a code is unguessable: at least 128 bits
+priv const HOLDS_1: () = { assert CODE_BYTES >= 16 }
+// a code lives at most OAuth's ten minutes
+priv const HOLDS_2: () = { assert CODE_TTL <= 600 * 1_000_000_000 }
+
+/// Why an exchange gets no person.
+@derive(Copy, Eq)
+pub enum CodeRefusal {
+    /// Never issued, issued by a door since restarted, already taken, or
+    /// pushed out past `CODES_MAX`.
+    Unknown,
+    Expired,
+    /// Issued to another client: taken all the same, so it is good for no one.
+    OtherClient,
+}
+
+impl Show for CodeRefusal {
+    fn show(e: CodeRefusal, mut out: str) {
+        out.push(match e {
+            .Unknown => "this code is unknown or was used (codes live in the door's memory: a door restarted since forgot it); start the sign-in again",
+            .Expired => "this code expired (codes are good for ${CODE_TTL / 1_000_000_000} seconds); start the sign-in again",
+            .OtherClient => "this code was issued to another client",
+        })
+    }
+}
+
+/// What a code stands for until it is taken.
+priv struct Grant {
+    priv client_id: str,
+    priv person: fragment.identity_door.person.Person,
+    priv expires_at: u64,
+}
+
+pub struct Codes {
+    priv held: std.SecureMap<str, Grant>,
+    /// Every code issued and not yet past its time or pushed out, oldest
+    /// first, taken or not: what bounds `held`, and what `issue` sweeps.
+    priv order: std.VecDeque<(str, u64)>,
+}
+
+/// What a code is held under: its SHA-256, in hex.
+priv fn key_of(code: [u8; 32]) -> str {
+    std.enc.hex_str(std.crypto.sha256(code))
+}
+
+pub fn Codes.new() -> Codes needs { os.All } {
+    Codes { held: base.sure((try std.SecureMap.new<str, Grant>()), "the OS's random generator answers"), order: std.VecDeque.new() }
+}
+
+/// How many codes wait to be taken.
+pub fn Codes.held(me: Codes) -> u64 {
+    me.held.len()
+}
+
+/// A code for `person`, good for `client_id` until `now + CODE_TTL`.
+/// `fresh` is the code's bytes, the OS's (`random_code`).
+pub fn Codes.issue(mut me: Codes, fresh: [u8; 32], client_id: str, move person: fragment.identity_door.person.Person, now: u64) -> str {
+    assert !client_id.is_empty() // a code is issued to a client
+    // the oldest first: those past their time, then, at the cap, the
+    // oldest still good
+    loop {
+        let .Some((key, expires_at)) = me.order.get(0).map({ move x => (x.0.clone(), x.1) }) else { break }
+        let due = expires_at <= now || me.order.len() >= CODES_MAX
+        if !due {
+            break
+        }
+        let _ = me.order.pop_front()
+        let _ = me.held.remove(key)
+    }
+    let key = key_of(fresh)
+    let expires_at = now + CODE_TTL
+    assert !me.held.contains(key) // 32 bytes from the OS never repeat
+    me.held.insert(key.clone(), Grant { client_id: client_id.clone(), person, expires_at })
+    me.order.push_back((key, expires_at))
+    assert me.order.len() <= CODES_MAX // at most CODES_MAX codes are held
+    assert me.held.len() <= me.order.len() // every held code is in the order
+    std.enc.hex_str(fresh)
+}
+
+/// The person `code` stands for, taken out: once, by `client_id`
+/// (already authenticated by its secret), before its time is up.
+pub fn Codes.take(mut me: Codes, code: str, client_id: str, now: u64) -> fragment.identity_door.person.Person fails { CodeRefusal } {
+    let .Some(bytes) = fragment.identity_door.hex_32(code) else {
+        fail CodeRefusal.Unknown
+    }
+    let .Some(grant) = me.held.remove(key_of(bytes)) else {
+        fail CodeRefusal.Unknown
+    }
+    if grant.expires_at <= now {
+        fail CodeRefusal.Expired
+    }
+    if grant.client_id != client_id {
+        fail CodeRefusal.OtherClient
+    }
+    grant.person.clone()
+}
+
+/// A code's bytes from the OS's generator. A generator that fails is a
+/// broken host: the door stops rather than issue a guessable code.
+pub fn random_code() -> [u8; 32] needs { os.All } {
+    fragment.identity_door.random_32()
+}
+

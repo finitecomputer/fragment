@@ -1,0 +1,680 @@
+/// A test fleet's levers on a computer (`POST /api/test/computer`;
+/// levers.rs in the cell, `computer::calls::Lever`): moved out of
+/// computer.rs as they were (FIN-986). A fleet without test hooks never
+/// reaches them (`ComputerCell::route`).
+namespace fragment.cell.computer.object.levers
+
+/// A test fleet's lever on this computer (`POST /api/test/computer`,
+/// docs/api.md): `kill` sends SIGKILL to the guest's PID 1, so its
+/// container exits as a crash does and its real exit is reported;
+/// `saves` answers what it keeps of its saves and what its last start
+/// restored; `fail-saves {times}` fails its next saves (0: none more);
+/// `hang-backups {ms}` makes its container's backups never answer, as a
+/// sick one's (r4, r6), and bounds its saves' backups by `ms` (0: its
+/// shim back); `hold-saves {on}` holds each save before its backups
+/// until it is let go (`on: false`), within their budget, and
+/// `hold-work {on}` past its home's, before its work's; `alive-check
+/// {ms, freeze}` makes its next start wait
+/// `ms` for its guest to read its view, as a start from a snapshot does,
+/// with `freeze` its guest stopped so it never does (#362); `always-on
+/// {on}` is its owner's plan changing (the plan itself does not reach a
+/// computer yet); `expire-sign-ins` puts every own-key sign-in under way
+/// past its time (its owner's Vault's, and any begun here before the
+/// move); `expire-held {provider, ms?}` makes each access token its
+/// owner's Vault holds at that connection due for a refresh at its next
+/// use, its life ending `ms` from now (none: now), as its life running
+/// out would (a deployment that keeps connections in
+/// Vaults: vault/held.rs); `vault-wipe-as-before` wipes its owner's Vault as a release
+/// from before asks did, leaving its asks; `legacy-grants {agent, row?}` makes an agent's row from
+/// before the grants' move owed, as step 6 keeps one its fragment had not
+/// taken (`fragment_core::grants::Owed`), then reads what is owed;
+/// `legacy-own-key {provider, key?}` and `legacy-sign-in {provider}`
+/// keep an own key, or begin its sign-in, as a release before the own
+/// keys' move did (M16), here;
+/// `legacy-uses {month?, row?}` makes a month of uses owed as step 7
+/// keeps one (`row`: its `[{agent, provider, calls, micros}]`), handed
+/// over at its owner's next look, then reads every month owed;
+/// `fail-restore {save}` stops the restore of each start from save
+/// `save` (its number; 0: none) for want of room, a failed start as
+/// the sandbox runtime's guard makes one on a disk too small for it;
+/// `damage-restores {times}` damages the next restores on their way, one
+/// byte each, and `damage-stored {save}` R2's copy of save `save`
+/// (cell/backups.mjs);
+/// `slow-snapshot {ms}` makes its next sleep's snapshot one that takes
+/// `ms` (0: none), taken whether or not the deployment takes snapshots,
+/// holding its container meanwhile as the runtime's does;
+/// `snapshot-bound {ms}` gives its next sleep's snapshot `ms`;
+/// `fpac` reads its disk's row; `fpac-head {head}`, asleep, makes
+/// `head` its disk's newest, the head it had the one before, as a life
+/// whose last head will not open leaves it;
+/// `clean-age {ms?}` keeps its disk's cleaner off objects younger than
+/// `ms` alone (none: a day); `clean` makes its cleaner's pass now;
+/// `compact {ms?}` its disk's compaction now (`compact_ask`), its head
+/// posted `ms` after the cleaner's answer (a wake meanwhile wins);
+/// `stored {ms?, on?}` reads its count of what it keeps in the bucket as
+/// it stands; `ms` puts its last count that much earlier (a day passing)
+/// and, as `on: true`, has its alarm count and send at once (its pause
+/// cleared); `on: false` counts here instead and keeps the row owed,
+/// unsent, as a ledger that did not answer would (its alarm's pause too).
+pub fn fragment.cell.computer.object.ComputerCell.lever(me: fragment.cell.computer.object.ComputerCell, b: fragment.cell.computer.calls.Lever) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert me.cfg.test_hooks // only a test fleet pulls a computer's levers
+    if b.op == "schema" {
+        return fragment.cell.schema.view(me.sql(), fragment.core.migrate.COMPUTER)?
+    }
+    let id = me.must(fragment.cell.computer.object.MetaKey.Id)?
+    match b.op {
+        "fail-saves" => {
+            // 0 clears it: the saves after it fail no more
+            let times = (b.times.filter({ t => t <= fragment.cell.computer.object.FAIL_SAVES_MAX }) ?? fail fragment.cell.error.CellError.invalid("fail-saves names its times, 0 to ${fragment.cell.computer.object.FAIL_SAVES_MAX}"))
+            match times {
+                0 => me.delete_meta(fragment.cell.computer.object.MetaKey.FailSaves)?,
+                n => me.set_meta(fragment.cell.computer.object.MetaKey.FailSaves, "$n")?,
+            }
+            worker.console_log(shape.text(js.obj([("computer", shape.of(id)), ("lever", js.text("fail-saves")), ("times", shape.of(times))])))
+            js.obj([("computer", shape.of(id)), ("failSaves", shape.of(times))])
+        }
+        "hang-backups" => {
+            // a sick container's backups (r4, r6): its shim never answers,
+            // and its saves' backups are given `ms` (0: the shim back)
+            let ms = (b.ms.map({ move n => n.to_i64() }).filter({ ms => ms <= fragment.cell.computer.object.BACKUPS_MS }) ?? fail fragment.cell.error.CellError.invalid("hang-backups names its ms, 0 to ${fragment.cell.computer.object.BACKUPS_MS}"))
+            let generation = match me.lifecycle()?.phase {
+                .Awake { generation, .. } => Option.Some(generation),
+                _ => Option<u64>.None,
+            }
+            let script = if ms > 0 { fragment.cell.computer.object.SHIM_HANG } else { fragment.cell.computer.object.SHIM_UNHANG }
+            match generation {
+                .Some(g) => me.mark(worker.JsValue.from_f64(g.to_f64()), script, fragment.cell.computer.object.MARK_EXEC_MS)?,
+                .None if ms > 0 => fail fragment.cell.error.CellError.invalid("it is not awake: wake it first"),
+                .None => {}
+            }
+            match ms {
+                0 => me.delete_meta(fragment.cell.computer.object.MetaKey.HangBackups)?,
+                ms => me.set_meta(fragment.cell.computer.object.MetaKey.HangBackups, "$ms")?,
+            }
+            worker.console_log(shape.text(js.obj([
+                ("computer", shape.of(id)),
+                ("lever", js.text("hang-backups")),
+                ("ms", shape.of(ms)),
+                ("generation", shape.of(generation)),
+            ])))
+            js.obj([("computer", shape.of(id)), ("hangBackups", shape.of(ms))])
+        }
+        "alive-check" => {
+            // its next start waits for its guest as one from a snapshot
+            // does; frozen, its guest never reads its view (#362)
+            let ms = (b.ms.map({ move n => n.to_i64() }).filter({ ms => (ms >= 1 && ms <= fragment.core.computer.limits.ALIVE_MS) }) ?? fail fragment.cell.error.CellError.invalid("alive-check names its ms, 1 to ${fragment.core.computer.limits.ALIVE_MS}"))
+            let freeze = (b.freeze ?? false)
+            me.set_meta(fragment.cell.computer.object.MetaKey.AliveCheck, shape.text(js.obj([("ms", shape.of(ms)), ("freeze", shape.of(freeze))])))?
+            worker.console_log(shape.text(js.obj([("computer", shape.of(id)), ("lever", js.text("alive-check")), ("ms", shape.of(ms)), ("freeze", shape.of(freeze))])))
+            js.obj([("computer", shape.of(id)), ("aliveCheck", js.obj([("ms", shape.of(ms)), ("freeze", shape.of(freeze))]))])
+        }
+        "hold-saves" => {
+            // its saves wait before their backups while on (off: the one
+            // waiting goes on), so a test acts as one is under way
+            let on = (b.on ?? fail fragment.cell.error.CellError.invalid("hold-saves names on: true or false"))
+            if on { me.set_meta(fragment.cell.computer.object.MetaKey.HoldSaves, "1")? } else { me.delete_meta(fragment.cell.computer.object.MetaKey.HoldSaves)? }
+            worker.console_log(shape.text(js.obj([("computer", shape.of(id)), ("lever", js.text("hold-saves")), ("on", shape.of(on))])))
+            js.obj([("computer", shape.of(id)), ("holdSaves", shape.of(on))])
+        }
+        "hold-work" => {
+            // its saves wait past their home's backup, before their
+            // work's, while on (off: the one waiting goes on)
+            let on = (b.on ?? fail fragment.cell.error.CellError.invalid("hold-work names on: true or false"))
+            if on { me.set_meta(fragment.cell.computer.object.MetaKey.HoldWork, "1")? } else { me.delete_meta(fragment.cell.computer.object.MetaKey.HoldWork)? }
+            worker.console_log(shape.text(js.obj([("computer", shape.of(id)), ("lever", js.text("hold-work")), ("on", shape.of(on))])))
+            js.obj([("computer", shape.of(id)), ("holdWork", shape.of(on))])
+        }
+        "snapshot-bound" => {
+            // its next sleep's snapshot is given `ms`, as one after a
+            // slow save is (0: what its sleep leaves it)
+            let ms = (b.ms.map({ move n => n.to_i64() }).filter({ ms => ms <= fragment.cell.computer.object.SNAPSHOT_MAX_MS }) ?? fail fragment.cell.error.CellError.invalid("snapshot-bound names its ms, 0 to ${fragment.cell.computer.object.SNAPSHOT_MAX_MS}"))
+            match ms {
+                0 => me.delete_meta(fragment.cell.computer.object.MetaKey.SnapshotBound)?,
+                ms => me.set_meta(fragment.cell.computer.object.MetaKey.SnapshotBound, "$ms")?,
+            }
+            worker.console_log(shape.text(js.obj([("computer", shape.of(id)), ("lever", js.text("snapshot-bound")), ("ms", shape.of(ms))])))
+            js.obj([("computer", shape.of(id)), ("snapshotBound", shape.of(ms))])
+        }
+        "slow-snapshot" => {
+            // its next sleep's snapshot takes `ms`, as a disk's first
+            // snapshot after it grew does (local workerd takes none); a
+            // deployment that takes real ones keeps no made-up one
+            if me.cfg.computer_snapshots {
+                fail fragment.cell.error.CellError.invalid("this deployment takes snapshots of its own: slow-snapshot makes one where none is taken")
+            }
+            let ms = (b.ms.map({ move n => n.to_i64() }).filter({ ms => ms <= fragment.cell.computer.object.SNAPSHOT_MAX_MS }) ?? fail fragment.cell.error.CellError.invalid("slow-snapshot names its ms, 0 to ${fragment.cell.computer.object.SNAPSHOT_MAX_MS}"))
+            match ms {
+                0 => me.delete_meta(fragment.cell.computer.object.MetaKey.SlowSnapshot)?,
+                ms => me.set_meta(fragment.cell.computer.object.MetaKey.SlowSnapshot, "$ms")?,
+            }
+            worker.console_log(shape.text(js.obj([("computer", shape.of(id)), ("lever", js.text("slow-snapshot")), ("ms", shape.of(ms))])))
+            js.obj([("computer", shape.of(id)), ("slowSnapshot", shape.of(ms))])
+        }
+        "slow-tell" | "slow-start-tell" => {
+            // its next restart's (or start's, within TELL_MAX_MS) owner is told `ms` late (0:
+            // on time), as a slow principal answers: the window in which
+            // its alarm makes the start the restart owed (`drive_events`'
+            // answer), or its owner's sleep ends a start before it is made
+            let key = if b.op == "slow-tell" { fragment.cell.computer.object.MetaKey.SlowTell } else { fragment.cell.computer.object.MetaKey.SlowStartTell }
+            let ms = (b.ms.map({ move n => n.to_u64() }).filter({ ms => ms <= fragment.cell.computer.object.SLOW_TELL_MAX_MS }) ?? fail fragment.cell.error.CellError.invalid("${b.op} names its ms, 0 to ${fragment.cell.computer.object.SLOW_TELL_MAX_MS}"))
+            match ms {
+                0 => me.delete_meta(key)?,
+                ms => me.set_meta(key, "$ms")?,
+            }
+            worker.console_log(shape.text(js.obj([("computer", shape.of(id)), ("lever", shape.of(b.op)), ("ms", shape.of(ms))])))
+            js.obj([("computer", shape.of(id)), ("slowTell", shape.of(ms))])
+        }
+        "fail-starts" | "fail-takeover-destroys" | "fail-unhold" => {
+            // the next `times` starts fail with their container up, or
+            // the next takeovers' destroys leave it running, or the next
+            // let-gos of a hold fail before their `rm` (0: none)
+            let key = match b.op {
+                "fail-starts" => fragment.cell.computer.object.MetaKey.FailStarts,
+                "fail-unhold" => fragment.cell.computer.object.MetaKey.FailUnhold,
+                _ => fragment.cell.computer.object.MetaKey.FailTakeOverDestroys,
+            }
+            let times = (b.times.filter({ t => t <= fragment.cell.computer.object.LEVER_FAILS_MAX }) ?? fail fragment.cell.error.CellError.invalid("it names its times, 0 to 10"))
+            me.set_meta(key, "$times")?
+            js.obj([("computer", shape.of(id))])
+        }
+        "alarm-in" => {
+            // its alarm fires in `ms`, whatever its lifecycle asked for
+            let ms = (b.ms ?? fail fragment.cell.error.CellError.invalid("alarm-in names its ms"))
+            me.alarm_at(.Some(me.now() + ms.to_i64()))?
+            js.obj([("computer", shape.of(id))])
+        }
+        "clock" => {
+            // its clock moves on `ms` (none: read as it is), as that
+            // much time passing would: what fell due by then is due,
+            // its alarm fires at once for it, and a wait on it ends
+            // (`wait_clock`, its host's bounds); a local fleet's alone
+            if !me.clock_moves() {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a computer's clock moves on a local fleet alone: a preview's bill real time")
+            }
+            if b.ms is .Some(ms) {
+                if !(ms >= 1 && ms <= fragment.cell.computer.object.CLOCK_MOVE_MAX_MS) {
+                    fail fragment.cell.error.CellError.invalid("clock moves on 1 to ${fragment.cell.computer.object.CLOCK_MOVE_MAX_MS} ms")
+                }
+                // its alarm stays where it was on its clock: set again, the
+                // runtime's comes `ms` sooner
+                let due = me.alarm_due()?
+                let offset_ms = me.clock().offset_ms + ms.to_i64()
+                me.set_meta(fragment.cell.computer.object.MetaKey.Clock, "$offset_ms")?
+                me.clock_offset.set(.Some(offset_ms))
+                // its host told at once (`host` tells it the clock): a
+                // wait under way there (a snapshot's hold, a bound)
+                // ends at its next look, not at its next call
+                me.host()?
+                if due is .Some(at) {
+                    me.alarm_at(.Some(at))?
+                }
+                worker.console_log(shape.text(js.obj([("computer", shape.of(id)), ("lever", js.text("clock")), ("ms", shape.of(ms)), ("offset", shape.of(offset_ms))])))
+            }
+            assert me.clock().offset_ms >= (b.ms ?? 0).to_i64() // a clock moved on is at least that far on
+            js.obj([
+                ("computer", shape.of(id)),
+                ("now", shape.of(me.now())),
+                ("offset", shape.of(me.clock().offset_ms)),
+                ("alarm", shape.of(me.alarm_due()?)),
+            ])
+        }
+        "stall-failing-start" | "stall-takeover" | "stall-unhold" => {
+            // its next start that fails waits `ms` between storing that
+            // it fails and destroying its container, or its next
+            // takeover of a start destroying, before its destroy, or its
+            // next let-go of a hold between its look and its command (0: none)
+            let key = match b.op {
+                "stall-takeover" => fragment.cell.computer.object.MetaKey.StallTakeOver,
+                "stall-unhold" => fragment.cell.computer.object.MetaKey.StallUnhold,
+                _ => fragment.cell.computer.object.MetaKey.StallFailingStart,
+            }
+            let ms = (b.ms.filter({ ms => ms.to_u64() <= fragment.cell.computer.object.STALL_FAILING_START_MAX_MS }) ?? fail fragment.cell.error.CellError.invalid("it names its ms, 0 to 600000"))
+            me.set_meta(key, "$ms")?
+            js.obj([("computer", shape.of(id))])
+        }
+        "expire-sign-ins" => {
+            // every own-key sign-in under way is past its time, as ten
+            // minutes would leave it: its owner's Vault's, and any begun
+            // here before the move; each row stays, refused by its expiry
+            me.exec("UPDATE own_signins SET expires_at = ?", [me.now().bound()])?
+            let here = (me.rows("SELECT COUNT(*) AS n FROM own_signins", [])?.get_view(0).and_then({ move r => js.at(r, "n").as_u64() }) ?? 0)
+            let vault = fragment.cell.vault.expire_sign_ins(me.env, me.must(fragment.cell.computer.object.MetaKey.Owner)?)?
+            js.obj([("computer", shape.of(id)), ("expiredSignIns", shape.of(here + vault))])
+        }
+        "expire-held" => {
+            let provider = (b.provider ?? fail fragment.cell.error.CellError.invalid("expire-held names its provider"))
+            let expired = fragment.cell.vault.held.expire(me.env, me.must(fragment.cell.computer.object.MetaKey.Owner)?, provider, b.ms)?
+            js.obj([("computer", shape.of(id)), ("expired", shape.of(expired))])
+        }
+        "vault-wipe-as-before" => {
+            // its owner's Vault wiped as a release from before asks
+            // wipes it (a rollback's): the tables alone, the asks left
+            let left = fragment.cell.vault.wipe_as_before(me.env, me.must(fragment.cell.computer.object.MetaKey.Owner)?)?
+            js.obj([("computer", shape.of(id)), ("asksLeft", shape.of(left))])
+        }
+        "legacy-own-key" | "legacy-sign-in" => {
+            // as a release before the move kept them (a computer from
+            // before it): an own key, written when given, then which it
+            // holds (never a key); or a sign-in begun here, its nonce and
+            // the provider's page to send a browser to
+            let provider = b.provider ?? ""
+            let row = (me.cfg.providers.get(provider).filter({ p => p.kind == fragment.proto.computer.ProviderKind.Own }) ?? fail fragment.cell.error.CellError.invalid("${b.op} names an own key's provider"))
+            let scope = fragment.cell.keys.scope(fragment.cell.computer.object.SEAL_CLASS, me.state)
+            if b.op == "legacy-own-key" {
+                if b.key is .Some(key) {
+                    let sealed = fragment.cell.keys.seal(me.env, scope, base.bytes(key))?
+                    me.exec(
+                        "INSERT INTO own_keys (provider, sealed, set_at) VALUES (?, ?, ?) ON CONFLICT (provider) DO UPDATE SET sealed = excluded.sealed, set_at = excluded.set_at",
+                        [provider.bound(), sealed.bound(), me.now().bound()],
+                    )?
+                }
+                return js.obj([("computer", shape.of(id)), ("held", shape.of(me.owed_own()?))])
+            }
+            let o = (row.oauth ?? fail fragment.cell.error.CellError.invalid("$provider has no sign-in"))
+            let nonce = fragment.core.own_signin.nonce(fragment.cell.js.random_32())
+            let verifier = fragment.core.own_signin.b64url(fragment.cell.js.random_32())
+            let sealed = fragment.cell.keys.seal(me.env, scope, base.bytes(verifier))?
+            me.exec(
+                "INSERT INTO own_signins (nonce, provider, sealed, expires_at) VALUES (?, ?, ?, ?)",
+                [fragment.core.own_signin.nonce_key(nonce).bound(), provider.bound(), sealed.bound(), (me.now() + fragment.core.own_signin.SIGNIN_TTL_MS).bound()],
+            )?
+            let url = fragment.core.own_signin.authorize_url(o, fragment.cell.connections.callback_url(me.cfg, provider), fragment.core.own_signin.challenge(verifier), nonce)
+            js.obj([("computer", shape.of(id)), ("nonce", shape.of(nonce)), ("url", shape.of(url))])
+        }
+        "simplex" => {
+            // its bridge's word that its image does SimpleX (`said_simplex`), or its forgetting
+            let on = (b.on ?? fail fragment.cell.error.CellError.invalid("simplex names on: true or false"))
+            if on {
+                if fragment.core.computer.images.version_running(me.lifecycle()?, me.saves()?).is_none() {
+                    fail fragment.cell.error.CellError.invalid("it is not running: wake it first")
+                }
+                me.said_simplex()?
+            } else {
+                me.delete_meta(fragment.cell.computer.object.MetaKey.Simplex)?
+                me.tell_owner()
+            }
+            let view = me.view()?
+            js.obj([("computer", shape.of(id)), ("simplex", shape.of(view.simplex))])
+        }
+        "damage" | "fail" => {
+            // `damage`: one byte of each flipped, its length kept, as
+            // FIN-775's handover came out of a container (its receiver's
+            // check refuses it); `fail`: each answered 500 once its
+            // container answered (a handover's answer lost after it packed)
+            let path = (b.path.clone().filter({ p => p.starts_with("/") }) ?? fail fragment.cell.error.CellError.invalid("damage and fail name their bridge's path"))
+            let times = (b.times ?? 1)
+            let method = if b.op == "damage" { "damagePort" } else { "failPort" }
+            me.call(method, [worker.JsValue.from_str(path), worker.JsValue.from_f64(times.to_f64())])?
+            js.obj([("computer", shape.of(id)), ("op", shape.of(b.op)), ("path", shape.of(path)), ("times", shape.of(times))])
+        }
+        "fail-set" => {
+            // the next `times` sets of its move records to step `path` fail
+            let times = (b.times ?? 1)
+            me.failing_sets.set((b.path.clone() ?? "", times))
+            js.obj([("computer", shape.of(id)), ("op", shape.of(b.op)), ("times", shape.of(times))])
+        }
+        "fail-read" => {
+            // the next `times` reads of its SimpleX move records marked
+            // moved fail, as a computer gone unavailable once its core
+            // stopped would (simplex_move.rs's failure handler, unable
+            // to read its mark); a move's first read, before its
+            // handover, reads as ever
+            let times = (b.times ?? 1)
+            me.failing_reads.set(times)
+            js.obj([("computer", shape.of(id)), ("op", shape.of(b.op)), ("times", shape.of(times))])
+        }
+        "always-on" => {
+            let on = (b.on ?? fail fragment.cell.error.CellError.invalid("always-on names on: true or false"))
+            me.drive(fragment.core.computer.lifecycle.event.Event.AlwaysOn { on })?
+            worker.console_log(shape.text(js.obj([("computer", shape.of(id)), ("lever", js.text("always-on")), ("on", shape.of(on))])))
+            js.obj([("computer", shape.of(id)), ("alwaysOn", shape.of(on)), ("view", shape.of(me.view()?))])
+        }
+        "kill" => {
+            // the container this isolate signals is the one it watches
+            if me.take_over()? is .Some(exited) {
+                me.drive(exited)?
+            }
+            let .Some(generation) = me.lifecycle()?.running() else {
+                fail fragment.cell.error.CellError.invalid("it is not running: wake it first")
+            }
+            // on a disk, its daemon's count as it is killed (a crash
+            // test's evidence that writes were shipping)
+            let unshipped = if me.lifecycle()?.disk() {
+                let argv = fragment.cell.js.to_js(js.list([js.text("sh"), js.text("-c"), shape.of(fragment.cell.computer.object.DISK_STATUS)]))
+                let out = (try me.call("exec", [worker.JsValue.from_f64(generation.to_f64()), argv, worker.JsValue.from_f64(fragment.cell.computer.object.DISK_STATUS_EXEC_MS.to_f64())])).ok().and_then({ move o => (try fragment.cell.js.from_js(o)).ok() })
+                out.and_then({ move o => fragment.core.computer.fpac.Status.read(js.at(o, "output").as_str() ?? "") }).map({ move s => s.unshipped_bytes })
+            } else {
+                Option<u64>.None
+            }
+            let sent = me.call("signal", [worker.JsValue.from_f64(generation.to_f64()), worker.JsValue.from_f64(fragment.cell.computer.object.SIGKILL)])?
+            if sent.as_bool() != .Some(true) {
+                fail fragment.cell.error.CellError.host("start $generation's container is not running here")
+            }
+            worker.console_log(shape.text(js.obj([
+                ("computer", shape.of(id)),
+                ("lever", js.text("kill")),
+                ("generation", shape.of(generation)),
+                ("unshipped", shape.of(unshipped)),
+            ])))
+            js.obj([("computer", shape.of(id)), ("killed", shape.of(generation)), ("unshipped", shape.of(unshipped))])
+        }
+        "damage-restores" => {
+            // the next `times` restores of its saves each come with one
+            // byte flipped on their way through the gateway, their length
+            // kept, as FIN-775's transfers came (0: none); answers how
+            // many the lever's last pull left unspent
+            let times = (b.times.filter({ t => t <= fragment.cell.computer.object.LEVER_FAILS_MAX }) ?? fail fragment.cell.error.CellError.invalid("it names its times, 0 to 10"))
+            let unspent = me.call("damage", [worker.JsValue.from_f64(times.to_f64())])?.as_f64().map_or(0, { move n => n.to_u32() })
+            worker.console_log(shape.text(js.obj([("computer", shape.of(id)), ("lever", shape.of(b.op)), ("times", shape.of(times)), ("unspent", shape.of(unspent))])))
+            js.obj([("computer", shape.of(id)), ("unspent", shape.of(unspent))])
+        }
+        "damage-stored" => {
+            // save `save`'s archives in R2, one byte of each flipped: a
+            // stored copy really bad, which a start finds unusable
+            let n = (b.save ?? fail fragment.cell.error.CellError.invalid("damage-stored names its save's number"))
+            let saves = me.saves()?
+            let save = (saves.every_save().find({ s => s.number == n }) ?? fail fragment.cell.error.CellError.invalid("no save $n"))
+            for record in save.records {
+                me.call("damageStored", [fragment.cell.js.to_js(record)])?
+            }
+            worker.console_log(shape.text(js.obj([("computer", shape.of(id)), ("lever", shape.of(b.op)), ("save", shape.of(n))])))
+            js.obj([("computer", shape.of(id))])
+        }
+        "fail-restore" => {
+            // each start that restores save `save` stops its restore for
+            // want of room, as on a disk that save no longer fits (0: none)
+            let save = (b.save ?? fail fragment.cell.error.CellError.invalid("fail-restore names its save's number (0: none)"))
+            match save {
+                0 => me.delete_meta(fragment.cell.computer.object.MetaKey.FailRestore)?,
+                n => me.set_meta(fragment.cell.computer.object.MetaKey.FailRestore, "$n")?,
+            }
+            worker.console_log(shape.text(js.obj([("computer", shape.of(id)), ("lever", js.text("fail-restore")), ("save", shape.of(save))])))
+            js.obj([("computer", shape.of(id)), ("failRestore", shape.of(save))])
+        }
+        "disk" => {
+            // a read of its disk as `DISK_READ`'s answer would give it,
+            // kept and told as one is (`read_disk`): a test fleet's
+            // computers share their host's disk, which never fills
+            let both = match (b.total, b.free) {
+                (.Some(t), .Some(f)) if t > 0 && f <= t => Option.Some((t, f)),
+                _ => Option<(u64, u64)>.None,
+            }
+            let (total, free) = (both ?? fail fragment.cell.error.CellError.invalid("disk names its total and free bytes, free at most total"))
+            let d = fragment.core.computer.disk.ComputerDisk { total, free, at: me.now(), generation: me.lifecycle()?.generation(), data: b.data }
+            let kept = me.disk_measured(d)?
+            worker.console_log(shape.text(js.obj([
+                ("computer", shape.of(id)),
+                ("lever", js.text("disk")),
+                ("total", shape.of(total)),
+                ("free", shape.of(free)),
+                ("data", shape.of(b.data)),
+                ("kept", shape.of(kept)),
+            ])))
+            js.obj([("computer", shape.of(id)), ("disk", shape.of(d)), ("kept", shape.of(kept))])
+        }
+        "saves" => {
+            let life = me.lifecycle()?
+            let v = shape.of(me.saves()?)
+            js.put(mut v, "computer", shape.of(id))
+            js.put(mut v, "generation", shape.of(life.generation()))
+            js.put(mut v, "saving", shape.of(life.saving()))
+            js.put(mut v, "unsavedSince", shape.of(life.unsaved_since_ms()))
+            js.put(mut v, "freeSince", shape.of(life.free_since_ms()))
+            js.put(mut v, "keepalives", shape.of(life.keepalives()))
+            // when this isolate last heard its guest read its view (a
+            // test waits for its bridge to take a lever's read so)
+            js.put(mut v, "heard", shape.of(me.heard_ms.get()))
+            js.put(mut v, "heldUntil", shape.of(life.held_until_ms()))
+            js.put(mut v, "saveDue", shape.of(life.save_due_ms()))
+            js.put(mut v, "phase", shape.of(life.phase))
+            js.put(mut v, "failures", shape.of(life.failures()))
+            // a container runs for this object, whichever start's
+            js.put(mut v, "running", shape.of(me.container_running()))
+            // the keepalives the runtime holds open, beside those it counts
+            js.put(mut v, "keepalivesHeld", shape.of(me.keepalives_held()?))
+            js.put(mut v, "failSaves", shape.of((me.meta(fragment.cell.computer.object.MetaKey.FailSaves)?.and_then({ move n => nums.read_u32(n) }) ?? 0)))
+            js.put(mut v, "hangBackups", shape.of((me.meta(fragment.cell.computer.object.MetaKey.HangBackups)?.and_then({ move n => nums.read_i64(n) }) ?? 0)))
+            js.put(mut v, "holdSaves", shape.of(me.meta(fragment.cell.computer.object.MetaKey.HoldSaves)?.is_some()))
+            js.put(mut v, "stallUnhold", shape.of(me.meta(fragment.cell.computer.object.MetaKey.StallUnhold)?.is_some()))
+            // a lever's hold on its work: "1" set, "waiting" with a save at it
+            js.put(mut v, "holdWork", shape.of(me.meta(fragment.cell.computer.object.MetaKey.HoldWork)?))
+            js.put(mut v, "failUnhold", shape.of((me.meta(fragment.cell.computer.object.MetaKey.FailUnhold)?.and_then({ move n => nums.read_u32(n) }) ?? 0)))
+            // a lever's slow snapshot not yet taken (taken as it begins)
+            js.put(mut v, "slowSnapshot", shape.of(me.meta(fragment.cell.computer.object.MetaKey.SlowSnapshot)?.is_some()))
+            // a lever's slow tell not yet taken (taken as its wait begins)
+            js.put(mut v, "slowTell", shape.of(me.meta(fragment.cell.computer.object.MetaKey.SlowTell)?.is_some()))
+            // its clock, and when its alarm fires on it (a test that
+            // moves it reads its deadlines here)
+            js.put(mut v, "now", shape.of(me.now()))
+            js.put(mut v, "offset", shape.of(me.clock().offset_ms))
+            js.put(mut v, "alarm", shape.of(me.alarm_due()?))
+            v
+        }
+        "clean-age" => {
+            // its disk's cleaner keeps objects younger than `ms` (a test
+            // fleet's disk has nothing a day old); none: the day again
+            match b.ms {
+                .Some(ms) => me.set_meta(fragment.cell.computer.object.MetaKey.CleanAge, "$ms")?,
+                .None => me.delete_meta(fragment.cell.computer.object.MetaKey.CleanAge)?,
+            }
+            js.obj([("computer", shape.of(id)), ("cleanAgeMs", shape.of(b.ms))])
+        }
+        "clean" => {
+            // its disk's cleaner's pass now, as its alarm asks it: none
+            // when one may not run (awake, its head not clean, no
+            // cleaner), and never during its storage's turn
+            if me.counting.get() {
+                fail fragment.cell.error.CellError.invalid("a count or a cleaner's pass is under way: ask again")
+            }
+            let .Some(ask) = me.clean_ask(id)? else { return js.obj([("computer", shape.of(id)), ("cleaned", .Null)]) }
+            me.counting.set(true)
+            let ends = fragment.cell.computer.object.Ends { v0: me.counting.clone() }
+            defer ends.let_go()
+            let done = fragment.cell.cleaner.ask(me.env, ask)?
+            js.obj([("computer", shape.of(id)), ("cleaned", shape.of(done)), ("delete", shape.of(ask.delete))])
+        }
+        "compact" => {
+            // its disk's compaction now, as its alarm asks it after a
+            // cleaner's pass: none when one may not run; `ms`, its head
+            // posted that long after its answer, on its clock (a wake
+            // meanwhile wins)
+            if me.counting.get() {
+                fail fragment.cell.error.CellError.invalid("a count or a cleaner's pass is under way: ask again")
+            }
+            let .Some(ask) = me.compact_ask(id)? else { return js.obj([("computer", shape.of(id)), ("compacted", .Null)]) }
+            me.counting.set(true)
+            let ends = fragment.cell.computer.object.Ends { v0: me.counting.clone() }
+            defer ends.let_go()
+            let done = fragment.cell.cleaner.ask_compact(me.env, ask)?
+            if b.ms.filter({ ms => ms > 0 }) is .Some(ms) {
+                me.wait_clock(ms.to_i64())
+            }
+            let head = match done.head {
+                .Some(line) => me.disk_head(ask.epoch, line)?,
+                .None => std.json.Value.Null,
+            }
+            js.obj([("computer", shape.of(id)), ("epoch", shape.of(ask.epoch)), ("compacted", shape.of(done)), ("head", shape.of(head))])
+        }
+        "stored" => {
+            let stored = match (b.on, b.ms) {
+                // counted here, its row kept owed as after a send that failed (its alarm pauses)
+                (.Some(false), ms) => {
+                    let stored = me.count_stored(ms.map_or(0, { move n => n.to_i64() }), false)?
+                    me.stored_retry_ms.set(me.now() + fragment.cell.computer.object.STORED_RETRY_MS)
+                    stored
+                }
+                // its alarm's to count and send, at once
+                (.Some(true), _) | (.None, .Some(_)) => {
+                    let stored = me.stored()?
+                    // never under a count under way, which writes its own after it
+                    if b.ms.filter({ _ => stored.owed_from_ms.is_none() && !me.counting.get() }) is .Some(ms) {
+                        stored.at_ms = stored.at_ms.map({ move at => at - ms.to_i64() })
+                        me.set_meta(fragment.cell.computer.object.MetaKey.Stored, stored.text())?
+                    }
+                    me.stored_retry_ms.set(0)
+                    me.alarm_by(me.now())?
+                    stored
+                }
+                // the count as it stands, nothing moved
+                (.None, .None) => me.stored()?,
+            }
+            let owed = stored.owed_batch(id).map({ move b => b.rows })
+            // and its disk's writes, as charged up to and owed
+            let written = fragment.cell.computer.object.written_of(me.sql())?.map({ move w => js.obj([
+                ("settled", shape.of(w.settled)),
+                ("open", shape.of(w.open.map({ pair => js.list([shape.of(pair.0), shape.of(pair.1.bytes), shape.of(pair.1.objects), shape.of(pair.1.newer_at)]) }))),
+                ("n", shape.of(w.n)),
+                ("owed", shape.of(w.owed_batch(id).map({ move b => b.rows }))),
+            ])
+            })
+            js.obj([
+                ("computer", shape.of(id)),
+                ("atMs", shape.of(stored.at_ms)),
+                ("savesBytes", shape.of(stored.saves_bytes)),
+                ("diskBytes", shape.of(stored.disk_bytes)),
+                ("owed", shape.of(owed)),
+                ("written", shape.of(written)),
+            ])
+        }
+        // its last count's disk bytes, as a test fleet sets them (no
+        // test writes a disk tens of GB big): what its owner's view
+        // (`kept`) then says. Never under a
+        // count, which writes its own after it.
+        "stored-disk" => {
+            let bytes = (b.data ?? fail fragment.cell.error.CellError.invalid("stored-disk names its data: the bytes its disk keeps"))
+            if me.counting.get() {
+                fail fragment.cell.error.CellError.invalid("a count is under way: ask again")
+            }
+            let stored = me.stored()?
+            // never the bytes of a row still owed: it is made again the same until taken
+            if stored.owed_from_ms.is_some() {
+                fail fragment.cell.error.CellError.invalid("a row of its count is owed: ask again once it is sent")
+            }
+            stored.disk_bytes = bytes
+            if stored.at_ms.is_none() { stored.at_ms = .Some(me.now()) }
+            me.set_meta(fragment.cell.computer.object.MetaKey.Stored, stored.text())?
+            js.obj([
+                ("computer", shape.of(id)),
+                ("atMs", shape.of(stored.at_ms)),
+                ("savesBytes", shape.of(stored.saves_bytes)),
+                ("diskBytes", shape.of(stored.disk_bytes)),
+            ])
+        }
+        // its disk's row (docs/computers.md, "A disk"), as stored
+        "fpac" => {
+            let disk = me.disk()?
+            js.obj([
+                ("disk", shape.of(me.lifecycle()?.disk())),
+                ("volume", shape.of(disk.map({ move d => d.volume }))),
+                ("head", shape.of(disk.and_then({ move d => d.head }).map({ move h => h.encode() }))),
+                ("back", shape.of(disk.and_then({ move d => d.back }).map({ move h => h.encode() }))),
+                ("sleptUnshipped", shape.of(disk.and_then({ move d => d.slept_unshipped }))),
+                ("cameUp", shape.of(disk.map({ move d => d.came_up }))),
+                // when this isolate last heard its guest read its view
+                ("heard", shape.of(me.heard_ms.get())),
+                ("fell", shape.of(me.meta(fragment.cell.computer.object.MetaKey.DiskFell)?.and_then({ move j => (try fragment.cell.json_text<std.json.Value>(j)).ok() }))),
+                ("move", shape.of(me.move_view()?)),
+            ])
+        }
+        // its next move onto a disk fails at `step` (moving.rs)
+        "fpac-move-fail" => me.move_fail_lever(b.step)?,
+        // a computer with saves, as one made before its deployment put
+        // computers on disks: made on a disk, never started (moving.rs)
+        "fpac-saves" => me.saves_lever()?,
+        // what one life of its disk put in the bucket, as the bucket
+        // lists it (a test's evidence of what shipped, apart from the
+        // head's rules): at most a page of names
+        "fpac-objects" => {
+            let epoch = (b.epoch ?? fail fragment.cell.error.CellError.invalid("fpac-objects names its life's epoch"))
+            let prefix = (fragment.core.computer.fpac.disk_prefix(id) ?? fail fragment.cell.error.CellError.invalid("this computer is on no disk"))
+            let (names, more) = fragment.cell.js.blob_list(me.env, fragment.cell.js.BLOBS, "${prefix}e$epoch/")?
+            js.obj([
+                ("computer", shape.of(id)),
+                ("epoch", shape.of(epoch)),
+                ("objects", shape.of(names.map({ n => seq.last(n.split("/")) ?? "" }))),
+                ("more", shape.of(more)),
+            ])
+        }
+        // its running daemon's own count, as its sleep's wait reads it
+        // (`fpac status`): what it holds unshipped this moment
+        "fpac-status" => {
+            let .Some(generation) = me.lifecycle()?.running() else {
+                fail fragment.cell.error.CellError.invalid("it is not running")
+            }
+            let argv = fragment.cell.js.to_js(js.list([js.text("sh"), js.text("-c"), shape.of(fragment.cell.computer.object.DISK_STATUS)]))
+            let out = me.call_json("exec", [worker.JsValue.from_f64(generation.to_f64()), argv, worker.JsValue.from_f64(fragment.cell.computer.object.DISK_STATUS_EXEC_MS.to_f64())])?
+            let status = fragment.core.computer.fpac.Status.read(js.at(out, "output").as_str() ?? "")
+            js.obj([
+                ("computer", shape.of(id)),
+                ("generation", shape.of(generation)),
+                ("unshipped", shape.of(status.map({ move s => s.unshipped_bytes }))),
+                ("misses", shape.of(status.map({ move s => s.misses }))),
+                ("refetches", shape.of(status.map({ move s => s.refetches }))),
+                ("checkpoints", shape.of(status.and_then({ move s => s.checkpoints }))),
+            ])
+        }
+        // a head that will not open, its newest, the one it had kept as
+        // the head before: asleep only, as a life's last post leaves it
+        // its disk's route refuses (503, as R2 down) for `ms` from its
+        // next stop's signal, at most `fpac::guest_flush_ms`'s bound: its
+        // final flush tried again until it lands (FIN-783)
+        // (`fpac-refuse-pages-at-stop`: only its gets of map pages, the
+        // loads its final checkpoint makes, FPAC v0.1.1 asking again)
+        op if (op is "fpac-refuse-at-stop" | "fpac-refuse-pages-at-stop") => {
+            let max = fragment.core.computer.fpac.guest_flush_ms(fragment.core.computer.fpac.flush_kept_ms(me.rules().unsaved_max_ms))
+            let ms = (b.ms.map({ move n => n.to_i64() }).filter({ ms => (ms >= 1 && ms <= max) }) ?? fail fragment.cell.error.CellError.invalid("$op names its ms, 1 to $max"))
+            let pages = op == "fpac-refuse-pages-at-stop"
+            me.set_meta(fragment.cell.computer.object.MetaKey.RefuseAtStop, "$ms${if pages { " pages" } else { "" }}")?
+            js.obj([("computer", shape.of(id)), ("refuseAtStop", shape.of(ms)), ("pages", shape.of(pages))])
+        }
+        "fpac-head" => {
+            let line = (b.head ?? fail fragment.cell.error.CellError.invalid("fpac-head names a head"))
+            let head = (fragment.core.computer.fpac.Head.decode(line) ?? fail fragment.cell.error.CellError.invalid("fpac-head's head is not one"))
+            let disk = (me.disk()? ?? fail fragment.cell.error.CellError.invalid("this computer is on no disk"))
+            if !(me.lifecycle()?.phase is .Asleep { .. }) {
+                fail fragment.cell.error.CellError.invalid("fpac-head moves the head of a computer asleep")
+            }
+            me.set_disk_heads(.Some(head), disk.head)?
+            js.obj([("head", shape.of(head.encode())), ("back", shape.of(disk.head.map({ move h => h.encode() })))])
+        }
+        "legacy-grants" => {
+            // an agent's row from before the move that its fragment had
+            // not taken when step 6 dropped the old rows: owed, as that
+            // step keeps it (`{connections, accounts}`), when named; then
+            // what is owed, or none
+            let agent = (b.agent ?? fail fragment.cell.error.CellError.invalid("legacy-grants names its agent"))
+            let identity = me.runs(agent)?
+            if b.row is .Some(written) {
+                let row = (fragment.core.grants.Row.of(js.sorted(written)) ?? fail fragment.cell.error.CellError.invalid("a row is its connections as stored and its accounts"))
+                let owed = me.owed()?
+                let _ = owed.v0.insert(agent.clone(), (identity, row))
+                me.set_meta(fragment.cell.computer.object.MetaKey.GrantsOwed, base.must(owed.stored(), "one owed"))?
+            }
+            let row = me.owed()?.v0.get(agent).map({ move pair => pair.1.value() })
+            js.obj([("computer", shape.of(id)), ("agent", shape.of(agent)), ("row", shape.of(row))])
+        }
+        "legacy-uses" => {
+            // a month of uses from before the move, owed as step 7 keeps
+            // one (`[{agent, provider, calls, micros}]`), when named:
+            // handed over at its owner's next look, as by a computer that
+            // slept since the deploy; then every month owed
+            if b.row is .Some(rows) && rows.is_array() {
+                let month = (b.month.clone().and_then({ move m => fragment.core.ledger.Month.parse(m) }) ?? fail fragment.cell.error.CellError.invalid("legacy-uses names its month, YYYY-MM"))
+                let key = "${fragment.cell.computer.object.USES_OWED}${month.v0}"
+                me.exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [key.bound(), shape.text(js.sorted(rows)).bound()])?
+            }
+            me.uses_due_ms.set(0)
+            let owed = me.rows("SELECT key, value FROM meta WHERE key LIKE 'uses_owed:%' ORDER BY key", [])?
+            let months = sorted.Map<str, std.json.Value>.new()
+            for r in owed {
+                let month = js.at(r, "key").as_str().and_then({ move k => (try k.strip_prefix(fragment.cell.computer.object.USES_OWED)).ok() }).and_then({ move m => nums.read_u32(m) }).map({ move m => fragment.core.ledger.Month { v0: m } })
+                let rows = js.at(r, "value").as_str().and_then({ move v => (try fragment.cell.json_text<std.json.Value>(v)).ok() })
+                if month is .Some(month) && rows is .Some(rows) {
+                    let _ = months.insert(month.label(), rows)
+                }
+            }
+            js.obj([("computer", shape.of(id)), ("owed", shape.of(months))])
+        }
+        op => fail fragment.cell.error.CellError.invalid("no computer lever ${base.quoted(op)}: kill, saves, fail-saves, hang-backups, alive-check, slow-tell, stall-failing-start, stall-takeover, fail-starts, fail-takeover-destroys, fail-restore, damage-restores, damage-stored, alarm-in, clock, always-on, disk, legacy-grants, legacy-own-key, legacy-sign-in or legacy-uses"),
+    }
+}

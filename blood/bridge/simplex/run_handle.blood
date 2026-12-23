@@ -1,0 +1,318 @@
+/// How the rest of the bridge reaches the manager: each ask a message to it
+/// and its answer.
+namespace fragment.bridge.simplex.run
+
+/// How the rest of the bridge reaches the manager.
+pub struct Handle {
+    tx: chan.Queue<Msg>,
+    api: fragment.bridge.api.Api,
+    /// `Config::dir`: where a reply's files are copied (`outgoing`).
+    dir: str,
+}
+
+/// `clone()`: one for each holder, freed by each.
+pub fn Handle.share(me: Handle) -> Handle {
+    Handle { tx: me.tx.share(), api: me.api.share(), dir: me.dir.clone() }
+}
+
+pub fn Handle.free(move me: Handle) needs { bridge.All } {
+    let Handle { tx, api, .. } = move me
+    tx.free_with({ move m => m.free() })
+    api.free()
+}
+
+fn stopping() -> Refused {
+    Refused.new(503, "this computer is stopping: try again in a moment")
+}
+
+/// The computer as just read: the manager starts and stops cores from it.
+pub fn Handle.computer(me: Handle, computer: fragment.bridge.api.Computer, agents: Vec<fragment.bridge.runtime.Agent>) needs { bridge.All } {
+    if !me.offer(Msg.Computer { computer: computer.clone(), agents: agents.clone() }) {
+        fragment.bridge.log.event("simplex.busy", js.obj([("dropped", js.text("computer"))]))
+    }
+}
+
+/// Handed to the manager if its inbox has room, without waiting.
+priv fn Handle.offer(me: Handle, move m: Msg) -> bool {
+    match move me.tx.try_send(move m) {
+        .Ok(_) => true,
+        .Err(.Full { item }) => {
+            item.free()
+            false
+        }
+        .Err(.Closed { item }) => {
+            item.free()
+            false
+        }
+    }
+}
+
+/// What `agent`'s link page shows, its invitation to `session` alone;
+/// none for an agent this bridge does not run.
+pub fn Handle.view(me: Handle, agent: str, session: Option<str>) -> Option<View> needs { bridge.All } {
+    let (reply, answer) = chan.once<Option<View>>()
+    let _ = tell(me.tx, Msg.View { agent: agent.clone(), session: session.clone(), reply: move reply })
+    answer.recv() ?? .None
+}
+
+/// Tells the manager, and waits for the page's answer.
+priv fn Handle.answered(me: Handle, move m: Msg, move answer: chan.Asked<Result<View, Refused>>) -> View needs { bridge.All } fails { Refused } {
+    // one the manager does not take is let go, and its answer with it
+    let _ = tell(me.tx, move m)
+    match answer.recv() {
+        .Some(r) => r?,
+        .None => fail stopping(),
+    }
+}
+
+/// Its owner links `agent`, by the ticket their Settings handed its
+/// page: checked and taken, its door's key made and registered at the
+/// platform with it, then an invitation, shown to that page alone.
+pub fn Handle.link(me: Handle, agent: str, ticket: fragment.bridge.simplex.door.Ticket) -> View needs { bridge.All } fails { Refused } {
+    let _ = me.ticketed(agent, "link", ticket)?
+    let key = fragment.bridge.simplex.door.Key.generate() catch { e => fail Refused.new(500, "SimpleX could not make its key: $e") }
+    if (try me.api.door(agent, fragment.bridge.simplex.door.DOOR, ticket.nonce, key.public_hex())) is .Err(e) {
+        fragment.bridge.log.event("simplex.door_refused", js.obj([("agent", js.text(agent)), ("error", js.text("$e"))]))
+        let status: u16 = if e.status() == .Some(403) { 403 } else { 502 }
+        fail Refused.new(status, "the platform did not take this link: start again from your Settings")
+    }
+    fragment.bridge.log.event("simplex.door_opened", js.obj([("agent", js.text(agent)), ("key", js.text(key.public_hex()))]))
+    let (reply, answer) = chan.once<Result<View, Refused>>()
+    me.answered(Msg.Want { agent: agent.clone(), key, session: ticket.nonce.clone(), reply: move reply }, move answer)?
+}
+
+/// `act`'s ticket checked and taken by the manager.
+priv fn Handle.ticketed(me: Handle, agent: str, act: str, ticket: fragment.bridge.simplex.door.Ticket) -> View needs { bridge.All } fails { Refused } {
+    let (reply, answer) = chan.once<Result<View, Refused>>()
+    me.answered(Msg.Ticket { agent: agent.clone(), act: act.clone(), ticket: ticket.clone(), reply: move reply }, move answer)?
+}
+
+/// Its owner keeps their SimpleX chat with their old agent (FIN-463), by
+/// the ticket their Settings handed its page: checked and taken; its
+/// staged identity read (its owner's contact there, what that chat
+/// held); its door's key made and registered at the platform with the
+/// ticket; then the link bound to their contact, which their app keeps
+/// talking to, with no code to scan.
+pub fn Handle.adopt(me: Handle, agent: str, ticket: fragment.bridge.simplex.door.Ticket) -> View needs { bridge.All } fails { Refused } {
+    // its own task: a page closed midway (its request dropped) never
+    // leaves an adoption half asked, holding off every other link
+    let (reply, answer) = chan.once<Result<View, Refused>>()
+    me.answered(Msg.Adopts { agent: agent.clone(), ticket: ticket.clone(), reply: move reply }, move answer)?
+}
+
+fn Handle.adopt_whole(me: Handle, agent: str, ticket: fragment.bridge.simplex.door.Ticket) -> View needs { bridge.All } fails { Refused } {
+    let _ = me.ticketed(agent, "adopt", ticket)?
+    let (reply, answer) = chan.once<Result<View, Refused>>()
+    let _ = me.answered(Msg.Adopt { agent: agent.clone(), nonce: ticket.nonce.clone(), reply: move reply }, move answer)?
+    let key = match (try fragment.bridge.simplex.door.Key.generate()) {
+        .Ok(k) => k,
+        .Err(e) => {
+            let _ = tell(me.tx, Msg.AdoptFailed { agent: agent.clone(), nonce: ticket.nonce.clone() })
+            fail Refused.new(500, "SimpleX could not make its key: $e")
+        }
+    }
+    if (try me.api.door(agent, fragment.bridge.simplex.door.DOOR, ticket.nonce, key.public_hex())) is .Err(e) {
+        fragment.bridge.log.event("simplex.door_refused", js.obj([("agent", js.text(agent)), ("error", js.text("$e"))]))
+        let status: u16 = if e.status() == .Some(403) { 403 } else { 502 }
+        let _ = tell(me.tx, Msg.AdoptFailed { agent: agent.clone(), nonce: ticket.nonce.clone() })
+        fail Refused.new(status, "the platform did not take this: start again from your Settings")
+    }
+    fragment.bridge.log.event("simplex.door_opened", js.obj([("agent", js.text(agent)), ("key", js.text(key.public_hex()))]))
+    // its core has not run in this life, so its name was never read
+    let title = (try me.api.title(agent, agent)).ok()
+    let (last, bound) = chan.once<Result<View, Refused>>()
+    me.answered(Msg.Adopted { agent: agent.clone(), nonce: ticket.nonce.clone(), key, title, reply: move last }, move bound)?
+}
+
+/// The move's routine for `agent` named `stage` (driver.rs `feed`,
+/// before the engine sees it): its SimpleX identity, if the stage holds
+/// one, set aside, this waiting until it is kept or given up on, within
+/// `SET_ASIDE_WAIT_MS`. The routine reaches the agent only after, so its
+/// import cannot end the stage first.
+pub fn Handle.set_aside_first(me: Handle, agent: str, stage: str) needs { bridge.All } {
+    let t0 = clock.now()
+    // the bound holds the ask too (Codex's review): a manager whose
+    // inbox stays full never holds the routine past it
+    let waited = (try { with_timeout(std.time.nanos(os.ms(SET_ASIDE_WAIT_MS))) { me.aside(agent, stage) } }).is_ok()
+    fragment.bridge.log.event("simplex.routine_released", js.obj([
+        ("agent", js.text(agent)),
+        ("stage", js.text(stage)),
+        ("waitedMs", js.of((clock.now() - t0) / 1_000_000)),
+        ("timedOut", js.yes(!waited)),
+    ]))
+}
+
+priv fn Handle.aside(me: Handle, agent: str, stage: str) needs { bridge.All } {
+    let (reply, ended) = chan.once<()>()
+    let _ = tell(me.tx, Msg.Staged { agent: agent.clone(), stage: stage.clone(), reply: move reply })
+    let _ = ended.recv()
+}
+
+/// Its owner unlinks `agent`, by the ticket their Settings handed its
+/// page (the platform closed its door as it made it).
+pub fn Handle.unlink(me: Handle, agent: str, ticket: fragment.bridge.simplex.door.Ticket) -> View needs { bridge.All } fails { Refused } {
+    let (reply, answer) = chan.once<Result<View, Refused>>()
+    me.answered(Msg.Unlink { agent: agent.clone(), ticket: ticket.clone(), reply: move reply }, move answer)?
+}
+
+/// The platform hands `agent`'s link over to its door, by a handover's
+/// ticket (D4, docs/bridge.md "SimpleX"): its core stopped for good on
+/// this computer, its door's first save made from its stopped
+/// databases. A pack that fails gives nothing and changes nothing: its
+/// core starts again.
+pub fn Handle.handover(me: Handle, agent: str, ticket: fragment.bridge.simplex.door.Ticket) -> Packed needs { bridge.All } fails { Refused } {
+    let (reply, answer) = chan.once<Result<Handing, Refused>>()
+    let _ = tell(me.tx, Msg.Handover { agent: agent.clone(), ticket: ticket.clone(), reply: move reply })
+    let h = match answer.recv() {
+        .Some(r) => r?,
+        .None => fail stopping(),
+    }
+    // what its chat holds already of the messages past its cursor, by
+    // their senders' ids, asked of its chat itself: its door relays
+    // none of them again (`ahead`). Not answered whole, or busy, nothing
+    // is handed over, and its core runs again.
+    if !h.staged {
+        match (try me.ahead(h)) {
+            .Ok(ahead) => {
+                let state = base.sure((try js.parse_bytes(h.state)), "its state is JSON")
+                js.put(mut state, "ahead", js.twos(ahead))
+                h.state = js.bytes_of(state)
+            }
+            .Err(refused) => {
+                me.told_packed(agent, true)?
+                fail refused
+            }
+        }
+    }
+    let packed = try pack_handover(h)
+    me.told_packed(agent, packed.is_err())?
+    let bytes = match packed {
+        .Ok(b) => b,
+        .Err(e) => fail save_refused(e),
+    }
+    Packed { sha256: sha256_hex(bytes), bytes, chat: h.chat.clone(), staged: h.staged }
+}
+
+/// The manager told how the pack ended, once it has taken it.
+priv fn Handle.told_packed(me: Handle, agent: str, failed: bool) needs { bridge.All } fails { Refused } {
+    let (reply, told) = chan.once<()>()
+    let _ = tell(me.tx, Msg.Packed { agent: agent.clone(), failed, reply: move reply })
+    if told.recv().is_none() {
+        fail stopping()
+    }
+}
+
+/// Of the messages past a handover's cursor, those its chat holds; busy
+/// while one's file is here alone (its post not made: a save carries
+/// databases, never files), which its core carries as it runs again.
+priv fn Handle.ahead(me: Handle, h: Handing) -> Vec<(i64, str)> needs { bridge.All } fails { Refused } {
+    let chat = h.chat.clone() ?? fail unasked("its link names no chat")
+    let past = fragment.bridge.simplex.save.received_past(h.dir, h.contact, h.delivered, PAST_MAX) catch { e => fail unasked("$e") }
+    if past.len() > PAST_MAX {
+        fail unasked("more than $PAST_MAX messages past its cursor: its computer's restart moves it on")
+    }
+    if seq.find(past, { p => p.2 }) is .Some((item, _, _)) {
+        fail Refused.new(409, "a message's file (item $item) is on this computer alone, not yet in its chat: its core carries it as it runs again, so ask again in a moment").coded("busy")
+    }
+    let ids: Vec<(i64, str)> = seq.map(past, { p => (p.0, p.1.clone()) })
+    held_of(h.agent, ids, { asked => match (try me.api.held(h.agent, chat, fragment.bridge.records.CHAT, asked)) {
+        .Ok(held) => .Ok(held),
+        .Err(e) => .Err(base.oops("$e")),
+    } }) catch { e => fail unasked(e.says) }
+}
+
+priv fn unasked(why: str) -> Refused {
+    Refused.new(503, "its chat could not say which of its messages it holds ($why): ask again")
+}
+
+/// The way back from `agent`'s door, by a back's ticket: its door's
+/// key taken back by the platform, then `packed` (its door's newest
+/// save, `behind` its newest effects or not) placed as its databases
+/// and link; none (a door that never held a save, so never ran), its
+/// own databases are its link's still. Refused, nothing is placed; its key taken back and the
+/// save not placed, the link stays moved, its core stopped, until the
+/// way back is asked again.
+pub fn Handle.back(me: Handle, agent: str, ticket: fragment.bridge.simplex.door.Ticket, packed: Vec<u8>, behind: bool) -> View needs { bridge.All } fails { Refused } {
+    let (reply, answer) = chan.once<Result<(str, Option<fragment.bridge.simplex.door.Key>), Refused>>()
+    let _ = tell(me.tx, Msg.Back { agent: agent.clone(), ticket: ticket.clone(), reply: move reply })
+    let (dir, key) = match answer.recv() {
+        .Some(r) => r?,
+        .None => fail stopping(),
+    }
+    let placed = try me.placed_back(agent, ticket.nonce, dir, key, packed)
+    let back = match placed {
+        .Ok(b) => b.clone(),
+        .Err(_) => Back.Failed,
+    }
+    let (told, view) = chan.once<Result<View, Refused>>()
+    let _ = tell(me.tx, Msg.Placed { agent: agent.clone(), back, behind, reply: move told })
+    let shown = view.recv() ?? fail stopping()
+    let _ = placed?
+    shown?
+}
+
+/// The door's key taken back, then its save placed in `dir`.
+priv fn Handle.placed_back(me: Handle, agent: str, nonce: str, dir: str, key: Option<fragment.bridge.simplex.door.Key>, packed: Vec<u8>) -> Back needs { bridge.All } fails { Refused } {
+    let staged_here = fragment.bridge.simplex.stage.ready(dir).is_some()
+    // a staged chat never kept here, its door never run: no key to take
+    // back, none made; one kept in its door: a key of its own made here
+    let own: Option<fragment.bridge.simplex.door.Key> = if key.is_some() || packed.is_empty() {
+        key.clone()
+    } else {
+        .Some(new_key(dir) catch { e => fail untaken("its door key could not be kept: $e") })
+    }
+    if own is .Some(k) {
+        me.api.door(agent, fragment.bridge.simplex.door.DOOR, nonce, k.public_hex()) catch { e => fail untaken("$e") }
+    }
+    // a door that never held a save never ran: these databases are its link's still
+    if packed.is_empty() {
+        return Back.Untouched
+    }
+    match place_back(dir, packed) catch { e => fail save_refused(e) } {
+        .Link { link, unsent } => Back.Placed { link, unsent },
+        // its staged chat kept here as it was, while it is here
+        .Staged => {
+            if !staged_here {
+                fail Refused.new(409, "its staged chat is in its door's save alone: its connector is kept").coded("staged")
+            }
+            Back.Untouched
+        }
+    }
+}
+
+priv fn untaken(why: str) -> Refused {
+    Refused.new(502, "the platform did not take its door's key back: $why")
+}
+
+priv fn new_key(dir: str) -> fragment.bridge.simplex.door.Key needs { bridge.All } fails { os.Error } {
+    let k = fragment.bridge.simplex.door.Key.generate()?
+    k.store(dir)?
+    k
+}
+
+/// What `agent` works on in its SimpleX chat now (the engine's
+/// `working`), for its link to show on its owner's messages. False when
+/// the manager could not take it (the driver says it again).
+pub fn Handle.working(me: Handle, agent: str, seqs: sorted.Set<u64>) -> bool {
+    me.offer(Msg.Working { agent: agent.clone(), seqs: seqs.clone() })
+}
+
+/// What `agent` posted that its owner's SimpleX app is to get too: its
+/// text, then its files, each copied first to where its core sends it
+/// from (`outgoing`), and one that cannot go noted in the text. The one
+/// way anything goes out over SimpleX: whatever the agent says in its
+/// SimpleX chat, whatever started its turn (driver.rs, `for_simplex`).
+/// Never waits on the manager (a lane calls it).
+pub fn Handle.reply(me: Handle, agent: str, text: str, files: [fragment.bridge.runtime.LocalFile]) needs { bridge.All } {
+    if !dir_name_ok(agent) {
+        return
+    }
+    let (files, kept) = outgoing(paths.join(paths.join(me.dir, agent), OUT_DIR), files)
+    let text = noted(text, kept)
+    if !me.offer(Msg.Reply { agent: agent.clone(), text, files: files.clone() }) {
+        fragment.bridge.log.event("simplex.busy", js.obj([("dropped", js.text("reply")), ("agent", js.text(agent))]))
+        for o in files {
+            let_go(o.path)
+        }
+    }
+}

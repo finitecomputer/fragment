@@ -1,0 +1,57 @@
+/// A tuple struct in JSON. serde writes `struct Ended(String, String)` as a
+/// list, `["a", "b"]`; Blood's `@derive(std.Json)` writes `{ v0, v1 }` as an
+/// object. In an `impl` by hand:
+///
+///     fn to_json(x: Self, mut out: [u8], mut at: u64) {
+///         js.put_list([js.raw_of(x.v0), js.raw_of(x.v1)], mut out, mut at)
+///     }
+///     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+///         let l = js.elements(bytes, mut at, depth, 2)?
+///         Ended { v0: l.nth(0)?, v1: l.nth(1)? }
+///     }
+namespace js
+
+/// The list of these texts, each already JSON, where `to_json` is asked to.
+pub fn put_list(texts: [str], mut out: [u8], mut at: u64) {
+    write("[${std.text.join(texts.to_vec(), ",")}]", mut out, mut at)
+}
+
+/// A list being read: each element's text, as it came.
+pub struct Elements {
+    priv texts: Vec<str>,
+}
+
+/// Reads the list of exactly `n` at `at`, and moves past it.
+pub fn elements(bytes: [u8], mut at: u64, depth: u64, n: u64) -> Elements fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    if start >= bytes.len() || bytes[start] != '[' {
+        let here = start
+        fail std.json.Bad { at: start, field: .None, expected: "a list of $n", found: std.json.lex(bytes, mut here) }
+    }
+    if depth >= std.json.MAX_DEPTH {
+        fail std.json.Bad { at: start, field: .None, expected: "JSON nested less deeply", found: .Open }
+    }
+    let texts: Vec<str> = []
+    let i = std.json.skip_ws(bytes, start + 1)
+    let more = !(i < bytes.len() && bytes[i] == ']')
+    while more {
+        i = std.json.skip_ws(bytes, i)
+        texts.push(std.json.raw_value_at(bytes, mut i, depth + 1)?)
+        i = std.json.skip_ws(bytes, i)
+        more = i < bytes.len() && bytes[i] == ','
+        if more {
+            i += 1
+        }
+    }
+    if i >= bytes.len() || bytes[i] != ']' || texts.len() != n {
+        let here = i
+        fail std.json.Bad { at: i, field: .None, expected: "a list of $n", found: std.json.lex(bytes, mut here) }
+    }
+    at = i + 1
+    Elements { texts }
+}
+
+/// The element at `i`, read as a `T`.
+pub fn Elements.nth<T: std.Json>(l: Elements, i: u64) -> T fails { std.json.Bad } {
+    std.json.decode<T>(l.texts[i])?
+}

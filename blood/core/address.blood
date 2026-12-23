@@ -1,0 +1,25 @@
+/// Optional, first-come public addresses. A reservation belongs to one
+/// fragment identity forever: deleting an app never hands its origin,
+/// cookies or browser storage to another app.
+namespace fragment.core.address
+
+/// One DNS label. Double dashes belong to generated fragment names,
+/// computers and branch marks, so these namespaces cannot collide.
+pub fn valid(label: str, mark: str) -> bool {
+    !label.is_empty()
+        && label.len() + mark.len() <= 63
+        && base.bytes(label).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+        && !label.starts_with("-")
+        && !label.ends_with("-")
+        && !label.contains("--")
+}
+
+/// The registry's immutable binding. `npub` names this life of the app,
+/// so recreating its generated name cannot inherit a reserved origin.
+@derive(Eq, std.Json, shape.Serde)
+pub struct Address {
+    pub label: str,
+    pub fragment: str,
+    pub npub: str,
+}
+

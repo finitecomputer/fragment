@@ -1,0 +1,15 @@
+/// SearchIndex's own Wasm module in the cell's Worker, which cell/entry.mjs
+/// imports at its first object. Rust's `--features search_index`, into
+/// cell/build/search-index.
+/// Only exports are here: the code is `cell`'s, and a module holds what its
+/// exports reach.
+Package {
+    name: "fragment.cell_search_index",
+    caps: [],
+    ffi: Ffi { symbols: ["SearchIndexCell", "w_*"] },
+    deps: [
+        Dep { name: "fragment.base", source: .Path { path: "../base" } },
+        Dep { name: "fragment.cell", source: .Path { path: "../cell" }, allow_ffi: true },
+        Dep { name: "fragment.worker", source: .Path { path: "../worker" }, allow_ffi: true },
+    ],
+}

@@ -1,0 +1,77 @@
+/// The passkey check, by the answers the real crate was given
+/// (`vectors_tests.blood`): what it takes is taken here, to the same bytes,
+/// and what it refuses is refused here, for the same reason.
+namespace fragment.identity_door.webauthn
+
+priv fn home() -> Webauthn {
+    let origin = base.sure((try base.url("https://home.example.com")), "a URL")
+    base.sure((try Webauthn.new("home.example.com", origin, "Fragment")), "a door's name under its own origin")
+}
+
+/// A registration's state as the crate writes it.
+priv fn begun(state: str) -> str {
+    if state.starts_with("{") {
+        return state.clone()
+    }
+    "{\"rs\":{\"policy\":\"required\",\"exclude_credentials\":[],\"challenge\":\"$state\",\"credential_algorithms\":[\"ES256\",\"ES384\",\"RS256\"],\"require_resident_key\":false,\"authenticator_attachment\":null,\"extensions\":{\"credentialProtectionPolicy\":\"userVerificationRequired\",\"enforceCredentialProtectionPolicy\":false,\"uvm\":true,\"credProps\":true},\"allow_synchronised_authenticators\":true}}"
+}
+
+/// What a new passkey's answer came to: the passkey's JSON, or `!` and why
+/// it is refused.
+priv fn made(state: str, answer: str) -> str {
+    let kept = base.sure((try js.decode<PasskeyRegistration>(state)), "a registration's state")
+    // a state is written as it was read
+    assert std.json.encode(kept) == state
+    let read = js.decode<RegisterPublicKeyCredential>(answer) catch { _ => return "!SHAPE" }
+    match (try home().finish_passkey_registration(read, kept)) {
+        .Ok(p) => std.json.encode(p),
+        .Err(e) => "!$e",
+    }
+}
+
+/// The same of a sign-in's answer, as the crate's result and the first of
+/// the account's passkeys after it (`updated` is null where another
+/// signed).
+priv fn signed_in(state: str, answer: str) -> str {
+    let kept = base.sure((try js.decode<PasskeyAuthentication>(state)), "a sign-in's state")
+    // a state is written as it was read
+    assert std.json.encode(kept) == state
+    let read = js.decode<PublicKeyCredential>(answer) catch { _ => return "!SHAPE" }
+    match (try home().finish_passkey_authentication(read, kept)) {
+        .Ok(r) => {
+            let after = kept.credentials[0].clone()
+            let changed = after.update_credential(r)
+            std.json.encode(js.obj([
+                ("cred_id", b64(r.cred_id)),
+                ("needs_update", js.yes(r.needs_update)),
+                ("user_verified", js.yes(r.user_verified)),
+                ("backup_eligible", js.yes(r.backup_eligible)),
+                ("backup_state", js.yes(r.backup_state)),
+                ("counter", js.of(r.counter)),
+                ("updated", js.of(changed)),
+                ("after", base.sure((try js.parse(std.json.encode(after))), "JSON")),
+            ]))
+        }
+        .Err(e) => "!$e",
+    }
+}
+
+/// The rows that came to something else, and to what.
+priv fn wrong(rows: [[str; 4]], come: |str, str| -> str) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in rows {
+        let got = come(row[1], row[2])
+        if got != row[3] {
+            out.push("${row[0]}: $got")
+        }
+    }
+    out
+}
+
+test "a new passkey is taken or refused as the crate takes or refuses it" {
+    assert wrong(MADE, { state, answer => made(begun(state), answer) }) == []
+}
+
+test "a sign-in is taken or refused as the crate takes or refuses it" {
+    assert wrong(SIGNED, { state, answer => signed_in(state, answer) }) == []
+}

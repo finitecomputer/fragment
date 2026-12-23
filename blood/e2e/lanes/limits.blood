@@ -1,0 +1,301 @@
+/// A tenant's reach: an app's database stops at 16 MiB and the rest of the
+/// fragment keeps working, and an app cannot run code from strings, block
+/// its thread, or use the parts of its Durable Object the platform takes
+/// away. Its CPU and memory limits are the runtime's, which local workerd
+/// does not enforce (spike S1): the hosted lane checks those.
+namespace fragment.e2e.lanes.limits
+
+priv const HOARD_APP: [u8; 821] = EMBED_HOARD_MJS
+priv const HOARD_JSON: [u8; 203] = EMBED_HOARD_JSON
+priv const GUESTBOOK_APP: [u8; 929] = EMBED_GUESTBOOK_MJS
+priv const GUESTBOOK_JSON: [u8; 328] = EMBED_GUESTBOOK_JSON
+priv const MIB: i64 = 1024 * 1024
+
+priv fn facet_cap_size(owner: fragment.nip98.Keys, name: str, api: fragment.e2e.api.Api) -> std.json.Value needs { e2e.All } {
+    ((try api.op(owner, name, "size", "q", js.obj([]))).map({ move r => js.at(r.body, "result").clone() }).ok() ?? std.json.Value.Null)
+}
+
+pub fn facet_cap(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("facet-cap", []) {
+        return
+    }
+    let owner = api.person()?
+    let name = s.named(api, owner, "hoard")?
+    let c = s.create(api, owner, name)?
+    fragment.e2e.lanes.app.ship(s, c, HOARD_APP, HOARD_JSON)?
+    let neighbor = s.named(api, owner, "hoard-neighbor")?
+    let n = s.create(api, owner, neighbor)?
+    fragment.e2e.lanes.app.ship(s, n, GUESTBOOK_APP, GUESTBOOK_JSON)?
+    // 4 MiB at a time until the platform refuses
+    let stored = 0i64
+    let refusal: Option<fragment.e2e.api.Reply> = .None
+    for i in 0..8 {
+        let r = api.op(owner, name, "add", "a$i", js.obj([("mib", js.of(4i64))]))?
+        if r.status == 200 {
+            stored = (js.at(js.at(r.body, "result"), "rows").as_i64() ?? 0)
+        } else {
+            refusal = .Some(r)
+            break
+        }
+    }
+    let refused = (refusal is .Some(r) && r.status == 507 && r.error() == "storage_full")
+    s.ok("an app's database stops at its 16 MiB cap (507 storage_full)", refused && (stored >= 12 && stored < 16), "$stored MiB stored; ${refusal.map_or("never refused", { move r => "$r" })}")
+    let now = facet_cap_size(owner, name, api)
+    s.ok(
+        "the refused mutation rolled back, and the app still answers",
+        js.at(now, "rows").as_i64() == .Some(stored) && (js.at(now, "bytes").as_i64() is .Some(b) && b <= 16 * MIB),
+        now,
+    )
+    let r = api.op(owner, name, "empty", "e1", js.obj([]))?
+    s.ok("emptying it works at the cap", r.status == 200 && js.at(js.at(r.body, "result"), "rows") == js.of(0i64), r)
+    let r = api.op(owner, name, "add", "after", js.obj([("mib", js.of(4i64))]))?
+    s.ok("then it takes writes again", r.status == 200 && js.at(js.at(r.body, "result"), "rows") == js.of(4i64), r)
+    let r = api.op(owner, neighbor, "sign", "n1", js.obj([("text", js.text("next door"))]))?
+    s.ok("the other apps carry on", r.status == 200, r)
+
+}
+
+priv const PROBE_APP: [u8; 1263] = EMBED_PROBE_MJS
+priv const PROBE_JSON: [u8; 700] = EMBED_PROBE_JSON
+
+priv fn lockdown_tried(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, op: str) -> (u16, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let r = api.op(owner, name, op, op, js.obj([]))?
+    os.line("      ($op: $r)")
+    (r.status, js.at(r.body, "result").clone())
+}
+
+priv fn lockdown_refused(pair: (u16, std.json.Value), says: str) -> bool {
+    let (status, v): (u16, std.json.Value) = pair; status == 200 && js.at(v, "ok") == js.yes(false) && (js.at(v, "error").as_str() is .Some(e) && e.contains(says))
+}
+
+/// What an app may not do: code from strings and `Atomics.wait` (the
+/// runtime's), and an alarm, an async transaction, a KV write, or a facet
+/// of its own (platform.mjs: S1 found an app's alarm wedges its facet).
+pub fn lockdown(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("app-lockdown", []) {
+        return
+    }
+    let owner = api.person()?
+    let name = s.named(api, owner, "probe")?
+    let c = s.create(api, owner, name)?
+    fragment.e2e.lanes.app.ship(s, c, PROBE_APP, PROBE_JSON)?
+    let neighbor = s.named(api, owner, "probe-neighbor")?
+    let n = s.create(api, owner, neighbor)?
+    fragment.e2e.lanes.app.ship(s, n, GUESTBOOK_APP, GUESTBOOK_JSON)?
+    let r = api.status(owner, name)?
+    s.ok("the probe app installs", js.at(js.at(r.body, "code"), "error").is_null() && js.at(js.at(r.body, "code"), "sha").is_str(), js.at(r.body, "code"))
+    let r = lockdown_tried(api, owner, name, "try_eval")?
+    s.ok("an app cannot eval", lockdown_refused(r, "Code generation from strings disallowed"), r.1)
+    let r = lockdown_tried(api, owner, name, "try_function")?
+    s.ok("nor build a Function from a string", lockdown_refused(r, "Code generation from strings disallowed"), r.1)
+    let r = lockdown_tried(api, owner, name, "try_wait")?
+    s.ok("nor block its thread in Atomics.wait", lockdown_refused(r, "Atomics.wait cannot be called"), r.1)
+    let r = lockdown_tried(api, owner, name, "try_alarm")?
+    s.ok("nor set an alarm (its triggers are its schedule)", lockdown_refused(r, "an app has no alarm"), r.1)
+    let r = lockdown_tried(api, owner, name, "try_alarm_proto")?
+    s.ok("nor find the original on the prototype", lockdown_refused(r, "an app has no alarm"), r.1)
+    let r = lockdown_tried(api, owner, name, "try_transaction")?
+    s.ok("nor open a transaction of its own", lockdown_refused(r, "a mutation is the app's transaction"), r.1)
+    let r = lockdown_tried(api, owner, name, "try_put")?
+    s.ok("nor write outside its SQLite", lockdown_refused(r, "an app writes its SQLite"), r.1)
+    let r = lockdown_tried(api, owner, name, "try_facets")?
+    s.ok("nor start a facet of its own", lockdown_refused(r, "it starts none of its own"), r.1)
+    let r = api.op(owner, neighbor, "sign", "n1", js.obj([("text", js.text("next door"))]))?
+    s.ok("its neighbors carry on", r.status == 200, r)
+    let r = api.op(owner, name, "hello", "h", js.obj([]))?
+    s.ok("and the app itself answers again", r.status == 200 && js.at(js.at(r.body, "result"), "hello") == js.text("still here"), r)
+
+}
+
+/// An app that makes `n` calls of one capability in one call into it, `par`
+/// at a time: how many it made, or the runtime's refusal of one thrown on
+/// (naming how many it made first), as an app that does not catch it
+/// fails; and one that spins its CPU.
+priv const BURN_APP: [u8; 1156] = b"import { DurableObject } from \"cloudflare:workers\";\nexport class App extends DurableObject {\n  async burn({ op, n, par = 1 }) {\n    const call = {\n      \"files.list\": () => this.files.list(\"none/\"),\n      \"files.read\": () => this.files.readBytes(\"note.md\"),\n      \"files.stat\": () => this.files.stat(\"note.md\"),\n      \"search.status\": () => this.searchIndex.status(),\n    }[op];\n    let made = 0;\n    while (made < n) {\n      const round = await Promise.allSettled(Array.from({ length: Math.min(par, n - made) }, call));\n      made += round.filter((r) => r.status === \"fulfilled\").length;\n      const refused = round.find((r) => r.status === \"rejected\");\n      if (refused) throw new Error(`after ${made}: ${refused.reason?.message ?? refused.reason}`);\n    }\n    return { made };\n  }\n  // the same calls in a job: a throw the platform code answers as the run's failure\n  async burn_job(input) {\n    return this.burn(input);\n  }\n  // `iters` turns of arithmetic in one call: CPU time and no I/O\n  spin({ iters }) {\n    let x = 0x9e3779b9 | 0;\n    for (let i = 0; i < iters; i++) x = (Math.imul(x ^ (x >>> 15), 0x2c1b3c6d) + i) | 0;\n    return { x };\n  }\n}\n"
+priv const BURN_JSON: [u8; 179] = b"{ \"name\": \"burn\", \"operations\": { \"burn\": { \"kind\": \"query\", \"role\": \"viewer\" }, \"burn_job\": { \"kind\": \"job\", \"role\": \"editor\" }, \"spin\": { \"kind\": \"query\", \"role\": \"viewer\" } } }"
+
+/// Calls past the 50 subrequests an app facet was once held to, in one call.
+priv const ASKED: u64 = 100
+/// Calls on one facet past the account's 10,000 subrequests a life, in
+/// `FAR_CALLS` calls (each well inside a request's time).
+priv const FAR: u64 = 10_050
+priv const FAR_CALLS: u64 = 10
+
+priv fn capability_cost_fresh(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, s: fragment.e2e.Suite, label: str) -> str needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, label)?
+    let c = s.create(api, owner, name)?
+    s.commit(c, [("app.mjs", .Some(BURN_APP.to_vec())), ("fragment.json", .Some(BURN_JSON.to_vec())), ("note.md", .Some(b"# Note\n\na line\n"))])?
+    s.deploy(c)?
+    name
+}
+
+priv fn capability_cost_burn(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, op: str, n: u64, par: u64, id: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let t0 = clock.now()
+    let r = api.op(owner, name, "burn", id, js.obj([("op", js.of(op)), ("n", js.of(n)), ("par", js.of(par))]))?
+    let error = if r.status == 200 { std.json.Value.Null } else { js.of(r.message()) }
+    js.obj([
+        ("op", js.of(op)),
+        ("status", js.of(r.status)),
+        ("asked", js.of(n)),
+        ("made", js.of(js.at(js.at(r.body, "result"), "made"))),
+        ("error", js.of(error)),
+        ("ms", js.of(e2e.millis(e2e.since(t0)))),
+    ])
+}
+
+priv fn capability_cost_made(row: std.json.Value) -> bool {
+    js.at(row, "status") == js.of(200i64) && js.at(row, "made") == js.at(row, "asked")
+}
+
+priv fn capability_cost_spin(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, iters: u64, id: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let t0 = clock.now()
+    let r = api.op(owner, name, "spin", id, js.obj([("iters", js.of(iters))]))?
+    js.obj([
+        ("iters", js.of(iters)),
+        ("status", js.of(r.status)),
+        ("ms", js.of(e2e.millis(e2e.since(t0)))),
+        ("error", js.of(if r.status == 200 { std.json.Value.Null } else { js.of(r.message()) })),
+    ])
+}
+
+priv fn capability_cost_at(per_ms: f64, ms: f64) -> u64 {
+    std.num.min(std.num.max((per_ms * ms).to_u64(), 1), 1 << 52)
+}
+
+/// What an app's facet may spend (docs/technical-debt-ledger.md, "An app
+/// facet's subrequests are the account's, for the facet's life"): more
+/// than 50 capability calls in one call, of each kind, and across calls on
+/// one facet; past the account's 10,000 on one facet, its next call makes
+/// all it asks (a facet that ran out is started again); and CPU each
+/// call's, the runaway guard (`limits::APP_CPU_MS`: five calls of two
+/// fifths of it on one facet answer, one past it is stopped). Run by name.
+/// Only Cloudflare enforces these limits (a local node makes every call
+/// asked, and checks no CPU), so it is a hosted lane's proof.
+pub fn capability_cost(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section_by_name("capability-cost", [], "it proves what an app's facet may spend, which only Cloudflare enforces") {
+        return
+    }
+    let owner = api.person()?
+    // each kind, past the old 50 in one call, on a facet of its own
+    let kinds: Vec<std.json.Value> = []
+    for op in ["files.list", "files.stat", "files.read", "search.status"] {
+        let name = capability_cost_fresh(api, owner, s, "burn-${op.replace(".", "-")}")?
+        kinds.push(capability_cost_burn(api, owner, name, op, ASKED, 1, "burn")?)
+    }
+    // past it across calls on one facet
+    let name = capability_cost_fresh(api, owner, s, "burn-shared")?
+    let across = [capability_cost_burn(api, owner, name, "files.list", 60, 1, "first")?, capability_cost_burn(api, owner, name, "files.list", 60, 1, "second")?]
+    os.line("      in one call: ${std.text.join(kinds.map({ k => "${e2e.said(js.at(k, "op"))} ${e2e.said(js.at(k, "made"))}" }), ", ")}; across two calls on one facet: ${std.json.encode(js.at(across[0], "made"))} and ${std.json.encode(js.at(across[1], "made"))}")
+    s.ok(
+        "an app makes more than 50 capability calls in one call, of each kind, and across calls on one facet",
+        kinds.all({ row => capability_cost_made(row) }) && across.all({ row => capability_cost_made(row) }),
+        js.obj([("kinds", js.of(kinds)), ("across", js.all(across))]),
+    )
+    // past the account's limit on one facet (a call refused there fails,
+    // and the facet is stopped), then its next call
+    let name = capability_cost_fresh(api, owner, s, "burn-far")?
+    let far: Vec<std.json.Value> = []
+    for i in 0..FAR_CALLS {
+        let row = capability_cost_burn(api, owner, name, "files.list", FAR / FAR_CALLS, 10, "far$i")?
+        let stop = js.at(row, "status") != js.of(200i64)
+        far.push(row)
+        if stop {
+            break
+        }
+    }
+    let next = capability_cost_burn(api, owner, name, "files.list", ASKED, 1, "next")?
+    let refused = far.find({ r => js.at(r, "status") != js.of(200i64) })
+    os.line("      $FAR calls in $FAR_CALLS on one facet: ${(far.map({ r => (js.at(r, "ms").as_u64() ?? 0) })).fold(0u64, { sum, x => sum + x })} ms; ${refused.clone().map({ move r => "refused: ${e2e.said(js.at(r, "error"))}" }) ?? "none refused"}; its next call made ${e2e.said(js.at(next, "made"))}")
+    s.ok(
+        "past $FAR capability calls on one facet, its next call makes all it asks (a facet that ran out is started again)",
+        capability_cost_made(next) && !(refused is .Some(r) && !((js.at(r, "error").as_str() is .Some(e) && e.contains("Too many subrequests")))),
+        js.obj([("far", js.of(far)), ("next", js.of(next))]),
+    )
+    let report = js.obj([
+        ("deployment", js.of(api.base)),
+        ("kinds", js.of(kinds)),
+        ("across", js.all(across)),
+        ("far", js.of(far)),
+        ("next", js.of(next)),
+    ])
+    // CPU, each call's: Cloudflare's alone. A Worker's clock stands still
+    // through computation, so the client times it: the turns a millisecond
+    // of CPU takes (its wall time, less a call's floor), then five calls of
+    // two fifths of the limit on a fresh facet (the third refused were the
+    // limit the facet's), and one call past it on another
+    if s.hosted() {
+        let cpu_ms = fragment.proto.limits.APP_CPU_MS.to_f64()
+        let calibrate = capability_cost_fresh(api, owner, s, "spin-calibrate")?
+        capability_cost_spin(api, owner, calibrate, 1_000_000, "warm")?
+        let floor = (js.at(capability_cost_spin(api, owner, calibrate, 1, "floor")?, "ms").as_f64() ?? 0.0)
+        let probe = 200_000_000u64
+        let took = capability_cost_spin(api, owner, calibrate, probe, "calibrate")?
+        let per_ms = probe.to_f64() / std.num.max(((js.at(took, "ms").as_f64() ?? 1.0) - floor), 1.0)
+        let life = capability_cost_fresh(api, owner, s, "spin-life")?
+        let parts: Vec<std.json.Value> = [capability_cost_spin(api, owner, life, capability_cost_at(per_ms, cpu_ms * 0.4), "part$i")? for i in 0u64..5]
+        let guard = capability_cost_fresh(api, owner, s, "spin-guard")?
+        let past = capability_cost_spin(api, owner, guard, capability_cost_at(per_ms, cpu_ms * 1.5), "past")?
+        os.line("      CPU: five calls of ~${base.decimals(cpu_ms * 0.4 / 1000.0, 0)} s on one facet: ${std.text.join(parts.map({ p => "${e2e.said(js.at(p, "status"))} in ${e2e.said(js.at(p, "ms"))} ms" }), ", ")}; one of ~${base.decimals(cpu_ms * 1.5 / 1000.0, 0)} s: ${e2e.said(js.at(past, "status"))} in ${e2e.said(js.at(past, "ms"))} ms")
+        s.ok(
+            "CPU is each call's: five calls of two fifths of the limit on one facet answer, and one past it is stopped",
+            parts.all({ p => js.at(p, "status") == js.of(200i64) }) && js.at(past, "status") != js.of(200i64),
+            js.obj([("turns_per_ms", js.of(per_ms)), ("floor_ms", js.of(floor)), ("parts", js.of(parts)), ("past", js.of(past))]),
+        )
+        js.put(mut report, "cpu", js.obj([("parts", js.of(parts)), ("past", js.of(past))]))
+    } else {
+        s.skip("CPU is each call's", "only Cloudflare checks an app's CPU")
+    }
+    let out = s.dir("capability-cost")?
+    files.write(paths.join(out, "cost.json"), js.pretty_bytes(report)) catch { e => fail base.oops("$e") }
+
+}
+
+priv fn facet_restart_lever(api: fragment.e2e.api.Api, name: str, calls: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("facet-calls")), ("calls", js.of(calls))])))?
+}
+
+priv fn facet_restart_burn(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, n: u64, id: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.op(owner, name, "burn", id, js.obj([("op", js.text("files.list")), ("n", js.of(n))]))?
+}
+
+priv fn facet_restart_made(r: fragment.e2e.api.Reply, n: u64) -> bool {
+    r.status == 200 && js.at(js.at(r.body, "result"), "made") == js.of(n)
+}
+
+/// A facet that meets a runtime limit is started again
+/// (docs/technical-debt-ledger.md, "An app facet's subrequests are the
+/// account's"). The `facet-calls` lever gives each start of the facet 5
+/// capability calls, refused past them in the runtime's words, as
+/// Cloudflare refuses a facet's subrequests past its life's limit. A query
+/// that runs out fails, and the next call makes all it asks; so does a job
+/// that runs out, whose throw the platform code answers as its run's failure.
+pub fn facet_restart(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("facet-restart", [fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let wait = os.secs(40)
+    let owner = api.person()?
+    let name = s.named(api, owner, "restart")?
+    let c = s.create(api, owner, name)?
+    s.commit(c, [("app.mjs", .Some(BURN_APP.to_vec())), ("fragment.json", .Some(BURN_JSON.to_vec())), ("note.md", .Some(b"# Note\n\na line\n"))])?
+    s.deploy(c)?
+    let set = facet_restart_lever(api, name, js.of(5i64))?
+    if !(set.status == 200) { fail base.oops("the facet-calls lever: $set") }
+    let out = facet_restart_burn(api, owner, name, 10, "query-out")?
+    let next = facet_restart_burn(api, owner, name, 5, "query-next")?
+    s.ok(
+        "a query that runs out of its facet's calls fails in the runtime's words, and the next call makes all it asks: the facet started again",
+        out.status != 200 && out.message().contains("Too many subrequests") && facet_restart_made(next, 5),
+        "$out | $next",
+    )
+    let started = api.op(owner, name, "burn_job", "job-out", js.obj([("op", js.text("files.list")), ("n", js.of(10i64))]))?
+    let run = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(started), ["succeeded", "held", "failed"], wait)
+    let next = facet_restart_burn(api, owner, name, 5, "job-next")?
+    s.ok(
+        "a job that runs out fails its run in the runtime's words (the platform code answers its throw), and the next call makes all it asks: the facet started again",
+        js.at(run, "status") != js.text("succeeded") && (js.at(run, "error").as_str() is .Some(e) && e.contains("Too many subrequests")) && facet_restart_made(next, 5),
+        js.obj([("run", js.of(run)), ("next", js.of(next.body))]),
+    )
+    let _ = facet_restart_lever(api, name, std.json.Value.Null)?
+
+}

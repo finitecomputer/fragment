@@ -1,0 +1,168 @@
+/// A fake display: an RFB 3.8 server on loopback TCP, as an agent's Xvnc
+/// is one to the screen (no authentication, a tiny framebuffer of one
+/// colour, its desktop named as Hermes' launcher names it,
+/// `hermes:<profile>`), recording each pointer event that reaches it, so a
+/// test sees whose input the screen let through. Started on demand, as a
+/// display the screen's start command starts.
+namespace fragment.bridge.tests.support.display
+
+/// Its framebuffer's size.
+priv const W: u16 = 4
+priv const H: u16 = 2
+
+pub struct Display {
+    pub port: u16,
+    /// Each pointer event that reached it: (x, y).
+    priv seen: std.sync.Shared<std.sync.Mutex<Vec<(u16, u16)>>>,
+    priv stop: chan.Watch<bool>,
+}
+
+/// A display that is down (`Display::down`).
+pub struct Down {
+    pub port: u16,
+    priv socket: std.os.Fd,
+}
+
+/// What the test's stage runs of a display.
+pub struct Shown {
+    priv listener: net.Listener,
+    priv name: str,
+    priv seen: std.sync.Shared<std.sync.Mutex<Vec<(u16, u16)>>>,
+    priv stop: chan.Watch<bool>,
+}
+
+/// Starts it on its port, naming its desktop `name`. (Its port is let go
+/// for the listener to take: a socket bound here does not become one.)
+pub fn Down.start(move me: Down, stage: fragment.bridge.tests.support.Stage, name: str) -> Display needs { bridge.All } {
+    let Down { port, socket } = move me
+    std.os.close_quiet(move socket)
+    Display.serve(stage, base.sure((try net.listen(std.sys.SocketAddr.localhost(port))), "the display listens"), name)
+}
+
+pub fn Down.target(me: Down) -> str {
+    "tcp:127.0.0.1:${me.port}"
+}
+
+/// Rust's drop: it listens no more, and its viewers' sockets close.
+pub fn Display.free(move me: Display) needs { bridge.All } {
+    let Display { seen, stop, .. } = move me
+    let _ = stop.set(true)
+    stop.free()
+    std.sync.Shared.release_mutex(move seen)
+}
+
+/// Listens on a port of its own, naming its desktop `name`.
+pub fn Display.start(stage: fragment.bridge.tests.support.Stage, name: str) -> Display needs { bridge.All } {
+    Display.serve(stage, base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "the display listens"), name)
+}
+
+/// A display that is down, on a port of its own (`Down::start` starts
+/// it there): its port bound and not listening, so a dial is refused
+/// and no other socket takes the port meanwhile, as one picked and let
+/// go may be another's by then.
+pub fn Display.down() -> Down needs { bridge.All } {
+    let socket = std.os.from_raw(base.sure((try std.os.socket_stream()), "it is there"))
+    base.sure((try std.os.bind(socket, std.sys.SocketAddr.localhost(0))), "a port for the display")
+    Down { port: base.sure((try std.os.port_of(socket)), "it is there"), socket: move socket }
+}
+
+priv fn Display.serve(stage: fragment.bridge.tests.support.Stage, move listener: net.Listener, name: str) -> Display needs { bridge.All } {
+    let port = base.sure((try listener.port()), "it is there")
+    let seen = std.sync.Shared.new_mutex<Vec<(u16, u16)>>([])
+    let stop = chan.Watch.new(false)
+    stage.shows(Shown { listener: move listener, name: name.clone(), seen: seen.share(), stop: stop.share() })
+    Display { port, seen: move seen, stop: move stop }
+}
+
+pub fn Shown.run(move me: Shown) needs { bridge.All } {
+    let Shown { listener, name, seen, stop } = move me
+    let jobs = task.Jobs.new<net.Stream>()
+    scope {
+        let work = fork {
+            jobs.run({ move s => {
+                let _ = try serve(s, name, seen)
+                s.close()
+            } })
+        }
+        // bounded by the test: it ends when the display is let go
+        while move fragment.bridge.tests.support.next_of(listener, stop) is .Some(s) {
+            jobs.go(move s)
+        }
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move work)
+    }
+    jobs.free_with({ move s => s.close() })
+    listener.close()
+    stop.free()
+    std.sync.Shared.release_mutex(move seen)
+}
+
+pub fn Display.target(me: Display) -> str {
+    "tcp:127.0.0.1:${me.port}"
+}
+
+pub fn Display.pointers(me: Display) -> Vec<(u16, u16)> {
+    me.seen.with_mutex({ mut seen => seen.clone() })
+}
+
+priv fn serve(s: net.Stream, name: str, seen: std.sync.Shared<std.sync.Mutex<Vec<(u16, u16)>>>) needs { bridge.All } fails { os.Error } {
+    s.write_all(b"RFB 003.008\n")?
+    let version = [0u8; 12]
+    s.read_exact(mut version)?
+    s.write_all([1, 1])? // one security type: None
+    let choice = [0u8; 1]
+    s.read_exact(mut choice)?
+    s.write_all([0, 0, 0, 0])? // security result: OK
+    let shared = [0u8; 1]
+    s.read_exact(mut shared)?
+    let init: Vec<u8> = []
+    init.append_cloned(fragment.bridge.tests.support.be16(W))
+    init.append_cloned(fragment.bridge.tests.support.be16(H))
+    init.append_cloned([32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+    init.append_cloned(fragment.bridge.tests.support.be32(name.len().to_u32()))
+    init.append_cloned(std.bytes.of_str(name))
+    s.write_all(init)?
+    // bounded by the socket: one client message per pass
+    while true {
+        let t = [0u8; 1]
+        s.read_exact(mut t)?
+        match t[0] {
+            0 => skip(s, 19)?,
+            2 => {
+                let head = [0u8; 3]
+                s.read_exact(mut head)?
+                skip(s, 4 * std.bytes.load_u16_be([head[1], head[2]], 0).to_u64())?
+            }
+            3 => {
+                skip(s, 9)?
+                // the whole screen, raw, one grey
+                let update: Vec<u8> = [0u8, 0, 0, 1, 0, 0, 0, 0]
+                update.append_cloned(fragment.bridge.tests.support.be16(W))
+                update.append_cloned(fragment.bridge.tests.support.be16(H))
+                update.append_cloned(fragment.bridge.tests.support.be_i32(0))
+                update.append_cloned(seq.repeat(0x80u8, W.to_u64() * H.to_u64() * 4))
+                s.write_all(update)?
+            }
+            4 => skip(s, 7)?,
+            5 => {
+                let p = [0u8; 5]
+                s.read_exact(mut p)?
+                let at = (std.bytes.load_u16_be([p[1], p[2]], 0), std.bytes.load_u16_be([p[3], p[4]], 0))
+                seen.with_mutex({ mut seen => seen.push(at) })
+            }
+            6 => {
+                let head = [0u8; 7]
+                s.read_exact(mut head)?
+                let n = fragment.bridge.tests.support.unsigned(std.bytes.load_i32_be(head, 3))
+                skip(s, n)?
+            }
+            other => fail os.other("a client message this display does not read: $other"),
+        }
+    }
+}
+
+priv fn skip(s: net.Stream, n: u64) needs { bridge.All } fails { os.Error } {
+    let buf = Vec.zeroed_u8(n)
+    s.read_exact(mut buf)?
+}
+

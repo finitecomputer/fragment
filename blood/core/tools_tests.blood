@@ -1,0 +1,27 @@
+namespace fragment.core.tools
+
+priv fn op(move input: Option<std.json.Value>) -> fragment.proto.OpDecl {
+    fragment.proto.OpDecl { kind: fragment.proto.OpKind.Query, role: fragment.proto.Role.Viewer, input, ephemeral: false, description: .Some("d") }
+}
+
+test "an operations input schema is its tools" {
+    assert input_schema(op(.None)) == .Some(js.obj([("type", js.text("object"))]))
+    assert input_schema(op(.Some(js.obj([("properties", js.obj([]))])))) == .Some(js.obj([("type", js.text("object")), ("properties", js.obj([]))]))
+    let closed = js.obj([("type", js.text("object")), ("additionalProperties", js.yes(false))])
+    assert input_schema(op(.Some(closed.clone()))) == .Some(closed)
+    assert input_schema(op(.Some(js.obj([("type", js.text("string"))])))) == .None
+    assert input_schema(op(.Some(js.obj([("type", js.list([js.text("object"), js.text("null")]))])))) == .None // only an object's
+    let job = fragment.proto.OpDecl { kind: fragment.proto.OpKind.Job, ..op(.None) }
+    assert (try tool("j", job, fragment.proto.Role.Editor, false)) == .Err(NotTool.Writes)
+    assert js.at(js.at(tool("j", job, fragment.proto.Role.Editor, true)?, "annotations"), "openWorldHint") == js.yes(true) // a job may reach the world
+    assert (try tool("q", fragment.proto.OpDecl { description: .None, ..op(.None) }, fragment.proto.Role.Owner, true)) == .Err(NotTool.Undescribed)
+}
+
+/// Goal: the platform's tools are named as no operation can be, and a
+/// search that serves no fragment asks for the fragments it searches.
+test "the platforms tools are no operations and a search says where" {
+    assert !fragment.proto.valid_op_name(SEARCH) && !fragment.proto.valid_op_name(QUOTE)
+    assert js.at(js.at(search(SearchIn.Served), "inputSchema"), "required") == js.list([js.text("q")])
+    assert js.at(js.at(search(SearchIn.Named), "inputSchema"), "required") == js.list([js.text("q"), js.text("in")])
+    assert js.at(quote(), "name") == js.text(QUOTE)
+}
