@@ -248,12 +248,13 @@ impl RecordRow {
             None => None,
             Some(name) => Some(Author::parse(name).ok_or_else(|| CellError::host(format!("record {}#{}: its stored author {name:?} does not decode", self.channel, self.seq)))?),
         };
-        let schedule = if author == Some(Author::Platform) {
-            self.op.as_deref().and_then(fragment_core::schedule::id_of_fire_key)
+        let (schedule, due_at) = if matches!(author, Some(Author::Platform) | None) {
+            let op = self.op.as_deref();
+            (op.and_then(fragment_core::schedule::id_of_fire_key), op.and_then(fragment_core::schedule::fired_from).map(|(_, due)| due))
         } else {
-            None
+            (None, None)
         };
-        Ok(ChannelRecord { principal: npub::display(&self.principal), author, channel: self.channel, seq: self.seq, at: self.at, kind: self.kind, body, asker: self.asker, schedule, mandate: None })
+        Ok(ChannelRecord { principal: npub::display(&self.principal), author, channel: self.channel, seq: self.seq, at: self.at, kind: self.kind, body, asker: self.asker, schedule, mandate: None, due_at })
     }
 }
 
@@ -358,12 +359,13 @@ impl FragmentCell {
                 vec![channel.into(), channel.into(), SqlStorageValue::Integer(kept)],
             )?;
         }
-        let schedule = if author == Author::Platform {
-            op.and_then(|(id, _)| fragment_core::schedule::id_of_fire_key(id))
+        let (schedule, due_at) = if author == Author::Platform {
+            let key = op.map(|(id, _)| id);
+            (key.and_then(fragment_core::schedule::id_of_fire_key), key.and_then(fragment_core::schedule::fired_from).map(|(_, due)| due))
         } else {
-            None
+            (None, None)
         };
-        let record = ChannelRecord { channel: channel.to_string(), seq, at: now, principal: npub::display(principal), author: Some(author), kind: kind.to_string(), body: raw, asker: asker.map(str::to_string), schedule, mandate: None };
+        let record = ChannelRecord { channel: channel.to_string(), seq, at: now, principal: npub::display(principal), author: Some(author), kind: kind.to_string(), body: raw, asker: asker.map(str::to_string), schedule, mandate: None, due_at };
         // the asks it hands its agents, in this step: someone else's waits
         // for its agent fragment to hold it (asks.rs), told in `published`
         let gated = self.asks_noted(&record)?;

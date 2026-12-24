@@ -180,6 +180,11 @@ export type ChannelRecord = {
    */
   body: unknown;
   channel: string;
+  /**
+   * The scheduled minute (Unix ms, UTC) this firing was due for (FIN-1099).
+   * Absent on any other record.
+   */
+  dueAt?: number | null;
   kind: string;
   /**
    * Proof that its asker asked the agent reading it (docs/api.md, "Who
