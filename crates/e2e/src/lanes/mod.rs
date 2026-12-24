@@ -251,27 +251,26 @@ const LANES: &[Lane] = &[
 /// on a preview, so their shard reports each as the whole run does: one
 /// skip.
 ///
-/// Balanced by each section's median time in the seven master pushes of
-/// 2026-11-22 and 23 that ran every shard (d1e171ee1 to 9094a72c5): 50
-/// minutes in all. `computers` (997 s) is a shard alone and the run's
-/// longest, so no split runs faster than it. The sections that make or
-/// wipe a computer, or use this machine's Docker (their needs and uses:
-/// needs.rs, `Suite::section_using`), are the second and third shards'
-/// alone: `shell-ui` (554 s) and three more (639 s), then `chat` and the
-/// rest (453 s with sections that make none). The last two hold only
-/// sections that make no computer (453 s each), so their nodes run no
-/// container and build no image. Before, the first shard held `computers`
-/// and 48 s more, and the others 414 to 554 s.
+/// Balanced by each section's median time in ten whole runs of 2026-12-22
+/// and 23: 51 minutes in all. `computers` (599 s) is a shard alone, so no
+/// split runs faster than it. The sections that make or wipe a computer,
+/// or use this machine's Docker (their needs and uses: needs.rs,
+/// `Suite::section_using`), are the second and third shards' alone:
+/// `shell-ui` (594 s) and the short ones beside it (654 s), then `chat`
+/// and the rest (609 s with sections that make none). The last two hold
+/// only sections that make no computer (616 and 609 s), so their nodes run
+/// no container and build no image. A shard's job takes about a minute
+/// more, for its node and its images.
 /// Shard 4 holds `triggers` and the sections from the cron
 /// fragment's deploy (after `effects`) up to it, so its first cron minute
 /// passes while they run, as in a whole run.
 pub const SHARDS: [&[&str]; 5] = [
     &["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "checkout", "hermes", "import-release", "pipe-live", "search-bench", "computer-dns"],
-    &["shell-ui", "export", "computer-room", "computer-damage", "agent-own", "computer-awake", "faces", "disks", "box-connections", "box-engine-cut"],
+    &["shell-ui", "computer-damage", "agent-own", "computer-awake", "faces", "disks", "box-engine-cut"],
     &[
         "chat", "billing-page", "move-ui", "restart", "admin", "sessions-ui", "billing", "wipe", "governance", "migrations", "move-import", "move",
         "agent-sharing", "templates", "admin-page", "move-comp", "shell", "deploy", "blobs", "create", "codestore", "sessions", "native", "reach", "auth", "secrets-page",
-        "home",
+        "home", "export", "computer-room", "box-connections",
     ],
     &[
         "facet-cap", "capability-cost", "simplex-door", "simplex-move", "facet-restart", "app-lockdown", "site", "watch", "icons", "schemas", "channels", "live", "routes",
