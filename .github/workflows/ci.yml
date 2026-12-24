@@ -6,8 +6,9 @@
 #
 # The e2e runs in five shards (crates/e2e/src/lanes/mod.rs, SHARDS: every
 # section in exactly one, a host test checks), each on a runner of its own
-# with its own node, all from one build (`e2e-build`); the `e2e` job is
-# green when every shard is.
+# with its own node, all from one build made in two jobs beside each other
+# (`e2e-build`, the cell; `e2e-suite`, the CLI, the suite and the stub's
+# images); the `e2e` job is green when every shard is.
 #
 # A pull request's run is `check` alone, which nothing requires: an agent
 # proves its change on its own machine, and Paul's merge lands at once,
@@ -26,10 +27,11 @@
 # anyway. It is given the target directories by name (`cache-targets:
 # false`), not `target` whole: its cleaning would leave target/tools an
 # empty tree, which xtask would take for the pinned Node. The e2e's builds,
-# our own crates' with them, are actions/cache's, one entry per master
-# commit, with the tree they were built from, so cargo rebuilds only what
-# a change touched (.github/actions/e2e-build, saved by `e2e-build`;
-# `prune` keeps the newest alone);
+# our own crates' with them, are actions/cache's, an entry for the cell's
+# and one for the suite's per master commit, each with the tree they were
+# built from, so cargo rebuilds only what
+# a change touched (.github/actions/e2e-build, saved by `e2e-build` and
+# `e2e-suite`; `prune` keeps the newest of each alone);
 # their tools are rust-cache's, and the stub image's layers BuildKit's,
 # in the same Actions cache. The pinned Node and the JavaScript caches are
 # actions/cache's, each key naming what it holds below, saved right after
@@ -63,6 +65,9 @@ concurrency:
 # node_modules is installed from
 env:
   PNPM_CONFIG_STORE_DIR: ${{ github.workspace }}/target/cache/pnpm-store
+  # xtask/src/build.rs, WORKER_BUILD_VERSION: what the e2e's two builds
+  # keep their tools by
+  WORKER_BUILD_VERSION: 0.8.5
 
 jobs:
   # A push to master or production: whether a run of this workflow (by its
@@ -197,14 +202,12 @@ jobs:
       # registry writes. The real image job is master-only.
       - run: cargo xtask image preview --dry-run --output "$RUNNER_TEMP/preview-image-plan.json"
 
-  # The e2e's build, once per run but a pull request's
-  # (.github/actions/e2e-build): the cell, the CLI and the suite, and the
-  # stub's images, their layers into the Actions cache. Every shard runs
-  # what it built (an artifact), where each built it all for itself before,
-  # 7 to 10 minutes apiece, and `deploy` ships the cell they ran. It saves
-  # this commit's builds, the stub's layers and the tools on master's
-  # pushes, a proven one's too (its shards skip): later runs (master's next
-  # push, production's, a run by hand) restore master's newest. A proven
+  # The cell the e2e runs, built once per run but a pull request's
+  # (.github/actions/e2e-build), and xtask with it. Every shard runs what it
+  # built (an artifact), and `deploy` ships it. It saves this commit's
+  # builds and the tools on master's pushes, a proven one's too (its shards
+  # skip): later runs (master's next push, production's, a run by hand)
+  # restore master's newest. A proven
   # push to production whose commit master's run built and kept
   # (`proven`'s build-run) builds nothing: no shard runs, its deploy ships
   # that build, and it saves nothing. Never after `proven` fails.
@@ -219,18 +222,16 @@ jobs:
     # cache, more when a push rebuilds more, and a new Rust release builds
     # from nothing
     timeout-minutes: 30
-    env:
-      # xtask/src/build.rs, WORKER_BUILD_VERSION
-      WORKER_BUILD_VERSION: 0.8.5
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/e2e-build
         with:
+          part: cell
           save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
           worker-build-version: ${{ env.WORKER_BUILD_VERSION }}
       # what a shard runs, and what the deploy ships: xtask (its debug
-      # info stripped: most of its 200 MB), the CLI, the suite and the
-      # built cell, in a tarball (35 MB), as an artifact keeps no file's
+      # info stripped: most of its 200 MB) and the
+      # built cell, in a tarball, as an artifact keeps no file's
       # mode. Kept as long as GitHub lets a run's failed jobs be run again
       # (30 days): a shard run again reuses this job's artifact, not a
       # build, and production's deploy ships master's (`proven`). First the
@@ -242,12 +243,42 @@ jobs:
           grep -E "  (admin/)?index_bg\.wasm$" cell/build/built-files
           mkdir -p "$RUNNER_TEMP/pack/target/debug"
           strip --strip-debug -o "$RUNNER_TEMP/pack/target/debug/xtask" target/debug/xtask
-          tar --zstd -cf "$RUNNER_TEMP/e2e-build.tar.zst" -C "$RUNNER_TEMP/pack" target/debug/xtask -C "$GITHUB_WORKSPACE" target/release/fragment target/release/fragment-e2e cell/build
+          tar --zstd -cf "$RUNNER_TEMP/e2e-build.tar.zst" -C "$RUNNER_TEMP/pack" target/debug/xtask -C "$GITHUB_WORKSPACE" cell/build
           ls -l "$RUNNER_TEMP/e2e-build.tar.zst"
       - uses: actions/upload-artifact@v4
         with:
           name: e2e-build
           path: ${{ runner.temp }}/e2e-build.tar.zst
+          compression-level: 0
+          retention-days: 30
+          if-no-files-found: error
+
+  # What the e2e runs beside the cell, built on a runner of its own while
+  # `e2e-build` builds that: the CLI, the suite, and the stub's images, their
+  # layers into the Actions cache for the shards. Saved as the cell's is, on
+  # master's pushes, a proven one's too. A proven push to production runs no
+  # shard, and its deploy ships the cell alone: none is built for it.
+  e2e-suite:
+    needs: proven
+    if: >-
+      ${{ !cancelled() && github.event_name != 'pull_request'
+      && (needs.proven.result == 'skipped' || (needs.proven.result == 'success'
+      && (github.ref != 'refs/heads/production' || needs.proven.outputs.proven == 'false'))) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30 # a hang's guard, as `e2e-build`'s is
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/e2e-build
+        with:
+          part: suite
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+          worker-build-version: ${{ env.WORKER_BUILD_VERSION }}
+      - run: tar --zstd -cf "$RUNNER_TEMP/e2e-suite.tar.zst" target/release/fragment target/release/fragment-e2e && ls -l "$RUNNER_TEMP/e2e-suite.tar.zst"
+      # kept as long as `e2e-build`'s, for a shard run again
+      - uses: actions/upload-artifact@v4
+        with:
+          name: e2e-suite
+          path: ${{ runner.temp }}/e2e-suite.tar.zst
           compression-level: 0
           retention-days: 30
           if-no-files-found: error
@@ -258,9 +289,9 @@ jobs:
     # push whose tree a run proved (`proven`, which skips on a run by hand:
     # `!cancelled()` keeps its skip from skipping this), never after
     # `proven` fails, and only on the run's build
-    needs: [proven, e2e-build]
+    needs: [proven, e2e-build, e2e-suite]
     if: >-
-      ${{ !cancelled() && github.event_name != 'pull_request' && needs.e2e-build.result == 'success'
+      ${{ !cancelled() && github.event_name != 'pull_request' && needs.e2e-build.result == 'success' && needs.e2e-suite.result == 'success'
       && (needs.proven.result == 'skipped' || (needs.proven.result == 'success' && needs.proven.outputs.proven == 'false')) }}
     runs-on: ubuntu-latest
     # a hang's guard, not a pace: the slowest shard (`computers`'s,
@@ -282,12 +313,16 @@ jobs:
           sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1
           if [ -e /proc/sys/net/ipv6/conf/docker0 ]; then sudo sysctl -w net.ipv6.conf.docker0.disable_ipv6=1; fi
       - uses: actions/checkout@v4
-      # the run's build (`e2e-build`), in place
+      # the run's build (`e2e-build` and `e2e-suite`), in place
       - uses: actions/download-artifact@v4
         with:
           name: e2e-build
           path: ${{ runner.temp }}
-      - run: tar --zstd -xf "$RUNNER_TEMP/e2e-build.tar.zst"
+      - uses: actions/download-artifact@v4
+        with:
+          name: e2e-suite
+          path: ${{ runner.temp }}
+      - run: for part in e2e-build e2e-suite; do tar --zstd -xf "$RUNNER_TEMP/$part.tar.zst"; done
       # the pinned Node and pnpm and the JavaScript caches, as the build restored
       # them (.github/actions/e2e-build says what each holds)
       - uses: actions/cache/restore@v4
@@ -313,7 +348,7 @@ jobs:
               core.setOutput(name, process.env[name] ?? '');
             }
       # the images the shard's node builds as it boots, built ahead from the
-      # stub's layers `e2e-build` wrote to the Actions cache (read only
+      # stub's layers `e2e-suite` wrote to the Actions cache (read only
       # here); none for a shard whose sections make no computer
       - run: target/debug/xtask e2e --images-only --shard ${{ matrix.shard }}/5
         env:
@@ -707,13 +742,13 @@ jobs:
       tag: ${{ needs.cli-version.outputs.tag }}
       sha: ${{ github.sha }}
 
-  # The e2e's builds are kept one entry per master commit (`e2e-build`'s),
-  # each about 0.5 GB of the repository's
+  # The e2e's builds are kept an entry of each part per master commit
+  # (`e2e-build`'s and `e2e-suite`'s), gigabytes of the repository's
   # 10 GB of caches, and a run restores the newest: after a master push's
-  # shards or its `e2e-build`, every older entry is deleted. A job of its own, as deleting one needs `actions: write`,
+  # builds, every older entry of each is deleted. A job of its own, as deleting one needs `actions: write`,
   # which no job that runs the repo's code is given.
   prune:
-    needs: e2e-build
+    needs: [e2e-build, e2e-suite]
     if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -724,13 +759,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          entries=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/caches" -f key=e2e-builds- -f ref=refs/heads/master \
-            -f sort=created_at -f direction=desc -f per_page=100 --jq '.actions_caches[] | "\(.id) \(.key) \(.size_in_bytes / 1e6 | floor) MB"')
-          echo "$entries" | head -n 1 | sed 's/^/kept: /'
-          echo "$entries" | tail -n +2 | while read -r id rest; do
-            [ -n "$id" ] || continue
-            echo "deleted: $id $rest"
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"
+          for part in e2e-builds- e2e-suite-; do
+            entries=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/caches" -f key=$part -f ref=refs/heads/master \
+              -f sort=created_at -f direction=desc -f per_page=100 --jq '.actions_caches[] | "\(.id) \(.key) \(.size_in_bytes / 1e6 | floor) MB"')
+            echo "$entries" | head -n 1 | sed 's/^/kept: /'
+            echo "$entries" | tail -n +2 | while read -r id rest; do
+              [ -n "$id" ] || continue
+              echo "deleted: $id $rest"
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"
+            done
           done
       # A pull request's cache is its ref's alone, which no other run reads,
       # and every save here is master's (each cache's `save-if`, `cache-to`

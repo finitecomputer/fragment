@@ -278,7 +278,6 @@ jobs:
           path: |
             target/built-tree
             target/debug
-            target/release
             cell/target
           key: e2e-builds-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ needs.reconcile.outputs.deploy_sha }}
           restore-keys: e2e-builds-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-
