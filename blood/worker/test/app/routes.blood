@@ -59,6 +59,36 @@ fn bucket(env: worker.Env) -> worker.Response needs { worker.Host } fails { base
     })?
 }
 
+/// Pages of a listing read at once say what each object says by itself; how
+/// many bytes of keys the one of `n` objects had that all have long ones.
+fn pages(env: worker.Env, n: u64) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let store = env.bucket("BUCKET")?
+    let names = ["page/a", "page/a line\nand \"another\"", "page/ключ 🍞/é", "page/${"long ".repeat(200)}"]
+    for i in 0..names.len() { let _ = store.put(names[i], .Text("x".repeat(i * 40))).execute()? }
+    let page = store.list().prefix("page/").execute()?
+    let said = page.objects().map({ o => "${o.key()} ${o.size()} ${o.uploaded().as_millis()}" })
+    let read = page.uploads().map({ o => "${o.0} ${o.1} ${o.2.as_millis()}" })
+    if said != read || read.len() != names.len() { fail base.oops("$read are not $said") }
+    if page.sizes().map({ o => "${o.0} ${o.1}" }) != page.objects().map({ o => "${o.key()} ${o.size()}" }) { fail base.oops("sizes") }
+    if page.keys() != page.objects().map({ o => o.key() }) { fail base.oops("keys") }
+    store.delete_multiple(page.keys())?
+    let none = store.list().prefix("page/").execute()?
+    if !none.uploads().is_empty() || !none.keys().is_empty() { fail base.oops("an empty page has objects") }
+    // as long as R2 lets a key be, and with letters of three bytes
+    let each: Vec<str> = []
+    for i in 0..n { each.push("{\"key\":\"${"あ".repeat(340)}${10_000 + i}\",\"size\":$i}") }
+    let many = worker.JsValue.parse("[${std.text.join(each, ",")}]") catch { e => fail e.oops() }
+    let bytes = 0u64
+    let (keys, sizes) = (many.texts("key") ?? fail base.oops("no keys"), many.numbers("size") ?? fail base.oops("no sizes"))
+    for i in 0..n {
+        if !keys[i].ends_with("あ${10_000 + i}") { fail base.oops("${keys[i]} at $i") }
+        if sizes[i] != i.to_f64() { fail base.oops("another's size at $i") }
+        bytes = bytes + keys[i].len()
+    }
+    if many.texts("etag").is_some() || many.numbers("etag").is_some() || many.texts("size").is_some() { fail base.oops("a field that is not so") }
+    worker.Response.ok("$bytes")?
+}
+
 /// Waits `turns` times with a number of its own on the stack each time, as
 /// deep as `depth` calls: what a shared stack would mix up.
 fn waits(url: std.url.Url) -> worker.Response needs { worker.Host } fails { base.Oops } {
@@ -77,6 +107,41 @@ priv fn deep(id: u64, depth: u64, turns: u64) -> u64 needs { worker.Host } {
         if mine[i] != id * 1000 + i { worker.broken<()>("another request's stack") }
         sum = sum + mine[i]
     }
+    sum
+}
+
+/// `n` branches at once, each with an array of its own on its stack, that
+/// write into one on their parent's: all wait in turns, so that with many
+/// calls at once their stacks are others' meanwhile, a parent's too.
+///
+/// With `lose`, one that takes longer is dropped where it waits, first.
+fn crowded(url: std.url.Url) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let id = number(url, "id", 0)
+    let n = number(url, "n", 3)
+    let lose = number(url, "lose", 0)
+    if lose > 0 {
+        let lost = worker.within(lose + id % 9, { => crowd(id + 1000, n, 60_000) })
+        if lost.is_some() { fail base.oops("it was not dropped") }
+    }
+    worker.Response.ok("${crowd(id, n, number(url, "ms", id % 5))}")?
+}
+
+priv fn crowd(id: u64, n: u64, ms: u64) -> u64 needs { worker.Host } {
+    let marks = [id; 32]
+    let branches: Vec<u64> = []
+    for i in 0..n { branches.push(i) }
+    let _all = worker.join_all(branches, { i =>
+        let own = [id * 100 + i; 128]
+        worker.sleep_ms((id * 3 + i) % 11)
+        marks[i] = own[(id + i) % 128]
+        own[i] = id
+        worker.sleep_ms((id + i * 5) % 7)
+        if marks[i] != id * 100 + i || own[i] != id || own[127] != id * 100 + i { worker.broken<()>("another's stack") }
+        marks[i] = marks[i] + own[127]
+    })
+    worker.sleep_ms(ms)
+    let sum = 0u64
+    for mark in marks { sum = sum + mark }
     sum
 }
 

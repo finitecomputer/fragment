@@ -114,7 +114,9 @@ priv fn routed(req: worker.Request, env: worker.Env, ctx: worker.Context) -> wor
             worker.Response.ok("sent")?
         }
         "/bucket" => bucket(env)?,
+        "/pages" => pages(env, number(url, "n", 1000))?,
         "/waits" => waits(url)?,
+        "/crowded" => crowded(url)?,
         "/together" => together(env)?,
         "/locks" => locks(number(url, "n", 1), asked(url, "held") == "1")?,
         "/arena" => arena(number(url, "n", 1), number(url, "hold", 0), number(url, "big", 0))?,

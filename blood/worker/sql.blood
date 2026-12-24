@@ -82,7 +82,8 @@ fn SqlStorageValue.unpack(bytes: [u8], mut at: u64) -> SqlStorageValue needs { H
 /// Runs the statements; the last one's rows are the cursor's. Each `?` is
 /// one of `binds`, in order.
 pub fn SqlStorage.exec(sql: SqlStorage, query: str, binds: [SqlStorageValue]) -> SqlCursor needs { Host } fails { base.Oops } {
-    let packed: Vec<u8> = []
+    // a number and its tag are 9 bytes, and most binds are short
+    let packed: Vec<u8> = if binds.len() == 0 { [] } else { std.Vec.with_capacity(binds.len() * 32) }
     for b in binds { b.pack(mut packed) }
     SqlCursor { js: given(Host.sql_exec(sql.js.id, base.bytes(query), packed))? }
 }
@@ -102,8 +103,16 @@ pub struct SqlCursor { js: JsValue }
 /// The rows left, each read by its columns' names. A blob reads as a list
 /// of numbers (`Vec<u8>`), as it does through workers-rs.
 pub fn SqlCursor.to_array<T: shape.Serde>(c: SqlCursor) -> Vec<T> needs { Host } fails { base.Oops } {
-    let text = maybe_text(Host.sql_rows(c.js.id))? ?? "[]"
+    let text = c.rows()? ?? return []
     shape.decode<Vec<T>>(text) catch { e => fail base.oops("${js.says(e)}") }
+}
+
+/// The rows left, as a list in JSON; none where there are none.
+@inline(never)
+priv fn SqlCursor.rows(c: SqlCursor) -> Option<str> needs { Host } fails { base.Oops } {
+    let room = [0u8; 256]
+    let len = Host.sql_rows(c.js.id, mut room)
+    maybe_text(room, len)?
 }
 
 /// The one row there is: none, or a second, is a failure.
@@ -114,7 +123,15 @@ pub fn SqlCursor.one<T: shape.Serde>(c: SqlCursor) -> T needs { Host } fails { b
 
 /// The rows left, each its columns' values in order.
 pub fn SqlCursor.raw(c: SqlCursor) -> Vec<Vec<SqlStorageValue>> needs { Host } fails { base.Oops } {
-    let bytes = maybe_bytes(Host.sql_raw(c.js.id))? ?? []
+    let room = [0u8; 256]
+    let len = Host.sql_raw(c.js.id, mut room)
+    if len == FAILED { fail thrown() }
+    if len.to_u64() <= room.len() { return SqlStorageValue.rows(room[0..len.to_u64()]) }
+    SqlStorageValue.rows(taken(len))
+}
+
+/// Rows as `sql_raw` packs them: how many columns, then their values.
+priv fn SqlStorageValue.rows(bytes: [u8]) -> Vec<Vec<SqlStorageValue>> needs { Host } {
     let rows: Vec<Vec<SqlStorageValue>> = []
     let at = 0u64
     while at < bytes.len() {

@@ -21,12 +21,5 @@ pub fn trim_left(s: str) -> str {
 
 /// `s.trim_end()`.
 pub fn trim_right(s: str) -> str {
-    let to = 0u64
-    let at = 0u64
-    while at < s.len() {
-        let c = std.text.decode_char(s, at)
-        at += c.len
-        if !std.text.is_whitespace(c.c) { to = at }
-    }
-    s[..to].clone()
+    s[..trimmed_len(s)].clone()
 }

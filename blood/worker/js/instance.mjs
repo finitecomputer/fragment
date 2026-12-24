@@ -5,7 +5,8 @@
 import { Activations, DROPPED } from "./activations.mjs";
 import { cellImports } from "./cells.mjs";
 import { Memory, encoded } from "./memory.mjs";
-import { Owned, Scope } from "./scope.mjs";
+import { GONE, HEADERS_OF, Owned, SQL, STORAGE, Scope } from "./scope.mjs";
+import { requestImports } from "./requests.mjs";
 import { socketImports } from "./sockets.mjs";
 import { storageImports } from "./storage.mjs";
 import { streamImports } from "./streams.mjs";
@@ -13,23 +14,43 @@ import { taskImports } from "./tasks.mjs";
 import { said, valueImports } from "./values.mjs";
 
 /** Thrown through an object's export once it serves: its frame stays. */
-const SERVED = new Error("served");
+const SERVED = Symbol("served");
 const ASK_EVENT = 0;
 const ASK_END = 1;
 const NO_TASK = 0n;
+/** How the name of an import that waits ends. */
+const WAITS = "_wait";
+// what `event_read` says an event is, as serve.blood numbers it
+const BY_NAME = 0;
+const A_FETCH = 1;
+const A_TASK = 2;
 /** What V8 says of the instruction Blood's traps end in. */
 const UNREACHABLE = "unreachable";
 
 /** The Worker, or one object: the state its export made, and its values. */
 class Root {
-  scope = new Scope();
   stack = null;
   entry = 0;
   env = 0;
+  #storage;
+  #sql;
 
-  constructor(vm, name) {
+  /** `ctx` is an object's own; the Worker has none. */
+  constructor(vm, name, ctx) {
     this.vm = vm;
     this.name = name;
+    this.ctx = ctx;
+    this.scope = new Scope(vm.activations.numbers);
+  }
+
+  get storage() {
+    this.#storage ??= this.ctx.storage;
+    return this.#storage;
+  }
+
+  get sql() {
+    this.#sql ??= this.storage.sql;
+    return this.#sql;
   }
 }
 
@@ -49,24 +70,32 @@ export class Instance {
 
   /**
    * `stack` is each activation's bytes; `tls` says where the linker put the
-   * thread-locals (build.py); `paint` marks new stacks, to measure them.
+   * thread-locals, and `shares` that a stack may serve several (build.py);
+   * `paint` marks new stacks, to measure them.
    */
-  constructor(module, { stack, tls, paint = false }) {
+  constructor(module, { stack, tls, shares = false, paint = false }) {
     this.stackBytes = stack;
+    this.shares = shares;
     this.tls = tls;
     this.paint = paint;
     const { exports } = new WebAssembly.Instance(module, { env: this.#imports(module) });
     this.exports = exports;
     this.memory = new Memory(exports.memory);
-    // as the module has them, before anything ran
-    this.freshLocals = this.memory.bytes(tls.image, tls.size);
+    // the linker's stack ends where the module's constants begin, and they
+    // end at the first values of the thread-locals; what changes comes after
+    this.memory.constants(exports.__stack_pointer.value, tls.image);
     this.activations.attach();
     if (exports.__wasm_call_ctors) this.system(() => exports.__wasm_call_ctors());
     this.#ended = typeof FinalizationRegistry === "function" ? new FinalizationRegistry((root) => this.end(root)) : null;
   }
 
+  /**
+   * What the module imports. The other files' parts are functions in brackets:
+   * that tells V8 to compile them as it reads them, and not to read them twice.
+   */
   #imports(module) {
     const all = {
+      w_wait: new WebAssembly.Suspending((out, room) => this.activations.wait(out, room)),
       w_resumed: (id) => this.activations.resumed(id),
       w_serve: (cb, env) => {
         const a = this.activations.current;
@@ -78,7 +107,7 @@ export class Instance {
       },
       w_event_count: () => this.activations.current.event.length,
       w_event: (i) => this.handle(this.activations.current.event[i]),
-      w_event_task: () => this.activations.current.task,
+      w_event_read: (words) => this.#eventRead(this.activations.current, words >>> 0),
       w_answer: (value) => {
         this.activations.current.answer = this.value(value);
       },
@@ -97,14 +126,22 @@ export class Instance {
       ...taskImports(this),
       ...cellImports(this),
       ...valueImports(this),
+      ...requestImports(this),
       ...streamImports(this),
       ...storageImports(this),
       ...socketImports(this),
     };
-    const wanted = WebAssembly.Module.imports(module).map((i) => i.name);
-    const missing = wanted.filter((name) => !all[name]);
+    const missing = [];
+    const given = {};
+    for (const { name } of WebAssembly.Module.imports(module)) {
+      const one = all[name];
+      if (!one) missing.push(name);
+      // the build knows those that wait by their names (waits.py)
+      if (one instanceof WebAssembly.Suspending && !name.endsWith(WAITS)) this.shares = false;
+      given[name] = one;
+    }
     if (missing.length > 0) throw new Error(`the Worker's host has no ${missing.join(", ")}`);
-    return Object.fromEntries(wanted.map((name) => [name, all[name]]));
+    return given;
   }
 
   // Memory, values and functions, as the imports use them
@@ -127,11 +164,24 @@ export class Instance {
   }
 
   valueOf(a, id) {
-    const { values } = a.scope;
-    if (values.has(id)) return values.get(id);
-    const kept = a.r.root?.scope.values;
-    if (kept?.has(id)) return kept.get(id);
+    const value = a.scope.values.get(id);
+    if (value !== GONE) return value;
+    if (id >= HEADERS_OF) return this.#headersOf(a, id - HEADERS_OF);
+    if (id === SQL) return a.r.root.sql;
+    if (id === STORAGE) return a.r.root.storage;
+    const kept = a.r.root ? a.r.root.scope.values.get(id) : GONE;
+    if (kept !== GONE) return kept;
     throw new Error("a JavaScript value of an event that is over: `keep` one that outlives its event");
+  }
+
+  /** The `headers` of a request or a response, the last asked for remembered. */
+  #headersOf(a, id) {
+    const { scope } = a;
+    if (scope.headersOf !== id) {
+      scope.headers = this.valueOf(a, id).headers;
+      scope.headersOf = id;
+    }
+    return scope.headers;
   }
 
   values(ptr, n) {
@@ -139,7 +189,9 @@ export class Instance {
   }
 
   valuesOf(a, ptr, n) {
-    return Array.from(this.memory.words(ptr, n), (id) => this.valueOf(a, id));
+    const values = this.memory.words(ptr, n);
+    for (let i = 0; i < values.length; i += 1) values[i] = this.valueOf(a, values[i]);
+    return values;
   }
 
   free(id) {
@@ -148,18 +200,22 @@ export class Instance {
     a.r.root?.scope.values.drop(id);
   }
 
-  /** Bytes for Blood to take next; their length. */
-  hold(bytes) {
-    return this.holdFor(this.activations.current, bytes);
+  /** Writes `text` at `out` where its `room` holds it, or keeps it for Blood to take next; its length. */
+  give(text, out, room) {
+    return this.giveTo(this.activations.current, text, out, room);
   }
 
-  holdText(text) {
-    return this.hold(encoded(text));
-  }
-
-  holdFor(a, bytes) {
-    a.out = bytes;
-    return bytes.length;
+  /** `text`, or bytes, for `a`. */
+  giveTo(a, text, out, room) {
+    if (typeof text === "string") {
+      const written = this.memory.put(text, out, room);
+      if (written >= 0) return written;
+      a.out = encoded(text);
+    } else if (text.length <= room >>> 0) {
+      this.memory.write(out, text);
+      return text.length;
+    } else a.out = text;
+    return a.out.length;
   }
 
   function(index) {
@@ -172,6 +228,21 @@ export class Instance {
     const made = WebAssembly.promising(this.function(index));
     this.#promising.set(index, made);
     return made;
+  }
+
+  /** What `a` is asked, its values' handles or its task in `words`; or that its name says it. */
+  #eventRead(a, words) {
+    if (a.task !== NO_TASK) {
+      this.memory.view(words, 8).setBigUint64(words, a.task, true);
+      return A_TASK;
+    }
+    const [name, request, env, ctx] = a.event;
+    if (name !== "fetch") return BY_NAME;
+    const to = this.memory.view(words, 12);
+    to.setUint32(words, this.handleOf(a, request), true);
+    to.setUint32(words + 4, this.handleOf(a, env), true);
+    to.setUint32(words + 8, this.handleOf(a, ctx), true);
+    return A_FETCH;
   }
 
   /** A name nothing else of this instance has. */
@@ -192,11 +263,12 @@ export class Instance {
   /** A call no event makes, on the linker's own stack. */
   system(call) {
     const { system } = this.activations;
-    const { sp } = system;
+    const { place } = system.r;
+    const { sp } = place;
     try {
       return this.activations.enter(system, call);
     } finally {
-      system.sp = sp;
+      place.sp = sp;
     }
   }
 
@@ -208,8 +280,8 @@ export class Instance {
    * is garbage.
    */
   begin(name, args, holder) {
-    const root = new Root(this, name);
-    const a = this.activations.begin(root, root.scope, null);
+    const root = new Root(this, name, args[0]);
+    const a = this.activations.begin(root, root.scope, null, true);
     a.held = 1;
     try {
       this.activations.enter(a, () => this.exports[name](...args.map((v) => this.handleOf(a, v))));
@@ -251,7 +323,7 @@ export class Instance {
    * Brings `event` to an object; its answer, once there is one. An abort of
    * `signal` ends it at once, unless work goes on after it.
    */
-  ask(root, event, { task = NO_TASK, scope = null, signal = null } = {}) {
+  ask(root, event, signal = null, task = NO_TASK, scope = null) {
     if (this.dead) return Promise.reject(this.dead);
     const a = this.activations.begin(root, scope);
     a.event = event;
@@ -325,14 +397,14 @@ export class Instance {
     const { r, scope } = this.activations.current;
     // the event is not over before the task is
     scope.owned.users += 1;
+    const over = () => {
+      if (!this.dead) scope.owned.leave();
+    };
     const done = Promise.resolve()
-      .then(() => this.ask(r.root, [], { task: raw, scope }))
-      .catch((e) => {
-        if (this.dead) return;
-        console.error(said(e));
-      })
-      .finally(() => {
-        if (!this.dead) scope.owned.leave();
+      .then(() => this.ask(r.root, [], null, raw, scope))
+      .then(over, (e) => {
+        if (!this.dead) console.error(said(e));
+        over();
       });
     holder?.waitUntil(done);
   }
@@ -349,9 +421,7 @@ export class Instance {
     // the stack begins with the message
     const says = e?.stack ?? said(e);
     console.error("Critical", why ? `${why}: ${says}` : says);
-    const live = [...this.activations.live];
-    this.activations.live.clear();
-    for (const r of live) r.fail?.(e);
+    for (const r of this.activations.abandon()) r.fail?.(e);
   }
 
   /** Blood's own words for a trap it made itself, where the module has them. */
@@ -366,15 +436,16 @@ export class Instance {
 
   stats() {
     const { live, stacks, peak } = this.activations;
-    const objects = [...live].filter((r) => r.root?.stack?.r === r).length;
+    const objects = live.filter((r) => r.root?.stack?.r === r).length;
     return {
       memory: this.memory.size,
       objects,
-      live: live.size - objects,
+      live: live.length - objects,
       peak,
       stacks: stacks.made,
       spare: stacks.spare,
       stackBytes: this.stackBytes,
+      shares: this.shares,
       localBytes: this.tls.size,
       deepest: this.paint ? this.activations.deepest() : null,
       locks: this.locks.size,

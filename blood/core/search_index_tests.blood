@@ -80,12 +80,33 @@ test "the sign pass then int8 finds the exact top" {
     assert kept >= 9 // kept {kept} of the exact top 10
 }
 
+// Many alike, and orders a selection's pivots like least.
+test "the best are what a whole sort puts first" {
+    let state = 11u64
+    for turn in 0u64..400 {
+        let n = turn * 7 % 311
+        let scored: Vec<(i64, f32)> = []
+        for i in 0..n {
+            state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+            let by_kind = match turn % 4 { 0 => i, 1 => n - i, 2 => (state >> 40) % 9, _ => state >> 40 }
+            scored.push(((i * 7919 % 1009).to_i64(), by_kind.to_f32() - 4.0))
+        }
+        let whole = scored.clone()
+        whole.sort_by({ a, b => nums.total_cmp(b.1.to_f64(), a.1.to_f64()).then_with({ => a.0.cmp(b.0) }) })
+        let k = (state >> 20) % (n + 2)
+        whole.truncate(k)
+        assert best(scored, k) == whole
+    }
+}
+
 test "dot agrees with its reference at every length" {
     assert dot_agrees()
     // the extremes: every product at its most
     let (a, b) = (seq.repeat(-128i8, 1040), seq.repeat(-128i8, 1040))
     assert dot(a, b) == 1040 * 128 * 128
     assert dot(a, seq.repeat(127i8, 1040)) == -(1040 * 128 * 127)
+    assert dot_stored(a, seq.repeat(0x80u8, 1040)) == 1040 * 128 * 128
+    assert dot_stored(a, seq.repeat(0x7fu8, 1040)) == -(1040 * 128 * 127)
 }
 
 test "an index holds up to its cap counting a replaced source once" {

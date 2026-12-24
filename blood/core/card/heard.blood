@@ -50,7 +50,7 @@ pub fn Heard.hear(mut me: Heard, msg: std.json.Value) {
             if said(entry, "level") != "error" { return }
             let kind = match said(entry, "source") {
                 "network" => {
-                    if (try std.url.parse(said(entry, "url"))) is .Ok(u) && u.path == "/favicon.ico" { return }
+                    if (try base.parsed(said(entry, "url"))) is .Ok(u) && u.path == "/favicon.ico" { return }
                     fragment.proto.PageErrorKind.Network
                 }
                 "security" => fragment.proto.PageErrorKind.Security,

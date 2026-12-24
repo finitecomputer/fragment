@@ -447,7 +447,7 @@ priv fn Computer.host_label_suffix(me: Computer) -> str {
 pub fn Computer.computer_origin(me: Computer, id: str) -> Option<str> {
     let suffix = me.host_suffix
     let label = fragment.proto.computer.computer_label(id)?
-    let platform = (try std.url.parse(me.platform_url)).ok()?
+    let platform = (try base.parsed(me.platform_url)).ok()?
     let port = (platform.port.map({ move p => ":$p" }) ?? std.Default.default())
     .Some("${platform.scheme}://$label${me.host_label_suffix()}.$suffix$port")
 }
@@ -456,7 +456,7 @@ pub fn Computer.computer_origin(me: Computer, id: str) -> Option<str> {
 /// scheme and port (for local fragment names) or as configured (for external URLs).
 pub fn Computer.changelog_url(me: Computer) -> Option<str> {
     let target = me.changelog_fragment?
-    let platform = (try std.url.parse(me.platform_url)).ok()?
+    let platform = (try base.parsed(me.platform_url)).ok()?
     let port = (platform.port.map({ move p => ":$p" }) ?? std.Default.default())
     let suffix = me.host_suffix
     let branch = me.host_label_suffix()
@@ -884,7 +884,7 @@ priv fn Config.build(env: worker.Env) -> Config needs { worker.Host } {
     // its raw value, read whole by the core (`Allow::from_var`: absent or
     // blank, none); the deploy checked it: one out of shape is a broken deploy
     let egress_allow = {
-        let platform = ((try std.url.parse(platform_url)).ok().and_then({ move u => base.some_text(u.host).map({ move x => x.clone() }) }) ?? std.Default.default())
+        let platform = ((try base.parsed(platform_url)).ok().and_then({ move u => base.some_text(u.host).map({ move x => x.clone() }) }) ?? std.Default.default())
         let raw = (try env.var("FRAGMENT_EGRESS_ALLOW")).ok().map({ move v => v.to_string() })
         (fragment.core.egress.Allow.from_var(raw, platform, host_suffix) catch { e => worker.broken("FRAGMENT_EGRESS_ALLOW: $e") })
     }
@@ -1041,7 +1041,7 @@ pub fn Config.inbox(me: Config) -> Option<str> {
 /// Whether `host` is the platform's own (`FRAGMENT_PLATFORM_URL`'s),
 /// which the router takes before any fragment's under the suffix.
 pub fn Config.is_platform_host(me: Config, host: str) -> bool {
-    ((try std.url.parse(me.platform_url)) is .Ok(u) && (base.some_text(u.host) is .Some(h) && std.text.eq_ignore_ascii_case(h, host)))
+    ((try base.parsed(me.platform_url)) is .Ok(u) && (base.some_text(u.host) is .Some(h) && std.text.eq_ignore_ascii_case(h, host)))
 }
 
 /// Whether `host` is the suffix's own: its name, or its `www` (with a
@@ -1116,7 +1116,7 @@ pub fn Config.canonical(me: Config, arrived: std.url.Url, name: str) -> str {
 /// no request to take a scheme and port from (card.rs: the renderer
 /// opens it): the platform's (`FRAGMENT_PLATFORM_URL`'s) scheme and port.
 pub fn Config.outside_origin(me: Config, name: str) -> str {
-    let arrived = base.sure((try std.url.parse(me.platform_url)), "FRAGMENT_PLATFORM_URL is an origin (checked as the isolate starts)")
+    let arrived = base.sure((try base.parsed(me.platform_url)), "FRAGMENT_PLATFORM_URL is an origin (checked as the isolate starts)")
     me.origin(arrived, name)
 }
 
@@ -1135,7 +1135,7 @@ pub fn Config.origin(me: Config, arrived: std.url.Url, name: str) -> str {
     // and port, which a device opens; it has none of its own to give.
     let arrived = match base.some_text(arrived.host) {
         .Some(host) if !me.is_platform_host(host) && me.subdomain(host).is_none() => {
-            base.sure((try std.url.parse(me.platform_url)), "FRAGMENT_PLATFORM_URL is an origin (checked as the isolate starts)")
+            base.sure((try base.parsed(me.platform_url)), "FRAGMENT_PLATFORM_URL is an origin (checked as the isolate starts)")
         }
         _ => arrived,
     }

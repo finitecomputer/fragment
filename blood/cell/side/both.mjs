@@ -8,7 +8,7 @@ const settle = (h) => {
   const seen = new Map(), n = {};
   const name = (kind) => (m) => { if (!seen.has(m)) { n[kind] = (n[kind] ?? 0) + 1; seen.set(m, `<${kind}${n[kind]}>`); } return seen.get(m); };
   const ports = [h.run.port, new URL(h.run.push).port, new URL(h.run.codestorage).port];
-  const text = (t) => { for (const [i, p] of ports.entries()) t = t.replaceAll(String(p), `<port${i}>`);
+  const text = (t) => { for (const [i, p] of ports.entries()) t = t.replace(new RegExp(`(?<!\\d)${p}(?!\\d)`, "g"), `<port${i}>`); // (not the same digits within a time)
     return t.replace(/127\.0\.0\.1:\d{4,5}/g, "127.0.0.1:<port>").replace(/\bB[A-Za-z0-9_-]{86}\b/g, "<p256>").replace(/\bw2\.[0-9a-f]{8}\.[A-Za-z0-9+/=]+/g, "<sealed>").replace(/npub1[a-z0-9]{20,58}/g, name("npub")).replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "<jwt>").replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, name("uuid"))
       .replace(/\b[0-9a-f]{64}\b/g, name("sha")).replace(/\b[0-9a-f]{40}\b/g, name("git")).replace(/\b[0-9a-f]{32}\b/g, name("key")).replace(/\b[0-9a-f]{24}\b/g, name("tok")).replace(/\b[0-9a-f]{16}\b/g, name("id"))
       .replace(/\b1[789]\d{11}\b/g, "<ms>").replace(/\b1[789]\d{8}\b/g, "<s>").replace(/20\d\d-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?Z?/g, "<time>").replace(/p-[0-9a-f]{12}@e2e/g, name("mail")); };
@@ -36,7 +36,9 @@ for (const file of process.argv.slice(2)) {
   for (let i = 0; i < Math.max(a.length, b.length); i++) {
     const x = a[i] ?? ["(nothing)"], y = b[i] ?? ["(nothing)"];
     if (x.join("\n") === y.join("\n")) { same++; continue; }
-    bad++; if (++differ > show) continue;
+    bad++; differ++;
+    if (process.env.DIFFS) appendFileSync(process.env.DIFFS, JSON.stringify({ step: `${path.basename(file, ".mjs")}: ${(x.length > y.length ? x : y).slice(1, 3).map((l) => l.trim()).join(" ").slice(0, 160)}`, rust: x.filter((l) => !y.includes(l)).join("\n").slice(0, 3000), blood: y.filter((l) => !x.includes(l)).join("\n").slice(0, 3000) }) + "\n");
+    if (differ > show) continue;
     console.log(`DIFFERS ${file} ${i}: ${(x.length > y.length ? x : y).slice(1, 3).join(" ").slice(0, 200)}`);
     let k = 0; for (let j = 0; j < Math.max(x.length, y.length) && k < 6; j++) if (x[j] !== y[j]) { k++; const at = [...(x[j] ?? "")].findIndex((c, q) => c !== (y[j] ?? "")[q]), f = Math.max(0, at - 60); console.log(`   rust  ${String(x[j]).slice(f, f + 420)}\n   blood ${String(y[j]).slice(f, f + 420)}`); }
   }

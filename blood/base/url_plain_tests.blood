@@ -1,0 +1,54 @@
+namespace base
+
+priv fn read(got: Result<std.url.Url, std.Malformed>) -> str {
+    match got { .Ok(u) => "$u", .Err(e) => "!${e.at}" }
+}
+
+priv fn same(raw: str) -> bool {
+    read(try parsed(raw)) == read(try std.url.parse(raw))
+}
+
+test "a URL is read as std reads it" {
+    let hosts = [
+        "127.0.0.1", "0.0.0.0", "255.255.255.255", "10.0.0.256", "1.2.3", "1.2.3.4.5", "1.2.3.4.", "01.2.3.4", "1.2.3.04", "0x7f.0.0.1",
+        "1.2.3.4x", "x1.2.3.4", "1.2.3.4@h.example", "1.2.3.4:5@h.example", "h@1.2.3.4", "1..2.3", "1.2.3.", "1000.2.3.4", "2130706433",
+        "[::1]", "a", "a.example", "A.example", "", "1.2.3.4%20", "1.2.3.4\t", "1.2.\t3.4",
+    ]
+    let afters = [
+        "", "/", ":80", ":443/", ":8790/api/me", ":0", ":", ":/x", ":65536", ":8x/", ":08/", "/a/../b?c=d&e#f", "?q", "#f", "/%zz", "/é?é#é",
+        "\\x", "/a b ", " ", "/x\ty", ":8\t0/", "@h.example/", "/@h", "//", "/./.", "?#", ":80:80",
+    ]
+    for scheme in ["http://", "https://", "HTTP://", "ws://", "http:/", "http:", " http://", "file://", "x://"] {
+        for host in hosts {
+            for after in afters {
+                assert same("$scheme$host$after")
+            }
+        }
+    }
+}
+
+/// So many URLs put together from pieces that mean something in one, by chance.
+priv fn by_chance(seed: u64, count: u64) -> bool {
+    let pieces = [
+        "http://", "https://", "1", "2", "0", "9", "25", "255", "256", ".", ".", ".", "127.0.0.1", "10.0.0.7", ":", "/", "?", "#", "@", "a", "A", "-", "%", "%2e",
+        "\\", " ", "\t", "é", "[", "]", "..", "&", "=", "+", "|", "80", "443", "8790", "x", "\n",
+    ]
+    let state = seed
+    for _ in 0..count {
+        let raw = ""
+        state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+        let kind = state >> 60
+        if kind < 12 { raw.push(if kind % 2 == 0 { "http://" } else { "https://" }) }
+        if kind < 9 { raw.push("${(state >> 20) % 300}.${(state >> 30) % 260}.${(state >> 40) % 12}.${(state >> 50) % 256}") }
+        for _ in 0..(state >> 33) % 9 {
+            state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+            raw.push(pieces[(state >> 40) % pieces.len()])
+        }
+        if !same(raw) { return false }
+    }
+    true
+}
+
+test "and so is one put together by chance" {
+    assert by_chance(1, 20000)
+}

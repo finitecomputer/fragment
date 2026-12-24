@@ -6,7 +6,17 @@ namespace worker
 pub struct Headers { js: JsValue }
 
 pub fn Headers.new() -> Headers needs { Host } {
-    Headers { js: JsValue.construct("Headers", []) catch { e => broken("new Headers: ${e.said()}") } }
+    Headers.typed("") catch { e => broken("new Headers: $e") }
+}
+
+/// New ones, with this `content-type` unless it is empty.
+fn Headers.typed(content_type: str) -> Headers needs { Host } fails { base.Oops } {
+    Headers { js: given(Host.headers(base.bytes(content_type)))? }
+}
+
+/// Those of a `Request` or a `Response`.
+fn Headers.of(js: JsValue) -> Headers {
+    Headers { js: JsValue { id: js.id + HEADERS_OF } }
 }
 
 /// Another `Headers` of the same fields: its changes are its own.
@@ -16,23 +26,39 @@ pub fn Headers.copied(h: Headers) -> Headers needs { Host } {
 
 /// The field's value, several of one name joined by `, `.
 pub fn Headers.get(h: Headers, name: str) -> Option<str> needs { Host } fails { base.Oops } {
-    maybe_text(Host.text_said(h.js.id, base.bytes("get"), base.bytes(name)))?
+    let room = [0u8; 256]
+    let len = Host.header(h.js.id, base.bytes(name), mut room)
+    maybe_text(room, len)?
 }
 
 pub fn Headers.has(h: Headers, name: str) -> bool needs { Host } fails { base.Oops } {
-    h.get(name)?.is_some()
+    h.change(HAS, name, "")?
 }
 
 pub fn Headers.set(h: Headers, name: str, value: str) needs { Host } fails { base.Oops } {
-    tell(h.js, "set", name, value)?
+    let _ = h.change(SET, name, value)?
 }
 
 pub fn Headers.append(h: Headers, name: str, value: str) needs { Host } fails { base.Oops } {
-    tell(h.js, "append", name, value)?
+    let _ = h.change(APPEND, name, value)?
 }
 
 pub fn Headers.delete(h: Headers, name: str) needs { Host } fails { base.Oops } {
-    tell(h.js, "delete", name, "")?
+    let _ = h.change(DELETE, name, "")?
+}
+
+// What `change` does; `js/requests.mjs` has the same numbers.
+priv const SET: u32 = 0
+priv const APPEND: u32 = 1
+priv const DELETE: u32 = 2
+priv const HAS: u32 = 3
+
+/// What `HAS` found; true of the others.
+@inline(never)
+priv fn Headers.change(h: Headers, how: u32, name: str, value: str) -> bool needs { Host } fails { base.Oops } {
+    let code = Host.header_change(h.js.id, how, base.bytes(name), base.bytes(value))
+    if code == FAILED { fail thrown() }
+    code != 0
 }
 
 /// Every field, by name in order; each `set-cookie` is its own.

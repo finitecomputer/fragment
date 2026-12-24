@@ -937,7 +937,7 @@ priv fn finish(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.C
         .Err(e) => fail e,
     }
     reachable(cfg, o.exchange)?
-    let host = ((try std.url.parse(o.exchange)).ok().and_then({ move u => base.some_text(u.host).map({ move x => x.clone() }) }) ?? std.Default.default())
+    let host = ((try base.parsed(o.exchange)).ok().and_then({ move u => base.some_text(u.host).map({ move x => x.clone() }) }) ?? std.Default.default())
     let (status, answer) = fragment.cell.keys.own_key_exchange(o.exchange, fragment.core.own_signin.exchange_body(code, verifier), host)?
     let key = match (try fragment.core.own_signin.key_of(status, answer)) {
         .Ok(k) => k.clone(),

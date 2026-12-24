@@ -63,7 +63,9 @@ priv fn Object.found(js: JsValue) -> Option<Object> needs { Host } {
 pub fn Object.raw(o: Object) -> JsValue { o.js }
 
 priv fn Object.text(o: Object, field: str) -> str needs { Host } {
-    let text: Option<str> = maybe_text(Host.text_at(o.js.id, base.bytes(field))) catch { e => broken("R2Object.$field: $e") }
+    let room = [0u8; 256]
+    let len = Host.text_at(o.js.id, base.bytes(field), mut room)
+    let text: Option<str> = maybe_text(room, len) catch { e => broken("R2Object.$field: $e") }
     text ?? broken("an R2 object without its $field")
 }
 
@@ -145,9 +147,10 @@ pub fn ObjectBody.response_body(b: ObjectBody) -> ResponseBody needs { Host } fa
 }
 
 pub fn ObjectBody.bytes(b: ObjectBody) -> Vec<u8> needs { Host } fails { base.Oops } {
-    let len = Host.resumed(Host.body_wait(b.js.id, 0))
+    let room = [0u8; 256]
+    let len = waited_into(Host.body(b.js.id, AS_BYTES), mut room)
     if len == FAILED { fail thrown() }
-    taken(len)
+    bytes_from(room, len)
 }
 
 pub fn ObjectBody.text(b: ObjectBody) -> str needs { Host } fails { base.Oops } {
@@ -331,6 +334,33 @@ pub struct Objects { js: JsValue }
 pub fn Objects.objects(o: Objects) -> Vec<Object> needs { Host } {
     let items = o.js.field("objects").items() catch { e => broken("R2Objects.objects: ${e.said()}") }
     items.map({ js => Object { js } })
+}
+
+/// Each object's key. This and the next two read the whole page, a field of
+/// all of it at a time, where `objects` has the objects one by one. Where one
+/// is not as R2 makes them, they do so too: it then says what it has not.
+pub fn Objects.keys(o: Objects) -> Vec<str> needs { Host } {
+    o.js.field("objects").texts("key") ?? o.objects().map({ one => one.key() })
+}
+
+/// Each object's key and size.
+pub fn Objects.sizes(o: Objects) -> Vec<(str, u64)> needs { Host } {
+    let page = o.js.field("objects")
+    let sizes = page.numbers("size") ?? o.objects().map({ one => one.size().to_f64() })
+    let out: Vec<(str, u64)> = Vec.with_capacity(sizes.len())
+    for key in move o.keys() { out.push((key, sizes[out.len()].to_u64())) }
+    out
+}
+
+/// Each object's key and size, and when it was put.
+pub fn Objects.uploads(o: Objects) -> Vec<(str, u64, Date)> needs { Host } {
+    let times = o.js.field("objects").numbers("uploaded") ?? o.objects().map({ one => one.uploaded().ms })
+    let out: Vec<(str, u64, Date)> = Vec.with_capacity(times.len())
+    for one in move o.sizes() {
+        let (key, size) = one
+        out.push((key, size, Date { ms: times[out.len()] }))
+    }
+    out
 }
 
 pub fn Objects.truncated(o: Objects) -> bool needs { Host } { o.js.field("truncated").same(JsValue.TRUE) }

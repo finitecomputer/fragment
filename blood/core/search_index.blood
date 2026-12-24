@@ -90,6 +90,22 @@ pub fn dot(a: [i8], b: [i8]) -> i32 {
     lanes[0] + lanes[1] + lanes[2] + lanes[3] + dot_scalar(a[whole..], b[whole..])
 }
 
+/// `dot` of a held vector and one that is a blob's bytes, as it is stored.
+pub fn dot_stored(a: [i8], b: [u8]) -> i32 {
+    assert a.len() == b.len() // held vectors of one space
+    let whole = a.len() / 16 * 16
+    let acc = std.simd.i32x4.splat(0)
+    let at = 0u64
+    while at < whole {
+        acc = std.simd.i8x16.sdot(acc, std.simd.i8x16.load_slice(a, at), std.simd.i8x16.load(b, at))
+        at += 16
+    }
+    let lanes = std.simd.i32x4.to_array(acc)
+    let sum = lanes[0] + lanes[1] + lanes[2] + lanes[3]
+    for i in whole..a.len() { sum += a[i].to_i32() * b[i].to_i8().to_i32() }
+    sum
+}
+
 /// `dot`, one component at a time: the reference SIMD's is checked against
 /// (the index's test lever, in the Wasm itself).
 pub fn dot_scalar(a: [i8], b: [i8]) -> i32 {
@@ -100,17 +116,19 @@ pub fn dot_scalar(a: [i8], b: [i8]) -> i32 {
 
 /// Whether `dot` agrees with `dot_scalar` on a pseudo-random pair of each
 /// length from 0 to 1040, every one (a slot's 1024, its tails, and a
-/// step past): what the index's test lever answers, run in the very Wasm
-/// a deploy ships.
+/// step past), and `dot_stored`, the same steps over bytes, on those of up
+/// to four steps and a tail: what the index's test lever answers, run in
+/// the very Wasm a deploy ships.
 pub fn dot_agrees() -> bool {
     let s: u64 = 0x2545_f491_4f6c_dd1d
     for len in 0..=1040u64 {
-        let (a, b): (Vec<i8>, Vec<i8>) = ([], [])
+        let (a, b): (Vec<i8>, Vec<i8>) = (Vec.with_capacity(len), Vec.with_capacity(len))
         for _ in 0..len {
             a.push(next(mut s))
             b.push(next(mut s))
         }
-        if dot(a, b) != dot_scalar(a, b) {
+        let sum = dot_scalar(a, b)
+        if dot(a, b) != sum || (len < 80 && dot_stored(a, b.map({ x => x.to_u8() })) != sum) {
             return false
         }
     }
@@ -188,10 +206,40 @@ pub fn candidates(n: u64) -> u64 {
 
 /// The `k` best of `scored`, best first; ties by the lower index.
 pub fn best<T: Copy + Ord>(move scored: Vec<(T, f32)>, k: u64) -> Vec<(T, f32)> {
-    // sorted whole: std has no select_nth_unstable
-    scored.sort_unstable_by({ a, b => nums.total_cmp(b.1.to_f64(), a.1.to_f64()).then_with({ => a.0.cmp(b.0) }) })
+    if scored.len() > k && k > 0 { best_first(mut scored, k) }
     scored.truncate(k)
+    scored.sort_unstable_by({ a, b => order(a, b) })
     scored
+}
+
+@inline
+priv fn order<T: Copy + Ord>(a: (T, f32), b: (T, f32)) -> std.Ordering {
+    nums.total_cmp(b.1.to_f64(), a.1.to_f64()).then_with({ => a.0.cmp(b.0) })
+}
+
+/// The `k` best of `scored` moved to its front, in no order there (Rust's
+/// `select_nth_unstable_by`, which std has not): Hoare's selection, and
+/// a sort of what is left where its pivots go wrong too often.
+priv fn best_first<T: Copy + Ord>(mut scored: Vec<(T, f32)>, k: u64) {
+    let (from, to) = (0u64, scored.len()) // the k-th lies in here
+    for _ in 0..64u64 {
+        if to - from < 2 { return }
+        let middle = from + (to - from) / 2
+        let pivot = (scored[middle].0, scored[middle].1)
+        let (i, j) = (from, to - 1)
+        loop {
+            while order(scored[i], pivot) == .Less { i += 1 }
+            while order(pivot, scored[j]) == .Less { j -= 1 }
+            if i >= j { break }
+            scored.swap(i, j)
+            i += 1
+            j -= 1
+        }
+        // [from, i) is no worse than the pivot, [i, to) no better
+        if k == i { return }
+        if k < i { to = i } else { from = i }
+    }
+    scored.sort_unstable_by({ a, b => order(a, b) })
 }
 
 /// A vector sent as base64 of little-endian float32s, exactly `dims` of
@@ -201,7 +249,8 @@ pub fn vector_of(b64: str, dims: u32) -> Vec<f32> fails { base.Oops } {
     if bytes.len() != dims.to_u64() * 4 {
         fail base.oops("a vector is $dims float32s, not ${bytes.len()} bytes")
     }
-    let v: Vec<f32> = seq.chunks(bytes, 4).map({ b => std.f32.from_bits(nums.from_be([b[3], b[2], b[1], b[0]]).to_u32()) })
+    let v: Vec<f32> = Vec.with_capacity(dims.to_u64())
+    for i in 0..dims.to_u64() { v.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))) }
     if v.any({ x => !x.is_finite() }) {
         fail base.oops("a vector's components are finite")
     }

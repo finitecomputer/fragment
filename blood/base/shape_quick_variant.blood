@@ -1,0 +1,111 @@
+/// The enums of the quick reading (shape_quick.blood).
+namespace shape
+
+/// Which of the table's names the text is that starts here, or 0.
+fn Quick.spelled(mut q: Quick, b: [u8], table: str) -> u64 {
+    let names = base.bytes(table)
+    let end = if q.at < b.len() && b[q.at] == '"' { next_stop(b, q.at + 1) } else { b.len() }
+    let (at, i) = (head_of(names), 0u64)
+    if end >= b.len() || b[end] != '"' || !find(names, b[q.at + 1..end], mut at, mut i) {
+        let _ = q.quit()
+        return 0
+    }
+    q.at = end + 1
+    i
+}
+
+fn Quick.name(mut q: Quick, b: [u8], table: str) -> u64 {
+    q.named = false
+    if q.again { let _ = q.quit() }
+    if q.reach(b) { q.spelled(b, table) } else { 0 }
+}
+
+fn Quick.variant(mut q: Quick, b: [u8], table: str) -> u64 {
+    if q.again { let _ = q.quit() }
+    let (s, i) = (level(.Nothing, q.now.depth + 1), 0u64)
+    if q.reach(b) {
+        s.way = .Held
+        s.kept = q.now.kept
+        if b[q.at] == '{' && !q.named {
+            s.closer = '}'
+            q.at = past_blanks(b, q.at + 1)
+            i = q.spelled(b, table)
+            let at = past_blanks(b, q.at)
+            if at < b.len() && b[at] == ':' { q.ready = q.go(b, past_blanks(b, at + 1)) } else { let _ = q.quit() }
+        } else { i = q.spelled(b, table) }
+    }
+    q.named = false
+    q.push(s)
+    i
+}
+
+/// Whether what comes next is an object, whose members are then read.
+fn Quick.enter_tagged(mut q: Quick, b: [u8], way: Way) -> bool {
+    if q.again { let _ = q.quit() }
+    let s = level(.Nothing, q.now.depth + 1)
+    if q.reach(b) {
+        if b[q.at] == '{' {
+            s.way = way
+            s.closer = '}'
+            s.kept = q.now.kept
+            q.at = past_blanks(b, q.at + 1)
+        } else { let _ = q.quit() }
+    }
+    q.push(s)
+    q.now.way == way
+}
+
+fn Quick.tagged(mut q: Quick, b: [u8], tag: str, table: str) -> u64 {
+    if !q.enter_tagged(b, .Tagged) { return 0 }
+    q.now.kept = true
+    q.tables.push(std.mem.replace(mut q.table, tag.clone()))
+    q.now.named = true
+    let (from, found) = (q.at, Option.None<u64>)
+    loop {
+        let .Some(at) = q.key_ahead(b) else { break }
+        let .Some((end, value)) = q.key_of(b, at) else { return 0 }
+        let first = q.now.fresh
+        q.now.fresh = false
+        q.at = value
+        if is_name(base.bytes(tag), ONE, b[at + 1..end]) {
+            if found is .Some(_) { let _ = q.quit() }
+            found = .Some(q.spelled(b, table))
+            if first { return found ?? 0 }
+        } else if !q.pass(b, q.now.depth + 1) { return 0 }
+    }
+    // it was not the first: what stands before it is read from the start
+    if q.lost || found is .None || q.at - from > q.left { let _ = q.quit() } else {
+        q.left -= q.at - from
+        q.at = from
+        q.now.fresh = true
+        q.now.tag_seen = true
+    }
+    found ?? 0
+}
+
+fn Quick.beside(mut q: Quick, b: [u8], tag: str, content: str, table: str) -> u64 {
+    if !q.enter_tagged(b, .Held) || !q.is_named(b, tag) { return 0 }
+    let i = q.spelled(b, table)
+    let at = past_blanks(b, q.at)
+    if !(at < b.len() && b[at] == '}') { q.ready = q.is_named(b, content) }
+    i
+}
+
+/// Whether the next member is `name`'s (a table of that one name): then its
+/// value comes next.
+fn Quick.is_named(mut q: Quick, b: [u8], name: str) -> bool {
+    let .Some(at) = q.key_ahead(b) else { return q.quit() }
+    let .Some((end, value)) = q.key_of(b, at) else { return false }
+    if !is_name(base.bytes(name), ONE, b[at + 1..end]) { return q.quit() }
+    q.now.fresh = false
+    q.at = value
+    true
+}
+
+fn Quick.holds(q: Quick) -> bool { q.now.way is .Held && q.ready }
+
+fn Quick.bare(mut q: Quick, b: [u8]) {
+    if !q.holds() { return }
+    q.ready = false
+    q.null(b)
+}

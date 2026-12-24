@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const built = process.env.WORKER_OUT ?? path.join(here, "..", "out");
+const out = process.env.WORKER_OUT ?? path.join(here, "..", "out");
 const { Miniflare, convertV4MiniflareOptions } = await import(pathToFileURL(path.join(process.env.NODE_MODULES, "miniflare", "dist", "src", "index.js")));
 
 // the cell's (cell/wrangler.jsonc)
@@ -23,15 +23,15 @@ const logged = [];
 let mf;
 let base;
 
-const modules = [
+const built = [
   { type: "ESModule", path: "entry.mjs", contents: text(readFileSync(path.join(here, "entry.mjs"))) },
-  ...readdirSync(built).filter((f) => /\.m?js$/.test(f)).map((f) => ({ type: "ESModule", path: f, contents: text(readFileSync(path.join(built, f))) })),
-  { type: "CompiledWasm", path: "index_bg.wasm", contents: readFileSync(path.join(built, "index_bg.wasm")) },
+  ...readdirSync(out).filter((f) => /\.m?js$/.test(f)).map((f) => ({ type: "ESModule", path: f, contents: text(readFileSync(path.join(out, f))) })),
+  { type: "CompiledWasm", path: "index_bg.wasm", contents: readFileSync(path.join(out, "index_bg.wasm")) },
 ];
 const upstream = [{ type: "ESModule", path: "upstream.mjs", contents: text(readFileSync(path.join(here, "upstream.mjs"))) }];
 
 /** The test Worker in a workerd of its own; `base` is where it is. */
-const started = async (flags) => {
+const started = async (flags, modules = built) => {
   const running = new Miniflare(convertV4MiniflareOptions({
     host: "127.0.0.1",
     port: 0,
@@ -54,6 +54,19 @@ const started = async (flags) => {
     ],
   }));
   return { running, at: String(await running.ready).replace(/\/$/, "") };
+};
+
+/** Asks a Worker of its own, with these flags and modules, instead. */
+const elsewhere = async (flags, modules, ask) => {
+  const { running, at } = await started(flags, modules);
+  const first = base;
+  base = at;
+  try {
+    await ask();
+  } finally {
+    base = first;
+    await running.dispose();
+  }
 };
 
 before(async () => {
@@ -219,6 +232,10 @@ test("R2: put with a digest, a range, a list, an upload in parts, delete", async
   assert.match(refused, /SHA-256/);
 });
 
+test("a page of a listing, read at once", async () => {
+  assert.equal(await body("/pages?n=1000"), String(1000 * (340 * 3 + 5)));
+});
+
 test("a queue: sent, sent as a batch, heard, and tried again", async () => {
   await body("/send?room=orders");
   await until(async () => (await told("orders")).lines.length === 3);
@@ -275,6 +292,84 @@ test("200 requests that all wait, six times each, nested eight deep", async () =
   assert.ok((await stats()).peak >= 100, "they did not overlap");
 });
 
+const crowdSum = (id) => `${629 * id + 6}`;
+/** `n` requests that all wait, each with branches; what each says. */
+const crowd = (n, more = "") => Promise.all(Array.from({ length: n }, (_, id) => body(`/crowded?id=${id}${more}`)));
+const crowdSays = (n) => Array.from({ length: n }, (_, id) => crowdSum(id));
+
+test("many that wait share a few stacks, their branches and those that are cancelled too", async () => {
+  await body("/hello");
+  const was = await stats();
+  const here = until(async () => (await stats(false)).live >= was.live + 50);
+  const all = crowd(150);
+  const gone = Array.from({ length: 50 }, (_, id) => abandoned(`/crowded?id=${id}&ms=400`, here));
+  assert.deepEqual(await all, crowdSays(150));
+  await Promise.all(gone);
+  await until(async () => (await stats(false)).live <= was.live);
+  const { stacks, shares, peak, instances } = await stats();
+  assert.ok(peak >= 200, `${peak} at once: they did not overlap`);
+  // sixteen of them, and what objects before left their states on
+  assert.ok(!shares || stacks <= 40, `${stacks} stacks`);
+  assert.equal(instances, was.instances);
+});
+
+test("those that are dropped where they wait leave the others' stacks be", async () => {
+  await body("/hello");
+  const was = await stats();
+  // each `select` drops a loser, with three branches, among the others' waits
+  assert.deepEqual(await crowd(150, "&lose=3"), crowdSays(150));
+  const now = await stats();
+  assert.deepEqual([now.live, now.instances], [was.live, was.instances]);
+  // and here the runtime says that half of the clients went away
+  await elsewhere([SIGNAL], built, async () => {
+    await body("/hello");
+    const { live, instances } = await stats();
+    const here = until(async () => (await stats(false)).live >= live + 100);
+    const gone = Array.from({ length: 100 }, (_, id) => abandoned(`/crowded?id=${id}&ms=60000`, here));
+    for (let i = 0; i < 4; i += 1) assert.deepEqual(await crowd(100), crowdSays(100));
+    await Promise.all(gone);
+    assert.deepEqual(await crowd(100), crowdSays(100));
+    await until(async () => (await stats(false)).live <= live);
+    assert.equal((await stats()).instances, instances);
+  });
+});
+
+test("a trap ends all that share, and the next have an instance of their own", async () => {
+  await body("/hello");
+  const was = await stats();
+  const under = Array.from({ length: 100 }, (_, id) => get(`/crowded?id=${id}&ms=5000`));
+  await until(async () => (await stats(false)).live >= was.live + 100);
+  assert.equal((await get("/trap")).status, 500);
+  assert.deepEqual([...new Set((await Promise.all(under)).map((r) => r.status))], [500]);
+  assert.deepEqual(await crowd(100), crowdSays(100));
+  assert.equal((await stats()).instances, was.instances + 1);
+});
+
+test("objects keep their states on their stacks while many share those", async () => {
+  await body("/hello");
+  const { instances } = await stats();
+  const rooms = Array.from({ length: 40 }, (_, i) => `/room/shared-${i}/held`);
+  const under = crowd(150, "&ms=100");
+  // made among the others, and heard while they wait
+  const first = await Promise.all(rooms.map((room) => body(room)));
+  assert.deepEqual(await under, crowdSays(150));
+  for (const said of first) assert.match(said, /^one of (\w+), two of \1$/);
+  const [again] = await Promise.all([Promise.all(rooms.map((room) => body(`${room}?ms=30`))), crowd(150)]);
+  assert.deepEqual(again, first);
+  assert.equal((await stats()).instances, instances);
+});
+
+test("where the build could not show that they may share, each has a stack", async () => {
+  const apart = built.map((m) => (m.path === "index.js" ? { ...m, contents: m.contents.replace('"shares": true', '"shares": false') } : m));
+  await elsewhere([], apart, async () => {
+    assert.deepEqual(await crowd(150), crowdSays(150));
+    const { stacks, shares } = await stats();
+    assert.equal(shares, false);
+    // each request, and its three branches
+    assert.ok(stacks >= 600, `${stacks} stacks`);
+  });
+});
+
 test("an arena that spans waits, in 50 requests at once", async () => {
   const said = await Promise.all(Array.from({ length: 50 }, (_, n) => body(`/arena?n=${n}`)));
   assert.deepEqual(said, said.map((_, n) => `${n} 50`));
@@ -283,7 +378,7 @@ test("an arena that spans waits, in 50 requests at once", async () => {
 
 /** Requests whose clients go away while they wait `ms`: all they held comes back. */
 const givesBack = async (ms) => {
-  // the instance is made at its first request
+  // one request first, for what the first makes and keeps
   await body("/hello");
   const was = await stats();
   const cancelled = async (url, n) => {
@@ -308,15 +403,7 @@ test("a cancelled request goes on to its end, and gives all it held back", async
 });
 
 test("with the request's signal it ends at once, where it waits", async () => {
-  const { running, at } = await started([SIGNAL]);
-  const first = base;
-  base = at;
-  try {
-    await givesBack(20_000);
-  } finally {
-    base = first;
-    await running.dispose();
-  }
+  await elsewhere([SIGNAL], built, () => givesBack(20_000));
 });
 
 test("a hundred objects cost their states, not a stack each", async () => {
@@ -387,13 +474,13 @@ test("JSON as deep as it is read fits a small stack", async () => {
 
 test("a stack that overflows is a trap", async () => {
   // a little over is found by the guard at its end, much over by V8; how
-  // deep a little over is, the linker's flags decide
-  for (const [from, most] of [[500, 1500], [4000, 4000]]) {
+  // deep a little over is, the build's flags decide
+  for (const [from, most] of [[500, 5000], [8000, 8000]]) {
     const was = await stats();
     const before = logged.length;
     let [depth, status] = [from, 200];
-    for (; status === 200 && depth <= most; depth += 10) status = (await get(`/waits?id=1&turns=1&depth=${depth}`)).status;
-    assert.equal(status, 500, `${depth - 10} calls deep`);
+    for (; status === 200 && depth <= most; depth += Math.ceil(depth / 10)) status = (await get(`/waits?id=1&turns=1&depth=${depth}`)).status;
+    assert.equal(status, 500, `less than ${depth} calls deep`);
     await until(async () => /Critical/.test(logged.slice(before).join("")));
     assert.equal(await body("/waits?id=3"), "3 42015");
     assert.equal((await stats()).instances, was.instances + 1);

@@ -345,6 +345,12 @@ priv fn text(s: str) -> worker.SqlStorageValue {
     worker.SqlStorageValue.String(s.clone())
 }
 
+priv fn blob(bytes: [u8]) -> worker.SqlStorageValue {
+    let held: Vec<u8> = []
+    held.push_bytes(bytes) // at once: `to_vec` goes byte by byte
+    .Blob(held)
+}
+
 priv fn opt(s: Option<str>) -> worker.SqlStorageValue {
     s.bound()
 }
@@ -605,8 +611,9 @@ priv fn Parts.upsert(me: Parts, w: fragment.cell.search_index.Write, max: u64) -
                 "INSERT INTO chunk_words (rowid, title, heading, context, body) VALUES (?, ?, ?, ?, ?)",
                 [.Integer(chunk), text(w.title), opt(s.heading), text(std.text.join(s.context, "\n")), text(c.body)],
             )?
-            if vectors.get(c.hash) is .Some(v) {
-                me.exec("INSERT INTO vectors (chunk, code, q) VALUES (?, ?, ?)", [.Integer(chunk), .Blob(v[0..code_len].to_vec()), .Blob(v[code_len..v.len()].to_vec())])?
+            if vectors.contains(c.hash) {
+                let v = vectors.at(c.hash)
+                me.exec("INSERT INTO vectors (chunk, code, q) VALUES (?, ?, ?)", [.Integer(chunk), blob(v[0..code_len]), blob(v[code_len..v.len()])])?
             }
         }
     }
@@ -746,8 +753,7 @@ priv fn Parts.semantic(me: Parts, a: fragment.cell.search_index.Ask, question: [
         let q = "SELECT v.chunk, c.section, v.q FROM vectors v JOIN chunks c ON c.id = v.chunk WHERE v.chunk IN (${marks(part.len())})"
         for row in me.raw(q, part.map({ one => worker.SqlStorageValue.Integer(one.0) }))? {
             if row.len() == 3 && row[0] is .Integer(chunk) && row[1] is .Integer(section) && row[2] is .Blob(bytes) && bytes.len() == dims {
-                let q: Vec<i8> = bytes.map({ b => b.to_i8() })
-                reranked.push((chunk, fragment.core.search_index.dot(held.q, q).to_f32()))
+                reranked.push((chunk, fragment.core.search_index.dot_stored(held.q, bytes).to_f32()))
                 let _ = sections.insert(chunk, section)
             }
         }

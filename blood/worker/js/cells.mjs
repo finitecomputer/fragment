@@ -32,7 +32,7 @@ class Cell {
   }
 }
 
-export function cellImports(vm) {
+export const cellImports = (function (vm) {
   const byForget = new Map();
   const byRaw = new Map();
   const locals = new Map();
@@ -65,16 +65,23 @@ export function cellImports(vm) {
     },
     w_slab_drop: (raw, at) => {
       const one = cell(raw, at);
-      one.owner?.things.delete(one);
+      one.owner?.things?.delete(one);
       one.vacate();
     },
     w_slab_keep: (raw, at) => vm.keep(cell(raw, at)),
-    w_local: (ptr, len) => locals.get(vm.text(ptr, len))?.slab.raw ?? 0n,
-    w_local_at: (ptr, len) => locals.get(vm.text(ptr, len)).at,
+    w_local: (ptr, len, words) => {
+      const one = locals.get(vm.text(ptr, len));
+      if (!one) return 0;
+      const at = words >>> 0;
+      const to = vm.memory.view(at, 12);
+      to.setBigUint64(at, one.slab.raw, true);
+      to.setUint32(at + 8, one.at, true);
+      return 1;
+    },
     w_local_set: (ptr, len, raw, at) => {
       const one = cell(raw, at);
       vm.isolate.own(one);
       locals.set(vm.text(ptr, len), one);
     },
   };
-}
+});

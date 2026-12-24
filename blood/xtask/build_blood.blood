@@ -18,6 +18,8 @@ priv const BLOOD_OUT: str = "out/cell"
 priv const WASM_OPT_VERSION: str = "130"
 /// Names a wasm-opt to take instead.
 priv const WASM_OPT_VAR: str = "WASM_OPT"
+/// Names an esbuild to take instead of package.json's.
+priv const ESBUILD_VAR: str = "ESBUILD"
 
 /// One of the Worker modules: its package's folder and its manifest, from
 /// the Blood tree; its folder in the build's; what the build's line calls it;
@@ -163,13 +165,14 @@ struct Blooded {
 }
 
 /// Release: `blood build`'s own optimized code through wasm-opt, which also
-/// checks each use of a stack against its end. Dev: neither, and the module
+/// checks each use of a stack against its end, and its JavaScript minified,
+/// as worker-build does for the Rust. Dev: none of it, and the module
 /// names its functions, so a trap's stack says where it was. (`blood build
 /// --dev` is no form for a Worker: it makes a module no engine takes.)
 fn Blooded.of(profile: Profile) -> Blooded needs { task.All } fails { base.Oops } {
     let over = OverBudget.from_env()?
     let flags: Vec<str> = match profile {
-        .Release => ["--wasm-opt=${wasm_opt()?}"],
+        .Release => ["--wasm-opt=${wasm_opt()?}", "--esbuild=${esbuild()?}"],
         .Dev => ["--names"],
     }
     Blooded { profile, over, flags }
@@ -244,6 +247,21 @@ priv fn kept_wasm_opt() -> str needs { task.All } fails { base.Oops } {
         other => other,
     }
     paths.join(cache, "worker-build/wasm-opt-$arch-$system_-$WASM_OPT_VERSION/bin/wasm-opt")
+}
+
+/// The esbuild that minifies a release's JavaScript: `ESBUILD`'s, else the
+/// binary of the one package.json pins, beside its package where the pinned
+/// pnpm keeps both.
+priv fn esbuild() -> str needs { task.All } fails { base.Oops } {
+    if os.env(ESBUILD_VAR) is .Some(bin) { return bin }
+    let package = paths.join(fragment.devstack.repo_root(), "node_modules/esbuild")
+    let kept = files.canonicalize(package) catch { e => fail base.oops("no esbuild at $package ($e): `cargo xtask build` installs it, or $ESBUILD_VAR names one") }
+    let system_ = if std.os.linux() { "linux" } else { "darwin" }
+    let arch = if system.arch() == "aarch64" { "arm64" } else { "x64" }
+    let beside = paths.parent(kept) ?? fail base.oops("$kept is in no folder")
+    let bin = paths.join(beside, "@esbuild/$system_-$arch/bin/esbuild")
+    if !files.exists(bin) { fail base.oops("no esbuild at $bin: $ESBUILD_VAR names another") }
+    bin
 }
 
 /// The release's files as they are now, in the packages the cell and this

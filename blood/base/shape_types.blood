@@ -12,16 +12,6 @@ impl Serde for bool {
     fn read_json(mut r: Reader) -> bool { r.bool() }
 }
 
-@inline(never)
-fn Writer.unsigned(mut w: Writer, x: u64) {
-    if w.start(x == 0) { std.text.push_u64(mut w.out, x) }
-}
-
-@inline(never)
-fn Writer.signed(mut w: Writer, x: i64) {
-    if w.start(x == 0) { std.text.push_i64(mut w.out, x) }
-}
-
 impl Serde for u8 {
     fn write_json(x: u8, mut w: Writer) { w.unsigned(x.to_u64()) }
     fn read_json(mut r: Reader) -> u8 { r.unsigned(255, "u8").to_u8() }
@@ -64,14 +54,13 @@ impl Serde for i64 {
 
 impl Serde for f64 {
     @inline(never)
-    fn write_json(x: f64, mut w: Writer) { w.word(std.json.encode(x), x == 0.0) }
+    fn write_json(x: f64, mut w: Writer) { w.double(x) }
     fn read_json(mut r: Reader) -> f64 { r.double("f64") }
 }
 
 /// Any value, as serde_json's `Value` holds it (`Reader.value`).
 impl Serde for std.json.Value {
-    @inline(never)
-    fn write_json(x: std.json.Value, mut w: Writer) { w.word(x.encode(), x.is_null()) }
+    fn write_json(x: std.json.Value, mut w: Writer) { w.value(x) }
     fn read_json(mut r: Reader) -> std.json.Value { r.value() }
 }
 
@@ -196,18 +185,20 @@ impl<A: Serde, B: Serde, C: Serde> Serde for (A, B, C) {
     }
 }
 
-const RESULT: str = "Result:Ok,Err"
+const RESULT: str = table("Result:Ok,Err")
+const OK: u64 = nth_name(RESULT, 0)
+const ERR: u64 = nth_name(RESULT, 1)
 
 /// `{"Ok": …}` or `{"Err": …}`.
 impl<T: Serde, E: Serde> Serde for Result<T, E> {
     fn write_json(x: Result<T, E>, mut w: Writer) {
         match x {
             .Ok(v) => {
-                w.held(RESULT, 0)
+                w.held(RESULT, OK)
                 v.write_json(mut w)
             }
             .Err(e) => {
-                w.held(RESULT, 1)
+                w.held(RESULT, ERR)
                 e.write_json(mut w)
             }
         }
@@ -223,7 +214,10 @@ impl<T: Serde, E: Serde> Serde for Result<T, E> {
 }
 
 /// `N` of them, as serde's `[T; N]`.
-fn Reader.array(mut r: Reader, n: u64) { r.tuple(n, "an array of length $n") }
+fn Reader.array(mut r: Reader, n: u64) {
+    let expected = if r.careful { "an array of length $n" } else { "" }
+    r.tuple(n, expected)
+}
 
 fn Writer.items<T: Serde>(mut w: Writer, x: [T]) {
     w.tuple()

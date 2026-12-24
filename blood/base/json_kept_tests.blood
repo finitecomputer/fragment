@@ -13,3 +13,15 @@ test "an object keeps its keys' order, each there once" {
     assert swap_out(mut v, "d").is_some() && swap_out(mut v, "d").is_none()
     assert v.encode() == "{\"e\":true,\"a\":\"x\",\"c\":3}"
 }
+
+test "of many keys too, each is there once, in its first one's place" {
+    let (text, once) = ("{", "{")
+    for i in 0..40 {
+        text.push("\"k${i % 25}\":$i,")
+        if i < 25 { once.push("${if i == 0 { "" } else { "," }}\"k$i\":${if i < 15 { i + 25 } else { i }}") }
+    }
+    text.push("\"k3\":[1,{\"a\":1,\"a\":2.50}]}")
+    once.push("}")
+    assert parse_kept(text)?.encode() == once.replace("\"k3\":28", "\"k3\":[1,{\"a\":2.5}]")
+    assert (try parse_kept("[1,{\"a\":1e999}]")) is .Err(_)
+}

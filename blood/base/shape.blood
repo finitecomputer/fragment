@@ -4,8 +4,10 @@
 /// `std.Json` writes out three readers and a writer for every type, 10 to 60
 /// KB of Wasm each, most of it freeing what was read before on each way out.
 /// Here a type only names its members and calls what they are; the walking
-/// is done once (`shape_scan`, `shape_read`, `shape_write`), and what is
-/// wrong is kept by the reader until its end, so there is one way out.
+/// is done once, and there is one way out. A text is read quickly first
+/// (`shape_quick`), which only says whether it is just as it should be; one
+/// that is not is read again with care (`shape_scan`, `shape_read`), and that
+/// reading keeps what is wrong until its end.
 ///
 /// It is serde's behavior, not `std.Json`'s: a member left out is refused
 /// but for an `Option`, or with `default`; a list may stand for a struct;
@@ -110,31 +112,34 @@ pub fn all<T: Serde>(xs: [T]) -> std.json.Value { js.list([of(x) for x in xs]) }
 
 /// `serde_json::from_str`.
 @inline(never)
-pub fn decode<T: Serde>(text: str) -> T fails { std.json.Bad } {
-    let r = Reader.of(text)
-    let x = Serde.read_json<T>(mut r)
-    r.done()?
-    x
+pub fn decode<T: Serde>(text: str) -> T from {} fails { std.json.Bad } {
+    let r = Reader.of_str(text)
+    loop {
+        let x = Serde.read_json<T>(mut r)
+        if r.is_settled_at_end()? { return x }
+    }
 }
 
 /// `serde_json::from_slice`.
 @inline(never)
-pub fn decode_bytes<T: Serde>(bytes: [u8]) -> T fails { std.json.Bad } {
+pub fn decode_bytes<T: Serde>(bytes: [u8]) -> T from {} fails { std.json.Bad } {
     let r = Reader.of_bytes(bytes)
-    let x = Serde.read_json<T>(mut r)
-    r.done()?
-    x
+    loop {
+        let x = Serde.read_json<T>(mut r)
+        if r.is_settled_at_end()? { return x }
+    }
 }
 
 /// `serde_json::from_value`: it says no line and column.
 @inline(never)
-pub fn read<T: Serde>(v: std.json.Value) -> T fails { std.json.Bad } {
-    let r = Reader.of_value(v)
-    let x = Serde.read_json<T>(mut r)
-    r.done()?
-    x
+pub fn read<T: Serde>(v: std.json.Value) -> T from {} fails { std.json.Bad } {
+    let r = Reader.of(v.encode(), true)
+    loop {
+        let x = Serde.read_json<T>(mut r)
+        if r.is_settled_at_end()? { return x }
+    }
 }
 
 /// `serde_json::to_value`.
 @inline(never)
-pub fn of<T: Serde>(x: T) -> std.json.Value { js.of_text(text(x)) }
+pub fn of<T: Serde>(x: T) -> std.json.Value { own(text(x)) }

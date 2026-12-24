@@ -39,7 +39,7 @@ pub fn ChangelogTarget.parse(raw: str) -> Option<ChangelogTarget> {
     if !s.starts_with("https://") || !base.bytes(s).all({ b => (b >= 0x21 && b <= 0x7e) && !seq.has(b"\"<>'\\;,", b) }) {
         return .None
     }
-    let parsed = (try std.url.parse(s)).ok()?
+    let parsed = (try base.parsed(s)).ok()?
     if parsed.scheme != "https" || !parsed.username().is_empty() || !parsed.password().is_empty() || parsed.query.is_some() || parsed.fragment.is_some() {
         return .None
     }

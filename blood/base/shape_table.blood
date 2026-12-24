@@ -1,47 +1,120 @@
-/// The names of a struct's members or an enum's variants, as one text:
-/// `Name:a,b?,c=`, or `Name^:a` (`Reader.open` says what the marks mean).
+/// The names of a struct's members or an enum's variants, as one text that
+/// stands in the program as it is read. First a byte that says where the
+/// names start, the type's name (a variant's struct is `Enum.Name`), and what
+/// the whole is: `^`, no member of another name may be there
+/// (`deny_unknown_fields`); `*`, another struct is flattened into it; `:`,
+/// neither. Then each name: its length, its marks, itself.
+///
+/// So a name is copied, compared or passed without looking for its end, and
+/// where one stands (its `at`) can be known when the program is built.
 namespace shape
 
-/// Where the first name starts, two past what may be the mark of the whole.
-fn names_from(table: [u8]) -> u64 {
-    let at = 0u64
-    while table[at] != ':' { at += 1 }
-    at + 1
+/// What a name's marks say, all of them together a letter from `@` on.
+/// Left out, it is nothing, not a refusal (`default`).
+const LEFT_OUT: u8 = 1
+/// It must be there though it is an `Option` (`needed`).
+const NEEDED: u8 = 2
+/// A null is a value of it, not its absence (`given`); of a variant, that it
+/// stands for any other name (`other`).
+const GIVEN: u8 = 4
+/// The writer leaves it out while it is empty (`omit_empty`).
+const OMITS: u8 = 8
+const MARKS: u8 = 15
+
+/// The longest name, and the longest name of a type: both lengths are one
+/// byte of a text.
+const LONGEST: u64 = 120
+
+/// A table's text, of a type's name, what it is, and its names and marks.
+fn table_text(name: str, whole: str, names: Vec<(str, u8)>) -> str {
+    let table = "${byte_text((name.len() + 2).to_u8())}$name$whole"
+    for (name, marks) in names { table.push("${byte_text(name.len().to_u8())}${byte_text('@' | marks)}$name") }
+    table
+}
+
+/// The table of a type whose `write_json` and `read_json` are written by
+/// hand, as `Name:a,b?,c=`. After the `Name` may follow `^` or `*`, after a
+/// member's name `=` (`LEFT_OUT`), `!` (`NEEDED`), `~` (`GIVEN`) and `?`
+/// (`OMITS`). For a `const`.
+pub fn table(said: str) -> str {
+    let b = base.bytes(said)
+    let colon = 0u64
+    while b[colon] != ':' { colon += 1 }
+    let marked = b[colon - 1] == '^' || b[colon - 1] == '*'
+    let names: Vec<(str, u8)> = []
+    let from = colon + 1
+    while from < b.len() {
+        let to = from
+        while to < b.len() && b[to] != ',' && mark_of(b[to]) == 0 { to += 1 }
+        let (end, marks) = (to, 0u8)
+        while end < b.len() && b[end] != ',' {
+            marks = marks | mark_of(b[end])
+            end += 1
+        }
+        names.push((said[from..to].clone(), marks))
+        from = end + 1
+    }
+    if marked { table_text(said[0..colon - 1], said[colon - 1..colon], names) } else { table_text(said[0..colon], ":", names) }
+}
+
+fn mark_of(c: u8) -> u8 {
+    match c {
+        '=' => LEFT_OUT,
+        '!' => NEEDED,
+        '~' => GIVEN,
+        '?' => OMITS,
+        _ => 0,
+    }
+}
+
+fn byte_text(c: u8) -> str { std.text.from_utf8_slice([c]) catch { _ => "" } }
+
+/// A table of one name, which is no type's: a tag's, or its content's.
+fn table_of_one(name: str) -> str { table_text("", ":", [(name.clone(), 0)]) }
+
+/// Where its name stands.
+const ONE: u64 = 2
+
+/// Where a table's names start.
+fn head_of(table: [u8]) -> u64 { table[0].to_u64() }
+
+/// Where the entry after the one at `at` stands.
+fn past_name(table: [u8], at: u64) -> u64 { at + 2 + table[at].to_u64() }
+
+/// The name at `at`.
+fn name_at(table: str, at: u64) -> str {
+    let b = base.bytes(table)
+    if at >= b.len() { return "" }
+    table[at + 2..past_name(b, at)].clone()
+}
+
+/// The marks of the name at `at`.
+fn marks_at(table: str, at: u64) -> u8 {
+    let b = base.bytes(table)
+    if at >= b.len() { 0 } else { b[at + 1] & MARKS }
 }
 
 /// How many names there are.
 fn count(table: str) -> u64 {
     let b = base.bytes(table)
-    let from = names_from(b)
-    if from == b.len() { return 0 }
-    let n = 1u64
-    for i in from..b.len() { if b[i] == ',' { n += 1 } }
+    let (at, n) = (head_of(b), 0u64)
+    while at < b.len() {
+        at = past_name(b, at)
+        n += 1
+    }
     n
 }
 
-/// The `i`th name, and its marks.
-@inline(never)
-fn member(table: str, i: u64) -> (str, str) {
+/// Where the `i`th name stands.
+pub fn nth_name(table: str, i: u64) -> u64 {
     let b = base.bytes(table)
-    let from = names_from(b)
-    for _ in 0..i {
-        while b[from] != ',' { from += 1 }
-        from += 1
-    }
-    let to = from
-    while to < b.len() && b[to] != ',' { to += 1 }
-    let end = to
-    while end > from && is_mark(b[end - 1]) { end -= 1 }
-    (table[from..end].clone(), table[end..to].clone())
+    let at = head_of(b)
+    for _ in 0..i { at = past_name(b, at) }
+    at
 }
 
 /// The type's name.
-fn bare_name(table: str) -> str {
-    let b = base.bytes(table)
-    let end = names_from(b) - 1
-    if b[end - 1] == '^' || b[end - 1] == '*' { end -= 1 }
-    table[0..end].clone()
-}
+fn bare_name(table: str) -> str { table[1..head_of(base.bytes(table)) - 1].clone() }
 
 /// What serde says it wanted: `struct Name`, or `struct variant Enum::Name`
 /// of a table named `Enum.Name`.
@@ -66,20 +139,13 @@ fn expected_of(table: str, what: str) -> str {
     let said = if n > 2 { "expected one of " } else { "expected " }
     for i in 0..n {
         if i > 0 { said.push(if n == 2 { " or " } else { ", " }) }
-        let (name, _) = member(table, i)
-        said.push("`$name`")
+        said.push("`${name_at(table, nth_name(table, i))}`")
     }
     said
 }
 
-/// Which of an enum's names stands for any other (marked `~`).
+/// Which of an enum's names stands for any other (`GIVEN`).
 fn other_of_names(table: str) -> Option<u64> {
-    if !table.contains("~") { return .None }
-    let names = base.bytes(table)
-    let i = 0u64
-    for c in names {
-        if c == ',' { i += 1 }
-        if c == '~' { return .Some(i) }
-    }
+    for i in 0..count(table) { if marks_at(table, nth_name(table, i)) & GIVEN != 0 { return .Some(i) } }
     .None
 }

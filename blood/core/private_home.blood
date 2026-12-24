@@ -30,7 +30,7 @@ priv const TOKEN_HEX: u64 = 64
 /// shell's `frame-src`, so it is one a CSP source names exactly
 /// (`frames::is_origin`: no wildcard host).
 pub fn door_ok(door: str) -> bool {
-    let .Ok(u) = try std.url.parse(door) else { return false }
+    let .Ok(u) = try base.parsed(door) else { return false }
     let loopback = (u.host is "127.0.0.1" | "localhost" | "[::1]")
     let scheme = u.scheme == "https" || (u.scheme == "http" && loopback)
     let canonical = u.href() == door || (u.path == "/" && u.href() == "$door/")
@@ -50,7 +50,7 @@ pub struct Home {
 /// The home's own origin, its door's: where its shell is, and what a
 /// page that frames it names (`frame-src`).
 pub fn Home.origin(me: Home) -> str {
-    (base.sure((try std.url.parse(me.door)), "a home's door is checked as it is read")).origin()
+    (base.sure((try base.parsed(me.door)), "a home's door is checked as it is read")).origin()
 }
 
 /// `FRAGMENT_PRIVATE_HOMES`: a JSON list of `{"npub", "door"}`, each npub
@@ -140,7 +140,7 @@ priv struct DoorAnswer {
 /// to sign in at (`signIn`). Anything else is the door's failure, said with
 /// its own words where it gave them.
 pub fn answered(door: str, status: u16, body: [u8]) -> fragment.proto.PrivateAgent fails { base.Oops } {
-    let at = std.url.parse(door) catch { _ => fail base.oops("the private home's door is not a URL") }
+    let at = base.parsed(door) catch { _ => fail base.oops("the private home's door is not a URL") }
     let said: Option<DoorAnswer> = (try shape.decode_bytes(body)).ok()
     if status != 200 {
         let why = base.first_chars((said.and_then({ move s => s.error.clone() }) ?? "no reason given"), WHY_CHARS_MAX)
@@ -155,7 +155,7 @@ pub fn answered(door: str, status: u16, body: [u8]) -> fragment.proto.PrivateAge
         return fragment.proto.PrivateAgent { url: "$invite", invited: true }
     }
     if said.sign_in is .Some(home) {
-        let to = std.url.parse(home) catch { _ => fail base.oops("the private home's sign-in is not a URL") }
+        let to = base.parsed(home) catch { _ => fail base.oops("the private home's sign-in is not a URL") }
         // an opaque origin ("null") is no other's, as Rust's `url` compares them
         if to.scheme != at.scheme || to.origin() != at.origin() || at.origin() == "null" || to.query.is_some() || to.fragment.is_some() {
             fail base.oops("the private home's sign-in is not on its door's origin")

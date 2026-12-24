@@ -7,7 +7,8 @@
                                        names its functions, for a trap's stack.
                                        --release: as `xtask build --blood` makes
                                        them, through the wasm-opt that WASM_OPT
-                                       names, and none over its budget
+                                       names and the esbuild that ESBUILD does,
+                                       and none over its budget
   into_build.py place OUT REPO         puts what OUT holds over REPO/cell/build,
                                        module for module, and marks it the
                                        release's finished build, as `cargo xtask
@@ -46,9 +47,9 @@ def files(folder):
 
 
 def build(out, modules, names, release):
-    tool = os.environ.get("WASM_OPT") if release else None
-    if release and (names or not tool):
-        sys.exit("into_build.py: --release goes without --names, and needs WASM_OPT")
+    tools = [os.environ.get("WASM_OPT"), os.environ.get("ESBUILD")] if release else []
+    if release and (names or not all(tools)):
+        sys.exit("into_build.py: --release goes without --names, and needs WASM_OPT and ESBUILD")
     for name in modules:
         root = os.path.join(BLOOD, "cell_" + name)
         if not os.path.exists(os.path.join(root, "worker.json")):
@@ -56,7 +57,7 @@ def build(out, modules, names, release):
         to = os.path.join(out, MODULES[name][0])
         os.makedirs(to, exist_ok=True)
         cmd = [sys.executable, os.path.join(BLOOD, "worker", "build.py"), root, os.path.join(root, "worker.json"), to]
-        ran = subprocess.run(cmd + (["--names"] if names else []) + (["--wasm-opt=" + tool] if release else []), cwd=BLOOD)
+        ran = subprocess.run(cmd + (["--names"] if names else []) + (["--wasm-opt=" + tools[0], "--esbuild=" + tools[1]] if release else []), cwd=BLOOD)
         if ran.returncode:
             sys.exit(ran.returncode)
         size = os.path.getsize(os.path.join(to, "index_bg.wasm"))

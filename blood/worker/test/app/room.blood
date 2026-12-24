@@ -70,6 +70,7 @@ priv fn Room.fetch(me: Room, req: worker.Request) -> worker.Response needs { wor
             worker.Response.ok("${back.line} ${all.len()} ${all[1].1.id} $gone ${storage.get<Line>("k/one")?.is_none()}")?
         }
         "raw" => me.raw()?,
+        "held" => { worker.sleep_ms(number(url, "ms", 1)); worker.Response.ok("${me.held[0]}, ${me.held[1]}")? }
         "later" => { me.state.wait_until<str>("a task's line"); worker.Response.ok("soon")? }
         "slow" => {
             // one at a time: a count read, waited on and written stays right

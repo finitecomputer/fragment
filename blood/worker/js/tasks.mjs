@@ -43,14 +43,14 @@ class Lock {
 
   take(r) {
     this.#holder = r;
-    r.locks.add(this);
+    (r.locks ??= new Set()).add(this);
   }
 
   /** Its turn, once it comes. */
   wait(a) {
     if (!this.taken) {
       this.take(a.r);
-      return Promise.resolve(0);
+      return 0;
     }
     return new Promise((resolve) => {
       const turn = { r: a.r, resolve };
@@ -62,7 +62,7 @@ class Lock {
   }
 
   release() {
-    this.#holder?.locks.delete(this);
+    this.#holder?.locks?.delete(this);
     this.#holder = null;
     let turn = this.#waiting.shift();
     while (turn?.r.over) turn = this.#waiting.shift();
@@ -78,7 +78,7 @@ class Lock {
   /** Let go before its owner is. */
   forget() {
     if (this.taken || this.#waiting.length > 0) throw new Error("a lock is forgotten while somebody holds it or waits for it");
-    this.owner?.things.delete(this);
+    this.owner?.things?.delete(this);
     this.letGo();
   }
 }
@@ -104,7 +104,7 @@ class Signal {
   wait(a) {
     if (this.#raised) {
       this.#raised = false;
-      return Promise.resolve(0);
+      return 0;
     }
     return new Promise((resolve) => {
       this.#waiting.push(resolve);
@@ -133,22 +133,22 @@ function known(all, id, what) {
   return one;
 }
 
-export function taskImports(vm) {
+export const taskImports = (function (vm) {
   const { activations } = vm;
   return {
-    w_join_wait: activations.waits("join", 0, async (a, n, cb, env) => {
+    w_join: activations.begins("join", 0, async (a, n, cb, env) => {
       const ends = [];
       for (let i = 0; i < n; i += 1) ends.push(branch(vm, a, cb, env, i).ended);
       await Promise.all(ends);
       return 0;
     }),
-    w_race_wait: activations.waits("select", 0, (a, n, cb, env) => new Promise((resolve, reject) => {
+    w_race: activations.begins("select", 0, (a, n, cb, env) => new Promise((resolve, reject) => {
       const children = [];
       let won = false;
       const win = (i) => {
         if (won) return;
         won = true;
-        for (const [k, child] of children.entries()) if (k !== i) activations.drop(child);
+        for (const [k, child] of children.entries()) if (k !== i) activations.drop(child, true);
         resolve(i);
       };
       for (let i = 0; i < n && !won; i += 1) {
@@ -159,12 +159,12 @@ export function taskImports(vm) {
         if (!child.waiting) win(i);
       }
     })),
-    w_sleep_wait: activations.waits("sleep", 0, (a, ms) => new Promise((resolve) => {
+    w_sleep: activations.begins("sleep", 0, (a, ms) => new Promise((resolve) => {
       const timer = setTimeout(resolve, Math.min(Math.max(ms, 0), TIMER_MAX_MS), 0);
       a.cancel = () => clearTimeout(timer);
     })),
     w_lock_new: () => made(vm, vm.locks, Lock),
-    w_lock_wait: activations.waits("a lock", 0, (a, id) => known(vm.locks, id, "lock").wait(a)),
+    w_lock: activations.begins("a lock", 0, (a, id) => known(vm.locks, id, "lock").wait(a)),
     w_lock_try: (id) => {
       const lock = known(vm.locks, id, "lock");
       if (lock.taken) return 0;
@@ -176,7 +176,7 @@ export function taskImports(vm) {
     w_lock_forget: (id) => known(vm.locks, id, "lock").forget(),
     w_signal_new: () => made(vm, vm.signals, Signal),
     w_signal_raise: (id) => known(vm.signals, id, "channel").raise(),
-    w_signal_wait: activations.waits("a channel", 0, (a, id) => known(vm.signals, id, "channel").wait(a)),
+    w_signal: activations.begins("a channel", 0, (a, id) => known(vm.signals, id, "channel").wait(a)),
     w_signal_keep: (id) => vm.keep(known(vm.signals, id, "channel")),
   };
-}
+});

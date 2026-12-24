@@ -1,5 +1,7 @@
-/// The reader behind `shape.Serde`. It never stops half way: a value that is
-/// not what is asked for is told (`Reader.blame`) and read as nothing (`""`,
+/// The reader behind `shape.Serde`: each of its methods asks the quick reading
+/// (shape_quick.blood), until that has quit and the text is read again, with
+/// care. The careful reading never stops half way: a value that is not what
+/// is asked for is told (`Reader.blame`) and read as nothing (`""`,
 /// 0, an empty list), and `Reader.done` fails with what was told. So a type
 /// needs no way out for each of its members, which is what made `std.Json`'s
 /// readers large.
@@ -14,15 +16,9 @@ const NOWHERE: u32 = 4_294_967_295
 /// A member that is not there stands in `slots` as this and what its table
 /// says of it: `LEFT_OUT`, `NEEDED`, `GIVEN`. (`NOWHERE` says all of it.)
 const ABSENT: u32 = 4_294_967_280
-/// The mark `=`.
-const LEFT_OUT: u32 = 1
-/// The mark `!`.
-const NEEDED: u32 = 2
-/// The mark `~`.
-const GIVEN: u32 = 4
 
 /// Lists and objects in each other serde_json does not read any more.
-const DEPTH: u64 = 128
+const DEPTH: u32 = 128
 
 @derive(Copy, Eq)
 enum Kind {
@@ -42,11 +38,12 @@ enum Kind {
 
 struct Frame {
     kind: Kind,
-    /// The members' names (`Names`), as `Reader.open` was given them.
-    table: str,
-    /// The names of an object that are somebody else's: of the struct this
-    /// one is flattened into, or the tag's.
-    theirs: str,
+    /// Whether nothing around it is a list or an object.
+    outermost: bool,
+    /// Of a variant: whether what it holds stands beside its tag.
+    beside: bool,
+    /// How many lists and objects it is in, with it.
+    depth: u32,
     /// The value itself.
     node: u32,
     /// The next member's place in `slots`, or the next item's node.
@@ -55,10 +52,11 @@ struct Frame {
     end: u32,
     /// Where they begin in `slots`.
     first: u32,
-    /// Whether nothing around it is a list or an object.
-    outermost: bool,
-    /// How many lists and objects it is in, with it.
-    depth: u64,
+    /// The members' names (`Names`), as `Reader.open` was given them. Of a
+    /// variant `beside` its tag, the name of what it holds. Of any other, the
+    /// names of the object that are somebody else's: of the struct it is
+    /// flattened into, or the tag's.
+    table: str,
 }
 
 /// serde keeps some values whole before it reads them (a tagged enum's, a
@@ -84,11 +82,17 @@ struct Fault {
 
 pub struct Reader {
     priv text: str,
+    /// Whether the quick reading (shape_quick.blood) has quit, and this is the
+    /// one with care: all that follows is of this one.
+    priv careful: bool,
+    priv quick: Quick,
+    priv nodes: Nodes,
+    /// What is read from, and what that stands in.
+    priv now: Frame,
+    priv around: Vec<Frame>,
+    priv slots: Vec<u32>,
     /// Bytes that are no UTF-8 (`decode_bytes`), which stand in `text` as `?`.
     priv bad: Vec<u32>,
-    priv nodes: Nodes,
-    priv frames: Vec<Frame>,
-    priv slots: Vec<u32>,
     priv fault: Option<Fault>,
     priv kept: Kept,
     /// The value read last, `NOWHERE` where there was none to read.
@@ -97,59 +101,62 @@ pub struct Reader {
     priv again: bool,
     /// The enum read next is an identifier, a text alone (`js.Tag`).
     priv named: bool,
-    /// A null at this place in `slots` is a value once (the mark `~`).
-    priv null_is: Option<u32>,
+    /// The null at this node is a value once (`GIVEN`).
+    priv null_is: u32,
     /// It is read from a `Value`: no line is said.
     priv lineless: bool,
-    /// It was written here, not read: serde_json's own key (`OWN_KEY`) is one
-    /// like any other in it.
-    priv plain: bool,
 }
 
 @inline(never)
-fn Reader.of(text: str) -> Reader {
-    assert text.len() < ABSENT.to_u64()
-    let nodes = scan(text)
-    let fault = match nodes.stop {
-        .Some(s) => Option.Some(Fault { seen: s.seen << 32 | (if s.peeked { NOWHERE.to_u64() } else { 0 }), says: s.says.clone(), place: .Some(s.place) }),
-        .None => Option.None<Fault>,
+fn Reader.of(move text: str, lineless: bool) -> Reader {
+    assert text.len() < LONGEST_TEXT
+    let top = Frame { kind: .Top, outermost: true, beside: false, depth: 0, node: 0, next: 0, end: 0, first: 0, table: "" }
+    let quick = Quick.of(base.bytes(text), lineless)
+    Reader { text, careful: false, quick, nodes: Nodes { all: [], stop: .None, deepest: 0, odd: false }, now: top, around: [], slots: [], bad: [], fault: .None, kept: Kept { until: 0, node: 0, within: false, outermost: false }, last: 0, again: false, named: false, null_is: NOWHERE, lineless }
+}
+
+/// From here on the text is read with care, from its start.
+@inline(never)
+fn Reader.take_care(mut r: Reader) {
+    r.careful = true
+    r.nodes = scan(base.bytes(r.text))
+    if r.nodes.stop is .Some(s) { r.fault = .Some(Fault { seen: s.seen << 32 | (if s.peeked { NOWHERE.to_u64() } else { 0 }), says: "${s.says}", place: .Some(s.place) }) }
+    r.now.end = if r.nodes.all.is_empty() { 0 } else { 1 }
+}
+
+/// Whether what was read is what the text says. If not, it is read once more;
+/// it fails if the text is refused.
+@inline(never)
+fn Reader.is_settled_at_end(mut r: Reader) -> bool fails { std.json.Bad } {
+    if r.careful {
+        r.done()?
+        return true
     }
-    let top = Frame { kind: .Top, table: "", theirs: "", node: 0, next: 0, end: 1, first: 0, outermost: true, depth: 0 }
-    // a clone of a view is that view, and what is read would hold it
-    Reader { text: "$text", bad: [], nodes, frames: [top], slots: [], fault, kept: Kept { until: 0, node: 0, within: false, outermost: false }, last: 0, again: false, named: false, null_is: .None, lineless: false, plain: false }
+    if r.quick.is_done(base.bytes(r.text)) { return true }
+    r.take_care()
+    false
 }
 
+/// Of a copy of `text`.
 @inline(never)
-fn Reader.of_value(v: std.json.Value) -> Reader {
-    let r = Reader.of_own(v.encode())
-    r.plain = false
-    r
-}
+fn Reader.of_str(text: str) -> Reader { Reader.of(text.clone(), false) }
 
-/// Of a text that was written here: a double in it is the one it was.
-@inline(never)
-fn Reader.of_own(text: str) -> Reader {
-    let r = Reader.of(text)
-    r.lineless = true
-    r.plain = true
-    r
-}
-
-/// `from_slice`: a text whose bytes may be no UTF-8, which is refused only
-/// where it is read. (Outside of a text `?` is as wrong as they are.)
+/// `from_slice`. Bytes that are no UTF-8 are refused only where they are
+/// read: `?` stands for them until then. (Outside of a text it is as wrong as
+/// they are.)
 @inline(never)
 fn Reader.of_bytes(bytes: [u8]) -> Reader {
-    if (try std.text.from_utf8_slice(bytes)) is .Ok(text) { return Reader.of(text) }
-    let all = bytes.to_vec()
-    let bad: Vec<u32> = []
+    if (try std.bytes.to_str(bytes)) is .Ok(text) { return Reader.of(move text, false) }
+    let (all, bad): (Vec<u8>, Vec<u32>) = (bytes.to_vec(), [])
     let from = 0u64
     while base.utf8_bad(all[from..all.len()]) is .Some((at, _)) {
         all[from + at] = '?'
         from += at
         bad.push(from.to_u32())
     }
-    let r = Reader.of(std.text.from_utf8_slice(all) catch { _ => "" })
+    let r = Reader.of(std.bytes.to_str(all) catch { _ => "" }, false)
     r.bad = bad
+    r.take_care()
     r
 }
 
@@ -157,8 +164,8 @@ fn Reader.of_bytes(bytes: [u8]) -> Reader {
 @inline(never)
 fn Reader.done(r: Reader) fails { std.json.Bad } {
     let .Some(f) = r.fault else { return }
-    let .Some(place) = f.place else { fail js.refused(0, f.says) }
-    if r.lineless { fail js.refused(place, f.says) }
+    let .Some(place) = f.place else { fail js.refused(0, "${f.says}") }
+    if r.lineless { fail js.refused(place, "${f.says}") }
     let b = base.bytes(r.text)
     let place = if place > b.len() { b.len() } else { place }
     fail js.refused(place, "${f.says}${line_of(b[0..place])}")
@@ -190,15 +197,15 @@ fn Reader.order(r: Reader, seen: u64) -> u64 {
 
 /// `place` is what serde_json counts the line and column to.
 @inline(never)
-fn Reader.blame(mut r: Reader, seen: u64, place: Option<u64>, says: str) {
+fn Reader.blame(mut r: Reader, seen: u64, place: Option<u64>, move says: str) {
     let k = r.kept
     let place = if k.until == 0 { place } else if k.within { Option.Some(r.end_of(k.node)) } else { r.after(k.node, k.outermost) }
-    r.fault = .Some(Fault { seen: r.order(seen), says: says.clone(), place })
+    r.fault = .Some(Fault { seen: r.order(seen), says, place })
 }
 
 /// Tells a fault whose words say their own line, or need none.
 @inline(never)
-fn Reader.tell(mut r: Reader, seen: u64, says: str) { r.fault = .Some(Fault { seen: r.order(seen), says: says.clone(), place: .None }) }
+fn Reader.tell(mut r: Reader, seen: u64, move says: str) { r.fault = .Some(Fault { seen: r.order(seen), says, place: .None }) }
 
 /// Where serde_json is when a refusal without a line reaches what `node` is
 /// in: past the blanks after it, and past the end of that list or object.
@@ -223,30 +230,53 @@ fn Reader.is_odd(r: Reader) -> bool { r.nodes.odd || !r.bad.is_empty() }
 /// serde says some things in other words then.
 fn Reader.is_settled(r: Reader) -> bool { r.lineless || r.kept.until > 0 }
 
-fn Reader.start_of(r: Reader, node: u32) -> u64 { r.nodes.at[node.to_u64()].to_u64() }
+fn Reader.start_of(r: Reader, node: u32) -> u64 { starts(r.nodes.all[node.to_u64()]) }
 
-fn Reader.end_of(r: Reader, node: u32) -> u64 { value_end(base.bytes(r.text), r.start_of(node)) }
+/// Where a value ends: past the text, if it does not.
+@inline(never)
+fn Reader.end_of(r: Reader, node: u32) -> u64 {
+    let it = r.nodes.all[node.to_u64()]
+    if it & WIDE == 0 { high(it) } else { starts(r.nodes.all[high(it)]) + 1 }
+}
+
+/// The node after a value and all that is in it.
+fn Reader.past(r: Reader, node: u32) -> u32 {
+    let it = r.nodes.all[node.to_u64()]
+    if it & WIDE == 0 { node + 1 } else { high(it).to_u32() + 1 }
+}
+
+/// The node that ends a list or an object: none of its items'.
+fn Reader.last_of(r: Reader, node: u32) -> u32 { high(r.nodes.all[node.to_u64()]).to_u32() }
+
+/// The byte a value starts with.
+fn Reader.byte_of(r: Reader, node: u32) -> u8 { base.bytes(r.text)[r.start_of(node)] }
+
+/// How many frames there are.
+fn Reader.height(r: Reader) -> u64 { r.around.len() + 1 }
 
 /// What the value that was read last is refused with, in words of one's own:
 /// `Error::custom` of a type that is made from another.
 @inline(never)
-pub fn Reader.refuse(mut r: Reader, says: str) {
-    let f = r.frames[r.frames.len() - 1]
-    if f.kind is .Gone || r.nodes.at.is_empty() || r.last == NOWHERE { return }
+pub fn Reader.refuse(mut r: Reader, move says: str) {
+    if !r.careful {
+        let _ = r.quick.quit()
+        return
+    }
+    if r.now.kind is .Gone || r.last == NOWHERE || r.nodes.all.is_empty() { return }
     let seen = r.end_of(r.last)
-    if r.first(seen) { r.blame(seen, r.after(r.last, f.outermost), says) }
+    if r.first(seen) { r.blame(seen, r.after(r.last, r.now.outermost), says) }
 }
 
 /// Whether what was read so far was all as it should be. (A type that checks
 /// more of its value asks first: what is wrong may be the value of nothing.)
-pub fn Reader.is_well(r: Reader) -> bool { r.fault is .None && !(r.frames[r.frames.len() - 1].kind is .Gone) }
+pub fn Reader.is_well(r: Reader) -> bool { if !r.careful { !r.quick.lost && !(r.quick.now.way is .Nothing) } else { r.fault is .None && !(r.now.kind is .Gone) } }
 
 /// The value at `node` is none of what is wanted: `invalid type`.
 @inline(never)
 fn Reader.wrong(mut r: Reader, node: u32, expected: str) {
     let at = r.start_of(node)
     if !r.first(at) { return }
-    let c = r.text.byte(at)
+    let c = base.bytes(r.text)[at]
     let seen = if c == '{' || c == '[' { at } else { r.end_of(node) }
     if !r.first(seen) { return }
     let what = match c {
@@ -260,10 +290,10 @@ fn Reader.wrong(mut r: Reader, node: u32, expected: str) {
         'n' => "null",
         't' => "boolean `true`",
         'f' => "boolean `false`",
-        _ => match r.number(node) {
-            .Some(n) => n.named(),
-            .None => return, // past a double
-        },
+        _ => {
+            let .Some(n) = r.number(node) else { return } // past a double
+            n.named()
+        }
     }
     r.blame(seen, .Some(seen), "invalid type: $what, expected $expected")
 }
@@ -272,65 +302,65 @@ fn Reader.wrong(mut r: Reader, node: u32, expected: str) {
 
 /// The next member's or item's node; `NOWHERE` where it is not there, which
 /// is told if it has to be.
-@inline(never)
 fn Reader.take(mut r: Reader) -> u32 {
-    let last = r.frames.len() - 1
-    r.null_is = .None
-    r.last = NOWHERE
-    match r.frames[last].kind {
-        .Gone => return NOWHERE,
+    let node = r.now.next
+    match r.now.kind {
         .Names => {
-            let place = r.frames[last].next
-            r.frames[last].next = place + 1
-            let node = r.slots[place.to_u64()]
-            if node >= ABSENT {
-                if node & LEFT_OUT == 0 { r.lacks(place) }
-                return NOWHERE
-            }
-            r.last = node
-            node
+            r.now.next = node + 1
+            let held = r.slots[node.to_u64()]
+            if held >= ABSENT { return r.nothing(node, held) }
+            r.last = held
+            held
         }
         .Top | .Items | .Held => {
-            let node = r.frames[last].next
-            if node >= r.frames[last].end || node.to_u64() >= r.nodes.at.len() { return NOWHERE }
-            r.frames[last].next = r.nodes.next[node.to_u64()]
+            if node >= r.now.end { return r.nothing(node, NOWHERE) }
+            r.now.next = r.past(node)
             r.last = node
             node
         }
+        .Gone => r.nothing(node, NOWHERE),
     }
+}
+
+/// What `take` answers of a member that is not there, at `place` in `slots`.
+@inline(never)
+fn Reader.nothing(mut r: Reader, place: u32, held: u32) -> u32 {
+    r.last = NOWHERE
+    if r.now.kind is .Names && held & LEFT_OUT.to_u32() == 0 { r.lacks(place) }
+    NOWHERE
 }
 
 /// `missing field`.
 @inline(never)
 fn Reader.lacks(mut r: Reader, place: u32) {
-    let f = r.frames[r.frames.len() - 1]
-    let i = (place - f.first).to_u64()
-    let (name, _) = member(f.table, i)
-    let list = r.text.byte(r.start_of(f.node)) == '['
-    let seen = r.end_of(f.node)
+    let i = (place - r.now.first).to_u64()
+    let node = r.now.node
+    let list = r.byte_of(node) == '['
+    let seen = r.end_of(node)
     if !r.first(seen) { return }
-    r.blame(seen, .Some(seen), if list { "invalid length $i, expected ${length(f.table)}" } else { "missing field `$name`" })
+    let says = if list { "invalid length $i, expected ${length(r.now.table)}" } else { "missing field `${name_at(r.now.table, nth_name(r.now.table, i))}`" }
+    r.blame(seen, .Some(seen), says)
 }
 
 /// Whether the next value is not there or null, which is then passed.
 @inline(never)
 pub fn Reader.is_none(mut r: Reader) -> bool {
-    let f = r.frames[r.frames.len() - 1]
-    if f.kind is .Gone { return true }
-    if r.again { return false }
-    let node = if !(f.kind is .Names) { f.next } else { r.slots[f.next.to_u64()] }
-    if f.kind is .Names && node >= ABSENT {
-        // `deserialize_with` and no `default`: it is there even where it is
-        // null. In a list all are there but for those with `default`.
-        if node & NEEDED != 0 || node & (GIVEN | LEFT_OUT) == 0 && r.text.byte(r.start_of(f.node)) == '[' { let _ = r.take() } else { r.skip() }
-        return true
+    if !r.careful { return r.quick.is_none(base.bytes(r.text)) }
+    if r.again { return r.now.kind is .Gone }
+    let (next, node) = (r.now.next, r.now.next)
+    match r.now.kind {
+        .Gone => return true,
+        .Names => {
+            node = r.slots[next.to_u64()]
+            if node >= ABSENT { return r.is_left_out(node) }
+        }
+        .Held => if node >= r.now.end { return true },
+        .Top | .Items => if node >= r.now.end { return false },
     }
-    if f.kind is .Held && node >= f.end { return true }
-    if node.to_u64() >= r.nodes.at.len() || r.text.byte(r.start_of(node)) != 'n' { return false }
-    if f.kind is .Names && !(r.null_is == .Some(f.next)) {
-        let (_, says) = member(f.table, (f.next - f.first).to_u64())
-        if says.contains("~") {
-            r.null_is = .Some(f.next)
+    if r.byte_of(node) != 'n' { return false }
+    if r.now.kind is .Names && r.null_is != node {
+        if marks_at(r.now.table, nth_name(r.now.table, (next - r.now.first).to_u64())) & GIVEN != 0 {
+            r.null_is = node
             return false
         }
     }
@@ -338,277 +368,297 @@ pub fn Reader.is_none(mut r: Reader) -> bool {
     true
 }
 
-/// Passes a member that is not there without a word.
-fn Reader.skip(mut r: Reader) {
-    let last = r.frames.len() - 1
-    r.frames[last].next += 1
+/// `is_none` of a member that is not there: `marks` is what its place holds.
+fn Reader.is_left_out(mut r: Reader, marks: u32) -> bool {
+    // `deserialize_with` and no `default`: it is there even where it is
+    // null. In a list all are there but for those with `default`.
+    if marks & NEEDED.to_u32() != 0 || marks & (GIVEN | LEFT_OUT).to_u32() == 0 && r.byte_of(r.now.node) == '[' { let _ = r.take() } else { r.now.next += 1 }
+    true
 }
 
 /// Whether the next member is not there, which is then passed: its default
 /// is for the caller to make.
 @inline(never)
 pub fn Reader.is_absent(mut r: Reader) -> bool {
-    let f = r.frames[r.frames.len() - 1]
-    if f.kind is .Gone { return true }
-    if !(f.kind is .Names) || r.slots[f.next.to_u64()] < ABSENT { return false }
-    r.skip()
+    if !r.careful { return !r.quick.has(base.bytes(r.text)) }
+    if r.now.kind is .Gone { return true }
+    if !(r.now.kind is .Names) || r.slots[r.now.next.to_u64()] < ABSENT { return false }
+    r.now.next += 1
     true
 }
 
 /// The next value is made of this same object's members, less those of the
 /// struct that is being read: `flatten`.
 @inline(never)
-pub fn Reader.flat(mut r: Reader) { r.again = true }
+pub fn Reader.flat(mut r: Reader) { if r.careful { r.again = true } else { r.quick.again = true } }
 
-/// The next value's node, whose it is besides, and whether it is this object
-/// once more.
+/// The next value's node, and the names in it that are somebody else's: the
+/// next value is this object once more, or what a tag told apart.
+@inline
 fn Reader.whole(mut r: Reader) -> (u32, str) {
-    let f = r.frames[r.frames.len() - 1]
-    if f.kind is .Gone {
-        r.again = false
-        return (NOWHERE, "")
-    }
-    if r.again {
-        r.again = false
-        r.keep(f.node, true)
-        r.last = f.node
-        return (f.node, f.table.clone())
-    }
-    let theirs = f.theirs.clone()
-    let held = f.kind is .Held
-    (r.take(), if held { theirs } else { "" })
+    if r.again || r.now.kind is .Held { r.shared() } else { (r.take(), "") }
+}
+
+@inline(never)
+fn Reader.shared(mut r: Reader) -> (u32, str) {
+    let again = r.again
+    r.again = false
+    if r.now.kind is .Gone { return (r.take(), "") }
+    let theirs = if r.now.beside { "" } else { r.now.table.clone() }
+    if !again { return (r.take(), theirs) }
+    r.keep(r.now.node, true)
+    r.last = r.now.node
+    (r.now.node, theirs)
 }
 
 /// From here to the end of the next frame, what is told is told of `node`.
 fn Reader.keep(mut r: Reader, node: u32, within: bool) {
     if r.kept.until > 0 { return }
-    r.kept = Kept { until: r.frames.len() + 1, node, within, outermost: r.frames[r.frames.len() - 1].outermost }
+    r.kept = Kept { until: r.height() + 1, node, within, outermost: r.now.outermost }
 }
 
 /// Before `node` is kept: all in it is read then, so what is wrong in a part
 /// that nobody asks for counts too.
 @inline(never)
-fn Reader.check_kept(mut r: Reader, node: u32, depth: u64) {
+fn Reader.check_kept(mut r: Reader, node: u32, depth: u32) {
     if r.kept.until > 0 { return }
-    if r.nodes.deepest >= DEPTH { r.too_deep(node, depth) }
+    if r.nodes.deepest >= DEPTH.to_u64() { r.too_deep(node, depth) }
     if !r.is_odd() { return }
-    for i in node..r.nodes.next[node.to_u64()] {
-        let c = r.text.byte(r.start_of(i))
-        if c == '"' { let _ = r.words(i) } else if c == '-' || c >= '0' && c <= '9' { let _ = r.number(i) }
-    }
+    for i in node..r.past(node) { r.check(i) }
 }
 
-fn Reader.too_deep(mut r: Reader, node: u32, depth: u64) {
-    let i = node.to_u64()
-    let c = r.text.byte(r.start_of(node))
-    if c != '{' && c != '[' { return }
+/// Reads a text or a number for what is wrong in it.
+fn Reader.check(mut r: Reader, node: u32) {
+    let at = r.start_of(node)
+    if at >= r.text.len() { return } // the end of what was cut off
+    let c = base.bytes(r.text)[at]
+    if c == '"' { let _ = r.words(node) } else if c == '-' || is_digit(c) { let _ = r.number(node) }
+}
+
+fn Reader.too_deep(mut r: Reader, node: u32, depth: u32) {
+    if r.nodes.all[node.to_u64()] & WIDE == 0 { return }
     if depth + 1 >= DEPTH {
         let at = r.start_of(node)
         if r.fault is .None || r.first(at) { r.fault = .Some(Fault { seen: at << 32, says: "recursion limit exceeded", place: .Some(at + 1) }) }
         return
     }
-    let inner = (i + 1).to_u32()
-    while inner < r.nodes.next[i] {
+    let (inner, end) = (node + 1, r.last_of(node))
+    while inner < end {
         r.too_deep(inner, depth + 1)
-        inner = r.nodes.next[inner.to_u64()]
+        inner = r.past(inner)
     }
 }
 
 // Lists and objects
 
-fn Reader.push(mut r: Reader, move f: Frame) { r.frames.push(f) }
+/// What comes next is read from this.
+fn Reader.push(mut r: Reader, move f: Frame) { r.around.push(std.mem.replace(mut r.now, f)) }
 
 /// All in the next frame is nothing.
+@inline(never)
 fn Reader.gone(mut r: Reader) {
-    r.push(Frame { kind: .Gone, table: "", theirs: "", node: 0, next: 0, end: 0, first: 0, outermost: false, depth: 0 })
+    r.push(Frame { kind: .Gone, outermost: false, beside: false, depth: 0, node: 0, next: 0, end: 0, first: 0, table: "" })
 }
 
 /// Whether one more list or object may stand in these: serde_json's
 /// recursion limit.
 fn Reader.is_deep(mut r: Reader, node: u32) -> bool {
-    if r.is_settled() || r.frames[r.frames.len() - 1].depth + 1 < DEPTH { return false }
+    if r.now.depth + 1 < DEPTH || r.is_settled() { return false }
     let at = r.start_of(node)
     if r.first(at) { r.blame(at, .Some(at + 1), "recursion limit exceeded") }
     true
 }
 
-/// Reads a struct: `Name:a,b?,c=`. Its members are read next, all of them in
-/// this order, and then `close`.
-///
-/// What may follow the `Name`: `^`, no member of another name may be there
-/// (`deny_unknown_fields`); `*`, another struct is flattened into it. What
-/// may follow a member's name: `=`, it is nothing where it is left out
-/// (`default`); `!`, it must be there though it is an `Option`; `~`, a null
-/// is a value of it, not its absence; `?`, only the writer's.
+/// Reads a struct, by the table of its members (shape_table.blood). They are
+/// read next, all of them in this order, and then `close`.
 @inline(never)
 pub fn Reader.open(mut r: Reader, table: str) {
-    let f = r.frames[r.frames.len() - 1]
-    let beside = f.kind is .Held && !f.table.is_empty()
+    if !r.careful {
+        r.quick.open(base.bytes(r.text), table)
+        return
+    }
+    let beside = r.now.kind is .Held && r.now.beside
     let (node, theirs) = r.whole()
     if node == NOWHERE {
         r.gone()
         return
     }
-    let c = r.text.byte(r.start_of(node))
+    let list = r.byte_of(node) != '{'
+    if list && !r.may_line_up(node, table, theirs, beside) || r.is_deep(node) {
+        r.gone()
+        return
+    }
+    let first = r.slots.len().to_u32()
+    if list { r.line_up(node, table, !theirs.is_empty()) } else { r.sort_out(node, table, theirs) }
+    let depth = r.now.depth + 1
+    r.push(Frame { kind: .Names, outermost: false, beside: false, depth, node, next: first, end: r.slots.len().to_u32(), first, table: table.clone() })
+}
+
+/// Whether a list may stand for this struct; what is no list may not.
+@inline(never)
+fn Reader.may_line_up(mut r: Reader, node: u32, table: str, theirs: str, beside: bool) -> bool {
     let of = base.bytes(table)
-    let head = names_from(of)
-    let loose = of[head - 2] == '*'
+    let loose = of[head_of(of) - 1] == '*'
     // a `Value`'s variant is no list, nor is one beside its tag
     let held = theirs.is_empty() && bare_name(table).contains(".")
     let named = held && !beside && r.is_settled()
-    if c != '{' && (c != '[' || loose || held && beside || named && r.kept.until == 0) {
-        r.wrong(node, if named { "struct variant" } else { title(table) })
-        r.gone()
-        return
-    }
-    if r.is_deep(node) {
-        r.gone()
-        return
-    }
-    let from = r.slots.len()
-    let n = r.unfilled(of, head)
-    if c == '{' { r.sort_out(node, table, head, theirs, from) } else { r.line_up(node, if theirs.is_empty() { node + 1 } else { r.nodes.next[(node + 1).to_u64()] }, from, n) }
-    let depth = r.frames[r.frames.len() - 1].depth + 1
-    r.push(Frame { kind: .Names, table: table.clone(), theirs: "", node, next: from.to_u32(), end: (from + n).to_u32(), first: from.to_u32(), outermost: false, depth })
+    if r.byte_of(node) == '[' && !loose && !(held && beside) && !(named && r.kept.until == 0) { return true }
+    r.wrong(node, if named { "struct variant" } else { title(table) })
+    false
 }
 
-/// A place in `slots` for each of the names from `head` on, all of them
-/// absent yet; how many there are.
-fn Reader.unfilled(mut r: Reader, names: [u8], head: u64) -> u64 {
-    if head == names.len { return 0 }
-    let (n, slot) = (1u64, ABSENT)
-    for i in head..names.len {
-        match names[i] {
-            ',' => {
-                r.slots.push(slot)
-                n += 1
-                slot = ABSENT
-            }
-            '=' => slot = slot | LEFT_OUT,
-            '!' => slot = slot | NEEDED,
-            '~' => slot = slot | GIVEN,
-            _ => {}
-        }
+/// A place in `slots` for each of the names from `at` on, all of them absent
+/// yet.
+fn Reader.unfilled(mut r: Reader, names: [u8], from: u64) {
+    let at = from
+    while at < names.len() {
+        r.slots.push(ABSENT | (names[at + 1] & MARKS).to_u32())
+        at = past_name(names, at)
     }
-    r.slots.push(slot)
-    n
 }
 
 /// Each of an object's members to its place.
-fn Reader.sort_out(mut r: Reader, node: u32, table: str, head: u64, theirs: str, from: u64) {
+fn Reader.sort_out(mut r: Reader, node: u32, table: str, theirs: str) {
     let names = base.bytes(table)
-    let closed = names[head - 2] == '^'
-    // members mostly come in their struct's order
-    let (guess, guessed) = (head, 0u64)
-    let (key, end) = (node + 1, r.nodes.next[node.to_u64()])
-    let odd = r.is_odd()
-    let loose = names[head - 2] == '*'
-    let depth = r.frames[r.frames.len() - 1].depth + 1
+    let head = head_of(names)
+    let first = r.slots.len()
+    r.unfilled(names, head)
+    let special = names[head - 1] == '*' || !theirs.is_empty() || r.is_odd()
+    // members mostly come in their struct's order: the name after the last
+    // one found is tried first
+    let (at, i) = (head, 0u64)
+    let (key, end) = (node + 1, r.last_of(node))
     while key < end {
-        if odd { let _ = r.words(key) }
-        let it = if r.is_theirs(key, theirs) { Option.None<u64> } else { r.which(key, names, head, mut guess, mut guessed) }
-        match it {
-            .Some(i) => {
-                let place = from + i
-                if r.slots[place] >= ABSENT { r.slots[place] = if (key + 1).to_u64() < r.nodes.at.len() { key + 1 } else { NOWHERE } } else {
-                    let (name, _) = member(table, i)
-                    r.at_key(key, "duplicate field `$name`")
-                }
-            }
-            .None => if loose {
-                // kept for whoever is flattened into it
-                if (key + 1).to_u64() < r.nodes.at.len() { r.check_kept(key + 1, depth) }
-            } else if closed && !r.is_theirs(key, theirs) {
-                let name = r.words(key)
-                r.at_key(key, "unknown field `$name`, ${expected_of(table, "fields")}")
-            }
-        }
-        if (key + 1).to_u64() >= r.nodes.at.len() { return }
-        key = r.nodes.next[(key + 1).to_u64()]
+        let held = if key + 1 < end { key + 1 } else { NOWHERE }
+        if special && r.is_special(key, held, table, theirs) {} else if r.which(key, names, mut at, mut i) {
+            if r.slots[first + i] < ABSENT { r.at_key(key, "duplicate field `${name_at(table, at)}`") } else { r.slots[first + i] = held }
+            at = past_name(names, at)
+            i += 1
+        } else { r.is_unknown(key, held, table) }
+        if held == NOWHERE { return }
+        key = r.past(held)
     }
 }
 
-/// A refusal of a key, seen once the key was read.
+/// What a key needs before it is looked for, where the object is not a
+/// struct's alone; whether it is somebody else's.
 @inline(never)
-fn Reader.at_key(mut r: Reader, key: u32, says: str) {
-    let end = r.end_of(key)
-    if r.first(end) { r.blame(end, .Some(past_blanks(base.bytes(r.text), end)), says) }
+fn Reader.is_special(mut r: Reader, key: u32, held: u32, table: str, theirs: str) -> bool {
+    if r.is_odd() { let _ = r.words(key) }
+    if !r.is_theirs(key, theirs) { return false }
+    r.is_loose(held, table)
+    true
+}
+
+/// A value no member is for is kept for whoever is flattened into it, if
+/// anybody is.
+fn Reader.is_loose(mut r: Reader, held: u32, table: str) -> bool {
+    let names = base.bytes(table)
+    if names[head_of(names) - 1] != '*' { return false }
+    if held != NOWHERE { r.check_kept(held, r.now.depth + 1) }
+    true
+}
+
+/// A key that is none of the names.
+@inline(never)
+fn Reader.is_unknown(mut r: Reader, key: u32, held: u32, table: str) {
+    let names = base.bytes(table)
+    if r.is_loose(held, table) || names[head_of(names) - 1] != '^' { return }
+    let name = r.words(key)
+    r.at_key(key, "unknown field `$name`, ${expected_of(table, "fields")}")
+}
+
+/// Which of the names a key is, from `at`, the `i`th, on, and then from the
+/// first; there `at` and `i` are left.
+fn Reader.which(r: Reader, key: u32, names: [u8], mut at: u64, mut i: u64) -> bool {
+    let it = r.nodes.all[key.to_u64()]
+    if it & BENT != 0 { return r.escaped(key, names, mut at, mut i) }
+    let from = starts(it) + 1
+    find(names, base.bytes(r.text)[from..high(it) - 1], mut at, mut i)
+}
+
+fn find(names: [u8], key: [u8], mut at: u64, mut i: u64) -> bool {
+    let (to, n) = (at, i)
+    while to < names.len() {
+        if is_name(names, to, key) {
+            at = to
+            i = n
+            return true
+        }
+        to = past_name(names, to)
+        n += 1
+    }
+    to = head_of(names)
+    n = 0
+    while to < at {
+        if is_name(names, to, key) {
+            at = to
+            i = n
+            return true
+        }
+        to = past_name(names, to)
+        n += 1
+    }
+    false
+}
+
+/// `which`, for a key that is written with escapes.
+@inline(never)
+fn Reader.escaped(r: Reader, key: u32, names: [u8], mut at: u64, mut i: u64) -> bool {
+    let from = r.start_of(key)
+    let name = std.json.get_str(base.bytes(r.text), mut from) catch { _ => return false }
+    find(names, base.bytes(name), mut at, mut i)
 }
 
 /// Whether a key is one of the names of somebody else.
 fn Reader.is_theirs(r: Reader, key: u32, theirs: str) -> bool {
     if theirs.is_empty() { return false }
-    let of = base.bytes(theirs)
-    let head = names_from(of)
-    let (guess, guessed) = (head, 0u64)
-    r.which(key, of, head, mut guess, mut guessed).is_some()
+    let names = base.bytes(theirs)
+    let (at, i) = (head_of(names), 0u64)
+    r.which(key, names, mut at, mut i)
 }
 
-/// Which of the names from `head` on a key is; `guess` and `guessed` are
-/// where the name after the last one found stands, tried first.
-fn Reader.which(r: Reader, key: u32, names: [u8], head: u64, mut guess: u64, mut guessed: u64) -> Option<u64> {
-    let b = base.bytes(r.text)
-    let from = r.start_of(key) + 1
-    let (at, i) = (guess, guessed)
-    for round in 0u64..2 {
-        while at < names.len {
-            if is_name(b, from, names, mut at) {
-                guess = at
-                guessed = i + 1
-                return .Some(i)
-            }
-            i += 1
+/// Whether `key` is the name at `at`.
+fn is_name(names: [u8], at: u64, key: [u8]) -> bool {
+    names[at].to_u64() == key.len() && same(names[at + 2..at + 2 + key.len()], key)
+}
+
+/// Whether two texts of the same length are the same.
+fn same(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n >= 8 {
+        let i = 0u64
+        while i + 8 < n {
+            if std.bytes.load_u64_le(a, i) != std.bytes.load_u64_le(b, i) { return false }
+            i += 8
         }
-        if round == 0 {
-            if guess == head { break }
-            at = head
-            i = 0
-        }
+        return std.bytes.load_u64_le(a, n - 8) == std.bytes.load_u64_le(b, n - 8)
     }
-    r.escaped(key, names, head)
+    if n >= 4 { return std.bytes.load_u32_le(a, 0) == std.bytes.load_u32_le(b, 0) && std.bytes.load_u32_le(a, n - 4) == std.bytes.load_u32_le(b, n - 4) }
+    for i in 0..n { if a[i] != b[i] { return false } }
+    true
 }
 
-/// Whether the key whose text starts at `from` is the name at `at`, which
-/// moves on to the next name.
-fn is_name(b: [u8], from: u64, names: [u8], mut at: u64) -> bool {
-    let i = from
-    while at < names.len && i < b.len && names[at] == b[i] && names[at] != ',' && !is_mark(names[at]) {
-        at += 1
-        i += 1
-    }
-    let same = i < b.len && b[i] == '"' && (at >= names.len || names[at] == ',' || is_mark(names[at]))
-    while at < names.len && names[at] != ',' { at += 1 }
-    at += 1
-    same
+/// A refusal of a key, seen once the key was read.
+@inline(never)
+fn Reader.at_key(mut r: Reader, key: u32, move says: str) {
+    let end = r.end_of(key)
+    if r.first(end) { r.blame(end, .Some(past_blanks(base.bytes(r.text), end)), says) }
 }
 
-fn is_mark(c: u8) -> bool { c == '?' || c == '=' || c == '!' || c == '~' }
-
-/// `which`, for a key that is written with escapes.
-fn Reader.escaped(r: Reader, key: u32, names: [u8], head: u64) -> Option<u64> {
-    let b = base.bytes(r.text)
-    let from = r.start_of(key)
-    if from >= b.len() { return .None }
-    let at = std.json.find_escape(b, from + 1)
-    if at >= b.len() || b[at] != '\\' { return .None }
-    let it = from
-    let name = std.json.get_str(b, mut it) catch { _ => return .None }
-    let whole = "$name\""
-    let (at, i) = (head, 0u64)
-    while at < names.len {
-        if is_name(base.bytes(whole), 0, names, mut at) { return .Some(i) }
-        i += 1
-    }
-    .None
-}
-
-/// A list for a struct: its members in their order.
-fn Reader.line_up(mut r: Reader, node: u32, first: u32, from: u64, n: u64) {
-    let (item, end) = (first, r.nodes.next[node.to_u64()])
+/// A list for a struct: its members in their order. `among`, the first item
+/// is the tag that told the struct apart.
+fn Reader.line_up(mut r: Reader, node: u32, table: str, among: bool) {
+    let names = base.bytes(table)
+    let from = r.slots.len()
+    r.unfilled(names, head_of(names))
+    let n = r.slots.len() - from
+    let first = if among { r.past(node + 1) } else { node + 1 }
+    let (item, end) = (first, r.last_of(node))
     for i in 0..n {
         if item >= end { return }
         r.slots[from + i] = item
-        item = r.nodes.next[item.to_u64()]
+        item = r.past(item)
     }
     if item < end { r.too_many(node, first, item, n) }
 }
@@ -623,9 +673,9 @@ fn Reader.too_many(mut r: Reader, node: u32, first: u32, item: u32, n: u64) {
         return
     }
     let (all, i) = (0u64, first)
-    while i < r.nodes.next[node.to_u64()] {
+    while i < r.last_of(node) {
         all += 1
-        i = r.nodes.next[i.to_u64()]
+        i = r.past(i)
     }
     let expected = if r.kept.until == 0 { "fewer elements in array" } else if n == 1 { "1 element in sequence" } else { "$n elements in sequence" }
     if r.first(end) { r.blame(end, .Some(end), "invalid length $all, expected $expected") }
@@ -635,12 +685,16 @@ fn Reader.too_many(mut r: Reader, node: u32, first: u32, item: u32, n: u64) {
 /// `more`, the next is read; then `close`.
 @inline(never)
 fn Reader.items(mut r: Reader, open: u8, expected: str) {
+    if !r.careful {
+        r.quick.begin(base.bytes(r.text), .Items, open, "")
+        return
+    }
     let (node, theirs) = r.whole()
     if node == NOWHERE {
         r.gone()
         return
     }
-    if r.text.byte(r.start_of(node)) != open {
+    if r.byte_of(node) != open {
         r.wrong(node, expected)
         r.gone()
         return
@@ -649,8 +703,8 @@ fn Reader.items(mut r: Reader, open: u8, expected: str) {
         r.gone()
         return
     }
-    let depth = r.frames[r.frames.len() - 1].depth + 1
-    r.push(Frame { kind: .Items, table: "", theirs, node, next: node + 1, end: r.nodes.next[node.to_u64()], first: 0, outermost: false, depth })
+    let depth = r.now.depth + 1
+    r.push(Frame { kind: .Items, outermost: false, beside: false, depth, node, next: node + 1, end: r.last_of(node), first: 0, table: theirs })
 }
 
 @inline(never)
@@ -665,62 +719,61 @@ pub fn Reader.map(mut r: Reader) { r.items('{', "a map") }
 @inline(never)
 pub fn Reader.tuple(mut r: Reader, n: u64, expected: str) {
     r.items('[', expected)
-    let f = r.frames[r.frames.len() - 1]
-    if !(f.kind is .Items) { return }
-    let (item, node) = (f.next, f.node)
+    if !r.careful { return }
+    if !(r.now.kind is .Items) { return }
+    let (item, node, end) = (r.now.next, r.now.node, r.now.end)
     for i in 0..n {
-        if item >= f.end || item.to_u64() >= r.nodes.at.len() {
+        if item >= end {
             let seen = r.end_of(node)
             let size = if expected.starts_with("tuple struct ") { " with $n elements" } else { "" }
             if r.first(seen) { r.blame(seen, .Some(seen), "invalid length $i, expected $expected$size") }
             return
         }
-        item = r.nodes.next[item.to_u64()]
+        item = r.past(item)
     }
-    if item < f.end { r.too_many(node, f.next, item, n) }
+    if item < end { r.too_many(node, r.now.next, item, n) }
 }
 
 /// Whether another item follows.
 @inline(never)
 pub fn Reader.more(mut r: Reader) -> bool {
-    let last = r.frames.len() - 1
-    if !(r.frames[last].kind is .Items) { return false }
-    if !r.frames[last].theirs.is_empty() { r.pass_theirs() }
-    let node = r.frames[last].next
-    node < r.frames[last].end && node.to_u64() < r.nodes.at.len() && r.first(r.start_of(node))
+    if !r.careful { return r.quick.more(base.bytes(r.text)) }
+    if !(r.now.kind is .Items) { return false }
+    if !r.now.table.is_empty() { r.pass_theirs() }
+    let node = r.now.next
+    node < r.now.end && (r.fault is .None || r.first(r.start_of(node)))
 }
 
 /// Past the keys that are the struct's this map is flattened into.
+@inline(never)
 fn Reader.pass_theirs(mut r: Reader) {
-    let last = r.frames.len() - 1
-    let f = r.frames[last]
-    let (key, theirs, end) = (f.next, f.theirs.clone(), f.end)
-    while key < end && (key + 1).to_u64() < r.nodes.at.len() && r.is_theirs(key, theirs) {
-        key = r.nodes.next[(key + 1).to_u64()]
-    }
-    r.frames[last].next = key
+    let (key, end) = (r.now.next, r.now.end)
+    while key + 1 < end && r.is_theirs(key, r.now.table) { key = r.past(key + 1) }
+    r.now.next = key
 }
 
 /// A map's next key.
 @inline(never)
-pub fn Reader.key(mut r: Reader) -> str { r.str() }
+pub fn Reader.key(mut r: Reader) -> str { if r.careful { r.str() } else { r.quick.key(r.text) } }
 
 /// The end of what `open`, `list`, `map`, `tuple`, `variant` or `tagged`
 /// began.
 @inline(never)
 pub fn Reader.close(mut r: Reader) {
-    let depth = r.frames.len()
-    let f = r.frames[depth - 1]
-    let (kind, node) = (f.kind, f.node)
-    if kind is .Names { r.slots.truncate(f.first.to_u64()) }
+    if !r.careful {
+        r.quick.close(base.bytes(r.text))
+        return
+    }
+    let (kind, node) = (r.now.kind, r.now.node)
+    if kind is .Names { r.slots.truncate(r.now.first.to_u64()) }
     r.last = if kind is .Gone { NOWHERE } else { node }
     // a tagged variant of nothing, as a list: only its tag
-    if kind is .Held && f.next == node && r.text.byte(r.start_of(node)) == '[' { r.only_tag(node) }
-    if r.kept.until == depth { r.kept.until = 0 }
-    r.frames.truncate(depth - 1)
+    if kind is .Held && r.now.next == node && r.byte_of(node) == '[' { r.only_tag(node) }
+    if r.kept.until > 0 && r.kept.until == r.height() { r.kept.until = 0 }
+    r.now = r.around.pop() catch { _ => base.broken<Frame>("what is closed was opened") }
 }
 
 fn Reader.only_tag(mut r: Reader, node: u32) {
-    let first = r.nodes.next[(node + 1).to_u64()]
-    if first < r.nodes.next[node.to_u64()] { r.too_many(node, first, first, 0) }
+    let first = r.past(node + 1)
+    if first < r.last_of(node) { r.too_many(node, first, first, 0) }
 }

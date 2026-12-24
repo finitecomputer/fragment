@@ -1,0 +1,474 @@
+/// The first reading of a text, in one walk: each value is read where it
+/// stands, and nothing is looked at twice. It knows no refusal. Where a text
+/// is not just as it should be (`Quick.quit`), or only says something in a
+/// rare way, all that was read is dropped and the text is read again from its
+/// start, with care (shape_read.blood): that reading knows what serde_json
+/// does then, and what it says.
+///
+/// So all it reads must be what the careful reading would read: whatever it
+/// is not sure of, it quits at.
+namespace shape
+
+@derive(Copy, Eq)
+enum Way {
+    /// The text itself.
+    Text,
+    /// Nothing is there: all in it is nothing too.
+    Nothing,
+    /// A struct whose members come as its table has them.
+    Names,
+    /// A struct whose members come in another order: `places` has them.
+    Placed,
+    /// A list or a map.
+    Items,
+    /// A variant, before the value it holds or after it.
+    Held,
+    /// An object after its tag.
+    Tagged,
+}
+
+/// What is read from.
+struct Level {
+    way: Way,
+    /// Whether its brackets are its own to take: a struct beside its tag or
+    /// flattened into another stands in that one's.
+    own: bool,
+    flat: bool,
+    /// Whether serde would keep it whole before it reads it.
+    kept: bool,
+    /// Whether nothing in it was passed yet, so that no comma comes next.
+    fresh: bool,
+    /// Whether `Quick.table` is of its names.
+    named: bool,
+    /// Its tag stood elsewhere than first, and is passed where it stands.
+    tag_seen: bool,
+    /// What ends it; 0 is nothing.
+    closer: u8,
+    depth: u32,
+    /// Where the next member's name stands in `Quick.table`.
+    next: u32,
+    /// Of `Names`: the next member is this one, as far as that is known.
+    found: u32,
+    /// Of `Placed`: where in `places` it starts, the next member's place
+    /// there, and where in the text it ends.
+    first: u32,
+    place: u32,
+    end: u32,
+}
+
+struct Quick {
+    /// Where the next byte is. Past any text once it has quit.
+    at: u64,
+    /// Whether the next value starts just there.
+    ready: bool,
+    lost: bool,
+    /// The next value is this object once more: `Reader.flat`.
+    again: bool,
+    /// The enum read next is an identifier: `Reader.identifier`.
+    named: bool,
+    /// Whether an object was passed that may have `OWN_KEY`.
+    own_key: bool,
+    /// Whether a double is one that was written as short as can be.
+    nearest: bool,
+    /// The null here is a value once (`GIVEN`).
+    null_is: u64,
+    now: Level,
+    around: Vec<Level>,
+    /// The names of the struct that is read, or its tag's, and before them
+    /// those of the structs around it. (Apart from their levels: a level is
+    /// moved often, and must be small.)
+    table: str,
+    tables: Vec<str>,
+    places: Vec<u32>,
+    /// How many bytes may still be passed to find members out of order: an
+    /// object in an object is passed again for each.
+    left: u64,
+    /// A text with an escape is put together here (`Quick.bent`).
+    said: Vec<u8>,
+}
+
+/// Deeper than this the careful reading counts.
+const QUICK_DEPTH: u32 = 120
+
+fn level(way: Way, depth: u32) -> Level {
+    Level { way, own: true, flat: false, kept: false, fresh: true, named: false, tag_seen: false, closer: 0, depth, next: 0, found: 0, first: 0, place: 0, end: 0 }
+}
+
+@inline(never)
+fn Quick.of(b: [u8], nearest: bool) -> Quick {
+    let at = past_blanks(b, 0)
+    Quick { at, ready: at < b.len(), lost: false, again: false, named: false, own_key: false, nearest, null_is: LONGEST_TEXT, now: level(.Text, 0), around: [], table: "", tables: [], places: [], left: b.len() * 2, said: [] }
+}
+
+/// It is no text for the quick reading.
+@inline(never)
+fn Quick.quit(mut q: Quick) -> bool {
+    q.lost = true
+    q.ready = false
+    q.at = LONGEST_TEXT
+    q.now.way = .Nothing
+    false
+}
+
+/// Whether all was read, and well.
+fn Quick.is_done(q: Quick, b: [u8]) -> bool { !q.lost && !q.ready && past_blanks(b, q.at) == b.len() }
+
+/// The next value starts at `at`, if the text does not end before.
+fn Quick.go(mut q: Quick, b: [u8], at: u64) -> bool {
+    if at >= b.len() { return q.quit() }
+    q.at = at
+    true
+}
+
+/// To the next value, which must be there, or may be nothing
+/// (`LEFT_OUT`): whether it is there.
+@inline(never)
+fn Quick.reach(mut q: Quick, b: [u8]) -> bool {
+    if q.ready {
+        q.ready = false
+        return true
+    }
+    if q.now.way is .Names {
+        if q.now.next < q.now.found && base.bytes(q.table)[q.now.next.to_u64() + 1] & LEFT_OUT != 0 { return q.absent(true) }
+        return q.is_next(b) || q.astray(b, true)
+    }
+    if q.now.way is .Placed { return q.placed(b, true) }
+    if q.now.way is .Items { return q.item(b) || q.quit() }
+    if q.now.way is .Nothing { return false }
+    q.quit()
+}
+
+/// Whether the next member is there, wherever it may be left out.
+fn Quick.has(mut q: Quick, b: [u8]) -> bool {
+    if q.ready { return true }
+    q.ready = match q.now.way {
+        .Names => {
+            if q.now.next < q.now.found {
+                q.absent(false)
+                return false
+            }
+            q.is_next(b) || q.astray(b, false)
+        }
+        .Placed => q.placed(b, false),
+        .Items => q.item(b) || q.quit(),
+        .Nothing | .Held => false,
+        _ => q.quit(),
+    }
+    q.ready
+}
+
+/// Whether the struct's next member comes next, just as the writer writes
+/// it: then its value does.
+@inline
+fn Quick.is_next(mut q: Quick, b: [u8]) -> bool {
+    let names = base.bytes(q.table)
+    let next = q.now.next.to_u64()
+    let n = names[next].to_u64()
+    let at = if q.now.fresh { q.at } else { q.at + 1 }
+    let colon = at + n + 2
+    if colon + 1 >= b.len() || b[colon] != ':' || b[colon - 1] != '"' || b[at] != '"' { return false }
+    if !q.now.fresh && b[at - 1] != ',' || !same(names[next + 2..next + 2 + n], b[at + 1..colon - 1]) { return false }
+    q.now.fresh = false
+    q.now.next = (next + 2 + n).to_u32()
+    q.at = colon + 1
+    b[colon + 1] > ' ' || q.go(b, past_blanks(b, colon + 1))
+}
+
+/// The next key that is not the tag's: where it starts, or none at the
+/// object's end. The comma before it is passed, but not for good.
+fn Quick.key_ahead(mut q: Quick, b: [u8]) -> Option<u64> {
+    let at = past_blanks(b, q.at)
+    if at < b.len() && b[at] == '}' { return .None }
+    if !q.now.fresh {
+        if at >= b.len() || b[at] != ',' {
+            let _ = q.quit()
+            return .None
+        }
+        at = past_blanks(b, at + 1)
+    }
+    if at >= b.len() || b[at] != '"' {
+        let _ = q.quit()
+        return .None
+    }
+    .Some(at)
+}
+
+/// Where the key at `at` ends, before its quote, and where its value starts;
+/// none, if it is not that simple.
+fn Quick.key_of(mut q: Quick, b: [u8], at: u64) -> Option<(u64, u64)> {
+    let end = next_stop(b, at + 1)
+    let colon = if end < b.len() && b[end] == '"' { past_blanks(b, end + 1) } else { b.len() }
+    let value = past_blanks(b, colon + 1)
+    if value >= b.len() || b[colon] != ':' {
+        let _ = q.quit()
+        return .None
+    }
+    .Some((end, value))
+}
+
+/// The struct's next member, where something else comes next.
+@inline(never)
+fn Quick.astray(mut q: Quick, b: [u8], needed: bool) -> bool {
+    loop {
+        let names = base.bytes(q.table)
+        let next = q.now.next.to_u64()
+        let .Some(at) = q.key_ahead(b) else {
+            if q.lost { return false }
+            q.now.found = names.len().to_u32()
+            return q.absent(needed)
+        }
+        let .Some((end, value)) = q.key_of(b, at) else { return false }
+        let name = b[at + 1..end]
+        if is_name(names, next, name) {
+            q.now.fresh = false
+            q.now.next = past_name(names, next).to_u32()
+            q.at = value
+            return true
+        }
+        let (to, i) = (next, 0u64)
+        if find(names, name, mut to, mut i) {
+            if to < next { return q.quit() } // twice, or not left out after all
+            if !needed || names[next + 1] & LEFT_OUT != 0 {
+                q.now.found = to.to_u32()
+                return q.absent(needed)
+            }
+            return q.sort_out(b) && q.placed(b, needed)
+        }
+        if q.now.flat && q.is_theirs(name) { return q.absent(needed) }
+        if !q.pass_unknown(b, at, end, value) { return false }
+    }
+}
+
+/// Whether `name` is one of the table's.
+fn is_among(table: str, name: [u8]) -> bool {
+    if table.is_empty() { return false }
+    let names = base.bytes(table)
+    let (at, i) = (head_of(names), 0u64)
+    find(names, name, mut at, mut i)
+}
+
+/// The next member is not there, and passed.
+fn Quick.absent(mut q: Quick, needed: bool) -> bool {
+    let names = base.bytes(q.table)
+    let next = q.now.next.to_u64()
+    let marks = names[next + 1]
+    q.now.next = past_name(names, next).to_u32()
+    if needed && marks & LEFT_OUT == 0 { return q.quit() }
+    false
+}
+
+/// Past a member nobody asks for, whose key is from `at` to `end` and whose
+/// value starts at `value`.
+fn Quick.pass_unknown(mut q: Quick, b: [u8], at: u64, end: u64, value: u64) -> bool {
+    let names = base.bytes(q.table)
+    if names[head_of(names) - 1] != ':' || q.now.flat { return q.quit() }
+    let name = b[at + 1..end]
+    if !q.now.tag_seen && (q.now.way is .Tagged && is_among(q.table, name) || q.is_theirs(name)) { return q.quit() }
+    q.at = value
+    q.now.fresh = false
+    q.pass(b, q.now.depth + 1)
+}
+
+/// Finds all members that are left of an object in another order.
+@inline(never)
+fn Quick.sort_out(mut q: Quick, b: [u8]) -> bool {
+    let names = base.bytes(q.table)
+    if q.now.flat || names[head_of(names) - 1] == '*' { return q.quit() }
+    let (next, from, first) = (q.now.next.to_u64(), q.at, q.places.len())
+    let to = next
+    while to < names.len() {
+        q.places.push(0)
+        to = past_name(names, to)
+    }
+    loop {
+        let .Some(at) = q.key_ahead(b) else { break }
+        let .Some((end, value)) = q.key_of(b, at) else { return false }
+        let (to, i) = (next, 0u64)
+        if find(names, b[at + 1..end], mut to, mut i) {
+            if to < next || q.places[first + i] != 0 { return q.quit() }
+            q.places[first + i] = value.to_u32()
+            q.at = value
+            q.now.fresh = false
+            if !q.pass(b, q.now.depth + 1) { return false }
+        } else if !q.pass_unknown(b, at, end, value) { return false }
+    }
+    if q.lost { return false }
+    let end = past_blanks(b, q.at)
+    if end - from > q.left { return q.quit() }
+    q.left -= end - from
+    q.now.way = .Placed
+    q.now.first = first.to_u32()
+    q.now.place = first.to_u32()
+    q.now.end = end.to_u32()
+    true
+}
+
+/// The next member of an object whose members were found.
+@inline(never)
+fn Quick.placed(mut q: Quick, b: [u8], needed: bool) -> bool {
+    let at = q.places[q.now.place.to_u64()].to_u64()
+    q.now.place += 1
+    if at == 0 { return q.absent(needed) }
+    q.now.next = past_name(base.bytes(q.table), q.now.next.to_u64()).to_u32()
+    q.go(b, at)
+}
+
+/// To the next item of a list or a map, over the comma before it. At the end
+/// it stays there.
+fn Quick.item(mut q: Quick, b: [u8]) -> bool {
+    let at = past_blanks(b, q.at)
+    if at >= b.len() { return q.quit() }
+    if b[at] == q.now.closer {
+        q.at = at
+        return false
+    }
+    if !q.now.fresh {
+        if b[at] != ',' { return q.quit() }
+        at = past_blanks(b, at + 1)
+        if at >= b.len() || b[at] == q.now.closer { return q.quit() }
+    }
+    q.now.fresh = false
+    q.at = at
+    true
+}
+
+/// What comes next is read from this.
+fn Quick.push(mut q: Quick, move s: Level) {
+    if s.depth > QUICK_DEPTH && !q.nearest { let _ = q.quit() }
+    q.around.push(std.mem.replace(mut q.now, s))
+}
+
+/// A list, a map or an object, whose opening bracket is `open`.
+@inline(never)
+fn Quick.begin(mut q: Quick, b: [u8], way: Way, open: u8, table: str) {
+    if q.again { let _ = q.quit() }
+    let s = level(.Nothing, q.now.depth + 1)
+    if q.reach(b) {
+        if b[q.at] == open {
+            s.way = way
+            s.kept = q.now.kept
+            s.closer = open + 2 // `]` is `[` and two, `}` is `{` and two
+            if way is .Names { q.name_by(table, mut s) }
+            q.at = past_blanks(b, q.at + 1)
+        } else { let _ = q.quit() }
+    }
+    q.push(s)
+}
+
+fn Quick.open(mut q: Quick, b: [u8], table: str) {
+    if !q.again && !(q.now.way is .Tagged) {
+        q.begin(b, .Names, '{', table)
+        return
+    }
+    // more members of the object that is open
+    let flat = q.again
+    q.again = false
+    let s = level(.Names, q.now.depth + 1)
+    s.own = false
+    s.flat = flat
+    s.kept = true
+    s.fresh = q.now.fresh
+    s.tag_seen = q.now.tag_seen
+    // a name that is in both is not this struct's
+    if flat && !(q.now.way is .Names) || is_shared(table, q.table) {
+        s.way = .Nothing
+        let _ = q.quit()
+    } else { q.name_by(table, mut s) }
+    q.push(s)
+}
+
+/// The members read next, in `s`, are these.
+fn Quick.name_by(mut q: Quick, table: str, mut s: Level) {
+    q.tables.push(std.mem.replace(mut q.table, table.clone()))
+    s.named = true
+    s.next = head_of(base.bytes(table)).to_u32()
+}
+
+/// The names in the same object that are its tag's, or the struct's this one
+/// is flattened into.
+fn Quick.is_theirs(q: Quick, name: [u8]) -> bool { !q.now.own && is_among(q.tables[q.tables.len() - 1], name) }
+
+/// Whether a name is in both tables.
+fn is_shared(table: str, theirs: str) -> bool {
+    let names = base.bytes(theirs)
+    let at = head_of(names)
+    while at < names.len() {
+        let to = past_name(names, at)
+        if is_among(table, names[at + 2..to]) { return true }
+        at = to
+    }
+    false
+}
+
+fn Quick.close(mut q: Quick, b: [u8]) {
+    let (own, fresh) = (q.now.own, q.now.fresh)
+    match q.now.way {
+        .Text | .Nothing => {}
+        .Names | .Tagged => if !q.now.flat { q.pass_rest(b) },
+        .Placed => {
+            q.places.truncate(q.now.first.to_u64())
+            if !q.lost { q.at = q.now.end.to_u64() }
+        }
+        .Items | .Held => if q.ready { let _ = q.quit() },
+    }
+    if own && q.now.closer != 0 {
+        let at = past_blanks(b, q.at)
+        if at < b.len() && b[at] == q.now.closer { q.at = at + 1 } else { let _ = q.quit() }
+    }
+    if q.now.named { q.table = q.tables.pop() catch { _ => "" } }
+    q.now = q.around.pop() catch { _ => base.broken<Level>("what is closed was opened") }
+    if !own { q.now.fresh = fresh }
+}
+
+/// Past the members nobody asked for, to the object's end.
+fn Quick.pass_rest(mut q: Quick, b: [u8]) {
+    while !(q.at < b.len() && b[q.at] == '}') {
+        let .Some(at) = q.key_ahead(b) else { return }
+        let .Some((end, value)) = q.key_of(b, at) else { return }
+        // one that was read, or that seemed left out
+        if !(q.now.way is .Tagged) && is_among(q.table, b[at + 1..end]) { let _ = q.quit() }
+        if !q.pass_unknown(b, at, end, value) { return }
+    }
+}
+
+/// Whether the next value is not there or null, which is then passed.
+fn Quick.is_none(mut q: Quick, b: [u8]) -> bool {
+    if q.again { return q.lost }
+    let is_member = !q.ready && (q.now.way is .Names || q.now.way is .Placed)
+    let marks = if is_member { base.bytes(q.table)[q.now.next.to_u64() + 1] } else { 0u8 }
+    if !q.has(b) {
+        if marks & NEEDED != 0 { let _ = q.quit() }
+        return true
+    }
+    if b[q.at] != 'n' { return false }
+    if marks & GIVEN != 0 && q.null_is != q.at {
+        q.null_is = q.at
+        return false
+    }
+    q.ready = false
+    q.null(b)
+    true
+}
+
+/// Past a null.
+fn Quick.null(mut q: Quick, b: [u8]) {
+    let odd = false
+    if b[q.at] == 'n' { q.at = word_or_number(b, q.at, mut odd) catch { _ => LONGEST_TEXT } } else { let _ = q.quit() }
+    if q.at >= LONGEST_TEXT { let _ = q.quit() }
+}
+
+/// Whether another item follows.
+fn Quick.more(mut q: Quick, b: [u8]) -> bool {
+    if !(q.now.way is .Items) { return false }
+    if q.ready { return q.quit() }
+    q.ready = q.item(b)
+    q.ready
+}
+
+fn Quick.key(mut q: Quick, text: str) -> str {
+    let key = q.str(text)
+    let b = base.bytes(text)
+    let at = past_blanks(b, q.at)
+    if at < b.len() && b[at] == ':' { q.ready = q.go(b, past_blanks(b, at + 1)) } else { let _ = q.quit() }
+    key
+}

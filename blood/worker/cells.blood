@@ -104,11 +104,11 @@ pub fn RefCell.release<T: std.Storable>(c: RefCell<T>) -> T needs { Host } {
 /// the first time. `worker.local("TOKENS", { => TokenCache.new(…) }).with({
 /// mut t => … })`. A name has one type.
 pub fn local<T: std.Storable>(name: str, init: () -> T from {}) -> RefCell<T> needs { Host } {
-    let slab = Host.local(base.bytes(name))
-    if slab == 0 {
+    let words = [0u32; 3]
+    if Host.local(base.bytes(name), mut words) == 0 {
         let made = RefCell.new<T>(init())
         Host.local_set(base.bytes(name), made.slab, made.at)
         return made
     }
-    RefCell<T> { slab, at: Host.local_at(base.bytes(name)) }
+    RefCell<T> { slab: words[0].to_u64() | (words[1].to_u64() << 32), at: words[2] }
 }

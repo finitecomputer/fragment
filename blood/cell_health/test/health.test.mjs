@@ -2,7 +2,7 @@
 // on a free port, against the Rust's own schema lock. `test.sh` builds it and
 // calls this.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,6 +14,15 @@ const { Miniflare, convertV4MiniflareOptions } = await import(pathToFileURL(path
 const lock = readFileSync(path.join(here, "..", "..", "..", "crates", "core", "migrations", "schema.lock"), "utf8").split("\n");
 
 const text = (file) => readFileSync(file, "utf8");
+// the health build's one module, or the whole cell's (into_build.py's), whose
+// Registry, Computer and search index are modules of their own
+const PARTS = { registry: "RegistryCell", computer: "ComputerCell", "search-index": "SearchIndexCell" };
+const modules = () => {
+  const of = (dir, as) => readdirSync(dir).filter((f) => /\.(m?js|wasm)$/.test(f)).map((f) => (f.endsWith(".wasm") ? { type: "CompiledWasm", path: `${as}${f}`, contents: readFileSync(path.join(dir, f)) } : { type: "ESModule", path: `${as}${f}`, contents: text(path.join(dir, f)) }));
+  if (!existsSync(path.join(built, "registry"))) return of(built, "");
+  const index = ['export { default } from "./main/index.js";', 'export * from "./main/index.js";', ...Object.entries(PARTS).map(([at, cell]) => `export { ${cell} } from "./${at}/index.js";`)].join("\n");
+  return [{ type: "ESModule", path: "index.js", contents: index }, ...of(built, "main/"), ...Object.keys(PARTS).flatMap((at) => of(path.join(built, at), `${at}/`))];
+};
 const CLASSES = {
   Registry: ["REGISTRY", "registry"],
   Principal: ["PRINCIPAL", "__probe"],
@@ -40,8 +49,7 @@ const start = async (deploy) => {
       name: "cell",
       modules: [
         { type: "ESModule", path: "entry.mjs", contents: text(path.join(here, "entry.mjs")) },
-        ...readdirSync(built).filter((f) => /\.m?js$/.test(f)).map((f) => ({ type: "ESModule", path: f, contents: text(path.join(built, f)) })),
-        { type: "CompiledWasm", path: "index_bg.wasm", contents: readFileSync(path.join(built, "index_bg.wasm")) },
+        ...modules(),
       ],
       // the cell's (cell/wrangler.jsonc), and what lets a request's end be heard
       compatibilityDate: "2026-01-01",

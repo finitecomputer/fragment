@@ -1,0 +1,358 @@
+/// The values of the quick reading (shape_quick.blood): each is read where it
+/// starts, and leaves `at` after its end.
+namespace shape
+
+fn Quick.str(mut q: Quick, text: str) -> str { if q.reach(base.bytes(text)) { q.words(text) } else { "" } }
+
+/// The text that starts here.
+fn Quick.words(mut q: Quick, text: str) -> str {
+    let b = base.bytes(text)
+    let from = q.at + 1
+    let end = next_stop(b, from)
+    if b[q.at] == '"' && end < b.len() && b[end] == '"' {
+        q.at = end + 1
+        return text[from..end].clone()
+    }
+    q.bent(b)
+}
+
+/// One with an escape in it: what stands between two of them is taken as it
+/// is, sixteen bytes at a time.
+@inline(never)
+fn Quick.bent(mut q: Quick, b: [u8]) -> str {
+    if b[q.at] != '"' {
+        let _ = q.quit()
+        return ""
+    }
+    let (at, n) = (q.at + 1, 0u64)
+    loop {
+        // room for sixteen bytes and for what an escape after them says
+        if q.said.len() < n + 32 { q.said = longer(q.said, n) }
+        if at + 16 <= b.len() {
+            let x = std.simd.u8x16.load(b, at)
+            x.store(mut q.said, n)
+            let found = stops(x)
+            let run = if found == 0 { 16u64 } else { found.trailing_zeros().to_u64() }
+            at += run
+            n += run
+            if found == 0 { continue }
+        } else {
+            while at < b.len() && !is_stop(b[at]) {
+                q.said[n] = b[at]
+                at += 1
+                n += 1
+            }
+        }
+        if at < b.len() && b[at] == '"' { break }
+        if at + 1 >= b.len() || b[at] != '\\' || !q.escape(b, mut at, mut n) {
+            let _ = q.quit()
+            return ""
+        }
+    }
+    q.at = at + 1
+    std.bytes.to_str(q.said[0..n]) catch { _ => base.broken<str>("a text's parts are a text") }
+}
+
+/// The first `n` bytes of these, and room for more.
+@inline(never)
+fn longer(x: Vec<u8>, n: u64) -> Vec<u8> {
+    let next: Vec<u8> = std.Vec.filled(x.len() * 2 + 240, 0u8)
+    next.copy_from_slice(0, x, 0, n)
+    next
+}
+
+/// What the escape at `at` says, to `n` of `said`. Half a surrogate pair is
+/// for the careful reading, as all that is no escape.
+fn Quick.escape(mut q: Quick, b: [u8], mut at: u64, mut n: u64) -> bool {
+    let c = match b[at + 1] {
+        'n' => 10u8,
+        'r' => 13,
+        't' => 9,
+        'b' => 8,
+        'f' => 12,
+        'u' => return q.unicode(b, mut at, mut n),
+        c if c == '"' || c == '\\' || c == '/' => c,
+        _ => return false,
+    }
+    q.said[n] = c
+    n += 1
+    at += 2
+    true
+}
+
+/// `\u0041`, or a pair of them.
+@inline(never)
+fn Quick.unicode(mut q: Quick, b: [u8], mut at: u64, mut n: u64) -> bool {
+    if at + 6 > b.len() { return false }
+    let c = hex4(b, at + 2) ?? return false
+    at += 6
+    if c >= 0xD800 && c < 0xE000 {
+        if c >= 0xDC00 || at + 6 > b.len() || b[at] != '\\' || b[at + 1] != 'u' { return false }
+        let low = hex4(b, at + 2) ?? return false
+        if low < 0xDC00 || low >= 0xE000 { return false }
+        at += 6
+        c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00)
+    }
+    // as UTF-8
+    let more = if c < 0x80 { 0u64 } else if c < 0x800 { 1 } else if c < 0x10000 { 2 } else { 3 }
+    let first = match more { 0 => 0u32, 1 => 0xC0, 2 => 0xE0, _ => 0xF0 }
+    q.said[n] = (first | c >> (6 * more).to_u32()).to_u8()
+    for i in 1..more + 1 { q.said[n + i] = (0x80 | c >> (6 * (more - i)).to_u32() & 63).to_u8() }
+    n += more + 1
+    true
+}
+
+/// To the end of a text with an escape at `stop`. Half a surrogate pair is
+/// for the careful reading.
+@inline(never)
+fn Quick.past_bent(mut q: Quick, b: [u8], stop: u64) -> bool {
+    let odd = false
+    let end = bent_end(b, stop, mut odd) catch { _ => return q.quit() }
+    if odd && half_pair(b[0..end], stop) is .Some(_) { return q.quit() }
+    q.at = end
+    true
+}
+
+/// A whole number of digits alone, and no more than `most`.
+fn Quick.unsigned(mut q: Quick, b: [u8], most: u64) -> u64 { if q.reach(b) { q.digits(b, q.at, most) } else { 0 } }
+
+/// A whole number from `-most - 1` to `most`.
+fn Quick.signed(mut q: Quick, b: [u8], most: u64) -> i64 {
+    if !q.reach(b) { return 0 }
+    if b[q.at] != '-' { return q.digits(b, q.at, most).to_i64() }
+    let n = q.digits(b, q.at + 1, most + 1)
+    if n > 0 { return -(n - 1).to_i64() - 1 }
+    let _ = q.quit() // `-0` is a double
+    0
+}
+
+/// The digits from `from` on.
+fn Quick.digits(mut q: Quick, b: [u8], from: u64, most: u64) -> u64 {
+    let (at, n) = (from, 0u64)
+    while at < b.len() && is_digit(b[at]) && at - from < 19 {
+        n = n * 10 + (b[at] - '0').to_u64()
+        at += 1
+    }
+    let odd = at == from || b[from] == '0' && at - from > 1 || at < b.len() && (is_digit(b[at]) || b[at] == '.' || b[at] | 0x20 == 'e')
+    if odd || n > most {
+        let _ = q.quit()
+        return 0
+    }
+    q.at = at
+    n
+}
+
+fn Quick.double(mut q: Quick, b: [u8]) -> f64 {
+    if !q.reach(b) { return 0.0 }
+    match q.number(b) {
+        .Some(.Double { value }) => value,
+        .Some(.Whole { minus, digits }) => if minus { -digits.to_f64() } else { digits.to_f64() },
+        .None => 0.0,
+    }
+}
+
+/// The number that starts here.
+fn Quick.number(mut q: Quick, b: [u8]) -> Option<Number> {
+    let (from, odd) = (q.at, false)
+    if b[from] != '-' && !is_digit(b[from]) {
+        let _ = q.quit()
+        return .None
+    }
+    let end = word_or_number(b, from, mut odd) catch { _ => LONGEST_TEXT }
+    let n = if end == LONGEST_TEXT { Option.None<Number> } else { number_of(b[from..end], q.nearest) }
+    q.at = end
+    if n is .None { let _ = q.quit() }
+    n
+}
+
+fn Quick.bool(mut q: Quick, b: [u8]) -> bool { q.reach(b) && q.yes(b) }
+
+fn Quick.yes(mut q: Quick, b: [u8]) -> bool {
+    let at = q.at
+    if at + 5 <= b.len() {
+        let yes = std.bytes.load_u32_le(b, at) == TRUE
+        if yes || b[at] == 'f' && std.bytes.load_u32_le(b, at + 1) == ALSE {
+            q.at = if yes { at + 4 } else { at + 5 }
+            return yes
+        }
+    } else if at + 4 == b.len() && std.bytes.load_u32_le(b, at) == TRUE {
+        q.at = at + 4
+        return true
+    }
+    q.quit()
+}
+
+/// `true` and `alse`, as four bytes are loaded.
+const TRUE: u32 = 0x6575_7274
+const ALSE: u32 = 0x6573_6c61
+
+fn Quick.raw(mut q: Quick, text: str) -> str {
+    let b = base.bytes(text)
+    if !q.reach(b) { return "" }
+    if q.now.kept {
+        let v = q.any(text, q.now.depth)
+        return v.encode()
+    }
+    let from = q.at
+    q.own_key = false
+    if !q.pass(b, q.now.depth) || q.own_key && !q.quit() { return "" }
+    text[from..q.at].clone()
+}
+
+/// Past the value that starts here, which nobody asks for.
+fn Quick.pass(mut q: Quick, b: [u8], depth: u32) -> bool {
+    if depth > QUICK_DEPTH { return q.quit() }
+    let c = b[q.at]
+    if c == '"' { return q.pass_text(b) }
+    if c != '{' && c != '[' {
+        let odd = false
+        let end = word_or_number(b, q.at, mut odd) catch { _ => return q.quit() }
+        if odd { return q.quit() }
+        q.at = end
+        return true
+    }
+    q.at = past_blanks(b, q.at + 1)
+    if q.at < b.len() && b[q.at] == c + 2 {
+        q.at += 1
+        return true
+    }
+    if c == '{' && q.at + 1 < b.len() && (b[q.at + 1] == '$' || b[q.at + 1] == '\\') { q.own_key = true }
+    loop {
+        if q.at >= b.len() { return q.quit() }
+        if c == '{' {
+            if b[q.at] != '"' || !q.pass_text(b) { return q.quit() }
+            let at = past_blanks(b, q.at)
+            if at >= b.len() || b[at] != ':' || !q.go(b, past_blanks(b, at + 1)) { return q.quit() }
+        }
+        if !q.pass(b, depth + 1) { return false }
+        let at = past_blanks(b, q.at)
+        if at < b.len() && b[at] == c + 2 {
+            q.at = at + 1
+            return true
+        }
+        if at >= b.len() || b[at] != ',' { return q.quit() }
+        q.at = past_blanks(b, at + 1)
+    }
+}
+
+fn Quick.pass_text(mut q: Quick, b: [u8]) -> bool {
+    let end = next_stop(b, q.at + 1)
+    if end >= b.len() || b[end] != '"' { return q.past_bent(b, end) }
+    q.at = end + 1
+    true
+}
+
+// Any value
+
+fn Quick.value(mut q: Quick, text: str) -> std.json.Value {
+    let b = base.bytes(text)
+    if q.again { let _ = q.quit() }
+    if !q.reach(b) { return .Null }
+    q.own_key = false
+    let v = q.any(text, q.now.depth)
+    if q.own_key { let _ = q.quit() }
+    v
+}
+
+/// The value that starts here, in `depth` lists and objects. (Nothing of it
+/// is in here that would stand on the stack for each.)
+fn Quick.any(mut q: Quick, text: str, depth: u32) -> std.json.Value {
+    let b = base.bytes(text)
+    if q.at >= b.len() {
+        let _ = q.quit()
+        return .Null
+    }
+    match b[q.at] {
+        '"' => .Str { value: q.words(text) },
+        '{' => q.object(text, depth + 1),
+        '[' => q.list(text, depth + 1),
+        't' | 'f' => .Bool { value: q.yes(b) },
+        'n' => {
+            q.null(b)
+            .Null
+        }
+        _ => q.any_number(text),
+    }
+}
+
+@inline(never)
+fn Quick.any_number(mut q: Quick, text: str) -> std.json.Value {
+    let b = base.bytes(text)
+    let from = q.at
+    let .Some(n) = q.number(b) else { return .Null }
+    // a whole one is as it would be written again
+    .Number { value: std.json.Number { text: if n is .Whole { .. } { text[from..q.at].clone() } else { n.text() } } }
+}
+
+/// Past the opening bracket, unless it is too deep in.
+fn Quick.enter(mut q: Quick, b: [u8], depth: u32) {
+    if depth > QUICK_DEPTH && !q.nearest { let _ = q.quit() } else { q.at = past_blanks(b, q.at + 1) }
+}
+
+/// After an item: to the next one, over the comma, or past the end. Whether
+/// there is a next one.
+fn Quick.next(mut q: Quick, b: [u8], closer: u8) -> bool {
+    let at = past_blanks(b, q.at)
+    if at < b.len() && b[at] == closer {
+        q.at = at + 1
+        return false
+    }
+    if at >= b.len() || b[at] != ',' { return q.quit() }
+    q.go(b, past_blanks(b, at + 1))
+}
+
+/// Whether the list or object that was entered is empty, which passes it.
+fn Quick.is_empty(mut q: Quick, b: [u8], closer: u8) -> bool {
+    if q.at < b.len() && b[q.at] != closer { return false }
+    q.at += 1
+    true
+}
+
+@inline(never)
+fn Quick.list(mut q: Quick, text: str, depth: u32) -> std.json.Value {
+    let b = base.bytes(text)
+    let all: Vec<std.json.Value> = []
+    q.enter(b, depth)
+    if !q.is_empty(b, ']') {
+        loop {
+            all.push(q.any(text, depth))
+            if !q.next(b, ']') { break }
+        }
+    }
+    .List { items: all.items }
+}
+
+@inline(never)
+fn Quick.object(mut q: Quick, text: str, depth: u32) -> std.json.Value {
+    let b = base.bytes(text)
+    let all = js.Members.new()
+    q.enter(b, depth)
+    if !q.is_empty(b, '}') {
+        let first = true
+        loop {
+            let key = q.words(text)
+            let at = past_blanks(b, q.at)
+            if at >= b.len() || b[at] != ':' || !q.go(b, past_blanks(b, at + 1)) {
+                let _ = q.quit()
+                break
+            }
+            if first && key == OWN_KEY { q.own_key = true }
+            first = false
+            all.add(key, q.any(text, depth))
+            if !q.next(b, '}') { break }
+        }
+    }
+    all.done()
+}
+
+/// The value whose JSON `text` is, which was written here a moment ago: it is
+/// sound, and that is made sure of.
+@inline(never)
+pub fn own(text: str) -> std.json.Value {
+    let b = base.bytes(text)
+    let q = Quick.of(b, true)
+    q.ready = false
+    let v = q.any(text, 0)
+    if !q.is_done(b) { base.broken<()>("what is written here is read here") }
+    v
+}

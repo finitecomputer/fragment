@@ -4,6 +4,7 @@ import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint } from "cloudflare:
 import * as rs from "./main/index.js";
 import * as reg from "./registry/index.js";
 import * as si from "./search-index/index.js";
+import * as fa from "./finite-agent/index.js";
 
 class Fetcher { #v; constructor(v) { this.#v = v; } async get() { return this.#v; } }
 const kept = new Map();
@@ -47,7 +48,16 @@ class Absent extends DurableObject {
 export class SearchIndex extends around(si.SearchIndexCell) {}
 export class Computer extends Absent {}
 export class SimplexDoor extends Absent {}
-export class FiniteAgent extends Absent {}
+export class FiniteAgent extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, keyed(env));
+    // the platform's egress, as cell/entry.mjs lends it
+    Object.defineProperty(ctx, "platform", { value: { egress: (request, route) => rs.PlatformEgress.handle(request, keyed(env), { waitUntil: (p) => ctx.waitUntil(p) }, route) } });
+    this.rs = new fa.FiniteAgentCell(ctx, keyed(env));
+  }
+  fetch(request) { return this.rs.fetch(request); }
+  alarm(info) { return this.rs.alarm(info); }
+}
 
 async function refusal(resp) {
   const text = await resp.text().catch(() => "");

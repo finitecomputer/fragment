@@ -136,8 +136,8 @@ pub fn granted_scopes(scope: str, joined: str, named: [str]) -> Option<Vec<str>>
 pub fn check(o: fragment.core.catalog.ConnectionOAuth) fails { base.Oops } {
     fragment.core.catalog.row_url(o.authorize, true)?
     fragment.core.catalog.row_url(o.exchange, true)?
-    let a = base.sure((try std.url.parse(o.authorize)), "checked")
-    let e = base.sure((try std.url.parse(o.exchange)), "checked")
+    let a = base.sure((try base.parsed(o.authorize)), "checked")
+    let e = base.sure((try base.parsed(o.exchange)), "checked")
     let asked = forms.of_url(a)
     if asked.any({ pair => seq.has(RESERVED, pair.0) }) || e.query.is_some() {
         fail base.oops("OAuth endpoints must not supply protocol parameters; exchange has no query")
@@ -162,13 +162,13 @@ pub fn check(o: fragment.core.catalog.ConnectionOAuth) fails { base.Oops } {
     }
     if o.revoke is .Some(r) {
         fragment.core.catalog.row_url(r, true)?
-        if base.sure((try std.url.parse(r)), "checked").query.is_some() {
+        if base.sure((try base.parsed(r)), "checked").query.is_some() {
             fail base.oops("the revocation endpoint has no query: the token is its form's")
         }
     }
     if o.install is .Some(i) {
         fragment.core.catalog.row_url(i, true)?
-        if forms.of_url(base.sure((try std.url.parse(i)), "checked")).any({ pair => pair.0 == "client_id" }) {
+        if forms.of_url(base.sure((try base.parsed(i)), "checked")).any({ pair => pair.0 == "client_id" }) {
             fail base.oops("the install page names no client_id: it is the deployment's, added to its query")
         }
     }
@@ -215,7 +215,7 @@ pub fn access_of(o: fragment.core.catalog.ConnectionOAuth, granted: [str]) -> Op
 /// access they picked, `Access::of`) asks, as its row says the provider
 /// spells scopes (`format`; RFC 6749's `scope`, a space, else).
 pub fn authorize_url(o: fragment.core.catalog.ConnectionOAuth, grant: fragment.core.catalog.Grant, callback: str, challenge: str, state: str) -> str {
-    let u = base.sure((try std.url.parse(o.authorize)), "catalog checked")
+    let u = base.sure((try base.parsed(o.authorize)), "catalog checked")
     let (param, joined) = match o.format {
         .Some(f) => (f.scope_param.clone(), f.scopes_joined.clone()),
         .None => ("scope", " "),
@@ -231,7 +231,7 @@ pub fn authorize_url(o: fragment.core.catalog.ConnectionOAuth, grant: fragment.c
 /// query with the client's id. None where the row names none.
 pub fn install_url(o: fragment.core.catalog.ConnectionOAuth) -> Option<str> {
     let .Some(page) = o.install else { return .None }
-    let u = base.sure((try std.url.parse(page)), "catalog checked")
+    let u = base.sure((try base.parsed(page)), "catalog checked")
     .Some(forms.new().pair("client_id", o.client_id).onto(u))
 }
 

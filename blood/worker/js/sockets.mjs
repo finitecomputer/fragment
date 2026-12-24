@@ -22,15 +22,22 @@ class Events {
     this.#waiting = null;
   }
 
-  async next(a) {
-    if (this.#heard.length === 0 && !this.#ended) {
-      await new Promise((resolve) => {
-        this.#waiting = resolve;
-        a.cancel = () => {
-          this.#waiting = null;
-        };
-      });
-    }
+  /** Whether there is one, or none will come. */
+  get ready() {
+    return this.#heard.length > 0 || this.#ended;
+  }
+
+  /** Once there is one. */
+  heard(a) {
+    return new Promise((resolve) => {
+      this.#waiting = () => resolve(this);
+      a.cancel = () => {
+        this.#waiting = null;
+      };
+    });
+  }
+
+  next() {
     const event = this.#heard.shift();
     if (!event) return null;
     if (event.type !== "message") this.#ended = true;
@@ -39,8 +46,12 @@ class Events {
   }
 }
 
-export function socketImports(vm) {
+export const socketImports = (function (vm) {
   const { activations } = vm;
+  const next = (a, events) => {
+    const event = events.next();
+    return event ? vm.handleOf(a, event) : NONE;
+  };
   return {
     w_socket_events: (socket) => {
       try {
@@ -50,9 +61,9 @@ export function socketImports(vm) {
         return 0;
       }
     },
-    w_socket_next_wait: activations.waits("a socket", FAILED, async (a, events) => {
-      const event = await vm.valueOf(a, events).next(a);
-      return event ? vm.handleOf(a, event) : NONE;
-    }),
+    w_socket_next: activations.begins("a socket", FAILED, (a, id) => {
+      const events = vm.valueOf(a, id);
+      return events.ready ? next(a, events) : events.heard(a);
+    }, next),
   };
-}
+});

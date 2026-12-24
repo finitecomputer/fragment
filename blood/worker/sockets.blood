@@ -104,7 +104,7 @@ pub fn WebSocket.events(ws: WebSocket) -> EventStream needs { Host } fails { bas
 /// The next message or the close, waiting for it; none after the close. An
 /// error the socket had is this call's.
 pub fn EventStream.next(s: EventStream) -> Option<WebsocketEvent> needs { Host } fails { base.Oops } {
-    let code = Host.resumed(Host.socket_next_wait(s.js.id))
+    let code = waited(Host.socket_next(s.js.id))
     if code == FAILED { fail thrown() }
     if code == NONE { return .None }
     let ev = JsValue { id: code.to_u32() }

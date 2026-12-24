@@ -238,7 +238,7 @@ pub fn Routed.to_headers(me: Routed, headers: worker.Headers) needs { worker.Hos
 /// these headers, so a missing or malformed one is a host fault.
 pub fn Routed.from_headers(headers: worker.Headers) -> Routed needs { worker.Host } fails { fragment.cell.error.CellError } {
     let name = ((headers.get(fragment.proto.routed.NAME) catch { e => fail e.cell() }).filter({ n => fragment.proto.valid_fragment_name(n) }) ?? fail fragment.cell.error.CellError.host("no fragment name from the router"))
-    let url = ((headers.get(fragment.proto.routed.URL) catch { e => fail e.cell() }).and_then({ move u => (try std.url.parse(u)).ok() }) ?? fail fragment.cell.error.CellError.host("no URL from the router"))
+    let url = ((headers.get(fragment.proto.routed.URL) catch { e => fail e.cell() }).and_then({ move u => (try base.parsed(u)).ok() }) ?? fail fragment.cell.error.CellError.host("no URL from the router"))
     let signed: Option<Signed> = match headers.get(fragment.proto.routed.SIGNED) catch { e => fail e.cell() } {
         .Some(json) => {
             let signed: Signed = fragment.cell.json_text<Signed>(json) catch { e => fail fragment.cell.error.CellError.host("the router's signer: $e") }

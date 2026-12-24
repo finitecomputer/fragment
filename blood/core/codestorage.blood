@@ -113,7 +113,7 @@ pub const GUEST_HOST: str = "codestorage.fragment.internal"
 /// every deployment (docs/technical-debt-ledger.md, "An agent's sync and
 /// deploy reach code.storage directly").
 pub fn guest_api(api: str) -> Option<str> {
-    let url = (try std.url.parse(api)).ok()?
+    let url = (try base.parsed(api)).ok()?
     if url.host == "" { return .None }
     if fragment.core.catalog.is_loopback(url.host) { .Some("http://$GUEST_HOST") } else { .None }
 }

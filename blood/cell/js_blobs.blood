@@ -282,7 +282,7 @@ pub fn blob_delete(env: worker.Env, bucket: str, keys: [str]) needs { worker.Hos
 pub fn blob_list(env: worker.Env, bucket: str, prefix: str) -> (Vec<str>, bool) needs { worker.Host } fails { fragment.cell.error.CellError } {
     let bucket = env.bucket(bucket) catch { e => fail e.cell() }
     let listed = bucket.list().prefix(prefix).execute() catch { e => fail e.cell() }
-    (seq.map(listed.objects(), { o => o.key() }), listed.truncated())
+    (listed.keys(), listed.truncated())
 }
 
 /// The bytes `bucket` (a binding's name) holds under `prefix`, as R2 lists
@@ -307,17 +307,19 @@ pub fn blob_bytes_under(env: worker.Env, bucket: str, prefix: str, pages: u64, u
             .Some(.Err(e)) => fail e.cell(),
             .None => return .None,
         }
-        let objects = listed.objects()
-        for o in objects {
-            let key = o.key()
-            each(if key.starts_with(prefix) { key[prefix.len()..].clone() } else { "" }, o.size())
-            bytes = bytes.saturating_add(o.size())
+        let objects = listed.sizes()
+        for (key, size) in objects {
+            each(if key.starts_with(prefix) { key[prefix.len()..].clone() } else { "" }, size)
+            bytes = bytes.saturating_add(size)
         }
         if !listed.truncated() {
             return .Some(bytes)
         }
-        let last = seq.last(seq.map(objects, { o => o.key() }))
-        after = .Some(last ?? fail fragment.cell.error.CellError.host("R2 listed an empty page with more after it"))
+        if objects.is_empty() {
+            fail fragment.cell.error.CellError.host("R2 listed an empty page with more after it")
+        }
+        let (last, _) = objects[objects.len() - 1].clone()
+        after = .Some(last)
     }
     .None
 }
@@ -343,8 +345,8 @@ pub fn blob_listed(env: worker.Env, bucket: str, prefix: str, pages: u64) -> (Ve
             listing = listing.start_after(a)
         }
         let listed = listing.execute() catch { e => fail e.cell() }
-        for o in listed.objects() {
-            out.push(Listed { key: o.key(), size: o.size(), uploaded_ms: o.uploaded().as_millis().to_i64() })
+        for (key, size, uploaded) in move listed.uploads() {
+            out.push(Listed { key, size, uploaded_ms: uploaded.as_millis().to_i64() })
         }
         if !listed.truncated() {
             return (out, true)

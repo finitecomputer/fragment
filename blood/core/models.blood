@@ -297,7 +297,8 @@ pub fn Upstream.from_upstream_fields(move f: UpstreamFields) -> Upstream fails {
     }
 }
 
-priv const UPSTREAM: str = "Upstream:provider,base_url=?,model,body=?,price=?"
+priv const UPSTREAM_FIELDS: str = shape.table("UpstreamFields^:provider,model,base_url=,body=~,price=~")
+priv const UPSTREAM: str = shape.table("Upstream:provider,base_url=?,model,body=?,price=?")
 
 impl shape.Serde for Upstream {
     fn write_json(x: Self, mut w: shape.Writer) {
@@ -322,7 +323,7 @@ impl shape.Serde for Upstream {
         w.close()
     }
     fn read_json(mut r: shape.Reader) -> Self {
-        r.open("UpstreamFields^:provider,model,base_url=,body=~,price=~")
+        r.open(UPSTREAM_FIELDS)
         let provider: js.Tag<Provider> = shape.Serde.read_json(mut r)
         let model = r.str()
         let base_url: Option<str> = shape.Serde.read_json(mut r)

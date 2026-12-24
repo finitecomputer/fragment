@@ -71,6 +71,40 @@ test "base64 goes there and back" {
     assert encode_url(bytes) == "-_-_ABA"
 }
 
+// std's reader and `read` must take the same texts and give the same bytes:
+// whole ones, and ones with a symbol changed, added or taken away.
+test "std's reader takes what the crate takes, and no more" {
+    let odd: [u8] = ['A', 'B', 'g', 'w', '/', '+', '-', '_', '=', '=', '\n', ' ', 0, 200]
+    let state = 7u64
+    for turn in 0u64..6000 {
+        let bytes: Vec<u8> = []
+        for _ in 0..turn % 71 {
+            state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+            bytes.push((state >> 40 & 255).to_u8())
+        }
+        for padded in [true, false] {
+            let s = std.bytes.of_str(if padded { encode(bytes) } else { encode_url(bytes) })
+            state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+            let c = odd[(state >> 50) % odd.len()]
+            let at = if s.len() == 0 { 0u64 } else { (state >> 30) % s.len() }
+            // most breaks go near the end, where the padding is
+            if state >> 63 == 1 && s.len() > 4 { at = s.len() - 1 - at % 4 }
+            match turn % 4 {
+                0 => {},
+                1 => if s.len() > 0 { s[at] = c },
+                2 => s.push(c),
+                _ => if s.len() > 0 { let _ = s.pop()? },
+            }
+            let kind: std.enc.Base64 = if padded { .Standard } else { .UrlNoPad }
+            let own = if padded { try read(s, '+', '/', true) } else { try read(s, '-', '_', false) }
+            match (try std.enc.base64_decode_vec(s, kind)) {
+                .Ok(read_by_std) => assert own is .Ok(b) && b == read_by_std,
+                .Err(_) => assert own is .Err(_),
+            }
+        }
+    }
+}
+
 // What the crate (0.22) said to each of these.
 test "base64 refuses in the crate's words" {
     assert says("") == "ok"

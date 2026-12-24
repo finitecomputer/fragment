@@ -11,6 +11,8 @@ import path from "node:path";
 const { W, FK, RUST, BLOOD, BLOOD_COMPUTER, NODE_MODULES, SIDE: side } = process.env, home = import.meta.dirname, here = path.join(W, side);
 mkdirSync(W, { recursive: true }); mkdirSync(here); // refused if it is there
 const main = side === "rust" ? RUST : BLOOD;
+// a module this side's build has not is the Rust's
+const its = (m) => module(existsSync(path.join(main, m, "index.js")) ? path.join(main, m) : path.join(RUST, m), m);
 const { Miniflare, convertV4MiniflareOptions } = await import(`${NODE_MODULES}/miniflare/dist/src/index.js`);
 const free = () => new Promise((ok) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => ok(port)); }); });
 let port = await free(); while (port === 8790) port = await free();
@@ -34,7 +36,7 @@ const start = async () => {
     durableObjectsPersist: path.join(kept, "do"), r2Persist: path.join(kept, "r2"), workflowsPersist: path.join(kept, "wf"),
     workers: [{
       name: "cell",
-      modules: [{ type: "ESModule", path: "entry.mjs", contents: readFileSync(path.join(home, "entry.mjs"), "utf8") }, { type: "ESModule", path: "base.mjs", contents: readFileSync(path.join(home, "../../cell/side/entry.mjs"), "utf8") }, ...module(side === "rust" ? path.join(RUST, "computer") : BLOOD_COMPUTER, "computer"), ...module(main, "main"), ...module(path.join(RUST, "registry"), "registry"), ...module(path.join(RUST, "search-index"), "search-index")],
+      modules: [{ type: "ESModule", path: "entry.mjs", contents: readFileSync(path.join(home, "entry.mjs"), "utf8") }, { type: "ESModule", path: "base.mjs", contents: readFileSync(path.join(home, "../../cell/side/entry.mjs"), "utf8") }, ...module(side === "rust" ? path.join(RUST, "computer") : BLOOD_COMPUTER, "computer"), ...module(main, "main"), ...its("registry"), ...its("search-index"), ...its("finite-agent")],
       compatibilityDate: "2026-01-01",
       compatibilityFlags: ["nodejs_compat", "enable_request_signal"],
       durableObjects: Object.fromEntries(Object.entries(CLASSES).map(([b, className]) => [b, { className, useSQLite: true }])),

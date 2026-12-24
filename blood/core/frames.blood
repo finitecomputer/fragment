@@ -13,7 +13,7 @@ namespace fragment.core.frames
 /// anything else could widen what it names (a path, a wildcard, a second
 /// source after a space or a `;`).
 pub fn is_origin(s: str) -> bool {
-    let .Ok(url) = try std.url.parse(s) else { return false }
+    let .Ok(url) = try base.parsed(s) else { return false }
     let web = url.scheme == "http" || url.scheme == "https"
     // A URL's host may hold what a CSP source reads as more than a name
     // (`*` is no forbidden host code point), so a domain is held to the
@@ -93,8 +93,8 @@ pub struct Shown {
 ///   Suffix List here): that refuses more than a browser's sites would
 ///   (`a.co.uk` and `b.co.uk`), never less.
 pub fn embedder_refused(embedder: str, platform: str) -> Option<str> {
-    let .Ok(e) = try std.url.parse(embedder) else { return .Some("an embedder and its platform are origins") }
-    let .Ok(p) = try std.url.parse(platform) else { return .Some("an embedder and its platform are origins") }
+    let .Ok(e) = try base.parsed(embedder) else { return .Some("an embedder and its platform are origins") }
+    let .Ok(p) = try base.parsed(platform) else { return .Some("an embedder and its platform are origins") }
     if e.scheme != "https" && !this_machine(e) {
         return .Some("an embedder is served over https (a dev stack's own machine aside)")
     }

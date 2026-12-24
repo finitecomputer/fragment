@@ -19,6 +19,9 @@ pub fn Method.as_str(m: Method) -> str {
     }
 }
 
+/// Each at the number `js/requests.mjs` has it at.
+priv const METHODS: [Method; 10] = [.Get, .Head, .Post, .Put, .Patch, .Delete, .Options, .Connect, .Trace, .Report]
+
 /// The method of this name; one workers-rs does not know reads as GET, as
 /// it does there.
 pub fn Method.from(name: str) -> Method {
@@ -57,18 +60,19 @@ pub fn Request.new(url: str, method: Method) -> Request needs { Host } fails { b
 }
 
 pub fn Request.new_with_init(url: str, init: RequestInit) -> Request needs { Host } fails { base.Oops } {
-    let js = JsValue.construct("Request", [JsValue.from_str(url), init.js()]) catch { e =>
-        fail base.oops(e.as_string() ?? "invalid URL or options for Request")
-    }
-    Request { js, made_here: true }
+    let id = Host.request(base.bytes(url), init.js().id)
+    if id == 0 { fail base.oops(JsValue { id: Host.js_thrown() }.as_string() ?? "invalid URL or options for Request") }
+    Request { js: JsValue { id }, made_here: true }
 }
 
 pub fn Request.method(r: Request) -> Method needs { Host } {
-    Method.from(r.property("method") ?? "GET")
+    METHODS[Host.method(r.js.id).to_u64()]
 }
 
 priv fn Request.property(r: Request, name: str) -> Option<str> needs { Host } {
-    maybe_text(Host.text_at(r.js.id, base.bytes(name))) catch { e => broken("Request.$name: $e") }
+    let room = [0u8; 256]
+    let len = Host.text_at(r.js.id, base.bytes(name), mut room)
+    maybe_text(room, len) catch { e => broken("Request.$name: $e") }
 }
 
 /// Its URL as text.
@@ -101,7 +105,7 @@ fn path_of(href: str) -> str from {} {
 }
 
 pub fn Request.headers(r: Request) -> Headers needs { Host } {
-    Headers { js: r.js.field("headers") }
+    Headers.of(r.js)
 }
 
 /// Its headers to change: not of a request the runtime handed over.
@@ -147,25 +151,33 @@ pub fn Request.body_used(r: Request) -> bool needs { Host } {
 const BODY_USED: str = "body has already been read"
 
 /// Whether something reads it, or did: what makes a second read here
-/// `BodyUsed`, as in workers-rs.
+/// `BodyUsed`, as in workers-rs. `Host.body` asks the same of `UNREAD`.
 priv fn Request.taken(r: Request) -> bool needs { Host } {
     r.body_used() || (r.body() is .Some(b) && b.locked())
 }
 
+// How `Host.body` reads one; `js/streams.mjs` has the same numbers.
+const AS_BYTES: u32 = 0
+priv const AS_TEXT: u32 = 1
+/// Added: only one that nothing reads, or did (`USED`).
+priv const UNREAD: u32 = 2
+
 /// Its whole body.
 pub fn Request.bytes(r: Request) -> Vec<u8> needs { Host } fails { base.Oops } {
-    if r.taken() { fail base.oops(BODY_USED) }
-    let len = Host.resumed(Host.body_wait(r.js.id, 0))
+    let room = [0u8; 256]
+    let len = waited_into(Host.body(r.js.id, AS_BYTES + UNREAD), mut room)
+    if len == USED { fail base.oops(BODY_USED) }
     if len == FAILED { fail base.oops(JsValue { id: Host.js_thrown() }.as_string() ?? "failed to read array buffer from request") }
-    taken(len)
+    bytes_from(room, len)
 }
 
 /// Its whole body as UTF-8 text: a byte that is not becomes U+FFFD.
 pub fn Request.text(r: Request) -> str needs { Host } fails { base.Oops } {
-    if r.taken() { fail base.oops(BODY_USED) }
-    let len = Host.resumed(Host.body_wait(r.js.id, 1))
+    let room = [0u8; 256]
+    let len = waited_into(Host.body(r.js.id, AS_TEXT + UNREAD), mut room)
+    if len == USED { fail base.oops(BODY_USED) }
     if len == FAILED { fail base.oops(JsValue { id: Host.js_thrown() }.as_string() ?? "failed to get text for body value") }
-    taken_text(len)
+    text_from(room, len)
 }
 
 pub fn Request.json<T: shape.Serde>(r: Request) -> T needs { Host } fails { base.Oops } {
@@ -211,15 +223,16 @@ pub fn RequestInit.with_body(mut i: RequestInit, body: Option<JsValue>) { i.body
 pub fn RequestInit.with_redirect(mut i: RequestInit, redirect: RequestRedirect) { i.redirect = redirect }
 pub fn RequestInit.with_cf(mut i: RequestInit, move cf: str) { i.cf = .Some(cf) }
 
+/// A part that is not there, in the place of its handle.
+const NOT_GIVEN: u32 = 0
+
 fn RequestInit.js(i: RequestInit) -> JsValue needs { Host } {
-    let o = JsValue.object()
-    put(o, "method", JsValue.from_str(i.method.as_str()))
-    put(o, "redirect", JsValue.from_str(match i.redirect { .Error => "error", .Follow => "follow", .Manual => "manual" }))
-    if i.headers is .Some(h) { put(o, "headers", h.js) }
-    if i.body is .Some(b) { put(o, "body", b) }
-    if i.signal is .Some(s) { put(o, "signal", s.js) }
-    if i.cf is .Some(text) { put(o, "cf", JsValue.parse(text) catch { e => broken("RequestInit.cf: ${e.said()}") }) }
-    o
+    let headers = if i.headers is .Some(h) { h.js.id } else { NOT_GIVEN }
+    let body = if i.body is .Some(b) { b.id } else { NOT_GIVEN }
+    let signal = if i.signal is .Some(s) { s.js.id } else { NOT_GIVEN }
+    let cf = if i.cf is .Some(text) { (JsValue.parse(text) catch { e => broken("RequestInit.cf: ${e.said()}") }).id } else { NOT_GIVEN }
+    let redirect = match i.redirect { .Error => 0u32, .Follow => 1u32, .Manual => 2u32 }
+    JsValue { id: Host.request_init(base.bytes(i.method.as_str()), redirect, headers, body, signal, cf) }
 }
 
 /// `o[key] = value` on an object made here.

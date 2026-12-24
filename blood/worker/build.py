@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Builds a Worker written in Blood: its Wasm, and the module that runs it.
 
-  build.py PACKAGE MANIFEST OUT [--dev] [--opt=z] [--wasm-opt=BIN] [--sizes] [--names]
+  build.py PACKAGE MANIFEST OUT [--dev] [--opt=z] [--wasm-opt=BIN] [--esbuild=BIN]
+           [--sizes] [--names]
 
 PACKAGE   the Blood package's folder, in a workspace
 MANIFEST  a JSON file that says what the module gives JavaScript:
@@ -18,35 +19,37 @@ MANIFEST  a JSON file that says what the module gives JavaScript:
 OUT       a folder: index.js, index_bg.wasm and the runtime's *.mjs
 
 --opt       `blood build`'s own: z and s are smaller and slower
---wasm-opt  binaryen's wasm-opt: a smaller module that also checks each use
-            of the stack against its end, instead of only when it waits
+--wasm-opt  binaryen's wasm-opt: a smaller module
+--esbuild   esbuild: less JavaScript for V8 to read at a start, as worker-build does
 --sizes     prints what the module's bytes are
---names     the module names its functions, so a trap's stack does: larger, and
-            not with --wasm-opt
+--names     the module names its functions, so a trap's stack and a profile do:
+            larger
 
-Blood links with `BLOOD_WASM_LD` where it is set (an LLD that knows LINK's
-flags: LLVM 23 does), or with Rust's own rust-lld.
+But for a `--dev` build, lto.py compiles and links the program as a whole, and
+stack.py has it check each activation's stack against its end, not only when it
+waits. The linker is `BLOOD_WASM_LD` where it is set (an LLD that knows LINK's flags: LLVM
+23 does), or Rust's own rust-lld.
 """
-import glob, gzip, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile
+import glob, gzip, json, os, re, shutil, stat, subprocess, sys, tempfile
+
+import lto, stack, waits
+from wasm import CODE, CUSTOM, EXPORT, GLOBAL, IMPORT, exported_global, leb, module, moved, sections, unsigned_leb
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STACK = 256 * 1024
 LINK = ["--allow-undefined",  # the host's functions: the module's imports
         "--export=__stack_pointer", "--export=__tls_base", "--export-table",
-        # The thread-locals as one block, which js/activations.mjs swaps from
-        # activation to activation. No atomic instruction comes of this.
-        "--mllvm=-mattr=+atomics",
-        # LLVM puts a function into its callers when it takes it for smaller
-        # than this many instructions: at the 250 and 325 of its `-O3` the
-        # cell is 15 % larger and 3 to 6 % faster at JSON, its hottest work
-        # (notes/cell-size.md). Rust builds the cell for size too.
-        "--mllvm=-inline-threshold=30", "--mllvm=-inlinehint-threshold=30",
-        # What takes more than six stores to copy or clear (96 bytes, of 128)
-        # is one instruction instead: 3 % smaller, and no slower.
-        "--mllvm=-max-store-memcpy=6", "--mllvm=-max-store-memset=6", "--mllvm=-max-store-memmove=6",
         # Each activation has a stack of its own: the linker's serves only
         # `blood_alloc` and the like.
         "-z", "stack-size=65536"]
+# A `--dev` build's shards are compiled one by one, by LLD: `lto.py` has the
+# reason for this one.
+DEV_LINK = ["--mllvm=-mattr=+atomics"]
+# LLVM has put the functions into others that it wants there. wasm-opt puts
+# every function with one caller into it, whatever its size, and a router with
+# all its routes' code in it is slow to start: V8 compiles a function as a whole
+# at its first call, in more than twice the time for twice the size.
+WASM_OPT = ["-O3", "--one-caller-inline-max-function-size=40"]
 FEATURES = ["--enable-simd", "--enable-bulk-memory", "--enable-mutable-globals", "--enable-sign-ext",
             "--enable-nontrapping-float-to-int", "--enable-reference-types", "--enable-multivalue"]
 
@@ -55,32 +58,32 @@ def fail(why):
     sys.exit("build.py: " + why)
 
 
-def linker():
-    given = os.environ.get("BLOOD_WASM_LD")
-    if given:
-        return [given]
-    root = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
-    host = re.search(r"host: (\S+)", subprocess.run(["rustc", "-vV"], capture_output=True, text=True).stdout)
-    lld = os.path.join(root, "lib/rustlib", host.group(1) if host else "", "bin/rust-lld")
-    if not os.path.exists(lld):
-        fail("no linker: set BLOOD_WASM_LD to a wasm-ld that knows the flags of LINK (LLVM 23 does)")
-    return [lld, "-flavor", "wasm"]
+def program(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+    return path
 
 
 def built(package, dev, opt):
-    """`blood build` through a linker that adds LINK: the module and its map."""
+    """`blood build`, with lto.py for its back half: the module and its map."""
     with tempfile.TemporaryDirectory() as tmp:
-        ld, wasm, where = os.path.join(tmp, "ld.sh"), os.path.join(tmp, "app.wasm"), os.path.join(tmp, "map")
+        wasm, where = os.path.join(tmp, "app.wasm"), os.path.join(tmp, "map")
         home, name = os.path.split(os.path.abspath(package))
-        # LLD's cache does not ask which flags of LLVM's its objects were
-        # made with: each set of them has a cache of its own.
-        cache = os.path.join(home, ".blood", "worker-lto", hashlib.sha256(" ".join(LINK).encode()).hexdigest()[:16])
-        quoted = " ".join("'%s'" % a.replace("'", "'\\''") for a in linker())
-        with open(ld, "w") as f:
-            f.write('#!/bin/sh\nexec %s "$@" %s "--thinlto-cache-dir=%s" "--Map=%s"\n' % (quoted, " ".join(LINK), cache, where))
-        os.chmod(ld, os.stat(ld).st_mode | stat.S_IXUSR)
+        work = os.path.join(home, ".blood", "worker-lto")
+        given = os.environ.get("BLOOD_WASM_LD")
+        env = {**os.environ, **({"BLOOD_WORKER_LD": given} if given else {}), "BLOOD_WORKER_CC": os.environ.get("BLOOD_CC", "clang-20"),
+               "BLOOD_WORKER_AS": lto.llvm("llvm-as")}
+        if dev:
+            ld = [given] if given else [lto.llvm("rust-lld"), "-flavor", "wasm"]
+        else:
+            ld = [sys.executable, lto.__file__, work]
+            env["BLOOD_CC"] = program(os.path.join(tmp, "clang"), lto.compiler())
+        quoted = " ".join("'%s'" % a.replace("'", "'\\''") for a in ld)
+        flags = " ".join(LINK + (DEV_LINK if dev else []))
+        env["BLOOD_WASM_LD"] = program(os.path.join(tmp, "ld.sh"), '#!/bin/sh\nexec %s "$@" %s "--Map=%s"\n' % (quoted, flags, where))
         cmd = ["blood", "build", name, "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", wasm]
-        ran = subprocess.run(cmd + (["--dev"] if dev else []) + (["--opt", opt] if opt else []), cwd=home, env={**os.environ, "BLOOD_WASM_LD": ld})
+        ran = subprocess.run(cmd + (["--dev"] if dev else []) + (["--opt", opt] if opt else []), cwd=home, env=env)
         if ran.returncode:
             sys.exit(ran.returncode)
         if not os.path.exists(where):
@@ -88,91 +91,9 @@ def built(package, dev, opt):
         return open(wasm, "rb").read(), open(where).read()
 
 
-# The module's own format, as much of it as this needs
-
-def leb(data, at):
-    n = shift = 0
-    while True:
-        b = data[at]
-        at, n, shift = at + 1, n | (b & 0x7F) << shift, shift + 7
-        if not b & 0x80:
-            return n, at
-
-
-def signed_leb(n):
-    out = bytearray()
-    while True:
-        b, n = n & 0x7F, n >> 7
-        done = (n == 0 and not b & 0x40) or (n == -1 and b & 0x40)
-        out.append(b if done else b | 0x80)
-        if done:
-            return bytes(out)
-
-
-def unsigned_leb(n):
-    out = bytearray()
-    while True:
-        b, n = n & 0x7F, n >> 7
-        out.append(b | 0x80 if n else b)
-        if not n:
-            return bytes(out)
-
-
-def sections(wasm):
-    if wasm[:8] != b"\0asm\1\0\0\0":
-        fail("the linker's output is no Wasm module")
-    at, out = 8, []
-    while at < len(wasm):
-        kind = wasm[at]
-        size, at = leb(wasm, at + 1)
-        out.append((kind, wasm[at:at + size]))
-        at += size
-    return out
-
-
-def module(parts):
-    return b"\0asm\1\0\0\0" + b"".join(bytes([k]) + unsigned_leb(len(b)) + b for k, b in parts)
-
-
-CUSTOM, IMPORT, GLOBAL, EXPORT, CODE = 0, 2, 6, 7, 10
-
-
-def exported_global(body, name):
-    count, at = leb(body, 0)
-    for _ in range(count):
-        size, at = leb(body, at)
-        said, at = body[at:at + size], at + size
-        kind, (index, at) = body[at], leb(body, at + 1)
-        if kind == 3 and said == name:
-            return index
-    fail("the module does not export " + name.decode())
-
-
-def moved(body, index, to):
-    """The global section with global `index`, an `i32.const`, set to `to`."""
-    count, at = leb(body, 0)
-    for i in range(count):
-        start = at
-        if body[at + 2] != 0x41:
-            fail("a global that is no i32.const")
-        _, end = leb(body, at + 3)
-        if body[end] != 0x0B:
-            fail("a global of more than a constant")
-        at = end + 1
-        if i == index:
-            return body[:start + 3] + signed_leb(to) + body[end:]
-    fail("no global %d" % index)
-
-
-def named_global(index, name):
-    """A "name" section that names one global."""
-    one = unsigned_leb(1) + unsigned_leb(index) + unsigned_leb(len(name)) + name
-    return CUSTOM, b"\x04name\x07" + unsigned_leb(len(one)) + one
-
-
-def named_functions(parts, where):
+def named_functions(parts, where, more):
     """A "name" section that names the functions, by the linker's map: its
-    code is in their order, after the imported ones."""
+    code is in their order, after the imported ones, and `more` came to it."""
     body = next(b for k, b in parts if k == IMPORT)
     imported, (count, at) = 0, leb(body, 0)
     for _ in range(count):
@@ -188,7 +109,7 @@ def named_functions(parts, where):
             at = leb(body, at)[1] if most else at
         else:
             at += 2
-    names = [m.group(1) for m in re.finditer(r"^ +- +\S+ +\S+ +\S+:\((\S+)\)$", where, re.M)]
+    names = [m.group(1) for m in re.finditer(r"^ +- +\S+ +\S+ +\S+:\((\S+)\)$", where, re.M)] + more
     if len(names) != leb(next(b for k, b in parts if k == CODE), 0)[0]:
         fail("the linker's map does not name every function")
     said = b""
@@ -197,19 +118,18 @@ def named_functions(parts, where):
         said_as = re.sub(r"^blood\$((?:fragment\.)?[a-z0-9]+_)?(.*?)(\$[0-9a-f]{32})?$", r"\2", name).encode()
         said += unsigned_leb(imported + i) + unsigned_leb(len(said_as)) + said_as
     said = unsigned_leb(len(names)) + said
-    return CUSTOM, b"\x04name\x01" + unsigned_leb(len(said)) + said
+    return b"\x01" + unsigned_leb(len(said)) + said
 
 
-def optimized(wasm_opt, parts, target):
-    """`parts` through wasm-opt: smaller, and each use of the stack checked."""
-    exports = next(b for k, b in parts if k == EXPORT)
-    # its stack check looks for the stack pointer by this name
-    pointer = named_global(exported_global(exports, b"__stack_pointer"), b"__stack_pointer")
-    with open(target, "wb") as f:
-        f.write(module([p for p in parts if p[0] != CUSTOM] + [pointer]))
-    subprocess.run([wasm_opt, target, "-o", target, "-O3", "--stack-check", *FEATURES], check=True)
-    if b"__set_stack_limits" not in open(target, "rb").read():
-        fail("wasm-opt added no stack check")
+def optimized(wasm_opt, parts, names):
+    """`parts` through wasm-opt; `names` is their "name" section's body, or none."""
+    kept = [p for p in parts if p[0] != CUSTOM] + ([(CUSTOM, b"\x04name" + names)] if names else [])
+    with tempfile.TemporaryDirectory() as tmp:
+        at = os.path.join(tmp, "app.wasm")
+        with open(at, "wb") as f:
+            f.write(module(kept))
+        subprocess.run([wasm_opt, at, "-o", at, *(os.environ.get("BLOOD_OPT_PASSES", "").split() or WASM_OPT), *FEATURES, *(["-g"] if names else [])], check=True)
+        return sections(open(at, "rb").read())
 
 
 def thread_locals(where):
@@ -247,25 +167,34 @@ def main(argv):
     if len(rest) != 3:
         sys.exit(__doc__)
     package, manifest, out = rest[0], json.load(open(rest[1])), rest[2]
+    os.makedirs(out, exist_ok=True)
     raw, where = built(package, "dev" in flags, flags.get("opt"))
     tls = thread_locals(where)
     parts = sections(raw)
     base = exported_global(next(b for k, b in parts if k == EXPORT), b"__tls_base")
     parts = [(k, moved(b, base, tls["at"]) if k == GLOBAL else b) for k, b in parts]
 
-    os.makedirs(out, exist_ok=True)
-    target = os.path.join(out, "index_bg.wasm")
+    more = []
+    if "dev" not in flags:
+        parts, more = stack.guarded(parts, exported_global(next(b for k, b in parts if k == EXPORT), b"__stack_pointer")), stack.NAMES
+    names = named_functions(parts, where, more) if "names" in flags else b""
     if flags.get("wasm-opt"):
-        optimized(flags["wasm-opt"], parts, target)
+        done = optimized(flags["wasm-opt"], parts, names)
     else:
-        with open(target, "wb") as f:
-            f.write(module(parts + ([named_functions(parts, where)] if "names" in flags else [])))
+        done = parts + ([(CUSTOM, b"\x04name" + names)] if names else [])
+    target = os.path.join(out, "index_bg.wasm")
+    with open(target, "wb") as f:
+        f.write(module(done))
     for old in glob.glob(os.path.join(out, "*.mjs")):
         os.remove(old)
-    for js in sorted(glob.glob(os.path.join(HERE, "js", "*.mjs"))):
-        shutil.copy(js, out)
+    scripts = sorted(glob.glob(os.path.join(HERE, "js", "*.mjs")))
+    if flags.get("esbuild"):
+        subprocess.run([flags["esbuild"], "--minify", "--format=esm", "--out-extension:.js=.mjs", "--log-level=warning", "--outdir=" + out, *scripts], check=True)
+    else:
+        for js in scripts:
+            shutil.copy(js, out)
     config = {k: manifest[k] for k in ("worker", "events", "objects", "calls", "paint") if k in manifest}
-    config = {**config, "stack": manifest.get("stack", STACK), "tls": tls}
+    config = {**config, "stack": manifest.get("stack", STACK), "tls": tls, "shares": waits.resumed_at_once(module(done))}
     names = {"objects": sorted(manifest.get("objects", {})), "calls": sorted({c.split(".")[0] for c in manifest.get("calls", {})})}
     lines = ["// Made by blood/worker/build.py.", 'import wasm from "./index_bg.wasm";', 'import { worker } from "./serve.mjs";', "",
              "const made = worker(wasm, %s);" % json.dumps(config), "export default made.default;", "export const stats = made.stats;"]

@@ -8,7 +8,7 @@ namespace worker
 pub fn join<A, B>(a: () -> A from {}, b: () -> B from {}) -> (A, B) needs { Host } {
     let left: Option<A> = .None
     let right: Option<B> = .None
-    let _ = Host.resumed(Host.join_wait(2, |i: u32, _c: std.ffi.Ctx| -> () {
+    let _ = waited(Host.join(2, |i: u32, _c: std.ffi.Ctx| -> () {
         if i == 0 { left = .Some(a()) } else { right = .Some(b()) }
     }, std.ffi.Ctx.null()))
     (left ?? broken("join: no left"), right ?? broken("join: no right"))
@@ -20,7 +20,7 @@ pub fn join_all<T, R>(items: [T], each: |T| -> R from {}) -> Vec<R> needs { Host
     if items.len() == 0 { return [] }
     let out: Vec<Option<R>> = []
     for _ in 0..items.len() { out.push(.None) }
-    let _ = Host.resumed(Host.join_wait(items.len().to_u32(), |i: u32, _c: std.ffi.Ctx| -> () {
+    let _ = waited(Host.join(items.len().to_u32(), |i: u32, _c: std.ffi.Ctx| -> () {
         let answer = each(items[i.to_u64()])
         out[i.to_u64()] = .Some(answer)
     }, std.ffi.Ctx.null()))
@@ -39,7 +39,7 @@ pub enum Either<A, B> { Left(A), Right(B) }
 pub fn select<A, B>(a: () -> A from {}, b: () -> B from {}) -> Either<A, B> needs { Host } {
     let left: Option<A> = .None
     let right: Option<B> = .None
-    let first = Host.resumed(Host.race_wait(2, |i: u32, _c: std.ffi.Ctx| -> () {
+    let first = waited(Host.race(2, |i: u32, _c: std.ffi.Ctx| -> () {
         if i == 0 { left = .Some(a()) } else { right = .Some(b()) }
     }, std.ffi.Ctx.null()))
     if first == 0 {
@@ -86,7 +86,7 @@ pub fn Mutex.forget(m: Mutex) needs { Host } {
 
 /// Waits for its turn, then holds it.
 pub fn Mutex.lock(m: Mutex) -> Held needs { Host } {
-    let _ = Host.resumed(Host.lock_wait(m.id))
+    let _ = waited(Host.lock(m.id))
     Held { id: m.id }
 }
 
@@ -145,7 +145,7 @@ pub fn Channel.next<T: std.Storable>(c: Channel<T>) -> Option<T> needs { Host } 
         c.queue.put_back(q)
         if first is .Some(_) { return first }
         if closed { return .None }
-        let _ = Host.resumed(Host.signal_wait(c.signal))
+        let _ = waited(Host.signal(c.signal))
     }
     .None
 }

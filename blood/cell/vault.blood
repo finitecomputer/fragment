@@ -242,18 +242,18 @@ pub enum Lent {
     Connection(fragment.proto.vault.ConnectionRef),
 }
 
-priv const LENT: str = "Lent:Secret,Connection"
+priv const LENT: str = shape.table("Lent:Secret,Connection")
 
 impl shape.Serde for Lent {
     fn write_json(x: Self, mut w: shape.Writer) {
         match x {
             .Secret(value, hosts) => {
-                w.held(LENT, 0)
+                w.held(LENT, shape.nth_name(LENT, 0))
                 let pair = (value.clone(), hosts.clone())
                 shape.Serde.write_json(pair, mut w)
             }
             .Connection(conn) => {
-                w.held(LENT, 1)
+                w.held(LENT, shape.nth_name(LENT, 1))
                 conn.write_json(mut w)
             }
         }

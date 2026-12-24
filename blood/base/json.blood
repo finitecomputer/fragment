@@ -10,17 +10,58 @@ namespace js
 /// for each object in an object, and must be small.)
 @inline(never)
 pub fn obj(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
-    let sorted: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
-    for (key, value) in move pairs {
-        let _ = sorted.insert(key, value)
-    }
-    of_map(sorted)
+    let all = Members.new()
+    for (key, value) in move pairs { all.add(key, value) }
+    all.done()
 }
 
-fn of_map(sorted: std.BTreeMap<str, std.json.Value>) -> std.json.Value {
-    let o = std.json.object()
-    sorted.for_each({ key, value => o.push(key, value.clone()) })
-    o.finish()
+/// The members of an object that is being made: its keys in order, each there
+/// once, with the last value given it.
+pub struct Members {
+    priv keys: Vec<str>,
+    priv values: Vec<std.json.Value>,
+    /// Whether they are not in order yet: there are many, and they come in
+    /// no order.
+    priv jumbled: bool,
+}
+
+pub fn Members.new() -> Members { Members { keys: [], values: [], jumbled: false } }
+
+/// So many keys are moved up for one that belongs before them, and no more.
+const NEAR: u64 = 32
+
+@inline(never)
+pub fn Members.add(mut m: Members, move key: str, move value: std.json.Value) {
+    let n = m.keys.len()
+    if n > 0 && !m.jumbled && !(m.keys[n - 1] < key) {
+        let i = n - 1
+        while i > 0 && n - i <= NEAR && !(m.keys[i - 1] < key) { i -= 1 }
+        if n - i <= NEAR {
+            if m.keys[i] == key { m.values[i] = value } else {
+                m.keys.insert(i, key) catch { _ => {} }
+                m.values.insert(i, value) catch { _ => {} }
+            }
+            return
+        }
+        m.jumbled = true
+    }
+    m.keys.push(key)
+    m.values.push(value)
+}
+
+pub fn Members.done(move m: Members) -> std.json.Value {
+    let Members { keys, values, jumbled } = move m
+    if jumbled { ordered_by_key(keys, values) } else { .Object { keys: keys.items, values: values.items } }
+}
+
+@inline(never)
+fn ordered_by_key(move keys: Vec<str>, move values: Vec<std.json.Value>) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() { pairs.push((std.mem.replace(mut keys[i], ""), std.mem.replace(mut values[i], std.json.Value.Null))) }
+    pairs.sort_by({ a, b => a.0.cmp(b.0) }) // of one name, the last stays last
+    let all = Members.new()
+    for (key, value) in move pairs { all.add(key, value) }
+    all.done()
 }
 
 pub fn list(move items: Vec<std.json.Value>) -> std.json.Value {
@@ -38,16 +79,7 @@ pub fn yes(b: bool) -> std.json.Value {
 /// Anything that has JSON, as a value: `serde_json::to_value`. A double in
 /// it stays the double it is: `settled` would read its text as serde_json
 /// reads text from outside, a bit off now and then.
-pub fn of<T: std.Json>(x: T) -> std.json.Value { of_text(std.json.encode(x)) }
-
-/// The value whose JSON this text is, which was written here.
-@inline(never)
-fn of_text(text: str) -> std.json.Value {
-    let r = shape.Reader.of_own(text)
-    let v = r.value()
-    r.done() catch { _ => base.broken<()>("what is written here is read here") }
-    v
-}
+pub fn of<T: std.Json>(x: T) -> std.json.Value { shape.own(std.json.encode(x)) }
 
 /// `serde_json::from_str::<T>` of text from outside: `std.json.decode`, but
 /// half a surrogate pair (`"\ud83d"`) is refused, as serde_json refuses it;
@@ -158,18 +190,15 @@ priv fn ordered(v: std.json.Value, number: (str) -> str) -> std.json.Value {
 /// Puts `value` at `key` of an object, in its sorted place: `v["key"] = …`.
 /// A null becomes an object, as serde_json's index does.
 pub fn put(mut v: std.json.Value, key: str, move value: std.json.Value) {
-    let pairs: Vec<(str, std.json.Value)> = []
-    match v {
-        .Null => {}
-        .Object { keys, values } => {
-            for i in 0..keys.len() {
-                pairs.push((keys[i].clone(), values[i].clone()))
-            }
-        }
-        _ => base.broken<()>("only an object has keys"),
+    let all = match move std.mem.replace(mut v, std.json.Value.Null) {
+        .Null => Members.new(),
+        .Object { keys, values } => Members { keys: Vec { items: keys }, values: Vec { items: values }, jumbled: false },
+        _ => base.broken<Members>("only an object has keys"),
     }
-    pairs.push((key.clone(), value))
-    v = obj(pairs)
+    // of an object that was not made here, the keys may be in any order
+    for i in 1..all.keys.len() { all.jumbled = all.jumbled || !(all.keys[i - 1] < all.keys[i]) }
+    all.add(key.clone(), value)
+    v = all.done()
 }
 
 /// What is at `key`, or null: serde_json's `v["key"]`.
@@ -264,19 +293,16 @@ pub fn array(v: std.json.Value) -> Option<Vec<std.json.Value>> {
 /// neither empty nor starts with `/` names nothing, as in serde_json.
 pub fn pointer(v: std.json.Value, path: str) -> Option<std.json.Value> {
     if path != "" && !path.starts_with("/") { return .None }
-    let now = v.clone()
-    for part in steps(path) {
-        now = match now {
-            .Object { .. } => match (try now.get(part)) { .Ok(x) => x.clone(), .Err(_) => return .None },
-            .List { .. } => {
-                let .Some(i) = spot(part) else { return .None }
-                if i >= now.len() { return .None }
-                nth(now, i)
-            }
-            _ => return .None,
-        }
+    pointed(v, steps(path), 0)
+}
+
+fn pointed(v: std.json.Value, steps: Vec<str>, i: u64) -> Option<std.json.Value> {
+    if i == steps.len() { return .Some(v.clone()) }
+    match v {
+        .Object { .. } => match v.get_view(steps[i]) { .Some(x) => pointed(x, steps, i + 1), .None => .None },
+        .List { items } => match spot(steps[i]) { .Some(at) if at < items.len() => pointed(items[at], steps, i + 1), _ => .None },
+        _ => .None,
     }
-    .Some(now)
 }
 
 priv fn steps(path: str) -> Vec<str> {

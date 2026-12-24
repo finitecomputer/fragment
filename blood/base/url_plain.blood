@@ -1,0 +1,40 @@
+namespace base
+
+/// `std.url.parse`. It reads the URL of a named host straight off, and goes
+/// through every step of the web's grammar for one whose host is an address,
+/// as a box at home and a stack on one's own machine have. Here such a URL is
+/// read as a named host's, and the address put where the name was: no other
+/// part of a URL depends on its host.
+pub fn parsed(raw: str) -> std.url.Url fails { std.Malformed } {
+    let start: u64 = if raw.starts_with("http://") { 7 } else if raw.starts_with("https://") { 8 } else { 0 }
+    let end = if start == 0 { start } else { address_end(std.bytes.of_str(raw), start) }
+    if end > start && (try std.url.parse("${raw[..start]}a${raw[end..]}")) is .Ok(url) {
+        // what came before an `@` is no host
+        if url.userinfo.is_empty() && url.host == "a" {
+            let host = "${raw[start..end]}"
+            return std.url.Url { text: "${raw[..start]}$host${url.text[start + 1..]}", host, ..url }
+        }
+    }
+    std.url.parse(raw)?
+}
+
+/// Where the address that begins at `from` ends: four numbers as they are
+/// written plainly, with nothing after them that a host may have. `from` where
+/// there is none.
+priv fn address_end(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    for part in 0..4 {
+        if part > 0 {
+            if at >= bytes.len() || bytes[at] != '.' { return from }
+            at += 1
+        }
+        let first = at
+        let number: u32 = 0
+        while at < bytes.len() && at < first + 3 && std.text.is_ascii_digit(bytes[at]) {
+            number = number * 10 + (bytes[at] - '0').to_u32()
+            at += 1
+        }
+        if at == first || number > 255 || (bytes[first] == '0' && at > first + 1) { return from }
+    }
+    if at == bytes.len() || bytes[at] == ':' || bytes[at] == '/' || bytes[at] == '?' || bytes[at] == '#' { at } else { from }
+}

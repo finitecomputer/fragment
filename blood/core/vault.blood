@@ -174,7 +174,7 @@ pub fn host_ok(host: str, local: bool) -> bool {
     if h != host || h.ends_with(".internal") {
         return false
     }
-    if local && ((try std.url.parse("http://$h/")) is .Ok(u) && fragment.core.egress.local(u)) {
+    if local && ((try base.parsed("http://$h/")) is .Ok(u) && fragment.core.egress.local(u)) {
         return true
     }
     let tld_numeric = base.bytes(base.last_part(h, ".")).all({ b => std.text.is_ascii_digit(b) })

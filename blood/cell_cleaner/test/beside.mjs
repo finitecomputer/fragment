@@ -7,6 +7,7 @@
 // bucket then holds are compared. NODE_MODULES names the repo's
 // node_modules.
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
@@ -36,11 +37,17 @@ async function started(built) {
     }],
   }));
   const base = String(await mf.ready);
-  const ask = async (at, init) => {
-    const r = await fetch(base + at, { signal: AbortSignal.timeout(60_000), ...init });
-    if (!r.ok) throw new Error(`${at}: ${r.status} ${(await r.text()).slice(0, 500)}`);
-    return r.text();
-  };
+  // a connection a request: one kept open is dropped by workerd now and then
+  const ask = (at, { method = "GET", body } = {}) => new Promise((ok, no) => {
+    const r = http.request(base + at, { method, agent: false, timeout: 60_000 }, (resp) => {
+      const parts = [];
+      resp.on("data", (d) => parts.push(d)).on("error", no).on("end", () => {
+        const said = Buffer.concat(parts).toString();
+        if (resp.statusCode >= 200 && resp.statusCode < 300) ok(said); else no(new Error(`${at}: ${resp.statusCode} ${said.slice(0, 500)}`));
+      });
+    });
+    r.on("error", no).on("timeout", () => r.destroy(new Error(`${at}: no answer in 60 s`))).end(body);
+  });
   return { ask, logged, stop: async () => { await mf.dispose(); rmSync(kept, { recursive: true, force: true }); } };
 }
 

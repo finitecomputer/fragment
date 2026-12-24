@@ -116,7 +116,7 @@ pub fn redirect_ok(uri: str) -> bool {
     if uri.len() > REDIRECT_URI_MAX_BYTES {
         return false
     }
-    let .Ok(u) = try std.url.parse(uri) else { return false }
+    let .Ok(u) = try base.parsed(uri) else { return false }
     let plain = u.username().is_empty() && u.password().is_empty() && u.fragment.is_none() && !u.host.is_empty()
     plain && (u.scheme == "https" || (u.scheme == "http" && loopback(u)))
 }
@@ -132,11 +132,11 @@ pub fn redirect_matches(registered: [str], asked: str) -> bool {
     if registered.any({ r => r == asked }) {
         return true
     }
-    let .Ok(a) = try std.url.parse(asked) else { return false }
+    let .Ok(a) = try base.parsed(asked) else { return false }
     if !(a.scheme == "http" && loopback(a)) || a.fragment.is_some() {
         return false
     }
-    seq.filter_map(registered, { r => (try std.url.parse(r)).ok() }).any({ r => r.scheme == "http" && r.host == a.host && r.path == a.path && r.query == a.query })
+    seq.filter_map(registered, { r => (try base.parsed(r)).ok() }).any({ r => r.scheme == "http" && r.host == a.host && r.path == a.path && r.query == a.query })
 }
 
 /// Whether a PKCE challenge is `S256`'s: 43 characters of unpadded
@@ -236,7 +236,7 @@ pub fn Authorize.checked(me: Authorize, resource: str) fails { AuthorizeRefused 
 /// with `code` (or the refusal), its `state`, and `iss` the platform
 /// (RFC 9207), each added to the query it had.
 pub fn Authorize.back(me: Authorize, issuer: str, answer: Result<str, Refused>) -> str {
-    let to = base.sure((try std.url.parse(me.redirect_uri)), "a redirect URI that was checked parses")
+    let to = base.sure((try base.parsed(me.redirect_uri)), "a redirect URI that was checked parses")
     let q = match answer {
         .Ok(code) => forms.new().pair("code", code),
         .Err(r) => forms.new().pair("error", r.error).pair("error_description", r.error_description),

@@ -829,7 +829,7 @@ impl shape.Serde for ErrorBody {
     }
 }
 
-priv const ERROR_BODY: str = "ErrorBody:error,message,reason=?,retry_after_ms=?"
+priv const ERROR_BODY: str = shape.table("ErrorBody:error,message,reason=?,retry_after_ms=?")
 
 impl std.Json for ErrorBody {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {

@@ -126,18 +126,23 @@ fn disk(out: &Path, name: &str, lives: &[(Vec<u64>, Vec<u64>)]) {
 fn main() {
     let out = std::env::args().nth(1).expect("where the disks go");
     let out = Path::new(&out);
-    let tenth = |of: std::ops::Range<u64>| of.filter(|e| e % 10 != 0).collect::<Vec<_>>();
+    // the disks bench-cell times are others than those compared (`timed`), so
+    // a build may learn from the ones and be timed on the others
+    let timed = std::env::args().nth(2).is_some_and(|a| a == "timed");
+    let or = |compared: u64, other: u64| if timed { other } else { compared };
+    let (all, live) = (or(256, 330), or(10, 7));
+    let tenth = |of: std::ops::Range<u64>| of.filter(|e| e % live != 0).collect::<Vec<_>>();
     // its first life's segments mostly dead
-    disk(out, "garbage", &[(vec![], (0..256).collect()), (vec![], tenth(0..256))]);
+    disk(out, "garbage", &[(vec![], (0..all).collect()), (vec![], tenth(0..all))]);
     // nothing worth moving
-    disk(out, "tidy", &[(vec![], (0..40).collect())]);
+    disk(out, "tidy", &[(vec![], (0..or(40, 57)).collect())]);
     // eight lives over one another, a boot's pack in each, their extents
     // far apart (many pages)
-    let far = |n: u64| (0..64u64).map(|e| e * 4001 + n % 3).collect::<Vec<_>>();
+    let far = |n: u64| (0..or(64, 81)).map(|e| e * or(4001, 3089) + n % 3).collect::<Vec<_>>();
     let lives: Vec<_> = (0..8u64).map(|n| (if n == 0 { vec![] } else { far(n - 1)[..8].to_vec() }, far(n))).collect();
     disk(out, "lives", &lives);
     // the first, its extents far apart
-    let apart: Vec<u64> = (0..300u64).map(|e| e * 1021).collect();
-    let again = apart.iter().copied().enumerate().filter(|(n, _)| n % 12 != 0).map(|(_, e)| e).collect();
+    let apart: Vec<u64> = (0..or(300, 370)).map(|e| e * or(1021, 809)).collect();
+    let again = apart.iter().copied().enumerate().filter(|(n, _)| *n as u64 % or(12, 9) != 0).map(|(_, e)| e).collect();
     disk(out, "apart", &[(vec![], apart), (vec![], again)]);
 }

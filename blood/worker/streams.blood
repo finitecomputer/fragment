@@ -42,7 +42,9 @@ pub fn ByteStream.from(s: ReadableStream) -> ByteStream needs { Host } fails { b
 /// The next piece, waiting for it; none at the end, or once its sender is
 /// gone (`Error: aborted`, as workers-rs reads it).
 pub fn ByteStream.next(s: ByteStream) -> Option<Vec<u8>> needs { Host } fails { base.Oops } {
-    maybe_bytes(Host.resumed(Host.read_wait(s.js.id)))?
+    let room = [0u8; 256]
+    let len = waited_into(Host.read(s.js.id), mut room)
+    maybe_bytes(room, len)?
 }
 
 /// Lets the rest go: its sender is told nobody reads on.
@@ -102,7 +104,7 @@ pub fn PipeWriter.send(w: PipeWriter, bytes: [u8]) -> bool needs { Host } {
 
 /// Waits until the reader wants more: false once nobody reads any more.
 pub fn PipeWriter.ready(w: PipeWriter) -> bool needs { Host } {
-    Host.resumed(Host.pipe_ready_wait(w.js.id)) == 1
+    waited(Host.pipe_ready(w.js.id)) == 1
 }
 
 /// `ready`, then `send`: writes no faster than the reader reads.

@@ -2,21 +2,34 @@
 /// told apart by its tag.
 namespace shape
 
-/// Reads a name of these (`Name:one,two`): which one it is, or 0.
+/// Reads a name of these (an enum's table): which one it is, or 0.
 @inline(never)
 pub fn Reader.name(mut r: Reader, table: str) -> u64 {
-    let i = r.variant(table)
+    if !r.careful { return r.quick.name(base.bytes(r.text), table) }
+    let (node, theirs) = r.whole()
+    if node != NOWHERE && theirs.is_empty() && !r.named && r.byte_of(node) == '"' {
+        let i = r.spelled(node, table)
+        if i is .None { r.last = NOWHERE }
+        return i ?? 0
+    }
+    let i = r.variant_of(node, theirs, table)
     r.bare()
     r.close()
     i
 }
 
-/// Reads an enum's variant, `"two"` or `{"two": …}`: which of `Name:one,two`
-/// it is, or 0. What it holds is read next (a value, or `bare`), and then
+/// Reads an enum's variant, `"two"` or `{"two": …}`: which of its table's it
+/// is, or 0. What it holds is read next (a value, or `bare`), and then
 /// `close`.
 @inline(never)
 pub fn Reader.variant(mut r: Reader, table: str) -> u64 {
+    if !r.careful { return r.quick.variant(base.bytes(r.text), table) }
     let (node, theirs) = r.whole()
+    r.variant_of(node, theirs, table)
+}
+
+@inline(never)
+fn Reader.variant_of(mut r: Reader, node: u32, theirs: str, table: str) -> u64 {
     let named = r.named
     r.named = false
     if node == NOWHERE {
@@ -28,20 +41,15 @@ pub fn Reader.variant(mut r: Reader, table: str) -> u64 {
         r.hold(node, node, false)
         return i ?? 0
     }
-    let c = r.text.byte(r.start_of(node))
-    let head = names_from(base.bytes(table))
-    if !theirs.is_empty() { return r.variant_among(node, table, head, theirs) }
+    if !theirs.is_empty() { return r.variant_among(node, table, theirs) }
+    let c = r.byte_of(node)
     if c != '"' && c != '{' {
         r.no_enum(node)
         r.gone()
         return 0
     }
     let key = if c == '"' { node } else { node + 1 }
-    let (guess, guessed) = (head, 0u64)
-    let found = if c == '{' && !r.has_one(node) { Option.None<u64> } else {
-        let i = r.which(key, base.bytes(table), head, mut guess, mut guessed)
-        if i is .None { r.any_other(key, table) } else { i }
-    }
+    let found = if c == '{' && !r.has_one(node) { Option.None<u64> } else { r.spelled(key, table) }
     let .Some(i) = found else {
         r.gone()
         return 0
@@ -51,12 +59,19 @@ pub fn Reader.variant(mut r: Reader, table: str) -> u64 {
     i
 }
 
+/// Which of the table's names the text at `node` is, or none, told.
+fn Reader.spelled(mut r: Reader, node: u32, table: str) -> Option<u64> {
+    let names = base.bytes(table)
+    let (at, i) = (head_of(names), 0u64)
+    if r.which(node, names, mut at, mut i) { .Some(i) } else { r.any_other(node, table) }
+}
+
 /// That the enum of names read next is an identifier (`variant_identifier`):
 /// a text alone, never `{"two": null}`.
-pub fn Reader.identifier(mut r: Reader) { r.named = true }
+pub fn Reader.identifier(mut r: Reader) { if r.careful { r.named = true } else { r.quick.named = true } }
 
 /// The text at `node` names no variant: it is the one of any other name
-/// (`other`, marked `~`), or refused.
+/// (`other`), or refused.
 @inline(never)
 fn Reader.any_other(mut r: Reader, node: u32, table: str) -> Option<u64> {
     let name = r.words(node)
@@ -69,10 +84,10 @@ fn Reader.any_other(mut r: Reader, node: u32, table: str) -> Option<u64> {
 /// A variant is one member, `{"two": …}`: whether there is a key.
 fn Reader.has_one(mut r: Reader, node: u32) -> bool {
     if r.is_deep(node) { return false }
-    let (key, end) = (node + 1, r.nodes.next[node.to_u64()])
+    let (key, end) = (node + 1, r.last_of(node))
     let at = r.start_of(node)
     if r.is_settled() {
-        let one = key < end && (key + 1).to_u64() < r.nodes.at.len() && r.nodes.next[(key + 1).to_u64()] == end
+        let one = key < end && key + 1 < end && r.past(key + 1) == end
         if !one && r.first(at) { r.blame(at, .None, "invalid value: map, expected map with a single key") }
         return one
     }
@@ -87,8 +102,7 @@ fn Reader.has_one(mut r: Reader, node: u32) -> bool {
 /// Nothing may follow the variant's one member. serde_json asks for the end
 /// of the object there, whatever stands in its place.
 fn Reader.no_more(mut r: Reader, node: u32) {
-    let value = (node + 2).to_u64()
-    if r.is_settled() || value >= r.nodes.at.len() { return }
+    if r.is_settled() || node + 2 >= r.last_of(node) { return }
     let b = base.bytes(r.text)
     let at = past_blanks(b, r.end_of(node + 2))
     if at >= b.len() || b[at] == '}' { return }
@@ -101,22 +115,23 @@ fn Reader.no_more(mut r: Reader, node: u32) {
 /// The frame of a variant: `key` is its name, and what is after it what it
 /// holds.
 fn Reader.hold(mut r: Reader, node: u32, key: u32, holds: bool) {
-    let f = r.frames[r.frames.len() - 1]
-    let (outermost, depth) = (f.outermost, f.depth + (if holds { 1 } else { 0 }))
-    r.push(Frame { kind: .Held, table: "", theirs: "", node, next: key + 1, end: if holds { key + 2 } else { key + 1 }, first: 0, outermost, depth })
+    let (outermost, depth) = (r.now.outermost, r.now.depth + (if holds { 1 } else { 0 }))
+    let end = if holds && key + 1 < r.last_of(node) { key + 2 } else { key + 1 }
+    r.push(Frame { kind: .Held, outermost, beside: false, depth, node, next: key + 1, end, first: 0, table: "" })
 }
 
 /// A variant flattened into a struct: the first member that is one.
-fn Reader.variant_among(mut r: Reader, node: u32, table: str, head: u64, theirs: str) -> u64 {
+@inline(never)
+fn Reader.variant_among(mut r: Reader, node: u32, table: str, theirs: str) -> u64 {
     let names = base.bytes(table)
-    let (key, end) = (node + 1, r.nodes.next[node.to_u64()])
-    while key < end && (key + 1).to_u64() < r.nodes.at.len() {
-        let (guess, guessed) = (head, 0u64)
-        if !r.is_theirs(key, theirs) && r.which(key, names, head, mut guess, mut guessed) is .Some(i) {
+    let (key, end) = (node + 1, r.last_of(node))
+    while key + 1 < end {
+        let (at, i) = (head_of(names), 0u64)
+        if !r.is_theirs(key, theirs) && r.which(key, names, mut at, mut i) {
             r.hold(node, key, true)
             return i
         }
-        key = r.nodes.next[(key + 1).to_u64()]
+        key = r.past(key + 1)
     }
     let seen = r.end_of(node)
     if r.first(seen) { r.blame(seen, .None, "no variant of enum ${bare_name(table)} found in flattened data") }
@@ -126,18 +141,22 @@ fn Reader.variant_among(mut r: Reader, node: u32, table: str, head: u64, theirs:
 
 /// Whether the variant holds a value (`{"two": …}`), and is no name alone.
 pub fn Reader.holds(r: Reader) -> bool {
-    let f = r.frames[r.frames.len() - 1]
-    f.kind is .Held && f.next < f.end
+    if !r.careful { return r.quick.holds() }
+    r.now.kind is .Held && r.now.next < r.now.end
 }
 
 /// That the variant holds nothing, or null.
 @inline(never)
 pub fn Reader.bare(mut r: Reader) {
+    if !r.careful {
+        r.quick.bare(base.bytes(r.text))
+        return
+    }
     if !r.holds() { return }
     let node = r.take()
-    if node == NOWHERE || r.text.byte(r.start_of(node)) == 'n' { return }
+    if node == NOWHERE || r.byte_of(node) == 'n' { return }
     // of a kept value serde takes `{}` too, but not beside a tag
-    if r.frames[r.frames.len() - 1].table.is_empty() && r.kept.until > 0 && r.text.byte(r.start_of(node)) == '{' && r.nodes.next[node.to_u64()] == node + 1 { return }
+    if !r.now.beside && r.kept.until > 0 && r.byte_of(node) == '{' && r.last_of(node) == node + 1 { return }
     r.wrong(node, "unit")
 }
 
@@ -145,51 +164,56 @@ pub fn Reader.bare(mut r: Reader) {
 /// `struct variant`): a name alone is refused.
 @inline(never)
 pub fn Reader.full(mut r: Reader, kind: str) {
-    let last = r.frames.len() - 1
-    if !(r.frames[last].kind is .Held) || r.holds() { return }
-    let f = r.frames[last]
-    let seen = r.end_of(f.node)
-    if r.first(seen) {
-        // of `beside`, `table` is the content's name
-        if f.table.is_empty() { r.blame(seen, r.after(f.node, f.outermost), "invalid type: unit variant, expected $kind") } else { r.blame(seen, .Some(seen), "missing field `${f.table}`") }
+    if !r.careful {
+        if r.quick.now.way is .Held && !r.quick.ready { let _ = r.quick.quit() }
+        return
     }
-    r.frames[last].kind = .Gone
+    if !(r.now.kind is .Held) || r.holds() { return }
+    let node = r.now.node
+    let seen = r.end_of(node)
+    if r.first(seen) {
+        if r.now.beside { r.blame(seen, .Some(seen), "missing field `${name_at(r.now.table, ONE)}`") } else { r.blame(seen, r.after(node, r.now.outermost), "invalid type: unit variant, expected $kind") }
+    }
+    r.now.kind = .Gone
 }
 
-/// Reads an object told apart by its member `tag`: `Name:tag:one,two`. The
-/// rest of its members are read next, as a struct's (`open`) or not at all,
+/// Reads an object told apart by its member `tag` (a table of that one
+/// name): which of `table`'s names it says, or 0. The rest of its members are read next, as a struct's (`open`) or not at all,
 /// and then `close`.
 @inline(never)
 pub fn Reader.tagged(mut r: Reader, tag: str, table: str) -> u64 {
+    if !r.careful { return r.quick.tagged(base.bytes(r.text), tag, table) }
     let (node, theirs) = r.whole()
-    if node == NOWHERE {
-        r.gone()
-        return 0
-    }
-    let c = r.text.byte(r.start_of(node))
-    if c != '{' && c != '[' {
-        r.wrong(node, "internally tagged enum ${bare_name(table)}")
-        r.gone()
-        return 0
-    }
-    if r.is_deep(node) {
-        r.gone()
-        return 0
-    }
-    r.check_kept(node, r.frames[r.frames.len() - 1].depth)
-    let own = "_:$tag"
-    let at = if c == '{' { r.tag_of(node, own, theirs) } else { r.tag_ahead(node, tag) }
+    if !r.is_told_apart(node, "internally", table) { return 0 }
+    let c = r.byte_of(node)
+    r.check_kept(node, r.now.depth)
+    let at = if c == '{' { r.tag_of(node, tag, theirs) } else { r.tag_ahead(node, tag) }
     let i = if at == NOWHERE { Option.None<u64> } else { r.tag_said(at, table) }
     if i is .None {
         r.gone()
         return 0
     }
     r.keep(node, false)
-    let f = r.frames[r.frames.len() - 1]
-    let theirs = if theirs.is_empty() { own } else { "$theirs,$tag" }
-    let (outermost, depth) = (f.outermost, f.depth)
-    r.push(Frame { kind: .Held, table: "", theirs, node, next: node, end: node + 1, first: 0, outermost, depth })
+    let theirs = if theirs.is_empty() { tag.clone() } else { "$theirs${tag[ONE..]}" }
+    let (outermost, depth) = (r.now.outermost, r.now.depth)
+    r.push(Frame { kind: .Held, outermost, beside: false, depth, node, next: node, end: node + 1, first: 0, table: theirs })
     i ?? 0
+}
+
+/// Whether the value at `node` may be an enum's with a tag, `how` it is
+/// tagged: an object, or a list for one. If not, the next frame is `Gone`.
+@inline(never)
+fn Reader.is_told_apart(mut r: Reader, node: u32, how: str, table: str) -> bool {
+    if node != NOWHERE {
+        let c = r.byte_of(node)
+        if (c == '{' || c == '[') && !r.is_deep(node) { return true }
+        if c != '{' && c != '[' {
+            let expected = "$how tagged enum ${bare_name(table)}"
+            r.wrong(node, expected)
+        }
+    }
+    r.gone()
+    false
 }
 
 /// Reads an object of a tag and what goes with it, `{"kind": "two", "args":
@@ -197,24 +221,12 @@ pub fn Reader.tagged(mut r: Reader, tag: str, table: str) -> u64 {
 /// `variant`'s, and then `close`.
 @inline(never)
 pub fn Reader.beside(mut r: Reader, tag: str, content: str, table: str) -> u64 {
-    let (node, _) = r.whole()
-    if node == NOWHERE {
-        r.gone()
-        return 0
-    }
-    let c = r.text.byte(r.start_of(node))
-    if c != '{' && c != '[' {
-        r.wrong(node, "adjacently tagged enum ${bare_name(table)}")
-        r.gone()
-        return 0
-    }
-    if r.is_deep(node) {
-        r.gone()
-        return 0
-    }
-    let (at, held) = if c == '{' { (r.tag_of(node, "_:$tag", ""), r.content_of(node, content)) } else { r.pair_of(node, table) }
-    let f = r.frames[r.frames.len() - 1]
-    let (outermost, depth) = (f.outermost, f.depth + 1)
+    if !r.careful { return r.quick.beside(base.bytes(r.text), tag, content, table) }
+    let (node, _theirs) = r.whole()
+    if !r.is_told_apart(node, "adjacently", table) { return 0 }
+    let c = r.byte_of(node)
+    let (at, held) = if c == '{' { (r.tag_of(node, tag, ""), r.content_of(node, content)) } else { r.pair_of(node, table) }
+    let (outermost, depth) = (r.now.outermost, r.now.depth + 1)
     if held < at { r.check_kept(held, depth) }
     let i = if at == NOWHERE { Option.None<u64> } else { r.variant_said(at, table) }
     if i is .None {
@@ -224,13 +236,13 @@ pub fn Reader.beside(mut r: Reader, tag: str, content: str, table: str) -> u64 {
     // before its tag, serde keeps it until it knows what it is
     if held < at { r.keep(node, true) }
     let end = if held == NOWHERE { held } else { held + 1 }
-    r.push(Frame { kind: .Held, table: content.clone(), theirs: "", node, next: held, end, first: 0, outermost, depth })
+    r.push(Frame { kind: .Held, outermost, beside: true, depth, node, next: held, end, first: 0, table: content.clone() })
     i ?? 0
 }
 
 /// The variant a tag names, where serde reads the tag as an enum of names.
 fn Reader.variant_said(mut r: Reader, at: u32, table: str) -> Option<u64> {
-    if r.text.byte(r.start_of(at)) == '"' { return r.tag_said(at, table) }
+    if r.byte_of(at) == '"' { return r.tag_said(at, table) }
     r.no_enum(at)
     .None
 }
@@ -243,23 +255,22 @@ fn Reader.no_enum(mut r: Reader, node: u32) {
 
 /// The member that holds a variant's value, if it is there.
 fn Reader.content_of(mut r: Reader, node: u32, content: str) -> u32 {
-    let own = "_:$content"
-    let (key, end, at) = (node + 1, r.nodes.next[node.to_u64()], NOWHERE)
-    while key < end && (key + 1).to_u64() < r.nodes.at.len() {
-        if r.is_theirs(key, own) {
-            if at == NOWHERE { at = key + 1 } else { r.at_key(key, "duplicate field `$content`") }
+    let (key, end, at) = (node + 1, r.last_of(node), NOWHERE)
+    while key < end && key + 1 < end {
+        if r.is_theirs(key, content) {
+            if at == NOWHERE { at = key + 1 } else { r.at_key(key, "duplicate field `${name_at(content, ONE)}`") }
         }
-        key = r.nodes.next[(key + 1).to_u64()]
+        key = r.past(key + 1)
     }
     at
 }
 
 /// The two items of a list that stands for a tag and what goes with it.
 fn Reader.pair_of(mut r: Reader, node: u32, table: str) -> (u32, u32) {
-    let (first, end) = (node + 1, r.nodes.next[node.to_u64()])
-    let second = if first < end { r.nodes.next[first.to_u64()] } else { end }
+    let (first, end) = (node + 1, r.last_of(node))
+    let second = if first < end { r.past(first) } else { end }
     if second < end {
-        let third = r.nodes.next[second.to_u64()]
+        let third = r.past(second)
         if third < end { r.too_many(node, first, third, 2) }
         return (first, second)
     }
@@ -269,46 +280,42 @@ fn Reader.pair_of(mut r: Reader, node: u32, table: str) -> (u32, u32) {
 }
 
 /// The tag's value.
-fn Reader.tag_of(mut r: Reader, node: u32, own: str, theirs: str) -> u32 {
-    let (key, end, at) = (node + 1, r.nodes.next[node.to_u64()], NOWHERE)
+fn Reader.tag_of(mut r: Reader, node: u32, tag: str, theirs: str) -> u32 {
+    let (key, end, at) = (node + 1, r.last_of(node), NOWHERE)
     let odd = r.is_odd()
     while key < end {
         if odd { let _ = r.words(key) }
-        let cut = (key + 1).to_u64() >= r.nodes.at.len()
-        if r.is_theirs(key, own) && !r.is_theirs(key, theirs) {
-            if at != NOWHERE { r.at_key(key, "duplicate field `${own[2..own.len()]}`") } else if !cut { at = key + 1 }
+        let cut = key + 1 >= end
+        if r.is_theirs(key, tag) && !r.is_theirs(key, theirs) {
+            if at != NOWHERE { r.at_key(key, "duplicate field `${name_at(tag, ONE)}`") } else if !cut { at = key + 1 }
         }
         if cut { break }
-        key = r.nodes.next[(key + 1).to_u64()]
+        key = r.past(key + 1)
     }
     let seen = r.end_of(node)
-    if at == NOWHERE && r.first(seen) { r.blame(seen, .Some(seen), "missing field `${own[2..own.len()]}`") }
+    if at == NOWHERE && r.first(seen) { r.blame(seen, .Some(seen), "missing field `${name_at(tag, ONE)}`") }
     at
 }
 
 /// The tag of a list that stands for the object: its first item.
 fn Reader.tag_ahead(mut r: Reader, node: u32, tag: str) -> u32 {
     let at = node + 1
-    if at < r.nodes.next[node.to_u64()] { return at }
+    if at < r.last_of(node) { return at }
     let seen = r.end_of(node)
-    if r.first(seen) { r.blame(seen, .Some(seen), "missing field `$tag`") }
+    if r.first(seen) { r.blame(seen, .Some(seen), "missing field `${name_at(tag, ONE)}`") }
     NOWHERE
 }
 
 fn Reader.tag_said(mut r: Reader, at: u32, table: str) -> Option<u64> {
-    if r.text.byte(r.start_of(at)) != '"' { return r.tag_counted(at, table) }
-    let of = base.bytes(table)
-    let head = names_from(of)
-    let (guess, guessed) = (head, 0u64)
-    let i = r.which(at, of, head, mut guess, mut guessed)
-    if i is .None { r.any_other(at, table) } else { i }
+    if r.byte_of(at) != '"' { return r.tag_counted(at, table) }
+    r.spelled(at, table)
 }
 
 /// A tag that is no text. In a kept object serde takes a number too: which
 /// variant it is, counted.
 fn Reader.tag_counted(mut r: Reader, at: u32, table: str) -> Option<u64> {
-    let c = r.text.byte(r.start_of(at))
-    let n = if r.kept.until > 0 && c >= '0' && c <= '9' { r.number(at) } else { Option.None<Number> }
+    let c = r.byte_of(at)
+    let n = if r.kept.until > 0 && is_digit(c) { r.number(at) } else { Option.None<Number> }
     let .Some(.Whole { digits, .. }) = n else {
         r.wrong(at, "variant identifier")
         return .None

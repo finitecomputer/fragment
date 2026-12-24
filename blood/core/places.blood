@@ -174,7 +174,7 @@ pub const SIGNED_URL_BYTES_MAX: u64 = 2048
 /// takes. Its key acts as its owner there, so it signs nothing for
 /// anywhere else.
 pub fn sign_ok(platform: str, method: str, url: str, payload: Option<str>) -> bool {
-    let .Ok(u) = try std.url.parse(url) else { return false }
+    let .Ok(u) = try base.parsed(url) else { return false }
     let method_ok = (method is "GET" | "POST" | "PUT" | "DELETE")
     let payload_ok = !(payload is .Some(p) && !(p.len() == 64 && base.bytes(p).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })))
     let there = u.origin() == platform && u.path.starts_with("/api/") && u.fragment.is_none() && u.href() == url
@@ -185,7 +185,7 @@ pub fn sign_ok(platform: str, method: str, url: str, payload: Option<str>) -> bo
 /// (`frames::is_origin`), over https, or http on loopback alone (dev and
 /// the e2e), as a home's own door is held (`private_home::door_ok`).
 priv fn platform_ok(origin: str) -> bool {
-    let .Ok(u) = try std.url.parse(origin) else { return false }
+    let .Ok(u) = try base.parsed(origin) else { return false }
     let loopback = (u.host is "127.0.0.1" | "localhost" | "[::1]")
     fragment.core.frames.is_origin(origin) && (u.scheme == "https" || (u.scheme == "http" && loopback))
 }

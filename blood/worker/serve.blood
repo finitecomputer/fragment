@@ -49,11 +49,24 @@ pub fn Env.given(handle: u32) -> Env { Env { js: JsValue { id: handle } } }
 
 priv fn event_value(i: u32) -> JsValue needs { Host } { JsValue { id: Host.event(i) } }
 
-priv fn Event.read(raw: u64) -> Event needs { Host } {
-    if raw != 0 { return .Task(Task { raw }) }
+// What `event_read` says an event is; `js/instance.mjs` has the same
+// numbers. Any other is read by its name.
+priv const A_FETCH: u32 = 1
+priv const A_TASK: u32 = 2
+
+priv fn Event.read() -> Event needs { Host } {
+    let words = [0u32; 3]
+    let kind = Host.event_read(mut words)
+    if kind == A_FETCH {
+        return .Fetch {
+            req: Request.at(JsValue { id: words[0] }),
+            env: Env.at(JsValue { id: words[1] }),
+            ctx: Context.at(JsValue { id: words[2] }),
+        }
+    }
+    if kind == A_TASK { return .Task(Task { raw: words[0].to_u64() | (words[1].to_u64() << 32) }) }
     let name = event_value(0).as_string() ?? broken("an event without a name")
     match name {
-        "fetch" => .Fetch { req: Request.at(event_value(1)), env: Env.at(event_value(2)), ctx: Context.at(event_value(3)) },
         "scheduled" => .Scheduled {
             cron: event_value(1).field("cron").as_string() ?? "",
             at: Date { ms: event_value(1).field("scheduledTime").as_f64() ?? 0.0 },
@@ -104,7 +117,7 @@ pub fn serve<S>(move state: S, on: |S, move Event| -> Result<Answer, base.Oops> 
         }
         match held {
             .None => broken("an event for an object that was let go"),
-            .Some(me) => match on(me, Event.read(Host.event_task())) {
+            .Some(me) => match on(me, Event.read()) {
                 .Ok(answer) => answer.give(),
                 .Err(e) => Host.refuse(base.bytes(e.says)),
             },

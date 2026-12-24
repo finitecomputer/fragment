@@ -3,60 +3,154 @@
 /// A key is there once and a number is settled, as everywhere in `js`.
 namespace js
 
+/// The members of an object that is being made or changed, serde_json's
+/// `Map`: nothing of them is copied when one is put in or taken out.
+pub struct Kept {
+    pub keys: Vec<str>,
+    pub values: Vec<std.json.Value>,
+}
+
+pub fn Kept.new() -> Kept { Kept { keys: [], values: [] } }
+
+/// An object's members, taken out of `v`, which is null until it is given
+/// what they make (`done`). No object has none.
+pub fn Kept.out_of(mut v: std.json.Value) -> Kept {
+    match move std.mem.replace(mut v, std.json.Value.Null) {
+        .Object { keys, values } => Kept { keys: Vec { items: keys }, values: Vec { items: values } },
+        _ => Kept.new(),
+    }
+}
+
+pub fn Kept.done(move m: Kept) -> std.json.Value {
+    let Kept { keys, values } = move m
+    .Object { keys: keys.items, values: values.items }
+}
+
+/// Where `key` is.
+pub fn Kept.find(m: Kept, key: str) -> Option<u64> {
+    for i in 0..m.keys.len() {
+        if m.keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+/// `Map::insert`: in the place `key` has, or as the last.
+pub fn Kept.place(mut m: Kept, key: str, move value: std.json.Value) {
+    match m.find(key) {
+        .Some(at) => m.values[at] = value,
+        .None => {
+            m.keys.push(key.clone())
+            m.values.push(value)
+        }
+    }
+}
+
+/// `Map::remove`, which with `preserve_order` puts the last member in the
+/// place of the one it takes out.
+pub fn Kept.swap_out(mut m: Kept, key: str) -> Option<std.json.Value> {
+    let at = m.find(key)?
+    let last_key = m.keys.pop() catch { _ => return .None }
+    let last = m.values.pop() catch { _ => return .None }
+    if at == m.keys.len() { return .Some(last) }
+    m.keys[at] = last_key
+    .Some(std.mem.replace(mut m.values[at], last))
+}
+
+/// So many keys are looked for one by one, and more in a `Map`.
+const FEW: u64 = 16
+
 /// The object these pairs make, in their order; a key given again takes its
 /// first one's place with its last value.
 pub fn kept(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
-    let once: Vec<(str, std.json.Value)> = []
+    let all = Kept.new()
+    let many = pairs.len() > FEW
     let seen: Map<str, u64> = []
     for (key, value) in move pairs {
-        match (try seen.get(key)).ok() {
-            .Some(at) => once[at].1 = value,
+        let had = if many { (try seen.get(key)).ok() } else { all.find(key) }
+        match had {
+            .Some(at) => all.values[at] = value,
             .None => {
-                let _ = seen.insert(key.clone(), once.len())
-                once.push((key, value))
+                if many { let _ = seen.insert(key.clone(), all.keys.len()) }
+                all.keys.push(key)
+                all.values.push(value)
             }
         }
     }
-    let o = std.json.object()
-    for (key, value) in move once { o.push(key, value) }
-    o.finish()
+    all.done()
 }
 
 /// `serde_json::from_str::<Value>`, every object's keys in their order.
 pub fn parse_kept(s: str) -> std.json.Value fails { std.json.Bad } {
     let v = decode<std.json.Value>(s) catch { e => fail told(e, std.bytes.of_str(s)) }
-    if !in_range(v, 128) {
+    if !keep(mut v, 128) {
         fail told(std.json.Bad { at: 0, field: .None, expected: "number out of range", found: .Number }, std.bytes.of_str(s))
     }
-    kept_in(v)
+    v
 }
 
-/// `v` with each of its objects' keys there once, and its numbers settled.
-pub fn kept_in(v: std.json.Value) -> std.json.Value {
+/// Has each key of `v`'s objects there once, and its numbers settled, where
+/// they are; whether serde_json reads it at all (`in_range`'s rules).
+fn keep(mut v: std.json.Value, left: u64) -> bool {
     match v {
-        .List { .. } => list(items(v).map({ x => kept_in(x) })),
-        .Object { .. } => kept(members(v).map({ pair => (pair.0.clone(), kept_in(pair.1)) })),
-        .Number { value } => .Number { value: std.json.Number { text: settled(value.text) ?? value.text.clone() } },
-        _ => v.clone(),
+        .Number { .. } | .List { .. } | .Object { .. } => {}
+        _ => return true,
     }
+    match move std.mem.replace(mut v, std.json.Value.Null) {
+        .Number { value } => {
+            let .Some(text) = settled(value.text) else { return false }
+            v = .Number { value: std.json.Number { text } }
+        }
+        .List { items } => {
+            if left == 1 { return false }
+            let items: Vec<std.json.Value> = Vec { items }
+            for i in 0..items.len() {
+                if !keep(mut items[i], left - 1) { return false }
+            }
+            v = .List { items: items.items }
+        }
+        .Object { keys, values } => {
+            if left == 1 { return false }
+            let all = Kept { keys: Vec { items: keys }, values: Vec { items: values } }
+            for i in 0..all.values.len() {
+                if !keep(mut all.values[i], left - 1) { return false }
+            }
+            v = if all.is_once() { all.done() } else { kept(all.pairs()) }
+        }
+        other => v = other,
+    }
+    true
 }
 
-/// `Map::insert`: in the place `key` has, or as the last.
+/// Whether each key is there once, as far as a short look tells.
+fn Kept.is_once(m: Kept) -> bool {
+    if m.keys.len() > FEW { return false }
+    for i in 1..m.keys.len() {
+        for j in 0..i {
+            if m.keys[i] == m.keys[j] { return false }
+        }
+    }
+    true
+}
+
+fn Kept.pairs(move m: Kept) -> Vec<(str, std.json.Value)> {
+    let Kept { keys, values } = move m
+    let pairs: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() { pairs.push((std.mem.replace(mut keys[i], ""), std.mem.replace(mut values[i], std.json.Value.Null))) }
+    pairs
+}
+
+/// `Map::insert` on an object: in the place `key` has, or as the last.
 pub fn place(mut v: std.json.Value, key: str, move value: std.json.Value) {
-    let pairs = members(v)
-    pairs.push((key.clone(), value))
-    v = kept(pairs)
+    let all = Kept.out_of(mut v)
+    all.place(key, value)
+    v = all.done()
 }
 
-/// `Map::remove`, which with `preserve_order` puts the last member in the
-/// place of the one it takes out.
+/// `Map::remove` on an object.
 pub fn swap_out(mut v: std.json.Value, key: str) -> Option<std.json.Value> {
-    let pairs = members(v)
-    let .Some(at) = seq.numbered(pairs).find({ pair => pair.1.0 == key }).map({ move pair => pair.0 }) else { return .None }
-    let taken = pairs[at].1.clone()
-    let end = pairs.len() - 1
-    if at != end { pairs[at] = pairs[end].clone() }
-    let _ = (try pairs.pop()).ok()
-    v = kept(pairs)
-    .Some(taken)
+    if v.get_view(key).is_none() { return .None }
+    let all = Kept.out_of(mut v)
+    let taken = all.swap_out(key)
+    v = all.done()
+    taken
 }

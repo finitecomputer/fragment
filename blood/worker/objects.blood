@@ -80,9 +80,7 @@ pub fn State.id(s: State) -> ObjectId needs { Host } {
     ObjectId.of(s.js.field("id"), JsValue.UNDEFINED)
 }
 
-pub fn State.storage(s: State) -> Storage needs { Host } {
-    Storage { js: s.js.field("storage") }
-}
+pub fn State.storage(_s: State) -> Storage { Storage { js: STORAGE } }
 
 /// The object stays until `task` is done: it comes back as the object's
 /// event `.Task` (`Context.wait_until`).

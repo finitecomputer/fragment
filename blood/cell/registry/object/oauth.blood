@@ -64,7 +64,7 @@ priv struct MadeRow {
 /// What a connection's key is called: its client's name, which the client
 /// chose, and the host it sends its person back to, which it cannot.
 priv fn label(name: str, redirect_uri: str) -> str {
-    let host = ((try std.url.parse(redirect_uri)).ok().and_then({ move u => base.some_text(u.host) }) ?? "")
+    let host = ((try base.parsed(redirect_uri)).ok().and_then({ move u => base.some_text(u.host) }) ?? "")
     "$name ($host)"
 }
 

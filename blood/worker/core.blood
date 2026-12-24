@@ -10,6 +10,20 @@ pub fn broken<T>(why: str) -> T needs { Host } {
     base.broken(why)
 }
 
+/// What a call that may wait answers, once it has it. What the host writes
+/// for it goes to `out`.
+@inline(never)
+fn waited_into(begun: i32, mut out: [u8]) -> i32 needs { Host } {
+    if begun != WAITS { return begun }
+    Host.resumed(Host.wait(mut out))
+}
+
+/// Likewise, of one that writes nothing.
+fn waited(begun: i32) -> i32 needs { Host } {
+    let none: [u8; 0] = []
+    waited_into(begun, mut none)
+}
+
 /// The host answered a length: what it holds, copied out.
 fn taken(len: i32) -> Vec<u8> needs { Host } {
     assert len >= 0
@@ -18,9 +32,27 @@ fn taken(len: i32) -> Vec<u8> needs { Host } {
     out
 }
 
-/// `taken` as text: the host made it with a `TextEncoder`, so it is UTF-8.
-fn taken_text(len: i32) -> str needs { Host } {
-    std.text.from_utf8(taken(len)) catch { _ => broken("the host's text is not UTF-8") }
+const NOT_UTF8: str = "the host's text is not UTF-8"
+
+// A call that answers text or bytes is given room for what most of them
+// are, 256 bytes on the stack, so that only what is kept is allocated.
+
+/// The text a call answered: in `room`, or held where there is more.
+@inline(never)
+fn text_from(room: [u8], len: i32) -> str needs { Host } {
+    assert len >= 0
+    if len.to_u64() > room.len() { return std.text.from_utf8(taken(len)) catch { _ => broken(NOT_UTF8) } }
+    std.text.from_utf8_slice(room[0..len.to_u64()]) catch { _ => broken(NOT_UTF8) }
+}
+
+/// The bytes a call answered, likewise.
+@inline(never)
+fn bytes_from(room: [u8], len: i32) -> Vec<u8> needs { Host } {
+    assert len >= 0
+    if len.to_u64() > room.len() { return taken(len) }
+    let out: Vec<u8> = []
+    out.push_bytes(room[0..len.to_u64()])
+    out
 }
 
 /// What the last call threw, as this package's errors are: its words.
@@ -46,17 +78,17 @@ fn tell(on: JsValue, method: str, a: str, b: str) needs { Host } fails { base.Oo
 }
 
 /// A call that answers text, or that there is none.
-fn maybe_text(len: i32) -> Option<str> needs { Host } fails { base.Oops } {
+fn maybe_text(room: [u8], len: i32) -> Option<str> needs { Host } fails { base.Oops } {
     if len == FAILED { fail thrown() }
     if len == NONE { return .None }
-    .Some(taken_text(len))
+    .Some(text_from(room, len))
 }
 
 /// A call that answers bytes, or that there are none.
-fn maybe_bytes(len: i32) -> Option<Vec<u8>> needs { Host } fails { base.Oops } {
+fn maybe_bytes(room: [u8], len: i32) -> Option<Vec<u8>> needs { Host } fails { base.Oops } {
     if len == FAILED { fail thrown() }
     if len == NONE { return .None }
-    .Some(taken(len))
+    .Some(bytes_from(room, len))
 }
 
 /// What `Error` is in workers-rs, where the cell makes one or takes one by

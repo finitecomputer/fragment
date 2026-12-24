@@ -211,3 +211,36 @@ test "writes seats finds every write" {
         assert !writes_seats(q) // {q}
     }
 }
+
+/// `writes_seats` as it is said: its words in a list, and what is before each.
+fn writes_by_words(sql: str) -> bool {
+    let words: Vec<str> = base.split_where(std.text.ascii_lower_str(sql), { c => std.text.is_whitespace(c) || c == '(' || c == ')' || c == ',' || c == ';' })
+        .map({ w => std.text.trim_matches(w, "\"`[]'") })
+        .filter({ w => !w.is_empty() })
+    for i in 1..std.num.max(words.len(), 1) {
+        if seq.has(SEAT_TABLES, words[i]) && (words[i - 1] == "into" || words[i - 1] == "update"
+            || (i >= 2 && words[i - 1] == "from" && words[i - 2] == "delete")
+            || (i >= 3 && words[i - 2] == "or" && words[i - 3] == "update")) {
+            return true
+        }
+    }
+    false
+}
+
+test "a statement read in place is read as its words are" {
+    let pieces = ["INSERT", "OR", "or", "IGNORE", "into", "INTO", "update", "UPDATE", "DELETE", "from", "FROM", "orgs", "ORGS", "org_members", "org_payers", "org", "\"orgs\"", "[org_members]", "`orgs`", "'orgs", "\"\"", "é", "[\"orgs\"]", "x\"orgs", "SET"]
+    let between = [" ", "  ", "\n", "(", ") ", ",", ";", "　", " (", ""]
+    let state = 7u64
+    let writes = 0u64
+    for _ in 0u64..20000 {
+        let sql = ""
+        for _ in 0..(state >> 33) % 7 + 1 {
+            state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+            sql.push(pieces[(state >> 40) % pieces.len()])
+            sql.push(between[(state >> 50) % between.len()])
+        }
+        assert writes_seats(sql) == writes_by_words(sql) // {sql}
+        if writes_seats(sql) { writes += 1 }
+    }
+    assert writes > 500 && writes < 15000 // {writes}
+}

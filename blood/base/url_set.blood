@@ -38,5 +38,5 @@ priv fn rebuilt(url: std.url.Url, path: str, query: Option<str>) -> std.url.Url 
     text.push(path)
     if query is .Some(q) { text.push("?$q") }
     if url.fragment is .Some(f) { text.push("#$f") }
-    std.url.parse(text) catch { _ => base.broken("a URL with another path or query is a URL") }
+    parsed(text) catch { _ => base.broken("a URL with another path or query is a URL") }
 }

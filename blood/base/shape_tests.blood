@@ -140,3 +140,40 @@ test "texts" {
     let bytes: Vec<u8> = ['"', 'a', 255, '"']
     assert (try { decode_bytes<str>(bytes)? } catch { e => js.says(e) }) == "invalid unicode code point at line 1 column 3"
 }
+
+// Runs of every length up to what is taken at once, and each kind of escape
+// after each: what std reads there, on its own.
+test "texts with escapes are what std reads" {
+    let escapes = ["\\n", "\\\"", "\\\\", "\\/", "\\t", "\\b", "\\f", "\\r", "\\u0041", "\\u00e9", "\\u20AC", "\\ud83e\\udd80", "\\u0000", ""]
+    let plain = "abc déf€ghi jkl mno pqr stu 0123456789 vwx🦀yz ABCDEF"
+    let state = 3u64
+    let texts = 0u64
+    for turn in 0u64..6000 {
+        let inside = ""
+        for _ in 0..turn % 9 + 1 {
+            state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+            let end = plain.floor_char_boundary((state >> 33) % 41)
+            inside.push(plain[..end])
+            inside.push(escapes[(state >> 45) % escapes.len()])
+        }
+        let quoted = "\"$inside\""
+        let from = 0u64
+        let want = std.json.get_str(std.bytes.of_str(quoted), mut from) catch { _ => base.broken<str>("std reads it") }
+        assert from == quoted.len()
+        assert decode<str>(quoted)? == want // {quoted}
+        assert decode<Vec<str>>("[$quoted, $quoted,$quoted , \"$turn\"]")? == [want.clone(), want.clone(), want.clone(), "$turn"] // {quoted}
+        texts += 1
+    }
+    assert texts == 6000
+}
+
+test "a text that is cut off, or bent wrong, is refused wherever it ends" {
+    let run = "0123456789abcdefghijklmnopqrstuvwxyz"
+    for n in 0u64..36 {
+        for bad in ["", "\\", "\\n", "\\u", "\\u00", "\\u004", "\\x", "\\ud83e", "\\udd80", "\\ud83e\\n", "\\ud83e\\u0041", "\\u00zz"] {
+            assert (try decode<str>("\"${run[..n]}$bad")) is .Err(_) // {n} {bad}
+            let whole = "\"${run[..n]}\\n$bad\""
+            assert (try decode<str>(whole)) is .Err(_) || bad == "" || bad == "\\n" // {whole}
+        }
+    }
+}

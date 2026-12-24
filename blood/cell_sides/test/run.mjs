@@ -2,7 +2,7 @@
 // same steps in the same order: every answer (its status, headers and body),
 // every row each object then holds, its alarm, and what it told others are
 // compared. A difference is kept with the step it came from.
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
@@ -15,20 +15,24 @@ const text = (...at) => readFileSync(path.join(...at), "utf8");
 const wasm = (name, ...at) => ({ type: "CompiledWasm", path: name, contents: readFileSync(path.join(...at)) });
 const js = (name, contents) => ({ type: "ESModule", path: name, contents });
 
-// WORKER_OUT is Blood's build; RUST_OUT the Rust's cell/build
+// a whole cell's build: the main module, and the search index's in a folder
+const whole = (dir) => [
+  js("side.mjs", 'export { LedgerCell } from "./main/index.js";\nexport { SearchIndexCell } from "./main/search-index/index.js";'),
+  ...["", "search-index"].flatMap((at) => [
+    ...readdirSync(path.join(dir, at)).filter((f) => /\.m?js$/.test(f)).map((f) => js(path.join("main", at, f), text(dir, at, f))),
+    wasm(path.join("main", at, "index_bg.wasm"), dir, at, "index_bg.wasm"),
+  ]),
+];
+
+// WORKER_OUT is Blood's build, of cell_sides or of the whole cell
+// (into_build.py's); RUST_OUT the Rust's cell/build
 const SIDES = {
-  blood: () => [
+  blood: () => existsSync(path.join(process.env.WORKER_OUT, "search-index")) ? whole(process.env.WORKER_OUT) : [
     js("side.mjs", 'export { LedgerCell, SearchIndexCell } from "./index.js";'),
     ...readdirSync(process.env.WORKER_OUT).filter((f) => /\.m?js$/.test(f)).map((f) => js(f, text(process.env.WORKER_OUT, f))),
     wasm("index_bg.wasm", process.env.WORKER_OUT, "index_bg.wasm"),
   ],
-  rust: () => [
-    js("side.mjs", 'export { LedgerCell } from "./rust/index.js";\nexport { SearchIndexCell } from "./rust/search-index/index.js";'),
-    js("rust/index.js", text(process.env.RUST_OUT, "index.js")),
-    wasm("rust/index_bg.wasm", process.env.RUST_OUT, "index_bg.wasm"),
-    js("rust/search-index/index.js", text(process.env.RUST_OUT, "search-index", "index.js")),
-    wasm("rust/search-index/index_bg.wasm", process.env.RUST_OUT, "search-index", "index_bg.wasm"),
-  ],
+  rust: () => whole(process.env.RUST_OUT),
 };
 
 const started = async (side, bindings) => {

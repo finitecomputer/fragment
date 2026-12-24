@@ -3,7 +3,7 @@
 namespace shape
 
 /// What a member is, from its attributes.
-struct Part { field: std.meta.Field, name: str, marks: str, flat: bool, raw: bool, absent: Absent, omits: bool, skip: bool, unsaid: bool }
+struct Part { field: std.meta.Field, name: str, marks: u8, flat: bool, raw: bool, absent: Absent, omits: bool, skip: bool, unsaid: bool }
 
 /// What a member that is left out is.
 enum Absent {
@@ -22,10 +22,11 @@ fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { fiel
 /// A name as the tables hold one.
 fn plain_name(name: str, field: str) -> str fails { std.meta.Refused } {
     for c in base.bytes(name) {
-        if c < 33 || c > 126 || c == '"' || c == ',' || c == '\\' || is_mark(c) {
-            fail refuse(field, "shape.Serde's names are plain ASCII, without `\"`, `,`, `\\`, `?`, `=`, `!` and `~`")
+        if c < 33 || c > 126 || c == '"' || c == '\\' {
+            fail refuse(field, "shape.Serde's names are plain ASCII, without `\"` and `\\`")
         }
     }
+    if name.len() > LONGEST { fail refuse(field, "shape.Serde's names have at most $LONGEST letters") }
     name.clone()
 }
 
@@ -78,10 +79,10 @@ fn is_nothing(l: std.meta.Literal) -> bool {
 
 fn part_of(s: std.meta.Schema, f: std.meta.Field, form: str) -> Part fails { std.meta.Refused } {
     let plain = is_plain(s, f.ty)
-    let marks = ""
+    let marks = 0u8
     let absent = Absent.Read
     if std.meta.attr_bool(f.attrs, "default")? {
-        if plain { marks.push("=") } else { absent = .Default }
+        if plain { marks = marks | LEFT_OUT } else { absent = .Default }
     }
     if std.meta.attr_bool(f.attrs, "yes")? { absent = .Is { value: .Bool { value: true } } }
     let or = std.meta.attr_str(f.attrs, "or", "")?
@@ -89,13 +90,13 @@ fn part_of(s: std.meta.Schema, f: std.meta.Field, form: str) -> Part fails { std
     match f.default {
         .Required => {}
         .Computed => fail refuse(f.name, "shape.Serde reads no default that is worked out: say `default`, or `yes`"),
-        .Literal { value } => if is_nothing(value) { marks.push("=") } else { absent = .Is { value: value.clone() } },
+        .Literal { value } => if is_nothing(value) { marks = marks | LEFT_OUT } else { absent = .Is { value: value.clone() } },
     }
-    if std.meta.attr_bool(f.attrs, "given")? { marks.push("~") }
-    if std.meta.attr_bool(f.attrs, "needed")? { marks.push("!") }
+    if std.meta.attr_bool(f.attrs, "given")? { marks = marks | GIVEN }
+    if std.meta.attr_bool(f.attrs, "needed")? { marks = marks | NEEDED }
     let omits = std.meta.attr_bool(f.attrs, "omit_empty")?
     let by_value = omits && (!plain || !(absent is .Read))
-    if omits && !by_value { marks.push("?") }
+    if omits && !by_value { marks = marks | OMITS }
     Part {
         field: f.clone(), name: name_of(f.attrs, f.name, form)?, marks,
         flat: std.meta.attr_bool(f.attrs, "flatten")?, raw: std.meta.attr_bool(f.attrs, "raw")?, absent, omits: by_value, skip: std.meta.attr_bool(f.attrs, "skip")?, unsaid: std.meta.attr_bool(f.attrs, "unsaid")?,
@@ -108,15 +109,16 @@ fn parts_of(s: std.meta.Schema, fields: Vec<std.meta.Field>, form: str) -> Vec<P
     all
 }
 
-/// `Name:a,b?`, less what is flattened.
-fn table_of(name: str, parts: Vec<Part>, closed: bool) -> str {
-    let names: Vec<str> = []
+/// The members' table (shape_table.blood), less what is flattened.
+fn table_of(name: str, parts: Vec<Part>, closed: bool) -> str fails { std.meta.Refused } {
+    if name.len() > LONGEST { fail refuse("", "shape.Serde's types have names of at most $LONGEST letters") }
+    let names: Vec<(str, u8)> = []
     let flat = false
     for p in parts {
         if p.skip { continue }
-        if p.flat { flat = true } else { names.push("${p.name}${p.marks}") }
+        if p.flat { flat = true } else { names.push((p.name.clone(), p.marks)) }
     }
-    "$name${if flat { "*" } else if closed { "^" } else { "" }}:${std.text.join(names, ",")}"
+    table_text(name, if flat { "*" } else if closed { "^" } else { ":" }, names)
 }
 
 fn use_of(s: std.meta.Schema, name: str) -> std.meta.Def fails { std.meta.Refused } { std.meta.declared_use(s, "shape.$name")? }
@@ -231,7 +233,7 @@ fn struct_bodies(mut b: std.meta.Builder, s: std.meta.Schema, name: str, fields:
     }
     if std.meta.attr_bool(attrs, "list")? { return list_bodies(mut b, s, name, fields)? }
     let parts = parts_of(s, fields, std.meta.attr_str(attrs, "rename_all", "")?)?
-    let table = table_of(name, parts, std.meta.attr_bool(attrs, "deny_unknown_fields")?)
+    let table = table_of(name, parts, std.meta.attr_bool(attrs, "deny_unknown_fields")?)?
     let stmts = write_parts(mut b, s, table, parts, "")?
     Bodies { write: std.meta.block_stmts(mut b, stmts), read: read_parts(mut b, s, table, parts, "")? }
 }
@@ -257,20 +259,34 @@ fn list_bodies(mut b: std.meta.Builder, s: std.meta.Schema, name: str, fields: V
 }
 
 /// What an enum says of all its variants.
-struct Told { name: str, table: str, tag: str, content: str, form: str, closed: bool, units: bool }
+struct Told {
+    name: str,
+    table: str,
+    /// Tables of one name, or `""`.
+    tag: str,
+    content: str,
+    /// `tag`'s and `content`'s, where there are both.
+    both: str,
+    form: str,
+    closed: bool,
+    units: bool,
+}
 
 fn enum_bodies(mut b: std.meta.Builder, s: std.meta.Schema, name: str, variants: Vec<std.meta.Variant>, attrs: Vec<std.meta.AttrArg>) -> Bodies fails { std.meta.Refused } {
     if variants.is_empty() { fail refuse("", "an enum of no variants has no JSON") }
     let form = std.meta.attr_str(attrs, "rename_all", "")?
-    let names: Vec<str> = []
+    let names: Vec<(str, u8)> = []
     let units = true
     for v in variants {
         let name = name_of(v.attrs, v.name, form)?
-        names.push(if std.meta.attr_bool(v.attrs, "other")? { "$name~" } else { name })
+        names.push((name, if std.meta.attr_bool(v.attrs, "other")? { GIVEN } else { 0u8 }))
         units = units && holds_nothing(v)?
     }
+    if name.len() > LONGEST { fail refuse("", "shape.Serde's types have names of at most $LONGEST letters") }
+    let (tag, content) = (plain_name(std.meta.attr_str(attrs, "tag", "")?, "")?, plain_name(std.meta.attr_str(attrs, "content", "")?, "")?)
     let all = Told {
-        name: name.clone(), table: "$name:${std.text.join(names, ",")}", tag: std.meta.attr_str(attrs, "tag", "")?, content: std.meta.attr_str(attrs, "content", "")?,
+        name: name.clone(), table: table_text(name, ":", names), tag: if tag == "" { "" } else { table_of_one(tag) }, content: if content == "" { "" } else { table_of_one(content) },
+        both: table_text("", ":", [(tag.clone(), 0), (content.clone(), 0)]),
         form: std.meta.attr_str(attrs, "rename_all_fields", "")?, closed: std.meta.attr_bool(attrs, "deny_unknown_fields")?, units,
     }
     let (writes, reads): (Vec<std.meta.MatchArm>, Vec<std.meta.MatchArm>) = ([], [])
@@ -326,26 +342,26 @@ fn holds_nothing(v: std.meta.Variant) -> bool fails { std.meta.Refused } {
 fn variant_table(s: std.meta.Schema, all: Told, v: std.meta.Variant) -> (str, Vec<Part>) fails { std.meta.Refused } {
     let own = std.meta.attr_str(v.attrs, "rename_all", "")?
     let parts = parts_of(s, v.fields, if own == "" { all.form } else { own })?
-    (table_of("${all.name}.${v.name}", parts, all.closed), parts)
+    (table_of("${all.name}.${v.name}", parts, all.closed)?, parts)
 }
 
 fn write_variant(mut b: std.meta.Builder, s: std.meta.Schema, all: Told, v: std.meta.Variant, i: u64) -> std.meta.Expr fails { std.meta.Refused } {
     let w = std.meta.param(mut b, 1)
-    let (table, nth) = (std.meta.str_lit(mut b, all.table), std.meta.u64_lit(mut b, i))
+    let (table, at) = (std.meta.str_lit(mut b, all.table), std.meta.u64_lit(mut b, nth_name(all.table, i)))
     if all.tag == "" && holds_nothing(v)? {
         let name = use_of(s, "Writer.name")?
-        return quote { $name(mut $w, $table, $nth) }
+        return quote { $name(mut $w, $table, $at) }
     }
     let stmts: Vec<std.meta.Expr> = []
     if all.tag == "" {
         let held = use_of(s, "Writer.held")?
-        stmts.push(quote { $held(mut $w, $table, $nth) })
+        stmts.push(quote { $held(mut $w, $table, $at) })
     } else if all.content != "" {
-        let (beside, tag, content) = (use_of(s, "Writer.beside")?, std.meta.str_lit(mut b, all.tag), std.meta.str_lit(mut b, all.content))
-        stmts.push(quote { $beside(mut $w, $tag, $content, $table, $nth) })
+        let (beside, both) = (use_of(s, "Writer.beside")?, std.meta.str_lit(mut b, all.both))
+        stmts.push(quote { $beside(mut $w, $both, $table, $at) })
     } else {
         let (tagged, tag) = (use_of(s, "Writer.tagged")?, std.meta.str_lit(mut b, all.tag))
-        stmts.push(quote { $tagged(mut $w, $tag, $table, $nth) })
+        stmts.push(quote { $tagged(mut $w, $tag, $table, $at) })
     }
     if v.positional {
         if v.fields.len() != 1 { fail refuse(v.name, "shape.Serde writes no variant of several unnamed values") }

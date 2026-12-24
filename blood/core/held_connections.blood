@@ -442,7 +442,7 @@ pub fn revoke_at(o: fragment.core.catalog.ConnectionOAuth) -> Option<str> {
 /// A url's host ("" for none) and its port, its scheme's own (0 for none)
 /// where it names none.
 priv fn server(u: str) -> Option<(str, u16)> {
-    let u = (try std.url.parse(u)).ok()?
+    let u = (try base.parsed(u)).ok()?
     let known: u16 = match u.scheme { "https" | "wss" => 443, "http" | "ws" => 80, "ftp" => 21, _ => 0 }
     .Some((u.host.clone(), u.port ?? known))
 }

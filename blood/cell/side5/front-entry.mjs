@@ -10,10 +10,13 @@ let fixed = null;
 Date.now = () => fixed ?? real();
 let drawn = 0, seed = 0;
 const draws = [];
+// Blood's FragmentCell draws its lock names' hash seed as it is made, as no
+// Rust one does (its Worker is a plain object, the Rust's a class)
+const isBlood = typeof built.default !== "function";
+let making = false;
 const fill = (into) => {
   const b = new Uint8Array(into.buffer, into.byteOffset, into.byteLength);
-  // Blood's FragmentCell.new draws its lock names' hash seed, as no Rust one does
-  if (/FragmentCell\.new/.test(new Error().stack ?? "")) return into;
+  if (making) return into;
   drawn += 1; draws.push([b.length, (new Error().stack ?? "").split("\n").slice(2, 9).map((l) => l.trim().slice(0, 90)).join(" < ")]);
   for (let i = 0; i < b.length; i++) b[i] = (drawn * 7 + (drawn >> 5) * 31 + i * (13 + (seed % 97)) + 5 + (seed >> (i % 5) * 5)) & 255;
   return into;
@@ -34,7 +37,8 @@ const around = (Cell) =>
   class extends DurableObject {
     constructor(ctx, env) {
       super(ctx, env);
-      this.it = new Cell(ctx, lent(env));
+      making = isBlood && Cell === built.FragmentCell;
+      try { this.it = new Cell(ctx, lent(env)); } finally { making = false; }
     }
     fetch(request) { return this.it.fetch(request); }
     async alarm(info) { await this.it.alarm(info); }

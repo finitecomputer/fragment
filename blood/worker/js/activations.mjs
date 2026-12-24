@@ -2,35 +2,42 @@
 // that waits suspends its whole Wasm stack (JSPI). V8 keeps the frames, but
 // two things of a stack are in linear memory, and V8 does not know them:
 // the shadow stack, and Blood's thread-locals. Each activation has its own
-// of both, and `switchTo` puts them in place.
+// of both, and `switchTo` puts them in place (stacks.mjs, locals.mjs).
 //
 // An activation comes back from a wait in a microtask of V8's, and other
 // microtasks may run between the wait's promise and that. So Blood says so
 // itself: the first thing it does is `Host.resumed(activation)`.
 
 import { arenaBlocks } from "./arena.mjs";
-import { Scope } from "./scope.mjs";
-import { Stacks } from "./stacks.mjs";
+import { Locals } from "./locals.mjs";
+import { Numbers, Scope } from "./scope.mjs";
+import { Place, Stacks } from "./stacks.mjs";
 
 /** Thrown through an activation's frames to end them; Blood has no handler. */
-export const DROPPED = new Error("this activation was dropped");
+export const DROPPED = Symbol("this activation was dropped");
+
+const LAST_ID = 0x7fffffff;
 
 /**
  * An activation's memory and what it holds of others: no way back to the
  * activation, so that the collector can tell when nothing will resume it.
  */
 class Resources {
-  constructor(id, stack, root, owned) {
+  constructor(id, place, root, owned) {
     this.id = id;
-    this.stack = stack;
+    /** Its part of a stack; an object's that serves has none. */
+    this.place = place;
     this.root = root;
     this.owned = owned;
     this.locals = null;
     /** An object's, once it serves. */
     this.state = null;
-    this.locks = new Set();
+    /** Made with the first it takes. */
+    this.locks = null;
     this.over = false;
     this.fail = null;
+    /** Its place in `live`. */
+    this.at = 0;
   }
 }
 
@@ -40,18 +47,25 @@ export class Activation {
     this.r = resources;
     this.scope = scope;
     this.parent = parent;
-    this.children = new Set();
-    this.sp = 0;
+    /** Made with its first branch. */
+    this.children = null;
     /** Above 0 while this may not wait: a transaction, a method that answers at once. */
     this.held = 0;
     this.waiting = false;
     this.cancel = null;
+    /** Ends the wait of a branch, and whether it was dropped there. */
+    this.leave = null;
+    this.left = false;
+    /** What it began and is to wait for, and what comes after. */
+    this.begun = null;
+    this.after = null;
     // a result on its way: a wait's code, what was thrown, bytes to take
     this.code = 0;
     this.thrown = undefined;
     this.out = null;
+    this.lastSaid = null;
     // what it was asked, and what it answers
-    this.event = [];
+    this.event = NOTHING;
     this.task = 0n;
     this.answer = undefined;
     this.refusal = null;
@@ -62,14 +76,41 @@ export class Activation {
   }
 }
 
+const NOTHING = [];
+
+/** What an import that may wait answers when it does (host.blood). */
+const WAITS = -4;
+
+const failure = (a, { failed, fault }, thrown) => {
+  a.thrown = thrown;
+  return fault?.(thrown) ?? failed;
+};
+
+/** `go` with as many parameters as the import has: V8 calls that one directly. */
+const TAKING = [
+  (go) => () => go(),
+  (go) => (a) => go(a),
+  (go) => (a, b) => go(a, b),
+  (go) => (a, b, c) => go(a, b, c),
+  (go) => (a, b, c, d) => go(a, b, c, d),
+  (go) => (a, b, c, d, e) => go(a, b, c, d, e),
+];
+
 export class Activations {
   #vm;
   #next = 1;
+  /** Whose thread-locals the window holds. */
   #window = null;
+  #locals = null;
+  #sp = null;
+  #limits = null;
   #collected;
-  /** Id → activation, only while it is on its way back from a wait. */
+  // Those on their way back from a wait, by id: nearly always one.
+  #woken = null;
   #waking = new Map();
-  live = new Set();
+  /** Every `Resources` that is not over. */
+  #live = [];
+  numbers = new Numbers();
   current = null;
   peak = 0;
 
@@ -81,48 +122,60 @@ export class Activations {
 
   /** Once the module is instantiated: its imports are made before. */
   attach() {
+    const { exports, memory, tls } = this.#vm;
+    this.#sp = exports.__stack_pointer;
+    this.#limits = exports.__set_stack_limits ?? null;
+    this.#locals = new Locals(memory, tls);
     // the linker's stack, for calls no event makes: `blood_alloc`, a drop
-    const top = this.#vm.exports.__stack_pointer.value;
-    this.system = new Activation(new Resources(0, { base: 0, top }, null, null), new Scope(), null);
-    this.system.sp = top;
+    const top = this.#sp.value;
+    const stack = { base: 0, top, on: null };
+    stack.on = new Place(stack, null);
+    this.system = new Activation(new Resources(0, stack.on, null, null), new Scope(this.numbers), null);
     this.system.held = 1;
   }
 
-  /** A new activation of `root`; without a scope, of an event of its own. */
-  begin(root, scope, parent = null) {
-    const own = scope ?? new Scope();
+  get live() {
+    return this.#live;
+  }
+
+  /**
+   * A new activation of `root`; without a scope, of an event of its own.
+   * One that `settles` leaves an object's state on its stack.
+   */
+  begin(root, scope, parent = null, settles = false) {
+    const own = scope ?? new Scope(this.numbers);
     if (scope && !parent) scope.owned.users += 1;
     const id = this.#next;
-    this.#next = id === 0x7fffffff ? 1 : id + 1;
-    const r = new Resources(id, this.stacks.take(), root, parent ? null : own.owned);
+    this.#next = id === LAST_ID ? 1 : id + 1;
+    const place = settles ? this.stacks.takeAlone() : this.stacks.take(parent?.r.place);
+    const r = new Resources(id, place, root, parent ? null : own.owned);
     const a = new Activation(r, own, parent);
-    a.sp = r.stack.top;
-    a.held = parent ? parent.held : 0;
-    if (parent) parent.children.add(a);
-    this.live.add(r);
-    this.peak = Math.max(this.peak, this.live.size);
+    if (parent) {
+      a.held = parent.held;
+      (parent.children ??= new Set()).add(a);
+    }
+    r.at = this.#live.length;
+    this.#live.push(r);
+    if (this.#live.length > this.peak) this.peak = this.#live.length;
     this.#collected?.register(a, r, r);
     return a;
   }
 
   /** The object made by `a` serves: its state stays, and `a` has no stack. */
   settle(a) {
-    const { stack } = a.r;
-    a.r.state = stack.keep(this.#vm.exports.__stack_pointer.value);
-    a.r.stack = null;
-    this.stacks.give(stack);
+    a.r.state = this.stacks.settle(a.r.place, this.#sp.value);
+    a.r.place = null;
   }
 
   /** A stack for `a` again, to let its state go. */
   unsettle(a) {
-    a.r.stack = this.stacks.take();
-    a.sp = a.r.stack.top;
+    a.r.place = this.stacks.take();
   }
 
   /** Runs `call` as `a`, until it returns or first waits. */
   enter(a, call) {
     const before = this.current;
-    if (before) before.sp = this.#vm.exports.__stack_pointer.value;
+    if (before) before.r.place.sp = this.#sp.value;
     this.#switchTo(a);
     try {
       return call();
@@ -133,54 +186,110 @@ export class Activations {
   }
 
   #switchTo(a) {
-    const { tls } = this.#vm;
-    if (this.#window !== a.r) {
-      const window = this.#vm.memory.range(tls.at, tls.size);
-      const left = this.#window;
-      if (left && !left.over) left.locals = window.slice();
-      window.set(a.r.locals ?? this.#vm.freshLocals);
-      this.#window = a.r;
+    const { r } = a;
+    const left = this.#window;
+    if (left !== r) {
+      if (left && !left.over) left.locals = this.#locals.kept();
+      const { locals } = r;
+      this.#locals.put(locals ?? this.#locals.fresh);
+      if (locals) {
+        r.locals = null;
+        this.#locals.done(locals);
+      }
+      this.#window = r;
     }
-    this.#vm.exports.__stack_pointer.value = a.sp;
-    this.#vm.exports.__set_stack_limits?.(a.r.stack.top, a.r.stack.base);
+    const { place } = r;
+    this.stacks.bring(place);
+    this.#sp.value = place.sp;
+    if (this.#limits) this.#limits(place.stack.top, place.stack.base);
     this.current = a;
   }
 
   /**
-   * An import that waits: `start` gives a promise of its code. Its result is
-   * there for `resumed`; `failed` is the code of a promise that failed.
+   * An import that may wait. `start` gives its code, or a promise of it, or
+   * of what `read` makes the code of. Then the import answers `WAITS`, and
+   * Blood calls `wait` at once. `failed` is the code of one that failed, but
+   * where `fault` has another for what was thrown.
    */
-  waits(name, failed, start) {
-    return new WebAssembly.Suspending((...args) => {
+  begins(name, failed, start, read = null, fault = null) {
+    const after = { failed, read, fault };
+    const go = (b, c, d, e, f) => {
       const a = this.current;
       if (a.held > 0) throw new Error(`${name} waits, inside a call that may not: a constructor, a transaction, or a method that answers at once`);
-      a.sp = this.#vm.exports.__stack_pointer.value;
-      if (a.r.stack) this.stacks.guard(a.r.stack);
-      this.current = null;
-      a.waiting = true;
-      const back = (code, thrown) => {
-        a.code = code;
-        if (code === failed) a.thrown = thrown;
-        a.waiting = false;
-        a.cancel = null;
-        this.#waking.set(a.id, a);
-        return a.id;
-      };
-      let promise;
+      let given;
       try {
-        promise = Promise.resolve(start(a, ...args));
-      } catch (e) {
-        promise = Promise.reject(e);
+        given = start(a, b, c, d, e, f);
+      } catch (thrown) {
+        return failure(a, after, thrown);
       }
-      return promise.then((code) => back(code), (e) => back(failed, e));
+      if (!(given instanceof Promise)) return given;
+      a.begun = given;
+      a.after = after;
+      return WAITS;
+    };
+    return TAKING[start.length - 1](go);
+  }
+
+  /**
+   * The one import that waits, for what `a` began last: V8 suspends `a`
+   * until the promise is settled. What there is to write goes to `out`, once
+   * its stack is its own again. The code is there for `resumed`.
+   */
+  wait(out, room) {
+    const a = this.current;
+    const { begun, after } = a;
+    const { place } = a.r;
+    a.begun = null;
+    place.sp = this.#sp.value;
+    this.stacks.guard(place);
+    this.current = null;
+    a.waiting = true;
+    place.waits = true;
+    const back = begun.then((value) => {
+      // it has left, or what it was to be written to is another's by now
+      if (a.left) return 0;
+      if (a.r.over) return this.#back(a, after.failed);
+      if (after.read === null) return this.#back(a, value);
+      try {
+        this.stacks.bring(place);
+        return this.#back(a, after.read(a, value, out, room));
+      } catch (thrown) {
+        return this.#back(a, failure(a, after, thrown));
+      }
+    }, (thrown) => (a.left ? 0 : this.#back(a, failure(a, after, thrown))));
+    if (a.parent === null) return back;
+    return new Promise((resolve) => {
+      a.leave = resolve;
+      back.then(resolve);
     });
   }
 
-  /** Blood is back from a wait, and says so before anything else. */
-  resumed(id) {
-    const a = this.#waking.get(id);
+  #back(a, code) {
+    a.code = code;
+    a.waiting = false;
+    a.r.place.waits = false;
+    a.cancel = null;
+    a.leave = null;
+    if (this.#woken === null) this.#woken = a;
+    else this.#waking.set(a.r.id, a);
+    return a.r.id;
+  }
+
+  #wakes(id) {
+    const a = this.#woken;
+    if (a !== null && a.r.id === id) {
+      this.#woken = null;
+      return a;
+    }
+    const other = this.#waking.get(id);
+    if (!other) throw new Error(`Blood resumed activation ${id}, which is not on its way back`);
     this.#waking.delete(id);
-    if (!a) throw new Error(`Blood resumed activation ${id}, which is not on its way back`);
+    return other;
+  }
+
+  /** Blood is back from a wait, and says so before anything else (waits.py). */
+  resumed(id) {
+    const a = this.#wakes(id);
     if (a.r.over || this.#vm.dead) throw DROPPED;
     this.#switchTo(a);
     return a.code;
@@ -189,52 +298,76 @@ export class Activations {
   /** It returned: what it had is free. */
   finish(a) {
     if (a.r.over) return;
-    if (a.r.stack) this.stacks.guard(a.r.stack);
+    if (a.r.place) this.stacks.guard(a.r.place);
     a.parent?.children.delete(a);
     this.#letGo(a.r);
   }
 
-  /** It will never run again, wherever it waits, and what it runs neither. */
-  drop(a) {
+  /**
+   * It will never run again, wherever it waits, and what it runs neither.
+   * Where its request goes on (`leaves`), as when it lost a `select`, it is
+   * resumed at once, only to be thrown out by `resumed`: V8 has its Wasm stack
+   * back then. Left where it waits it keeps that until it is collected, and
+   * each new one is mapped anew.
+   */
+  drop(a, leaves = false) {
     if (a.r.over) return;
-    for (const child of [...a.children]) this.drop(child);
+    if (a.children) for (const child of [...a.children]) this.drop(child, leaves);
     a.cancel?.();
     a.parent?.children.delete(a);
     this.#letGo(a.r);
+    const { leave } = a;
+    if (!leaves || leave === null || this.#vm.dead) return;
+    a.left = true;
+    leave(this.#back(a, 0));
   }
 
   #letGo(r) {
     if (r.over) return;
     r.over = true;
-    this.live.delete(r);
+    this.#leaves(r);
     this.#collected?.unregister(r);
     if (this.#vm.dead) return;
-    for (const lock of [...r.locks]) lock.release();
-    if (this.#window === r) this.#keepArena(r);
+    if (r.locks) for (const lock of [...r.locks]) lock.release();
     this.#freeArena(r);
-    if (r.stack) this.stacks.give(r.stack);
+    if (r.place) this.stacks.give(r.place);
     if (r.state) this.stacks.over(r.state);
     r.owned?.leave();
   }
 
-  /** The window holds the thread-locals of an activation that is over. */
-  #keepArena(r) {
-    const { tls } = this.#vm;
-    r.locals = this.#vm.memory.range(tls.at, tls.size).slice();
-    this.#window = null;
+  /** The last of `live` takes its place there. */
+  #leaves(r) {
+    const last = this.#live.pop();
+    if (last === undefined || last === r) return;
+    this.#live[r.at] = last;
+    last.at = r.at;
   }
 
   /** An activation dropped inside `provide { std.mem.Arena }` leaves its arena. */
   #freeArena(r) {
-    const { tls, memory, exports } = this.#vm;
-    if (tls.arena < 0 || !r.locals) return;
-    const block = new DataView(r.locals.buffer, r.locals.byteOffset).getUint32(tls.arena, true);
-    r.locals = null;
+    const { memory, exports } = this.#vm;
+    const { locals } = r;
+    let block = 0;
+    if (this.#window === r) {
+      block = this.#locals.arena(null);
+      this.#window = null;
+    } else if (locals) {
+      block = this.#locals.arena(locals);
+      r.locals = null;
+      this.#locals.done(locals);
+    }
     for (const at of arenaBlocks(memory, block)) this.#vm.system(() => exports.blood_free(at, 0));
+  }
+
+  /** The instance ended: what fails everything under way in it. */
+  abandon() {
+    const live = this.#live;
+    this.#live = [];
+    return live;
   }
 
   /** The most any stack has held, where stacks are painted (a test's). */
   deepest() {
-    return this.stacks.deepest([...this.live].map((r) => r.stack).filter(Boolean));
+    return this.stacks.deepest(this.#live.filter((r) => r.place).map((r) => r.place.stack));
   }
 }

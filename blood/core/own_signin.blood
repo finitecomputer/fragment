@@ -91,7 +91,7 @@ pub fn valid_code(code: str) -> bool {
 /// with the callback, the challenge, its method, the state and the key's
 /// label added.
 pub fn authorize_url(o: fragment.core.catalog.KeyOAuth, callback: str, challenge: str, state: str) -> str {
-    let u = base.sure((try std.url.parse(o.authorize)), "a catalog's authorize is checked as a URL")
+    let u = base.sure((try base.parsed(o.authorize)), "a catalog's authorize is checked as a URL")
     forms.new()
         .pair("callback_url", callback)
         .pair("code_challenge", challenge)

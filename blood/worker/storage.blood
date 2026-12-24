@@ -6,9 +6,7 @@ pub struct Storage { js: JsValue }
 
 pub fn Storage.raw(s: Storage) -> JsValue { s.js }
 
-pub fn Storage.sql(s: Storage) -> SqlStorage needs { Host } {
-    SqlStorage { js: s.js.field("sql") }
-}
+pub fn Storage.sql(_s: Storage) -> SqlStorage { SqlStorage { js: SQL } }
 
 pub fn Storage.get<T: shape.Serde>(s: Storage, key: str) -> Option<T> needs { Host } fails { base.Oops } {
     let v = s.js.call_wait("get", [JsValue.from_str(key)]) catch { e => fail e.oops() }

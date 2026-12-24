@@ -20,12 +20,17 @@ pub fn encode_url(bytes: [u8]) -> str {
 
 /// What `STANDARD` decodes: padding must be there, and canonical.
 pub fn decode(text: str) -> Vec<u8> fails { base.Oops } {
-    read(std.bytes.of_str(text), '+', '/', true)?
+    let s = std.bytes.of_str(text)
+    // std takes the same texts, many bytes at a step; `read` says why not
+    if (try std.enc.base64_decode_vec(s, .Standard)) is .Ok(bytes) { return bytes }
+    read(s, '+', '/', true)?
 }
 
 /// What `URL_SAFE_NO_PAD` decodes: padding refuses.
 pub fn decode_url(text: str) -> Vec<u8> fails { base.Oops } {
-    read(std.bytes.of_str(text), '-', '_', false)?
+    let s = std.bytes.of_str(text)
+    if (try std.enc.base64_decode_vec(s, .UrlNoPad)) is .Ok(bytes) { return bytes }
+    read(s, '-', '_', false)?
 }
 
 /// A symbol's six bits; 64 for none.

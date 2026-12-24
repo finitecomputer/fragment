@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Builds the test Worker (test/app) and runs it in the repo's pinned workerd,
-# on a free port; it stops only what it started. Exits non-zero on a failure.
+# on a free port; it stops only what it started. The stacks (js/stacks.mjs) and
+# what lets several share one (waits.py) have tests of their own, before it.
+# Exits non-zero on a failure.
 #
 #   blood/worker/test.sh [node --test's options]
 #
@@ -25,6 +27,8 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$here/out" "$work/worker"
 cp -R "$blood/base" "$work/base"
 python3 "$here/native.py" --check
+python3 "$here/test/waits_test.py"
+node --test --test-reporter=dot "$here/test/sharing.test.mjs"
 cp "$here"/*.blood "$work/worker/"
 cp -R "$here/c" "$work/worker/c"
 mkdir "$work/worker/test"
@@ -32,4 +36,5 @@ cp -R "$here/test/app" "$work/worker/test/app"
 printf 'Workspace {\n    members: ["base", "worker", "worker/test/app"]\n    toolchain: "0.0.19"\n}\n' > "$work/workspace.blood"
 app=$work/worker/test/app
 python3 "$here/build.py" "$app" "$here/test/worker.json" "$here/out" ${WASM_OPT:+"--wasm-opt=$WASM_OPT"}
-MINIFLARE_WORKERD_V8_FLAGS="--expose-gc" node --test "$@" "$here/test/worker.test.mjs"
+python3 "$here/test/stack.py" "$here/out/stack.wasm"
+MINIFLARE_WORKERD_V8_FLAGS="--expose-gc" node --test "$@" "$here/test/worker.test.mjs" "$here/test/stack.test.mjs"

@@ -1,0 +1,81 @@
+/// A text as JSON writes it: in quotes, and escaped as serde_json escapes it.
+namespace shape
+
+/// A few bytes to `at` of `out`. (The engine's own copy is a call out of the
+/// Wasm, which only many bytes are worth.)
+fn copy(mut out: Vec<u8>, at: u64, x: [u8]) {
+    let n = x.len()
+    if n > 32 { out.copy_from_slice(at, x, 0, n) } else if n >= 16 {
+        std.simd.u8x16.load(x, 0).store(mut out, at)
+        std.simd.u8x16.load(x, n - 16).store(mut out, at + n - 16)
+    } else if n >= 8 {
+        std.bytes.store_u64_le_slice(mut out, at, std.bytes.load_u64_le(x, 0))
+        std.bytes.store_u64_le_slice(mut out, at + n - 8, std.bytes.load_u64_le(x, n - 8))
+    } else if n >= 4 {
+        std.bytes.store_u32_le_slice(mut out, at, std.bytes.load_u32_le(x, 0))
+        std.bytes.store_u32_le_slice(mut out, at + n - 4, std.bytes.load_u32_le(x, n - 4))
+    } else { for i in 0..n { out[at + i] = x[i] } }
+}
+
+/// Which of sixteen bytes end a run of a text: a quote, a backslash or a
+/// control character, a bit each.
+@inline
+fn stops(x: simd<u8, 16>) -> u32 {
+    ((x == std.simd.u8x16.splat('"')) | (x == std.simd.u8x16.splat('\\')) | (x < std.simd.u8x16.splat(' '))).bitmask()
+}
+
+fn is_stop(c: u8) -> bool { c == '"' || c == '\\' || c < ' ' }
+
+/// What a store of sixteen bytes may reach past what it is for.
+const PAST: u64 = 16
+
+/// `b`, which is UTF-8, in quotes.
+@inline(never)
+fn Writer.text_of(mut w: Writer, b: [u8]) {
+    let n = b.len()
+    // from here on there is room for what is left of `b` as it is, a quote
+    // and `PAST` more: each escape sees to its own
+    w.room(n + 2 + PAST)
+    w.byte('"')
+    let i = 0u64
+    while n - i >= 16 {
+        let x = std.simd.u8x16.load(b, i)
+        x.store(mut w.out, w.at)
+        let found = stops(x)
+        if found == 0 {
+            i += 16
+            w.at += 16
+            continue
+        }
+        let run = found.trailing_zeros().to_u64()
+        i += run + 1
+        w.at += run
+        w.escape(b[i - 1], n - i)
+    }
+    while i < n {
+        let c = b[i]
+        i += 1
+        if is_stop(c) { w.escape(c, n - i) } else { w.byte(c) }
+    }
+    w.byte('"')
+}
+
+/// An escape, before `left` more bytes of its text.
+@inline(never)
+fn Writer.escape(mut w: Writer, c: u8, left: u64) {
+    w.room(6 + left + 1 + PAST)
+    w.byte('\\')
+    let letter = match c {
+        '"' | '\\' => c,
+        '\n' => 'n',
+        '\r' => 'r',
+        '\t' => 't',
+        8 => 'b',
+        12 => 'f',
+        _ => 'u',
+    }
+    w.byte(letter)
+    if letter != 'u' { return }
+    let low = c & 15
+    w.bytes(['0', '0', '0' + (c >> 4), if low < 10 { '0' + low } else { 'a' + low - 10 }])
+}

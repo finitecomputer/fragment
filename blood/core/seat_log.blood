@@ -238,32 +238,61 @@ priv fn mark(mut held: Vec<sorted.Set<str>>, start: i64, end: i64, seat: str, fr
     }
 }
 
+/// Whether `c` stands between a statement's words.
+@inline
+priv fn parts_words(c: std.text.Char) -> bool {
+    if c > ' ' && c < 0x80 { return c == '(' || c == ')' || c == ',' || c == ';' }
+    std.text.is_whitespace(c)
+}
+
+/// The word at `from..to` of `bytes` without the quotes around it: a name may
+/// be quoted ("orgs", `orgs`, [orgs]).
+priv fn unquoted(bytes: [u8], from: u64, to: u64) -> (u64, u64) {
+    let (from, to) = (from, to)
+    while from < to && is_quote(bytes[from]) { from += 1 }
+    while from < to && is_quote(bytes[to - 1]) { to -= 1 }
+    (from, to)
+}
+
+@inline
+priv fn is_quote(b: u8) -> bool {
+    b == '"' || b == '`' || b == '[' || b == ']' || b == '\''
+}
+
 /// Whether `sql` writes a seat's state (a row of a `SEAT_TABLES` table):
 /// the registry refuses such a statement anywhere but its one writer of
 /// seats, which logs what it changed.
 pub fn writes_seats(sql: str) -> bool {
+    let lower = std.text.ascii_lower_str(sql)
     // most statements name neither table: nothing to split
-    if !std.text.ascii_lower_str(sql).contains("org") {
+    if !lower.contains("org") {
         return false
     }
-    let lower = std.text.ascii_lower_str(sql)
-    // a name may be quoted ("orgs", `orgs`, [orgs])
-    let words: Vec<str> = base.split_where(lower, { c => std.text.is_whitespace(c) || c == '(' || c == ')' || c == ',' || c == ';' })
-        .map({ w => std.text.trim_matches(w, "\"`[]'") })
-        .filter({ w => !w.is_empty() })
-    for i in 1..std.num.max(words.len(), 1) {
-        if !seq.has(SEAT_TABLES, words[i]) {
-            continue
+    let bytes = std.bytes.of_str(lower)
+    // the three words before this one, the nearest first; empty where there is none
+    let (one, two, three) = ((0u64, 0u64), (0u64, 0u64), (0u64, 0u64))
+    let here = 0u64
+    while here < bytes.len() {
+        let from = here
+        while here < bytes.len() {
+            let (c, len) = base.char_at(lower, bytes, here)
+            if parts_words(c) { break }
+            here += len
         }
-        // INSERT [OR …] INTO, REPLACE INTO
-        let into = words[i - 1] == "into"
-        let update = words[i - 1] == "update"
-        // UPDATE OR <conflict> t
-        let update_or = i >= 3 && words[i - 2] == "or" && words[i - 3] == "update"
-        let delete = i >= 2 && words[i - 1] == "from" && words[i - 2] == "delete"
-        if into || update || update_or || delete {
-            return true
+        let word = unquoted(bytes, from, here)
+        if here < bytes.len() { here += base.char_at(lower, bytes, here).1 }
+        if word.0 == word.1 { continue }
+        if seq.has(SEAT_TABLES, lower[word.0..word.1]) {
+            let before = lower[one.0..one.1]
+            // INSERT [OR …] INTO, REPLACE INTO; UPDATE; DELETE FROM; UPDATE OR <conflict> t
+            if before == "into" || before == "update" || (before == "from" && lower[two.0..two.1] == "delete")
+                || (lower[two.0..two.1] == "or" && lower[three.0..three.1] == "update") {
+                return true
+            }
         }
+        three = two
+        two = one
+        one = word
     }
     false
 }

@@ -1,0 +1,33 @@
+[
+ {
+  "group": "the whole cell",
+  "step": "__add\\?view=",
+  "without": "data:image/png;base64,[A-Za-z0-9+/=]+|\"content-length\": \"\\d+\"",
+  "why": "the same picture, its PNG packed by other code"
+ },
+ {
+  "group": "the whole cell",
+  "step": "^s19: \"limit (?:\\d+|<id\\d+>)\", \"POST /api/f/[^\"/]+/search\"",
+  "without": "\\s*\"content-length\": \"<n>\",\\s*|\\s+|body: <why>|limit is 1 to 50",
+  "why": "a limit past 32 bits: serde's words in Rust, the range's in Blood"
+ },
+ {
+  "group": "shell, sharing",
+  "step": ": logs$",
+  "without": "\\s*\"Warning: Converting -?\\d+ to JsValue as Integer, but it is outside the JavaScript safe-integer range\",?\\s*",
+  "why": "a warning the workers crate logs and Blood has no need of"
+ },
+ {
+  "group": "the whole cell",
+  "step": "^s\\d+: \"[^\"]*: meta\"",
+  "without": "\"value\": \"\\{\\\\\"card\\\\\":null,\\\\\"wanted\\\\\":(?:null|\\{[^}]*\\}),\\\\\"page\\\\\":null\\}\"|\"key\": \"meter_(?:folded|closed)\"|\"value\": \"\\d{8}\"|[\\s,{}\\[\\]]",
+  "why": "how often a page's picture was tried again (no browser is there), and whether the minute's use was folded, depend on the moment the rows are read"
+ },
+ {
+  "group": "the whole cell",
+  "step": "^s10: \"(t-[a-z]+--ab2c events|[a-z]+: records)\"",
+  "without": "(?:^|\\n)\\s*\"content-length\": \"\\d+\",?|\"(?:seq|at)\": \\d+|\\\\\"next\\\\\":\\d+|<(?:git|id|tok|sha|key|uuid)\\d+(?::12)?>|\\\\\"kind\\\\\":\\\\\"card\\.failed\\\\\".*?\\\\\"data\\\\\":\\{[^}]*\\}|\"kind\": \"card\\.failed\"|\"body\": \"[^\\n]*no card for this deploy after[^\\n]*\"|[\\s,{}\\[\\]]",
+  "pieces": "\\{\\\\\"id\\\\\":\\d+,\\\\\"at\\\\\":<ms>,|\\n",
+  "why": "the same events, in another order: its jobs behind the answers run side by side, and which writes its event first is a race"
+ }
+]

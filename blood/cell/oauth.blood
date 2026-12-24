@@ -156,7 +156,7 @@ priv fn purpose(a: fragment.core.oauth.Authorize) -> str {
 
 /// The host a client sends its person back to.
 priv fn host_of(redirect_uri: str) -> str {
-    ((try std.url.parse(redirect_uri)).ok().and_then({ move u => base.some_text(u.host) }) ?? "")
+    ((try base.parsed(redirect_uri)).ok().and_then({ move u => base.some_text(u.host) }) ?? "")
 }
 
 /// Signed out: to sign-in, and back to this request. One sign-in can't

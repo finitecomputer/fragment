@@ -20,12 +20,19 @@ pub fn trimmed_start(s: str) -> str {
 
 /// `s.trim_end()`.
 pub fn trimmed_end(s: str) -> str {
-    let (at, to) = (0u64, 0u64)
-    for c in s.chars() {
-        at += std.text.from_scalar(c).len()
-        if !std.text.is_whitespace(c) { to = at }
+    s[..trimmed_len(s)].clone()
+}
+
+/// How long `s` is without the white space at its end.
+pub fn trimmed_len(s: str) -> u64 {
+    let to = s.len()
+    while to > 0 {
+        let from = to - 1
+        while !s.is_char_boundary(from) { from -= 1 }
+        if !std.text.is_whitespace(std.text.decode_char(s, from).c) { break }
+        to = from
     }
-    s[..to].clone()
+    to
 }
 
 /// `s.split_whitespace()`: the words, never an empty one.
@@ -33,20 +40,31 @@ pub fn words(s: str) -> Vec<str> {
     split_where(s, { c => std.text.is_whitespace(c) }).filter({ w => !w.is_empty() })
 }
 
+/// The character of `s`, whose bytes are `bytes`, that starts at `at`, and
+/// how many bytes it has.
+@inline
+pub fn char_at(s: str, bytes: [u8], at: u64) -> (std.text.Char, u64) {
+    let first = bytes[at]
+    if first < 0x80 { return (std.text.Char(first.to_u32()), 1) }
+    let c = std.text.decode_char(s, at)
+    (c.c, c.len)
+}
+
 /// `s.split(f)`: the text between the characters `at` picks, the empty
 /// pieces too.
 pub fn split_where(s: str, at: (std.text.Char) -> bool) -> Vec<str> {
     let out: Vec<str> = []
-    let now = ""
-    for c in s.chars() {
+    let (from, here) = (0u64, 0u64) // a piece is copied whole, not by its characters
+    let bytes = std.bytes.of_str(s)
+    while here < bytes.len() {
+        let (c, len) = char_at(s, bytes, here)
         if at(c) {
-            out.push(now)
-            now = ""
-        } else {
-            now.push_char(c)
+            out.push(s[from..here].clone())
+            from = here + len
         }
+        here += len
     }
-    out.push(now)
+    out.push(s[from..].clone())
     out
 }
 

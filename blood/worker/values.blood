@@ -7,6 +7,7 @@ namespace worker
 /// is over, the event's background work included; `keep` makes one that
 /// lives as long as the object (or the isolate) does. A handle used after
 /// its end stops the program: the host checks each one's generation.
+@repr(C)
 @derive(Copy, Eq)
 pub struct JsValue { id: u32 }
 
@@ -15,12 +16,11 @@ pub const JsValue.NULL: JsValue = JsValue { id: 2 }
 pub const JsValue.TRUE: JsValue = JsValue { id: 3 }
 pub const JsValue.FALSE: JsValue = JsValue { id: 4 }
 
-/// What `typeof` says, and the two values it does not tell apart.
-priv const KIND_UNDEFINED: u32 = 0
-priv const KIND_NULL: u32 = 1
-priv const KIND_BOOL: u32 = 2
+// The host gives each of those one handle, always this one: what is one of
+// them is known here.
+
+/// What `typeof` says (js/values.mjs has the others).
 priv const KIND_NUMBER: u32 = 3
-priv const KIND_TEXT: u32 = 4
 priv const KIND_FUNCTION: u32 = 6
 
 pub fn JsValue.from_str(s: str) -> JsValue needs { Host } {
@@ -69,7 +69,7 @@ pub fn JsValue.global(name: str) -> JsValue needs { Host } {
 
 /// `new globalThis[class](...args)`.
 pub fn JsValue.construct(class: str, args: [JsValue]) -> JsValue needs { Host } fails { JsValue } {
-    got(Host.js_new(base.bytes(class), ids(args)))?
+    got(Host.js_new(base.bytes(class), args))?
 }
 
 /// A JavaScript function that, called with any arguments, brings the event
@@ -77,12 +77,6 @@ pub fn JsValue.construct(class: str, args: [JsValue]) -> JsValue needs { Host } 
 /// Worker). It answers a promise.
 pub fn JsValue.callback(name: str) -> JsValue needs { Host } {
     JsValue { id: Host.callback(base.bytes(name)) }
-}
-
-priv fn ids(args: [JsValue]) -> Vec<u32> {
-    let out: Vec<u32> = []
-    for a in args { out.push(a.id) }
-    out
 }
 
 priv fn got(id: u32) -> JsValue needs { Host } fails { JsValue } {
@@ -125,12 +119,12 @@ pub fn JsValue.items(v: JsValue) -> Vec<JsValue> needs { Host } fails { JsValue 
 
 /// `v[method](...args)`, its answer as it is.
 pub fn JsValue.call(v: JsValue, method: str, args: [JsValue]) -> JsValue needs { Host } fails { JsValue } {
-    got(Host.js_call(v.id, base.bytes(method), ids(args)))?
+    got(Host.js_call(v.id, base.bytes(method), args))?
 }
 
 /// `v[method](...args)`, settled: a value, a promise or an RPC thenable.
 pub fn JsValue.call_wait(v: JsValue, method: str, args: [JsValue]) -> JsValue needs { Host } fails { JsValue } {
-    let code = Host.resumed(Host.js_call_wait(v.id, base.bytes(method), ids(args)))
+    let code = waited(Host.js_call_begin(v.id, base.bytes(method), args))
     got(std.num.max(code, 0).to_u32())?
 }
 
@@ -151,27 +145,53 @@ fn JsValue.field(v: JsValue, key: str) -> JsValue needs { Host } {
 
 /// `v.apply(this, args)`.
 pub fn JsValue.apply(v: JsValue, this: JsValue, args: [JsValue]) -> JsValue needs { Host } fails { JsValue } {
-    got(Host.js_apply(v.id, this.id, ids(args)))?
+    got(Host.js_apply(v.id, this.id, args))?
 }
 
 /// Waits for a promise or an RPC thenable (`JsFuture`); any other value is
 /// answered as it is.
 pub fn JsValue.settled(v: JsValue) -> JsValue needs { Host } fails { JsValue } {
-    let code = Host.resumed(Host.js_await_wait(v.id))
+    let code = waited(Host.js_await(v.id))
     got(std.num.max(code, 0).to_u32())?
 }
 
-pub fn JsValue.is_undefined(v: JsValue) -> bool needs { Host } {
-    Host.js_kind(v.id) == KIND_UNDEFINED
+/// What each of a list has at `name`, all in one call of the host, where it
+/// is text; none where one has something else. By itself, that one says what.
+pub fn JsValue.texts(list: JsValue, name: str) -> Option<Vec<str>> needs { Host } {
+    let room = [0u8; 256]
+    let len = Host.texts(list.id, base.bytes(name), mut room)
+    if len == FAILED || len == NONE { return .None }
+    let bytes = bytes_from(room, len)
+    // how many, the bytes of each, and then the texts, one after another
+    let count = std.bytes.load_u32_le(bytes, 0).to_u64()
+    let at = 4 + count * 4
+    let out: Vec<str> = Vec.with_capacity(count)
+    for i in 0..count {
+        let end = at + std.bytes.load_u32_le(bytes, 4 + i * 4).to_u64()
+        out.push(std.text.from_utf8_slice(bytes[at..end]) catch { _ => broken(NOT_UTF8) })
+        at = end
+    }
+    assert at == bytes.len()
+    .Some(out)
 }
 
-pub fn JsValue.is_null(v: JsValue) -> bool needs { Host } {
-    Host.js_kind(v.id) == KIND_NULL
+/// Likewise of numbers, and of dates as their milliseconds.
+pub fn JsValue.numbers(list: JsValue, name: str) -> Option<Vec<f64>> needs { Host } {
+    let room = [0u8; 256]
+    let len = Host.numbers(list.id, base.bytes(name), mut room)
+    if len == FAILED || len == NONE { return .None }
+    let bytes = bytes_from(room, len)
+    assert bytes.len() % 8 == 0
+    let out: Vec<f64> = Vec.with_capacity(bytes.len() / 8)
+    for i in 0..bytes.len() / 8 { out.push(std.f64.from_bits(std.bytes.load_u64_le(bytes, i * 8))) }
+    .Some(out)
 }
 
-pub fn JsValue.is_nothing(v: JsValue) -> bool needs { Host } {
-    Host.js_kind(v.id) <= KIND_NULL
-}
+pub fn JsValue.is_undefined(v: JsValue) -> bool { v == JsValue.UNDEFINED }
+
+pub fn JsValue.is_null(v: JsValue) -> bool { v == JsValue.NULL }
+
+pub fn JsValue.is_nothing(v: JsValue) -> bool { v.is_undefined() || v.is_null() }
 
 pub fn JsValue.is_function(v: JsValue) -> bool needs { Host } {
     Host.js_kind(v.id) == KIND_FUNCTION
@@ -184,36 +204,46 @@ pub fn JsValue.is_a(v: JsValue, class: str) -> bool needs { Host } {
 
 /// `a === b`: two handles of one value are not equal as handles.
 pub fn JsValue.same(a: JsValue, b: JsValue) -> bool needs { Host } {
+    if a.id <= JsValue.FALSE.id || b.id <= JsValue.FALSE.id { return a == b }
     Host.js_same(a.id, b.id) != 0
 }
 
-pub fn JsValue.as_bool(v: JsValue) -> Option<bool> needs { Host } {
-    if Host.js_kind(v.id) != KIND_BOOL { return .None }
-    .Some(v.same(JsValue.TRUE))
+pub fn JsValue.as_bool(v: JsValue) -> Option<bool> {
+    if v == JsValue.TRUE { return .Some(true) }
+    if v == JsValue.FALSE { return .Some(false) }
+    .None
 }
 
 pub fn JsValue.as_f64(v: JsValue) -> Option<f64> needs { Host } {
-    if Host.js_kind(v.id) != KIND_NUMBER { return .None }
-    .Some(Host.js_number_of(v.id))
+    if v.id <= JsValue.FALSE.id { return .None }
+    let n = Host.js_number_of(v.id)
+    // NaN is also what the host says of what is not a number
+    if n != n && Host.js_kind(v.id) != KIND_NUMBER { return .None }
+    .Some(n)
 }
 
 pub fn JsValue.as_string(v: JsValue) -> Option<str> needs { Host } {
-    if Host.js_kind(v.id) != KIND_TEXT { return .None }
-    .Some(taken_text(Host.js_text_of(v.id)))
+    if v.id <= JsValue.FALSE.id { return .None }
+    let room = [0u8; 256]
+    let len = Host.js_text_of(v.id, mut room)
+    if len == NONE { return .None }
+    .Some(text_from(room, len))
 }
 
 /// The bytes of a `Uint8Array`, another view or an `ArrayBuffer`.
 pub fn JsValue.as_bytes(v: JsValue) -> Option<Vec<u8>> needs { Host } {
-    let len = Host.js_bytes_of(v.id)
+    let room = [0u8; 256]
+    let len = Host.js_bytes_of(v.id, mut room)
     if len < 0 { return .None }
-    .Some(taken(len))
+    .Some(bytes_from(room, len))
 }
 
 /// `JSON.stringify(v)`: undefined, or what has no JSON, is a failure.
 pub fn JsValue.stringify(v: JsValue) -> str needs { Host } fails { JsValue } {
-    let len = Host.js_json(v.id)
+    let room = [0u8; 256]
+    let len = Host.js_json(v.id, mut room)
     if len == FAILED { fail JsValue { id: Host.js_thrown() } }
-    taken_text(len)
+    text_from(room, len)
 }
 
 /// What this value reads as, through its JSON (serde_wasm_bindgen's
@@ -231,7 +261,9 @@ pub fn JsValue.of<T: shape.Serde>(v: T) -> JsValue needs { Host } {
 /// What a value that was thrown says, as workers-rs prints the error it
 /// makes of it: `Name: message`, `Name [code]: message`, or a thrown text.
 pub fn JsValue.said(v: JsValue) -> str needs { Host } {
-    taken_text(Host.js_said(v.id))
+    let room = [0u8; 256]
+    let len = Host.js_said(v.id, mut room)
+    text_from(room, len)
 }
 
 /// An `Error`'s `message`, or a thrown text.

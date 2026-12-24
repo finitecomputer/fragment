@@ -9,6 +9,8 @@ import path from "node:path";
 const { W, RUST, BLOOD, NODE_MODULES, SIDE: side } = process.env, home = import.meta.dirname, here = path.join(W, side);
 mkdirSync(here, { recursive: true });
 const main = side === "rust" ? RUST : BLOOD;
+// a module this side's build has not is the Rust's
+const its = (m) => module(existsSync(path.join(main, m, "index.js")) ? path.join(main, m) : path.join(RUST, m), m);
 const { Miniflare, convertV4MiniflareOptions } = await import(`${NODE_MODULES}/miniflare/dist/src/index.js`);
 const free = () => new Promise((ok) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => ok(port)); }); });
 let port = await free(); while (port === 8790) port = await free();
@@ -33,7 +35,7 @@ const start = async () => {
     durableObjectsPersist: path.join(kept, "do"), r2Persist: path.join(kept, "r2"), workflowsPersist: path.join(kept, "wf"),
     workers: [{
       name: "cell",
-      modules: [{ type: "ESModule", path: "entry.mjs", contents: readFileSync(path.join(home, "entry.mjs"), "utf8") }, ...module(main, "main"), ...module(path.join(RUST, "registry"), "registry"), ...module(path.join(RUST, "search-index"), "search-index")],
+      modules: [{ type: "ESModule", path: "entry.mjs", contents: readFileSync(path.join(home, "entry.mjs"), "utf8") }, ...module(main, "main"), ...its("registry"), ...its("search-index"), ...its("finite-agent")],
       compatibilityDate: "2026-01-01",
       compatibilityFlags: ["nodejs_compat", "enable_request_signal"],
       durableObjects: Object.fromEntries(Object.entries(CLASSES).map(([b, className]) => [b, { className, useSQLite: true }])),
@@ -50,7 +52,7 @@ const start = async () => {
         __SECRETS: secrets,
         CODESTORAGE_ORG: "fragment-e2e", CODESTORAGE_API_URL: said.codestorage, FRAGMENT_PLATFORM_URL: `http://127.0.0.1:${port}`, FRAGMENT_HOST_SUFFIX: "fragment.localhost",
         FRAGMENT_POLL_INTERVAL_S: "5", FRAGMENT_JOB_RETRY_DELAY_S: "1", FRAGMENT_DEPLOYED_AT: String(Math.floor(Date.now() / 1000)), FRAGMENT_DEPLOY_ID: "hand-1",
-        FRAGMENT_EGRESS_LOCAL: "allow", FRAGMENT_DEFAULT_PLAN: "seat", FRAGMENT_AI_URL: said.ai, WORKOS_API_URL: said.workos, FRAGMENT_TEST_SECRET: levers, FRAGMENT_DELIVERY_RETRY_S: "1", FRAGMENT_DOORS: "off", FRAGMENT_COMPUTER_SNAPSHOTS: "off", FRAGMENT_COMPUTER_IMAGE: "stub", FRAGMENT_OPERATORS: op.pubkey, FRAGMENT_MODELS: JSON.stringify(said[MODELS + "Models"]),
+        FRAGMENT_EGRESS_LOCAL: "allow", FRAGMENT_DEFAULT_PLAN: "seat", FRAGMENT_AI_URL: said.ai, WORKOS_API_URL: said.workos, FRAGMENT_TEST_SECRET: levers, FRAGMENT_DELIVERY_RETRY_S: "1", FRAGMENT_DOORS: "off", ...(process.env.AGENTS ? { FRAGMENT_PLATFORM_AGENTS: "on" } : {}), FRAGMENT_COMPUTER_SNAPSHOTS: "off", FRAGMENT_COMPUTER_IMAGE: "stub", FRAGMENT_OPERATORS: op.pubkey, FRAGMENT_MODELS: JSON.stringify(said[MODELS + "Models"]),
       },
     }],
   }));

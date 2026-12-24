@@ -1012,7 +1012,7 @@ pub fn fragment.cell.fragment.FragmentCell.as_owner(me: fragment.cell.fragment.F
     let owner = me.must(fragment.cell.fragment.MetaKey.Owner)?
     let identity = fragment.proto.Identity { id: owner, kind: fragment.proto.IdentityKind.Person, owner: .None, held: .None }
     let signed = fragment.cell.routed.Signed.new(identity, .None)
-    fragment.cell.fragment.Caller { signed: .Some(signed), unresolved: .None, url: base.sure((try std.url.parse("https://fragment.internal/")), "a URL"), site: false }
+    fragment.cell.fragment.Caller { signed: .Some(signed), unresolved: .None, url: base.sure((try base.parsed("https://fragment.internal/")), "a URL"), site: false }
 }
 
 /// Its own key, opened from its seal (resealed in place when the seal

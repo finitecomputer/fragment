@@ -95,8 +95,8 @@ pub fn Elsewhere.message(me: Elsewhere) -> str {
 /// own origin, once it loaded at `at` (the page's own URL, as the browser
 /// says). Whatever the app answers there is its page, a 404 included.
 pub fn landed(url: str, at: str) fails { Elsewhere } {
-    let opened = base.sure((try std.url.parse(url)), "a visit's URL parses").origin()
-    let origin = (try std.url.parse(at)).map({ move u => u.origin() })
+    let opened = base.sure((try base.parsed(url)), "a visit's URL parses").origin()
+    let origin = (try base.parsed(at)).map({ move u => u.origin() })
     match origin {
         .Ok(origin) if origin == opened => {},
         .Ok(origin) => fail Elsewhere { origin: origin.clone() },

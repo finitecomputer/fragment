@@ -27,7 +27,7 @@ pub fn fragment.cell.fragment.FragmentCell.claim_address(me: fragment.cell.fragm
         fail fragment.cell.error.CellError.invalid("use lowercase letters, numbers and single dashes; the address must fit one DNS label")
     }
     let origin = me.cfg.address_origin(caller.url, label)
-    let host = (std.url.parse(origin) catch { e => fail fragment.cell.error.CellError.host("$e") }).host
+    let host = (base.parsed(origin) catch { e => fail fragment.cell.error.CellError.host("$e") }).host
     // the platform's host, or the suffix's own `www`, which redirects to it
     if !host.is_empty() && (me.cfg.is_platform_host(host) || me.cfg.is_suffix(host)) {
         fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.AlreadyExists, "that address is reserved for the platform")

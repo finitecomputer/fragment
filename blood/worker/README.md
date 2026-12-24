@@ -23,7 +23,7 @@ pub fn room(ctx: u32, env: u32) needs { worker.Host } {
 `Closed`, `Errored`, `Task`, `Call`) and answers `Done`, a `Response` or a
 `Value`, or fails with `base.Oops`. A whole one is in `test/app`.
 
-    build.py PACKAGE MANIFEST OUT [--wasm-opt=BIN] [--sizes]
+    build.py PACKAGE MANIFEST OUT [--wasm-opt=BIN] [--esbuild=BIN] [--sizes]
 
 writes `index.js`, `index_bg.wasm` and the runtime. The manifest
 (`test/worker.json`; `build.py` lists its keys) says which export is the
@@ -61,15 +61,23 @@ meanwhile. Two parts of a stack are in linear memory, and V8 does not know
 of them: the shadow stack, and Blood's thread-locals. So each **activation**
 (an event, a task, a branch of a `join`) has its own of both.
 
-- A waiting import answers the activation's number. The first thing Blood
-  does when it is back is `Host.resumed(number)`, which puts its stack
-  pointer and its thread-locals in place and gives the result. Other
-  microtasks may run between the promise and that, so nothing else will do:
-  in this package a `Host.x_wait(…)` is always written inside
-  `Host.resumed(…)`.
+- One import suspends: `Host.wait`. A call that may wait answers its result
+  where it has it at once, and `WAITS` where not; `waited` (core.blood) then
+  waits for it.
+- `Host.wait` answers the activation's number. The first thing Blood does when
+  it is back is `Host.resumed(number)`, which puts its stack pointer and its
+  thread-locals in place and gives the result. Other microtasks may run
+  between the promise and that, so nothing may come between the two.
 - The thread-locals are one small block (596 bytes in the test Worker) that
   the code finds at one address. It is swapped by copying. `build.py` reads
   that address from the linker's map, and stops if it cannot.
+- Past 16 stacks, an activation that waits gives its stack to another. What
+  it has there is copied out, and back to the same addresses before anything
+  runs that may look at it. `waits.py` reads each finished module for whether
+  that is safe; one where it is not has a stack for each activation.
+- A branch that loses a `select`, or a race with `within`, is woken at once
+  and thrown out by `Host.resumed`. Left waiting, V8 would keep its Wasm stack
+  until it is collected and map a new one for each race.
 - `provide { std.mem.Arena }` may span a wait: the arena hangs off the
   thread-locals.
 - Nothing may wait in a constructor (before `serve`), in `transaction_sync`,
@@ -116,7 +124,8 @@ error where Blood only passed one on.
 
 A stack that runs over is a trap too. Each stack has a guard at its end that
 is checked when the activation waits and when it ends; by then it has
-written over its neighbour's memory. `--wasm-opt` checks each use instead.
+written over its neighbour's memory. A build that is not `--dev` checks each
+use instead (`stack.py`).
 
 ## A cancelled request
 
@@ -140,15 +149,35 @@ nothing can say what it was, so a loser should hold little.
 
 `host.blood` has the convention: text and bytes are a pointer and a length,
 checked against the memory's size and copied within the call, and no pointer
-is kept. What the host gives back is held until Blood takes it into a buffer
-of exactly its length. JavaScript values are numbers, never used twice in an
-instance.
+is kept. What comes back is written into a buffer the call was given. Where it
+is larger, the host holds it until Blood takes it into one of exactly its
+length. JavaScript values are numbers, never used twice in an instance.
+
+A crossing costs more than the bytes in it, so what belongs together crosses
+in one call: a request, its headers, a response, the binds of a query and its
+rows (`js/requests.mjs`, `js/pack.mjs`).
+
+## What is not Blood's own
+
+A build that is not `--dev` changes what Blood 0.0.19 makes:
+
+- `runtime.py` puts C and LLVM IR (`rt/`) in the place of Blood's allocator, of
+  the functions that grow strings and vectors, and of its product of two
+  64-bit numbers. Without them main is 3.6 % larger and a signed request runs
+  1.3 times the instructions. It stops when Blood's own are not what they were.
+- `shard.py` stands between `blood build` and its C compiler, and has each part
+  of the program as LLVM IR.
+- `lto.py` compiles and links those as one program, and `stack.py` has each
+  function check its stack.
+
+A new Blood wants another look at all of them.
 
 ## Costs
 
 For each activation that is under way:
 
-- its stack, 256 KiB (`stack` in the manifest). The most any of the cell's
+- its stack, 256 KiB (`stack` in the manifest), up to 16 of them; past that,
+  only what it has on one while it waits. The most any of the cell's
   calls used in the whole e2e: 129 KiB in main, 153 in the computer, 59 in the
   admin Worker, 49 in the registry.
   Ones that are over are used again; Wasm memory never shrinks. An object's

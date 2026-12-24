@@ -1110,7 +1110,7 @@ priv fn fragment.cell.fragment.FragmentCell.step_read(me: fragment.cell.fragment
     fragment.core.permit.may_use(fragment.core.permit.Hand.App(app), fragment.core.permit.What.Reach { in_person, alone }) catch { why => fail permanent(why.message()) }
     let cfg = me.cfg
     let identity = fragment.proto.Identity { id: owner, kind: fragment.proto.IdentityKind.Person, owner: .None, held: .None }
-    let url = std.url.parse("${cfg.platform()}/api/f/$frag/reads/$op") catch { e => fail permanent("$e") }
+    let url = base.parsed("${cfg.platform()}/api/f/$frag/reads/$op") catch { e => fail permanent("$e") }
     let routed = fragment.cell.routed.Routed { name: "$frag", url, signed: .Some(fragment.cell.routed.Signed.new(identity, .None)), credential: .None }
     let body = shape.text(js.obj([("id", shape.of("read:${run.id}:$index")), ("input", input)]))
     let resp = routed.ask(me.env, worker.Method.Post, "/api/reads/$op", .Some(body), .None) catch { e => fail StepFail.Retry(e.public_message()) }
@@ -1153,7 +1153,7 @@ priv fn fragment.cell.fragment.FragmentCell.step_invoke(me: fragment.cell.fragme
     let target_run = match wait_run {
         .Some(recorded) if wait => recorded,
         _ => {
-            let url = std.url.parse("${cfg.platform()}/api/f/$frag/ops/$op") catch { e => fail permanent("$e") }
+            let url = base.parsed("${cfg.platform()}/api/f/$frag/ops/$op") catch { e => fail permanent("$e") }
             let routed = fragment.cell.routed.Routed { name: "$frag", url, signed: .Some(fragment.cell.routed.Signed.new(identity.clone(), .None)), credential: .None }
             let call_id = "inv:${me.run_key(run.id) catch { e => fail StepFail.Retry(e.public_message()) }}:$index"
             let body = shape.text(js.obj([("id", shape.of(call_id)), ("input", input)]))
@@ -1185,7 +1185,7 @@ priv fn fragment.cell.fragment.FragmentCell.step_invoke(me: fragment.cell.fragme
             started_run
         }
     }
-    let run_url = std.url.parse("${cfg.platform()}/api/f/$frag/runs/$target_run") catch { e => fail permanent("$e") }
+    let run_url = base.parsed("${cfg.platform()}/api/f/$frag/runs/$target_run") catch { e => fail permanent("$e") }
     let run_routed = fragment.cell.routed.Routed { name: "$frag", url: run_url, signed: .Some(fragment.cell.routed.Signed.new(identity, .None)), credential: .None }
     let run_extra: Vec<(str, str)> = [(EXPECTED_LIFE_HEADER, target_life)]
     let run_resp = run_routed.ask_with(me.env, worker.Method.Get, "/api/runs/$target_run", .None, .None, run_extra) catch { e => fail StepFail.Retry(e.public_message()) }
@@ -1877,7 +1877,7 @@ pub fn fragment.cell.fragment.FragmentCell.target_check(me: fragment.cell.fragme
     }
     let _ = try me.blessed_current()
     let .Ok(facts) = try me.facts() else { return .None }
-    let .Ok(url) = try std.url.parse("${me.cfg.platform()}/api/f/${facts.name}/ops/${req.op}") else {
+    let .Ok(url) = try base.parsed("${me.cfg.platform()}/api/f/${facts.name}/ops/${req.op}") else {
         return .None
     }
     let identity = (req.identity ?? fragment.proto.Identity { id: req.principal.clone(), kind: fragment.proto.IdentityKind.Person, owner: .None, held: .None })

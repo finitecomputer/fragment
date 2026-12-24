@@ -6,10 +6,6 @@
 #   NODE_MODULES=<the repo's node_modules> [W=<work folder>] \
 #   bash cell/side5/run.sh f-shell f-share f-move f-rest f-site f-db
 #
-# BLOOD is built with --names (worker/build.py, or into_build.py): the shims
-# leave out the one random draw no Rust makes by the function it is in, so with
-# a release build every id after it differs (761 steps on 2026-12-23).
-#
 # f-*: the whole Worker (BLOOD of cell_main): the shell and its files, the
 # share sheet and invites, a move to its end, the levers with the Vault, an
 # export and a wipe (ONLY=levers,vault,export,wipe), an app's site, its tables.
@@ -29,6 +25,7 @@ set -eu
 : "${RUST:?}" "${BLOOD:?}" "${NODE_MODULES:?}"; export NODE_MODULES
 here=$(cd "$(dirname "$0")" && pwd); W=${W:-$(mktemp -d)}; mkdir -p "$W"
 REPO=$(cd "$here/../../.." && pwd); ASSETS=${ASSETS:-$RUST/assets}; FAKES=$W/fk/debug/side-fakes; export REPO ASSETS FAKES
+mkdir -p "$W/fk"; [ -z "${FK_TARGET:-}" ] || { rmdir "$W/fk" 2>/dev/null || true; ln -sfn "$FK_TARGET" "$W/fk"; }
 cargo build -q --manifest-path "$here/fk/Cargo.toml" --target-dir "$W/fk"
 for s in "$@"; do
   node "$here/$s.mjs" "$RUST" "$BLOOD" > "$W/$s.txt" 2>&1 || echo "$s: exit $?"

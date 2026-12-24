@@ -5,11 +5,11 @@
 /// admin Worker, so no fragment's isolate carries this code (FIN-983).
 namespace fragment.cell.admin.reads
 
-/// The rows of each read named, in one call: a list of each read's, as
+/// The rows of each read named, in one call: the JSON of each read's, as
 /// many as were named (Rust reads them as a tuple). `rows_at` reads one's.
-priv fn rows(env: worker.Env, move reads: Vec<fragment.cell.registry.admin.Asked>) -> Vec<std.json.Value> needs { worker.Host } fails { fragment.cell.error.CellError } {
+priv fn rows(env: worker.Env, move reads: Vec<fragment.cell.registry.admin.Asked>) -> Vec<js.Raw> needs { worker.Host } fails { fragment.cell.error.CellError } {
     let named = reads.len()
-    let answer = fragment.cell.ask_registry_as<Vec<std.json.Value>, Vec<Vec<std.json.Value>>, fragment.cell.registry.admin.Rows>(env, fragment.cell.registry.admin.Rows { reads })?
+    let answer = fragment.cell.ask_registry_as<Vec<js.Raw>, Vec<Vec<std.json.Value>>, fragment.cell.registry.admin.Rows>(env, fragment.cell.registry.admin.Rows { reads })?
     if answer.len() != named {
         fail fragment.cell.registry_unavailable("its answer: ${answer.len()} reads' rows for $named reads")
     }
@@ -17,8 +17,8 @@ priv fn rows(env: worker.Env, move reads: Vec<fragment.cell.registry.admin.Asked
 }
 
 /// The rows of the read named `i`th, each as `T`.
-priv fn rows_at<T: shape.Serde>(answer: [std.json.Value], i: u64) -> Vec<T> fails { fragment.cell.error.CellError } {
-    shape.read<Vec<T>>(answer[i]) catch { e => fail fragment.cell.registry_unavailable("its answer: ${js.says(e)}") }
+priv fn rows_at<T: shape.Serde>(answer: [js.Raw], i: u64) -> Vec<T> fails { fragment.cell.error.CellError } {
+    shape.decode<Vec<T>>(answer[i].text) catch { e => fail fragment.cell.registry_unavailable("its answer: ${js.says(e)}") }
 }
 
 /// The first of a read's rows, or none.

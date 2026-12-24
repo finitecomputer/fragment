@@ -131,7 +131,7 @@ pub fn door_of(id: str) -> Option<str> {
 /// is (cell/src/jobs.rs): any other fragment's fetch of the door's host is
 /// refused, never sent out, as is one with a port or credentials.
 pub fn door_route(raw: str, blessed: Option<str>) -> Option<std.url.Url> fails { base.Oops } {
-    let .Ok(url) = try std.url.parse(raw) else { return .None }
+    let .Ok(url) = try base.parsed(raw) else { return .None }
     if base.trim_end(url.host, ".") != DOOR_HOST {
         return .None
     }

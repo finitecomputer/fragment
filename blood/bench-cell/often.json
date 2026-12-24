@@ -1,0 +1,25 @@
+{
+  "cleaner": {
+    "a pass that plans": "at most one a day for each sleeping computer, where the deployment only counts (FRAGMENT_DISK_CLEANER is not delete); nobody waits for it",
+    "a pass, all too young": "the same, on a disk whose spare objects are all under the age that may go",
+    "a pass that deletes": "at most one a day for each sleeping computer; nobody waits for it",
+    "a compaction with nothing to move": "after each pass of a deployment that deletes, so at most one a day for each sleeping computer: what most of them come to",
+    "a compaction": "the same, when a disk has enough half-empty segments",
+    "a compaction over many pages": "the same, of a disk with a large map",
+    "a compaction of many lives": "the same, of a disk that has started many times"
+  },
+  "computer": {
+    "a token for its agent's call": "each call an agent makes through a connection of its owner's; the agent waits",
+    "an owner's own key": "each call an agent makes to a model or a service with a key of its owner's; the agent waits",
+    "its guest's read": "as it starts, and each time its guest is told that something changed",
+    "its view, as the shell opens": "each time its owner opens the computer's page, and as its state changes while that is open; a person waits",
+    "read by its owner": "the same",
+    "a request to its port": "each request of a page the computer serves; a person waits",
+    "a tab still open": "once a minute for each such page in use",
+    "its agent at work": "while a move's import runs in it, each read of the move's stage",
+    "alarm": "every 5 minutes while it is awake, and at each step of a start, a save and a sleep"
+  },
+  "admin": {
+    "mix": "the operators' own pages, by hand: a few people, some requests a day"
+  }
+}

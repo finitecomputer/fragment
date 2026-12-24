@@ -13,14 +13,15 @@ const HANDLERS = ["fetch", "queue", "scheduled"];
 const METHODS = ["fetch", "alarm", "webSocketMessage", "webSocketClose", "webSocketError"];
 
 export function worker(module, config) {
-  let vm = null;
-  let instances = 0;
+  // made as the Worker is loaded, before anybody asks it anything
+  let vm = new Instance(module, config);
+  let instances = 1;
   let main = null;
 
   /** The instance, or, after a trap, the next. */
   const live = () => {
-    if (vm && !vm.dead) return vm;
-    if (vm) console.log("Reinitializing Wasm application");
+    if (!vm.dead) return vm;
+    console.log("Reinitializing Wasm application");
     vm = new Instance(module, config);
     instances += 1;
     main = null;
@@ -33,18 +34,25 @@ export function worker(module, config) {
     return main;
   };
 
-  const ask = async (event, how) => {
-    const root = mainRoot();
-    return root.vm.ask(root, event, how);
+  /** The answer of `root()` to `event`: its promise, also where it cannot be asked. */
+  const asked = (root, event, signal) => {
+    try {
+      const it = root();
+      return it.vm.ask(it, event, signal);
+    } catch (e) {
+      return Promise.reject(e);
+    }
   };
+  const ask = (event, signal = null) => asked(mainRoot, event, signal);
 
   const answered = async (request, env, ctx) => {
+    const { signal } = request;
     try {
-      return await ask(["fetch", request, env, ctx], { signal: request.signal });
+      return await ask(["fetch", request, env, ctx], signal);
     } catch (e) {
-      if (request.signal?.aborted && !vm.dead) return new Response(null, { status: CLIENT_GONE });
+      if (signal?.aborted && !vm.dead) return new Response(null, { status: CLIENT_GONE });
       // a trap is the runtime's to answer; a failure Blood said is a 500
-      if (vm?.dead === e) throw e;
+      if (vm.dead === e) throw e;
       console.error(e?.constructor === Error ? e.message : said(e));
       return new Response(FETCH_FAILED, { status: 500 });
     }
@@ -86,9 +94,8 @@ export function worker(module, config) {
       return this.#root;
     }
 
-    async #ask(event) {
-      const root = this.#here();
-      return root.vm.ask(root, event);
+    #ask(event) {
+      return asked(() => this.#here(), event, null);
     }
 
     static {
@@ -117,6 +124,6 @@ export function worker(module, config) {
     default: Object.fromEntries(HANDLERS.filter((h) => (config.events ?? []).includes(h)).map((h) => [h, handlers[h]])),
     objects: Object.fromEntries(Object.entries(config.objects ?? {}).map(([name, export_]) => [name, object(export_)])),
     calls,
-    stats: () => ({ instances, ...vm?.stats() }),
+    stats: () => ({ instances, ...vm.stats() }),
   };
 }

@@ -1,0 +1,22 @@
+/// A tool's schema as goose's `ensure_valid_json_schema` leaves it, the order
+/// of its keys with it (serde_json with `preserve_order`).
+namespace oi_kit
+
+fn made_valid(schema: str) -> str fails { std.json.Bad } {
+    let v = js.parse_kept(schema)?
+    ensure_valid_json_schema(mut v)
+    v.encode()
+}
+
+test "one of a type and null is that type, beside what the schema says itself" {
+    assert made_valid("{\"oneOf\":[{\"type\":\"null\"},{\"type\":[\"integer\",\"null\"],\"minimum\":1,\"x\":2}],\"description\":\"d\",\"x\":1}")?
+        == "{\"type\":\"object\",\"description\":\"d\",\"x\":1,\"minimum\":1,\"properties\":{},\"required\":[]}"
+}
+
+test "every schema in a schema is made valid, and nothing else is touched" {
+    assert made_valid("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":[\"string\",\"null\"]},\"b\":{\"anyOf\":[{\"type\":\"object\"},{\"type\":\"string\"}]}},\"$$defs\":{\"c\":{\"type\":\"object\",\"properties\":{}}},\"items\":true,\"default\":{\"type\":\"object\"}}")?
+        == "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{},\"required\":[]},{\"type\":\"string\"}]}},\"$$defs\":{\"c\":{\"type\":\"object\",\"properties\":{},\"required\":[]}},\"items\":true,\"default\":{\"type\":\"object\"},\"required\":[]}"
+    // two types beside null, or two schemas that both say something, stay as they are
+    let both = "{\"type\":[\"string\",\"integer\",\"null\"],\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}"
+    assert made_valid(both)? == both
+}

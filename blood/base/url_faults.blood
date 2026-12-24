@@ -7,7 +7,7 @@ namespace base
 /// it encodes it (UTS 46): `BÜCHER.example` and `bücher.example` are two
 /// hosts here, `ｌocalhost` is not `localhost`, and `xn--a` is let through.
 pub fn url(raw: str) -> std.url.Url fails { base.Oops } {
-    std.url.parse(raw) catch { _ => fail base.oops(url_fault(raw)) }
+    parsed(raw) catch { _ => fail base.oops(url_fault(raw)) }
 }
 
 /// Why `raw`, which `std.url.parse` refuses, is no URL: the crate `url`'s

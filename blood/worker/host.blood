@@ -8,14 +8,22 @@
 ///   it before it returns; it keeps no pointer.
 /// - A JavaScript value is a handle (`JsValue`): a number the host gives.
 ///   0 is no value: the call threw, and `js_thrown` has what it threw.
-/// - Text and bytes come **out** in two steps: the call answers their length
-///   and holds them for this activation, then `taken` copies them into a
-///   buffer of exactly that length, asserted on both sides. `FAILED` says
-///   the call threw, `NONE` that there is nothing (null, undefined, the end).
-/// - A call that waits answers its activation's number, not its result:
+/// - Some numbers stand for a value without a call: `JsValue.TRUE` and the
+///   like, an object's own storage (`STORAGE`, `SQL`), and the headers of a
+///   request or a response (its own number and `HEADERS_OF`).
+/// - Text and bytes come **out** into a buffer the call is given; it answers
+///   how many bytes there are. Where that is more than the buffer holds,
+///   nothing was written and the host holds them for this activation:
+///   `taken` then copies them into a buffer of exactly that length, asserted
+///   on both sides (`text_from`, `bytes_from`). `FAILED` says the call threw,
+///   `NONE` that there is nothing (null, undefined, the end).
+/// - A call that may wait answers its result where it has it at once, and
+///   `WAITS` where not: `waited` (core.blood) is around each. It calls
+///   `wait`, the one import that suspends, with what the host is to write to
+///   meanwhile. That one answers its activation's number, not the result:
 ///   `Host.resumed(…)` right around it restores the activation's stack and
 ///   thread-locals, and gives the result. Nothing may come between the two
-///   (README.md, "Waiting"). They are named `…_wait`.
+///   (README.md, "Waiting"; waits.py).
 ///
 /// Nobody outside this package calls it: the typed functions beside it do.
 /// It is named in the `needs { worker.Host }` of all that reaches the host.
@@ -23,27 +31,28 @@ namespace worker
 
 pub extern service Host {
     // Activations (js/activations.mjs, js/tasks.mjs)
+    fn wait(mut out: [u8]) -> u32 = "w_wait";
     fn resumed(activation: u32) -> i32 = "w_resumed";
     fn taken(mut out: [u8]) = "w_taken";
     fn serve(on: |u32, std.ffi.Ctx| -> (), ctx: std.ffi.Ctx) = "w_serve";
     fn event_count() -> u32 = "w_event_count";
     fn event(i: u32) -> u32 = "w_event";
-    fn event_task() -> u64 = "w_event_task";
+    fn event_read(mut words: [u32]) -> u32 = "w_event_read";
     fn answer(value: u32) = "w_answer";
     fn refuse(says: [u8]) = "w_refuse";
-    fn join_wait(n: u32, each: |u32, std.ffi.Ctx| -> (), ctx: std.ffi.Ctx) -> u32 = "w_join_wait";
-    fn race_wait(n: u32, each: |u32, std.ffi.Ctx| -> (), ctx: std.ffi.Ctx) -> u32 = "w_race_wait";
+    fn join(n: u32, each: |u32, std.ffi.Ctx| -> (), ctx: std.ffi.Ctx) -> i32 = "w_join";
+    fn race(n: u32, each: |u32, std.ffi.Ctx| -> (), ctx: std.ffi.Ctx) -> i32 = "w_race";
     fn task(holder: u32, raw: u64) = "w_task";
-    fn sleep_wait(ms: f64) -> u32 = "w_sleep_wait";
+    fn sleep(ms: f64) -> i32 = "w_sleep";
     fn lock_new() -> u32 = "w_lock_new";
-    fn lock_wait(lock: u32) -> u32 = "w_lock_wait";
+    fn lock(lock: u32) -> i32 = "w_lock";
     fn lock_try(lock: u32) -> u32 = "w_lock_try";
     fn lock_free(lock: u32) = "w_lock_free";
     fn lock_keep(lock: u32) = "w_lock_keep";
     fn lock_forget(lock: u32) = "w_lock_forget";
     fn signal_new() -> u32 = "w_signal_new";
     fn signal_raise(signal: u32) = "w_signal_raise";
-    fn signal_wait(signal: u32) -> u32 = "w_signal_wait";
+    fn signal(signal: u32) -> i32 = "w_signal";
     fn signal_keep(signal: u32) = "w_signal_keep";
     fn callback(name: [u8]) -> u32 = "w_callback";
     // Values kept across calls (js/cells.mjs)
@@ -52,8 +61,7 @@ pub extern service Host {
     fn slab_slot(slab: u64, len: u32) -> u32 = "w_slab_slot";
     fn slab_drop(slab: u64, at: u32) = "w_slab_drop";
     fn slab_keep(slab: u64, at: u32) = "w_slab_keep";
-    fn local(name: [u8]) -> u64 = "w_local";
-    fn local_at(name: [u8]) -> u32 = "w_local_at";
+    fn local(name: [u8], mut words: [u32]) -> u32 = "w_local";
     fn local_set(name: [u8], slab: u64, at: u32) = "w_local_set";
     // The console, the clock, randomness
     fn console(level: u32, says: [u8]) = "w_console";
@@ -73,46 +81,69 @@ pub extern service Host {
     fn js_set(on: u32, key: [u8], value: u32) -> i32 = "w_js_set";
     fn js_push(on: u32, value: u32) -> i32 = "w_js_push";
     fn js_length(on: u32) -> u32 = "w_js_length";
-    fn js_call(on: u32, method: [u8], args: [u32]) -> u32 = "w_js_call";
-    fn js_apply(f: u32, this: u32, args: [u32]) -> u32 = "w_js_apply";
-    fn js_new(class: [u8], args: [u32]) -> u32 = "w_js_new";
-    fn js_await_wait(value: u32) -> u32 = "w_js_await_wait";
-    fn js_call_wait(on: u32, method: [u8], args: [u32]) -> u32 = "w_js_call_wait";
+    fn js_call(on: u32, method: [u8], args: [JsValue]) -> u32 = "w_js_call";
+    fn js_apply(f: u32, this: u32, args: [JsValue]) -> u32 = "w_js_apply";
+    fn js_new(class: [u8], args: [JsValue]) -> u32 = "w_js_new";
+    fn js_await(value: u32) -> i32 = "w_js_await";
+    fn js_call_begin(on: u32, method: [u8], args: [JsValue]) -> i32 = "w_js_call_begin";
     fn js_kind(value: u32) -> u32 = "w_js_kind";
     fn js_is(value: u32, class: [u8]) -> u32 = "w_js_is";
     fn js_same(a: u32, b: u32) -> u32 = "w_js_same";
     fn js_number_of(value: u32) -> f64 = "w_js_number_of";
-    fn js_text_of(value: u32) -> i32 = "w_js_text_of";
-    fn js_bytes_of(value: u32) -> i32 = "w_js_bytes_of";
-    fn js_said(value: u32) -> i32 = "w_js_said";
+    fn js_text_of(value: u32, mut out: [u8]) -> i32 = "w_js_text_of";
+    fn js_bytes_of(value: u32, mut out: [u8]) -> i32 = "w_js_bytes_of";
+    fn js_said(value: u32, mut out: [u8]) -> i32 = "w_js_said";
     fn js_parse(text: [u8]) -> u32 = "w_js_parse";
-    fn js_json(value: u32) -> i32 = "w_js_json";
+    fn js_json(value: u32, mut out: [u8]) -> i32 = "w_js_json";
     fn js_list(iterable: u32) -> u32 = "w_js_list";
     fn js_thrown() -> u32 = "w_js_thrown";
     fn js_free(value: u32) = "w_js_free";
     fn js_keep(value: u32) -> u32 = "w_js_keep";
-    fn text_at(on: u32, key: [u8]) -> i32 = "w_text_at";
-    fn text_said(on: u32, method: [u8], arg: [u8]) -> i32 = "w_text_said";
+    fn text_at(on: u32, key: [u8], mut out: [u8]) -> i32 = "w_text_at";
     fn tell(on: u32, method: [u8], a: [u8], b: [u8]) -> i32 = "w_tell";
+    // Requests, responses, their headers, and bindings (js/requests.mjs)
+    fn binding(env: u32, name: [u8], kind: [u8]) -> u32 = "w_binding";
+    fn binding_text(env: u32, name: [u8], mut out: [u8]) -> i32 = "w_binding_text";
+    fn headers(content_type: [u8]) -> u32 = "w_headers";
+    fn header(headers: u32, name: [u8], mut out: [u8]) -> i32 = "w_header";
+    fn header_change(headers: u32, how: u32, name: [u8], value: [u8]) -> i32 = "w_header_change";
+    fn method(request: u32) -> u32 = "w_method";
+    fn request_init(method: [u8], redirect: u32, headers: u32, body: u32, signal: u32, cf: u32) -> u32 = "w_request_init";
+    fn request(url: [u8], init: u32) -> u32 = "w_request";
+    fn response(status: u32, headers: u32, body: u32, bytes: [u8], websocket: u32, cf: u32, encoded: u32) -> u32 = "w_response";
+    fn response_read(response: u32, mut words: [u32]) = "w_response_read";
     // Bodies and streams (js/streams.mjs)
-    fn body_wait(on: u32, whole: u32) -> u32 = "w_body_wait";
+    fn body(on: u32, how: u32) -> i32 = "w_body";
+    fn gather(stream: u32) -> i32 = "w_gather";
     fn reader(stream: u32) -> u32 = "w_reader";
-    fn read_wait(reader: u32) -> u32 = "w_read_wait";
+    fn read(reader: u32) -> i32 = "w_read";
     fn pipe(length: f64) -> u32 = "w_pipe";
     fn joined(parts: u32, length: f64) -> u32 = "w_joined";
     fn pipe_send(pipe: u32, bytes: [u8]) -> i32 = "w_pipe_send";
-    fn pipe_ready_wait(pipe: u32) -> u32 = "w_pipe_ready_wait";
+    fn pipe_ready(pipe: u32) -> i32 = "w_pipe_ready";
     fn pipe_end(pipe: u32, fault: [u8], failed: u32) -> i32 = "w_pipe_end";
     // Storage and sockets (js/storage.mjs, js/sockets.mjs)
     fn sql_exec(sql: u32, query: [u8], binds: [u8]) -> u32 = "w_sql_exec";
-    fn sql_rows(cursor: u32) -> i32 = "w_sql_rows";
-    fn sql_raw(cursor: u32) -> i32 = "w_sql_raw";
+    fn sql_rows(cursor: u32, mut out: [u8]) -> i32 = "w_sql_rows";
+    fn sql_raw(cursor: u32, mut out: [u8]) -> i32 = "w_sql_raw";
+    fn texts(list: u32, name: [u8], mut out: [u8]) -> i32 = "w_texts";
+    fn numbers(list: u32, name: [u8], mut out: [u8]) -> i32 = "w_numbers";
     fn transaction(storage: u32, run: |u32, std.ffi.Ctx| -> u32, ctx: std.ffi.Ctx) -> i32 = "w_transaction";
     fn socket_events(socket: u32) -> u32 = "w_socket_events";
-    fn socket_next_wait(events: u32) -> u32 = "w_socket_next_wait";
+    fn socket_next(events: u32) -> i32 = "w_socket_next";
 }
 
 /// The call threw: `js_thrown` has what.
 pub const FAILED: i32 = -1
 /// There is nothing: null, undefined, or the end.
 pub const NONE: i32 = -2
+/// The body was read already, or something reads it (`body`).
+const USED: i32 = -3
+/// The answer is not there yet (`waited`).
+const WAITS: i32 = -4
+
+/// The object's own `ctx.storage`, and its `sql`.
+const STORAGE: JsValue = JsValue { id: 5 }
+const SQL: JsValue = JsValue { id: 6 }
+/// `n + HEADERS_OF` is the `headers` of the value `n`.
+const HEADERS_OF: u32 = 0x40000000

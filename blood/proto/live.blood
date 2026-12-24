@@ -522,7 +522,7 @@ impl shape.Serde for AnswerFrame {
     }
 }
 
-priv const ANSWER: str = "AnswerFrame^:id,result=?~,error=?,message=?,status=?"
+priv const ANSWER: str = shape.table("AnswerFrame^:id,result=?~,error=?,message=?,status=?")
 
 priv fn Answer.from_answer_frame(move f: AnswerFrame) -> Answer fails { base.Oops } {
     let AnswerFrame { id, result, error, message, status } = f

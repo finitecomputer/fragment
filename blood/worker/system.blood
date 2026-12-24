@@ -47,7 +47,7 @@ pub fn Date.to_iso_string(d: Date) -> str needs { Host } {
 
 /// Waits this long. In a `select` or a `within` it is the deadline.
 pub fn sleep_ms(ms: u64) needs { Host } {
-    let _ = Host.resumed(Host.sleep_wait(ms.to_f64()))
+    let _ = waited(Host.sleep(ms.to_f64()))
 }
 
 /// `worker::Delay`: `Delay.from(duration)` waits right there.

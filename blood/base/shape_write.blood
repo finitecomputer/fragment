@@ -4,96 +4,151 @@
 namespace shape
 
 @derive(Copy, Eq)
-enum Place { Top, Names, List, Keys, Values }
+enum Place {
+    /// One value: the text itself, or what a variant holds.
+    One,
+    /// A struct's members, by their table.
+    Names,
+    List,
+    /// A map's key comes next, or the value of one.
+    Keys,
+    Values,
+}
 
 struct Spot {
     place: Place,
-    /// The members' names, as `Reader.open` has them.
-    table: str,
-    /// Where the next one stands in `table`.
-    next: u64,
     /// Whether nothing was written in it yet.
     first: bool,
     /// Whether it is an object of its own, and not a part of another.
     own: bool,
+    /// Whether it ends in `]`.
+    list: bool,
+    /// The members' names (shape_table.blood), and where the next stands.
+    table: str,
+    next: u64,
 }
 
 pub struct Writer {
-    priv out: str,
-    priv spots: Vec<Spot>,
+    /// The JSON so far, and after its `at` bytes room for more.
+    priv out: Vec<u8>,
+    priv at: u64,
+    /// What is written into, and what that stands in.
+    priv now: Spot,
+    priv around: Vec<Spot>,
     /// The next object's members go among those of the one that is open.
     priv among: bool,
     /// The next value is written though it is empty.
     priv kept: bool,
 }
 
+/// What `start` leaves room for: a comma, the longest name with its quotes
+/// and colon, and then a number, a word or a bracket.
+const ROOM: u64 = 160
+
+/// A text's room at first.
+const FIRST: u64 = 240
+
 @inline(never)
 fn Writer.new() -> Writer {
-    Writer { out: "", spots: [Spot { place: .Top, table: "", next: 0, first: true, own: true }], among: false, kept: false }
+    Writer { out: [], at: 0, now: Spot { place: .One, first: true, own: true, list: false, table: "", next: 0 }, around: [], among: false, kept: false }
 }
 
-fn Writer.text(move w: Writer) -> str { w.out }
+@inline(never)
+fn Writer.text(move w: Writer) -> str {
+    let Writer { out, at, .. } = move w
+    out.truncate(at)
+    // each part of it was a text's or ASCII
+    std.bytes.Bytes.from_vec(out).into_str() catch { _ => base.broken<str>("JSON of texts is a text") }
+}
+
+/// Room for `more` bytes.
+fn Writer.room(mut w: Writer, more: u64) { if w.out.len() - w.at < more { w.grow(more) } }
+
+@inline(never)
+fn Writer.grow(mut w: Writer, more: u64) {
+    let (twice, asked) = (w.out.len() * 2, w.at + more)
+    let size = if asked > twice { asked } else { twice }
+    let next: Vec<u8> = std.Vec.filled(if size < FIRST { FIRST } else { size }, 0u8)
+    next.copy_from_slice(0, w.out, 0, w.at)
+    w.out = next
+}
+
+/// One byte, for which there is room.
+fn Writer.byte(mut w: Writer, c: u8) {
+    w.out[w.at] = c
+    w.at += 1
+}
+
+/// A few bytes, for which there is room.
+fn Writer.bytes(mut w: Writer, x: [u8]) {
+    copy(mut w.out, w.at, x)
+    w.at += x.len()
+}
 
 /// The comma, and the member's name, before the next value; whether it is
-/// written at all: a member with `?` is left out while it is `empty`.
+/// written at all: a member that `OMITS` is left out while it is `empty`.
+/// There is room for a number after it.
 @inline(never)
 pub fn Writer.start(mut w: Writer, empty: bool) -> bool {
     let kept = w.kept
     w.kept = false
-    let last = w.spots.len() - 1
-    match w.spots[last].place {
-        .Top => {}
-        .List => w.comma(last),
+    w.room(ROOM)
+    match w.now.place {
+        .One => {}
+        .List => w.comma(),
         .Keys => {
-            w.comma(last)
-            w.spots[last].place = .Values
+            w.comma()
+            w.now.place = .Values
         }
         .Values => {
-            w.out.push(":")
-            w.spots[last].place = .Keys
+            w.byte(':')
+            w.now.place = .Keys
         }
         .Names => {
-            let table = w.spots[last].table.clone()
-            let b = base.bytes(table)
-            let from = w.spots[last].next
-            let to = from
-            while to < b.len() && b[to] != ',' && !is_mark(b[to]) { to += 1 }
-            let end = to
-            while end < b.len() && b[end] != ',' { end += 1 }
-            w.spots[last].next = end + 1
-            if empty && !kept && table[to..end].contains("?") { return false }
-            w.comma(last)
-            w.out.push("\"")
-            w.out.push(table[from..to])
-            w.out.push("\":")
+            let names = base.bytes(w.now.table)
+            let next = w.now.next
+            let from = next + 2
+            let to = from + names[next].to_u64()
+            w.now.next = to
+            if empty && !kept && names[next + 1] & OMITS != 0 { return false }
+            let at = w.at
+            w.out[at] = ','
+            if !w.now.first { at += 1 }
+            w.now.first = false
+            w.out[at] = '"'
+            copy(mut w.out, at + 1, names[from..to])
+            at += to - from + 1
+            w.out[at] = '"'
+            w.out[at + 1] = ':'
+            w.at = at + 2
         }
     }
     true
 }
 
-fn Writer.comma(mut w: Writer, last: u64) {
-    if w.spots[last].first { w.spots[last].first = false } else { w.out.push(",") }
-}
+fn Writer.comma(mut w: Writer) { if w.now.first { w.now.first = false } else { w.byte(',') } }
+
+/// What comes next stands in this.
+fn Writer.push(mut w: Writer, move s: Spot) { w.around.push(std.mem.replace(mut w.now, s)) }
 
 /// A struct's members come next, all of them in `table`'s order, and then
 /// `close`.
 @inline(never)
-pub fn Writer.open(mut w: Writer, table: str) {
-    let _ = w.object(.Names, table, false)
-}
+pub fn Writer.open(mut w: Writer, table: str) { let _ = w.object(.Names, table, false) }
 
 /// Begins an object, or goes on with the one that is open; not where a
 /// member of it is left out while it is `empty`.
+@inline(never)
 fn Writer.object(mut w: Writer, place: Place, table: str, empty: bool) -> bool {
-    let next = if table == "" { 0u64 } else { names_from(base.bytes(table)) }
     let own = !w.among
     w.among = false
-    let first = own || w.spots[w.spots.len() - 1].first
+    let first = own || w.now.first
     if own {
         if !w.start(empty) { return false }
-        w.out.push("{")
+        w.byte('{')
     }
-    w.spots.push(Spot { place, table: table.clone(), next, first, own })
+    let b = base.bytes(table)
+    w.push(Spot { place, first, own, list: false, table: table.clone(), next: if b.is_empty() { 0 } else { head_of(b) } })
     true
 }
 
@@ -102,8 +157,8 @@ fn Writer.object(mut w: Writer, place: Place, table: str, empty: bool) -> bool {
 @inline(never)
 pub fn Writer.list(mut w: Writer, empty: bool) -> bool {
     if !w.start(empty) { return false }
-    w.out.push("[")
-    w.spots.push(Spot { place: .List, table: "", next: 0, first: true, own: true })
+    w.byte('[')
+    w.push(Spot { place: .List, first: true, own: true, list: true, table: "", next: 0 })
     true
 }
 
@@ -119,10 +174,13 @@ pub fn Writer.map(mut w: Writer, empty: bool) -> bool { w.object(.Keys, "", empt
 /// The end of what `open`, `list`, `map`, `held` or `tagged` began.
 @inline(never)
 pub fn Writer.close(mut w: Writer) {
-    let last = w.spots.len() - 1
-    let (own, first, list) = (w.spots[last].own, w.spots[last].first, w.spots[last].place is .List)
-    w.spots.truncate(last)
-    if own { w.out.push(if list { "]" } else { "}" }) } else { w.spots[last - 1].first = first }
+    let (own, first) = (w.now.own, w.now.first)
+    if own {
+        w.room(1)
+        w.byte(if w.now.list { ']' } else { '}' })
+    }
+    w.now = w.around.pop() catch { _ => base.broken<Spot>("what is closed was opened") }
+    if !own { w.now.first = first }
 }
 
 /// The next object's members go among this one's: `flatten`.
@@ -133,35 +191,41 @@ pub fn Writer.some(mut w: Writer) { w.kept = true }
 
 /// The next member is left out.
 @inline(never)
-pub fn Writer.skip(mut w: Writer) {
-    let last = w.spots.len() - 1
-    let b = base.bytes(w.spots[last].table)
-    let at = w.spots[last].next
-    while at < b.len() && b[at] != ',' { at += 1 }
-    w.spots[last].next = at + 1
+pub fn Writer.skip(mut w: Writer) { w.now.next = past_name(base.bytes(w.now.table), w.now.next) }
+
+/// A variant by its name alone, which stands at `at` of `table`.
+@inline(never)
+pub fn Writer.name(mut w: Writer, table: str, at: u64) {
+    let _ = w.start(false)
+    w.quoted(base.bytes(table), at)
 }
 
-/// A variant by its name alone: the `i`th of `Name:one,two`.
-@inline(never)
-pub fn Writer.name(mut w: Writer, table: str, i: u64) {
-    let (name, _) = member(table, i)
-    w.str(name)
+/// The name at `at`, in quotes. It has nothing to escape (`plain_name`).
+fn Writer.quoted(mut w: Writer, names: [u8], at: u64) {
+    w.room(ROOM)
+    w.byte('"')
+    w.bytes(names[at + 2..past_name(names, at)])
+    w.byte('"')
 }
 
 /// A variant that holds a value, which comes next, and then `close`:
 /// `{"two": …}`.
 @inline(never)
-pub fn Writer.held(mut w: Writer, table: str, i: u64) {
-    let (name, _) = member(table, i)
-    let _ = w.object(.Names, "_:$name", false)
+pub fn Writer.held(mut w: Writer, table: str, at: u64) {
+    let _ = w.object(.One, "", false)
+    w.room(1)
+    w.comma()
+    w.quoted(base.bytes(table), at)
+    w.byte(':')
 }
 
-/// An object told apart by its member `tag`: its other members come next,
-/// from an `open` of theirs or none, and then `close`.
+/// An object told apart by its member `tag` (a table of that one name): its
+/// other members come next, from an `open` of theirs or none, and then
+/// `close`.
 @inline(never)
-pub fn Writer.tagged(mut w: Writer, tag: str, table: str, i: u64) {
-    let _ = w.object(.Names, "_:$tag", false)
-    w.name(table, i)
+pub fn Writer.tagged(mut w: Writer, tag: str, table: str, at: u64) {
+    w.open(tag)
+    w.name(table, at)
     w.among = true
 }
 
@@ -175,33 +239,74 @@ pub fn Writer.untagged(mut w: Writer) {
 /// A text.
 @inline(never)
 pub fn Writer.str(mut w: Writer, x: str) {
-    if !w.start(x.is_empty()) { return }
-    if std.json.find_escape(base.bytes(x), 0) >= x.len() {
-        w.out.push("\"")
-        w.out.push(x)
-        w.out.push("\"")
-    } else { w.out.push(std.json.encode(x)) }
+    if w.start(x.is_empty()) { w.text_of(base.bytes(x)) }
 }
 
 /// JSON that is written already: `RawValue`.
 @inline(never)
 pub fn Writer.raw(mut w: Writer, x: str) {
-    if w.start(false) { w.out.push(x) }
+    if !w.start(false) { return }
+    w.room(x.len())
+    w.bytes(base.bytes(x))
+}
+
+/// Any value.
+@inline(never)
+pub fn Writer.value(mut w: Writer, x: std.json.Value) { if w.start(x.is_null()) { w.tree(x) } }
+
+fn Writer.tree(mut w: Writer, x: std.json.Value) {
+    w.room(ROOM)
+    match x {
+        .Null => w.bytes(base.bytes("null")),
+        .Bool { value } => w.bytes(base.bytes(if value { "true" } else { "false" })),
+        .Number { value } => {
+            w.room(value.text.len() + ROOM)
+            w.bytes(base.bytes(value.text))
+        }
+        .Str { value } => w.text_of(base.bytes(value)),
+        .List { items } => {
+            w.byte('[')
+            for i in 0..items.len() {
+                if i > 0 { w.byte(',') }
+                w.tree(items[i])
+                w.room(ROOM)
+            }
+            w.byte(']')
+        }
+        .Object { keys, values } => {
+            w.byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { w.byte(',') }
+                w.text_of(base.bytes(keys[i]))
+                w.byte(':')
+                w.tree(values[i])
+                w.room(ROOM)
+            }
+            w.byte('}')
+        }
+    }
 }
 
 /// A word (`true`, `12`), or nothing where `empty` may leave it out.
 @inline(never)
-pub fn Writer.word(mut w: Writer, x: str, empty: bool) {
-    if w.start(empty) { w.out.push(x) }
-}
+pub fn Writer.word(mut w: Writer, x: str, empty: bool) { if w.start(empty) { w.bytes(base.bytes(x)) } }
 
 /// A null: `None`, and Rust's `()`.
 pub fn Writer.unit(mut w: Writer) { w.word("null", true) }
 
 /// An object of a tag and what goes with it, which comes next or not at all,
-/// and then `close`.
+/// and then `close`: `both` is a table of these two names.
 @inline(never)
-pub fn Writer.beside(mut w: Writer, tag: str, content: str, table: str, i: u64) {
-    let _ = w.object(.Names, "_:$tag,$content", false)
-    w.name(table, i)
+pub fn Writer.beside(mut w: Writer, both: str, table: str, at: u64) {
+    w.open(both)
+    w.name(table, at)
 }
+
+@inline(never)
+fn Writer.unsigned(mut w: Writer, x: u64) { if w.start(x == 0) { w.at = std.text.write_decimal(mut w.out, w.at, x) } }
+
+@inline(never)
+fn Writer.signed(mut w: Writer, x: i64) { if w.start(x == 0) { w.at = std.text.write_i64(mut w.out, w.at, x) } }
+
+@inline(never)
+fn Writer.double(mut w: Writer, x: f64) { if w.start(x == 0.0) { std.json.put_f64(mut w.out, mut w.at, x) } }

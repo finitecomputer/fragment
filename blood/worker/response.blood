@@ -24,8 +24,7 @@ pub struct Response {
 }
 
 priv fn Response.made(status: u16, move body: ResponseBody, content_type: str) -> Response needs { Host } fails { base.Oops } {
-    let headers = Headers.new()
-    if content_type != "" { headers.set("content-type", content_type)? }
+    let headers = Headers.typed(content_type)?
     Response { status, headers, body, websocket: .None, encode_body: .Automatic, cf: .None }
 }
 
@@ -90,12 +89,15 @@ pub fn Response.redirect_with_status(url: std.url.Url, status: u16) -> Response 
 
 /// One a fetch answered (a JavaScript `Response`).
 pub fn Response.at(js: JsValue) -> Response needs { Host } {
-    let body = js.field("body")
-    let ws = js.field("webSocket")
-    let cf = js.field("cf")
+    // its status, body, webSocket and cf
+    let words = [0u32; 4]
+    Host.response_read(js.id, mut words)
+    let body = JsValue { id: words[1] }
+    let ws = JsValue { id: words[2] }
+    let cf = JsValue { id: words[3] }
     Response {
-        status: (js.field("status").as_f64() ?? 0.0).to_u16(),
-        headers: Headers { js: js.field("headers") },
+        status: words[0].to_u16(),
+        headers: Headers.of(js),
         body: if body.is_nothing() { .Empty } else { .Stream(ReadableStream { js: body }) },
         websocket: if ws.is_nothing() { .None } else { .Some(WebSocket { js: ws }) },
         encode_body: .Automatic,
@@ -105,18 +107,16 @@ pub fn Response.at(js: JsValue) -> Response needs { Host } {
 
 /// The JavaScript `Response` of these parts: what a handler answers with.
 pub fn Response.js(r: Response) -> JsValue needs { Host } fails { base.Oops } {
-    let init = JsValue.object()
-    put(init, "status", JsValue.from_f64(r.status.to_f64()))
-    put(init, "headers", r.headers.js)
-    if r.websocket is .Some(ws) { put(init, "webSocket", ws.js) }
-    if r.encode_body == .Manual { put(init, "encodeBody", JsValue.from_str("manual")) }
-    if r.cf is .Some(cf) { put(init, "cf", cf) }
-    let body = match r.body {
-        .Empty => JsValue.NULL,
-        .Body(bytes) => JsValue.from_bytes(bytes),
-        .Stream(s) => s.js,
+    let ws = if r.websocket is .Some(ws) { ws.js.id } else { NOT_GIVEN }
+    let cf = if r.cf is .Some(cf) { cf.id } else { NOT_GIVEN }
+    let encoded = if r.encode_body == .Manual { 1u32 } else { 0u32 }
+    let id = match r.body {
+        .Empty => Host.response(r.status.to_u32(), r.headers.js.id, JsValue.NULL.id, [], ws, cf, encoded),
+        // the bytes are the body
+        .Body(bytes) => Host.response(r.status.to_u32(), r.headers.js.id, NOT_GIVEN, bytes, ws, cf, encoded),
+        .Stream(s) => Host.response(r.status.to_u32(), r.headers.js.id, s.js.id, [], ws, cf, encoded),
     }
-    JsValue.construct("Response", [body, init]) catch { e => fail e.oops() }
+    given(id)?
 }
 
 pub fn Response.status_code(r: Response) -> u16 { r.status }
@@ -146,10 +146,10 @@ pub fn Response.bytes(r: Response) -> Vec<u8> needs { Host } fails { base.Oops }
         .Empty => [],
         .Body(bytes) => bytes.clone(),
         .Stream(s) => {
-            let reader = ByteStream.from(s)?
-            let all: Vec<u8> = []
-            while reader.next()? is .Some(piece) { all.append_copy(piece) }
-            all
+            let room = [0u8; 256]
+            let len = waited_into(Host.gather(s.js.id), mut room)
+            if len == FAILED { fail thrown() }
+            bytes_from(room, len)
         }
     }
 }

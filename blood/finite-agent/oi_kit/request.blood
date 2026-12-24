@@ -259,55 +259,73 @@ priv fn format_tools(tools: Vec<Tool>) -> Vec<std.json.Value> fails { base.Oops 
 
 /// Ensures that the given JSON value follows the expected JSON Schema structure.
 priv fn ensure_valid_json_schema(mut schema: std.json.Value) {
-    if member(schema, "type").is_none() { js.place(mut schema, "type", js.text("object")) }
+    if schema.get_view("type").is_none() { js.place(mut schema, "type", js.text("object")) }
     sanitize_schema_node(mut schema)
 }
 
 priv fn sanitize_schema_node(mut node: std.json.Value) {
     if !node.is_object() { return }
+    let all = js.Kept.out_of(mut node)
 
     // Moonshot's walle validator rejects `oneOf` behind a `$ref` as
     // "infinite recursion" because its termination check only traverses
     // `anyOf`. The two are interchangeable for tool-argument schemas, so
     // emit the more widely supported form.
-    if member(node, "anyOf").is_none() {
-        if js.swap_out(mut node, "oneOf") is .Some(one_of) { js.place(mut node, "anyOf", one_of) }
+    if all.find("anyOf").is_none() {
+        if all.swap_out("oneOf") is .Some(one_of) { all.place("anyOf", one_of) }
     }
 
-    normalize_nullable(mut node)
+    normalize_nullable(mut all)
 
-    if js.word(node, "type") == "object" {
-        if member(node, "properties").is_none() { js.place(mut node, "properties", js.kept([])) }
-        if member(node, "required").is_none() { js.place(mut node, "required", js.list([])) }
+    if all.find("type") is .Some(at) {
+        if is_text(all.values[at], "object") {
+            if all.find("properties").is_none() { all.place("properties", js.kept([])) }
+            if all.find("required").is_none() { all.place("required", js.list([])) }
+        }
     }
 
-    for key in ["properties", "$$defs", "definitions"] {
-        if member(node, key) is .Some(children) {
-            if children.is_object() {
-                js.place(mut node, key, js.kept(js.members(children).map({ pair => (pair.0.clone(), sanitized(pair.1)) })))
+    for i in 0..all.keys.len() {
+        match all.keys[i] {
+            "properties" | "$$defs" | "definitions" => {
+                if all.values[i].is_object() {
+                    let children = js.Kept.out_of(mut all.values[i])
+                    for j in 0..children.values.len() { sanitize_schema_node(mut children.values[j]) }
+                    all.values[i] = children.done()
+                }
             }
+            "anyOf" | "allOf" | "prefixItems" => sanitize_items(mut all.values[i]),
+            "items" | "additionalProperties" => sanitize_schema_node(mut all.values[i]),
+            _ => {}
         }
     }
-    for key in ["anyOf", "allOf", "prefixItems"] {
-        if member(node, key) is .Some(children) {
-            if children.is_array() { js.place(mut node, key, js.list(js.items(children).map({ child => sanitized(child) }))) }
+    node = all.done()
+}
+
+/// Each of a list's items; nothing of any other value.
+priv fn sanitize_items(mut list: std.json.Value) {
+    if !list.is_array() { return }
+    match move std.mem.replace(mut list, std.json.Value.Null) {
+        .List { items } => {
+            let items: Vec<std.json.Value> = Vec { items }
+            for i in 0..items.len() { sanitize_schema_node(mut items[i]) }
+            list = js.list(items)
         }
-    }
-    for key in ["items", "additionalProperties"] {
-        if member(node, key) is .Some(child) {
-            if child.is_object() { js.place(mut node, key, sanitized(child)) }
-        }
+        other => list = other,
     }
 }
 
-priv fn sanitized(node: std.json.Value) -> std.json.Value {
-    let node = node.clone()
-    sanitize_schema_node(mut node)
-    node
+priv fn is_text(v: std.json.Value, text: str) -> bool {
+    match v {
+        .Str { value } => value == text,
+        _ => false,
+    }
 }
 
 priv fn is_null_type(v: std.json.Value) -> bool {
-    js.word(v, "type") == "null"
+    match v.get_view("type") {
+        .Some(found) => found.as_str() == .Some("null"),
+        .None => false,
+    }
 }
 
 /// Normalizes nullable type representations that some providers (e.g. Vertex Gemini via Bifrost)
@@ -316,36 +334,52 @@ priv fn is_null_type(v: std.json.Value) -> bool {
 /// - `"anyOf": [T, {"type": "null"}]` → T (unwraps to the non-null schema)
 ///
 /// Optional-ness is already conveyed by the field being absent from `required`.
-priv fn normalize_nullable(mut schema: std.json.Value) {
+priv fn normalize_nullable(mut schema: js.Kept) {
     // Handle type: ["T", "null"] array form (schemars 1.x style for nullable primitives)
-    if member(schema, "type") is .Some(types) {
-        if types.is_array() {
-            let non_null = js.items(types).filter({ t => t.as_str() != .Some("null") })
-            if non_null.len() == 1 {
-                js.place(mut schema, "type", non_null[0].clone())
-                return
-            }
+    if schema.find("type") is .Some(at) {
+        if the_non_null(schema.values[at]) is .Some(only) {
+            schema.values[at] = only
+            return
         }
     }
 
     // Handle anyOf: [T, {type: "null"}] form — merge the non-null variant's fields
     // into the current object (preserving sibling keys like "description" or "default")
     // rather than replacing the whole schema.
-    let .Some(any_of) = js.swap_out(mut schema, "anyOf") else { return }
-    let variants = js.items(any_of)
-    if variants.len() == 2 {
-        let non_null: Option<std.json.Value> = if is_null_type(variants[0]) { .Some(variants[1].clone()) } else if is_null_type(variants[1]) { .Some(variants[0].clone()) } else { .None }
-        if non_null is .Some(replacement) {
-            if replacement.is_object() {
-                for pair in js.members(replacement) {
-                    if member(schema, pair.0).is_none() { js.place(mut schema, pair.0, pair.1.clone()) }
+    let .Some(any_of) = schema.swap_out("anyOf") else { return }
+    if any_of.is_array() && any_of.len() == 2 {
+        let variants = js.items(any_of)
+        let non_null: Option<u64> = if is_null_type(variants[0]) { .Some(1) } else if is_null_type(variants[1]) { .Some(0) } else { .None }
+        if non_null is .Some(at) {
+            if variants[at].is_object() {
+                let replacement = js.Kept.out_of(mut variants[at])
+                for i in 0..replacement.keys.len() {
+                    if schema.find(replacement.keys[i]).is_none() {
+                        schema.place(replacement.keys[i], std.mem.replace(mut replacement.values[i], std.json.Value.Null))
+                    }
                 }
                 return
             }
         }
     }
     // Put it back if we couldn't simplify
-    js.place(mut schema, "anyOf", any_of)
+    schema.place("anyOf", any_of)
+}
+
+/// The one type a list of types has beside "null".
+priv fn the_non_null(types: std.json.Value) -> Option<std.json.Value> {
+    match types {
+        .List { items } => {
+            let only: Option<u64> = .None
+            for i in 0..items.len() {
+                if is_text(items[i], "null") { continue }
+                if only.is_some() { return .None }
+                only = .Some(i)
+            }
+            only.map({ move at => items[at].clone() })
+        }
+        _ => .None,
+    }
 }
 
 /// The request itself, streamed.
@@ -370,7 +404,7 @@ pub fn create_request(model_config: ModelConfig, system: str, messages: Vec<Mess
 
     let system_role = if is_reasoning_model { "developer" } else { "system" }
     let messages_array: Vec<std.json.Value> = [Written { content: .Some(js.text(system)), ..Written.new(system_role) }.json()]
-    for message in format_messages(messages) { messages_array.push(message.clone()) }
+    for message in move format_messages(messages) { messages_array.push(message) }
     let tools_spec = format_tools(tools)?
 
     let payload: Vec<(str, std.json.Value)> = [("model", js.text(model_name)), ("messages", js.list(messages_array))]

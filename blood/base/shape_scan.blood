@@ -1,5 +1,6 @@
-/// The one walk over a JSON text: where each of its values starts, and which
-/// one follows it. Everything `shape` reads, it reads from here.
+/// The one walk over a JSON text: where each of its values starts and ends,
+/// and which one follows it. Everything `shape` reads, it reads from here,
+/// and no value's end is looked for again.
 ///
 /// The steps and the words are serde_json's of a value nobody asked for
 /// (`Deserializer::ignore_value`): what only matters to whoever reads a value
@@ -15,18 +16,33 @@ namespace shape
 struct Stop { says: str, seen: u64, place: u64, peeked: bool }
 
 /// A text's values in the order they stand; an object's keys are among them,
-/// each before its value.
+/// each before its value, and after a list's or an object's last the bracket
+/// that ends it.
+///
+/// Each is one number. Its low half is where it starts, and `WIDE` if it is a
+/// list or an object. The high half is where it ends (past the text, if it is
+/// no whole value), and `BENT` if it is a text with an escape in it; of a list
+/// or an object, the number of its end.
 struct Nodes {
-    /// Where it starts.
-    at: Vec<u32>,
-    /// The first that is not inside it (a key's: its value).
-    next: Vec<u32>,
+    all: Vec<u64>,
     stop: Option<Stop>,
     /// How many lists and objects stand in each other at the most.
     deepest: u64,
     /// Whether half a surrogate pair or a number past a double may be in it.
     odd: bool,
 }
+
+const WIDE: u64 = 0x8000_0000
+const BENT: u64 = 0x8000_0000_0000_0000
+
+/// The longest text there is: its places leave a bit free in 32.
+const LONGEST_TEXT: u64 = 0x7fff_ffff
+
+/// No list or object.
+const NONE: u64 = 0xffff_ffff
+
+fn starts(node: u64) -> u64 { node & 0x7fff_ffff }
+fn high(node: u64) -> u64 { node >> 32 & 0x7fff_ffff }
 
 /// `Deserializer::error`: at the bytes taken so far.
 @inline(never)
@@ -39,41 +55,53 @@ fn at_next(says: str, b: [u8], at: u64) -> Stop {
 }
 
 /// The next byte that is no blank.
-fn past_blanks(b: [u8], from: u64) -> u64 {
+@inline
+fn past_blanks(b: [u8], from: u64) -> u64 { if from < b.len() && b[from] > ' ' { from } else { past_some(b, from) } }
+
+@inline(never)
+fn past_some(b: [u8], from: u64) -> u64 {
     let at = from
     while at < b.len() && (b[at] == ' ' || b[at] == '\n' || b[at] == '\t' || b[at] == '\r') { at += 1 }
     at
 }
 
 @inline(never)
-fn scan(text: str) -> Nodes {
-    let b = base.bytes(text)
-    let nodes = Nodes { at: [], next: [], stop: .None, deepest: 0, odd: false }
-    nodes.at.reserve(b.len() / 8 + 1)
-    nodes.next.reserve(b.len() / 8 + 1)
-    let open: Vec<u32> = []
-    try { walk(b, mut nodes, mut open)? } catch { e => nodes.stop = .Some(e) }
+fn scan(b: [u8]) -> Nodes {
+    let nodes = Nodes { all: [], stop: .None, deepest: 0, odd: false }
+    nodes.all.reserve(b.len() / 6 + 4)
+    let holder = NONE
+    try { walk(b, mut nodes, mut holder)? } catch { e => nodes.stop = .Some(e) }
     // what was cut off ends with the text
-    let end = nodes.at.len().to_u32()
-    for i in open { nodes.next[i.to_u64()] = end }
+    while holder != NONE { holder = ended(mut nodes, holder, b.len()) }
     nodes
 }
 
-fn node(mut nodes: Nodes, at: u64) {
-    nodes.at.push(at.to_u32())
-    nodes.next.push(nodes.at.len().to_u32())
+/// The list or object `holder` ends at `at`; what it stands in.
+fn ended(mut nodes: Nodes, holder: u64, at: u64) -> u64 {
+    let (node, end) = (nodes.all[holder], nodes.all.len())
+    nodes.all[holder] = node & NONE | end << 32
+    nodes.all.push(at)
+    // while it was open, its high half was what it stands in
+    node >> 32
 }
 
-fn walk(b: [u8], mut nodes: Nodes, mut open: Vec<u32>) fails { Stop } {
-    let at = past_blanks(b, 0)
+/// `holder` is the list or object that is open.
+fn walk(b: [u8], mut nodes: Nodes, mut holder: u64) fails { Stop } {
+    let (at, depth) = (past_blanks(b, 0), 0u64)
+    let kind = 0u8 // `{` or `[`, as `holder` starts
     loop {
         // a value starts here
         if at >= b.len() { fail at_next("EOF while parsing a value", b, at) }
-        node(mut nodes, at)
         let c = b[at]
-        if c == '{' || c == '[' {
-            open.push(nodes.at.len().to_u32() - 1)
-            if open.len() > nodes.deepest { nodes.deepest = open.len() }
+        if c == '"' {
+            at = text_node(b, at, mut nodes)?
+        } else if c == '{' || c == '[' {
+            let node = nodes.all.len()
+            nodes.all.push(holder << 32 | WIDE | at)
+            holder = node
+            kind = c
+            depth += 1
+            if depth > nodes.deepest { nodes.deepest = depth }
             at = past_blanks(b, at + 1)
             if at >= b.len() { fail unended(b, at, c) }
             if b[at] != c + 2 {
@@ -81,31 +109,33 @@ fn walk(b: [u8], mut nodes: Nodes, mut open: Vec<u32>) fails { Stop } {
                 continue
             }
         } else {
-            at = plain_end(b, at, mut nodes.odd)?
+            let from = at
+            let node = nodes.all.len()
+            nodes.all.push(b.len() + 1 << 32 | from) // no value, until it is one
+            at = word_or_number(b, from, mut nodes.odd)?
+            nodes.all[node] = at << 32 | from
         }
         // and ends here, with all that ends with it
         loop {
-            if open.is_empty() {
-                at = past_blanks(b, at)
+            at = past_blanks(b, at)
+            if holder == NONE {
                 if at < b.len() { fail at_next("trailing characters", b, at) }
                 return
             }
-            let holder = open[open.len() - 1].to_u64()
-            let kind = b[nodes.at[holder].to_u64()]
-            at = past_blanks(b, at)
             if at >= b.len() { fail unended(b, at, kind) }
-            if b[at] == kind + 2 { // `]` is `[` and two, `}` is `{` and two
-                at += 1
-                nodes.next[holder] = nodes.at.len().to_u32()
-                open.truncate(open.len() - 1)
-                continue
+            let c = b[at]
+            if c == ',' { break }
+            if c != kind + 2 { // `]` is `[` and two, `}` is `{` and two
+                fail at_next(if kind == '[' { "expected `,` or `]`" } else { "expected `,` or `}`" }, b, at)
             }
-            if b[at] != ',' { fail at_next(if kind == '[' { "expected `,` or `]`" } else { "expected `,` or `}`" }, b, at) }
-            at = past_blanks(b, at + 1)
-            if at < b.len() && b[at] == kind + 2 { fail at_next("trailing comma", b, at) }
-            if kind == '{' { key(b, mut at, mut nodes)? }
-            break
+            holder = ended(mut nodes, holder, at)
+            depth -= 1
+            if holder != NONE { kind = b[starts(nodes.all[holder])] }
+            at += 1
         }
+        at = past_blanks(b, at + 1)
+        if at < b.len() && b[at] == kind + 2 { fail at_next("trailing comma", b, at) }
+        if kind == '{' { key(b, mut at, mut nodes)? }
     }
 }
 
@@ -118,23 +148,47 @@ fn unended(b: [u8], at: u64, kind: u8) -> Stop {
 fn key(b: [u8], mut at: u64, mut nodes: Nodes) fails { Stop } {
     if at >= b.len() { fail at_next("EOF while parsing a value", b, at) }
     if b[at] != '"' { fail at_next("key must be a string", b, at) }
-    node(mut nodes, at)
-    at = past_blanks(b, string_end(b, at + 1, mut nodes.odd)?)
+    at = past_blanks(b, text_node(b, at, mut nodes)?)
     if at >= b.len() { fail unended(b, at, '{') }
     if b[at] != ':' { fail at_next("expected `:`", b, at) }
     at = past_blanks(b, at + 1)
 }
 
-/// Where the text, number or word that starts at `at` ends.
-@inline(never)
-fn plain_end(b: [u8], at: u64, mut odd: bool) -> u64 fails { Stop } {
+/// The text whose opening quote is at `from`: its node, and where it ends.
+fn text_node(b: [u8], from: u64, mut nodes: Nodes) -> u64 fails { Stop } {
+    let at = next_stop(b, from + 1)
+    if at < b.len() && b[at] == '"' {
+        nodes.all.push(at + 1 << 32 | from)
+        return at + 1
+    }
+    let node = nodes.all.len()
+    nodes.all.push(b.len() + 1 << 32 | from) // no text, until it ends
+    let end = bent_end(b, at, mut nodes.odd)?
+    nodes.all[node] = BENT | end << 32 | from
+    end
+}
+
+/// The first quote, backslash or control character from `from` on, or the
+/// text's end.
+fn next_stop(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 16 <= b.len() {
+        let found = stops(std.simd.u8x16.load(b, at))
+        if found != 0 { return at + found.trailing_zeros().to_u64() }
+        at += 16
+    }
+    while at < b.len() && !is_stop(b[at]) { at += 1 }
+    at
+}
+
+/// Where the word or number that starts at `at` ends.
+fn word_or_number(b: [u8], at: u64, mut odd: bool) -> u64 fails { Stop } {
     match b[at] {
-        '"' => string_end(b, at + 1, mut odd)?,
         'n' => word_end(b, at + 1, "ull")?,
         't' => word_end(b, at + 1, "rue")?,
         'f' => word_end(b, at + 1, "alse")?,
         '-' => number_end(b, at + 1, mut odd)?,
-        c if c >= '0' && c <= '9' => number_end(b, at, mut odd)?,
+        c if is_digit(c) => number_end(b, at, mut odd)?,
         _ => fail at_next("expected value", b, at),
     }
 }
@@ -149,7 +203,8 @@ fn word_end(b: [u8], from: u64, rest: str) -> u64 fails { Stop } {
     at
 }
 
-fn digit(b: [u8], at: u64) -> bool { at < b.len() && b[at] >= '0' && b[at] <= '9' }
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn digit(b: [u8], at: u64) -> bool { at < b.len() && is_digit(b[at]) }
 
 /// The digit a number must have here, taken.
 fn a_digit(b: [u8], mut at: u64) fails { Stop } {
@@ -158,6 +213,7 @@ fn a_digit(b: [u8], mut at: u64) fails { Stop } {
     if !digit(b, at - 1) { fail at_last("invalid number", at) }
 }
 
+@inline(never)
 fn number_end(b: [u8], from: u64, mut odd: bool) -> u64 fails { Stop } {
     let at = from
     a_digit(b, mut at)?
@@ -180,13 +236,12 @@ fn number_end(b: [u8], from: u64, mut odd: bool) -> u64 fails { Stop } {
     at
 }
 
-/// Where the string whose opening quote was before `from` ends, its closing
-/// quote taken.
+/// Where the text ends of which `from` is the first byte that is not itself
+/// (or the text's end), its closing quote taken.
 @inline(never)
-fn string_end(b: [u8], from: u64, mut odd: bool) -> u64 fails { Stop } {
+fn bent_end(b: [u8], from: u64, mut odd: bool) -> u64 fails { Stop } {
     let at = from
     loop {
-        at = std.json.find_escape(b, at)
         if at >= b.len() { fail at_last("EOF while parsing a string", b.len()) }
         let c = b[at]
         at += 1
@@ -204,6 +259,7 @@ fn string_end(b: [u8], from: u64, mut odd: bool) -> u64 fails { Stop } {
             }
             _ => fail at_last("invalid escape", at),
         }
+        at = next_stop(b, at)
     }
 }
 
@@ -212,35 +268,8 @@ fn hex4(b: [u8], at: u64) -> Option<u32> {
     let n = 0u32
     for i in at..at + 4 {
         let c = b[i]
-        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        let d = if is_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
         n = n * 16 + d.to_u32()
     }
     .Some(n)
-}
-
-/// Where the value that starts at `at` ends, as `scan` found it to: past the
-/// text where it does not.
-@inline(never)
-fn value_end(b: [u8], at: u64) -> u64 {
-    let (nested, odd) = (0u64, false)
-    let i = at
-    loop {
-        if i >= b.len() { return b.len() + 1 }
-        match b[i] {
-            '{' | '[' => {
-                nested += 1
-                i += 1
-            }
-            '}' | ']' | ' ' | '\n' | '\t' | '\r' | ',' | ':' => {
-                if nested == 0 { return b.len() + 1 } // no value starts so
-                if b[i] == '}' || b[i] == ']' { nested -= 1 }
-                i += 1
-            }
-            _ => match (try plain_end(b, i, mut odd)) {
-                .Ok(end) => i = end,
-                .Err(_) => return b.len() + 1,
-            }
-        }
-        if nested == 0 { return i }
-    }
 }

@@ -6,6 +6,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
+// A connection for each request: one kept is closed by workerd when it was idle
+// a while, which a process busy with something else hears of only as it sends
+// the next. (Node gives its dispatcher's class no other way.)
+await fetch("data:,");
+export const lone = { dispatcher: new globalThis[Symbol.for("undici.globalDispatcher.1")].constructor({ pipelining: 0 }) };
 const { Miniflare, convertV4MiniflareOptions } = await import(pathToFileURL(path.join(process.env.NODE_MODULES, "miniflare", "dist", "src", "index.js")));
 const text = (f) => readFileSync(f, "utf8");
 
@@ -73,7 +78,14 @@ export class Side {
   }
   entry() { return text(path.join(here, "entry.mjs")); }
   async stop(wipe) { await this.mf?.dispose(); if (wipe) rmSync(this.kept, { recursive: true, force: true }); }
-  async get(p, init) { for (let n = 0; ; n++) try { return await fetch(this.base + p, { redirect: "manual", ...init }); } catch (e) { this.resets = (this.resets ?? 0) + 1; if (n === 3 || e.cause?.code !== "ECONNRESET") throw e; } }
+  // What was never answered is sent again where twice is as once: what only
+  // reads, and too large a body, hung up on while it is still being sent, as
+  // nothing is done with one not read to its end.
+  async get(p, init) {
+    const reads = /^(GET|HEAD)$/.test(init?.method ?? "GET") && !p.startsWith("/__rang"), large = (init?.body?.length ?? 0) > 1_000_000;
+    const again = (code) => (reads && ["ECONNRESET", "UND_ERR_SOCKET"].includes(code)) || (large && ["ECONNRESET", "EPIPE", "UND_ERR_SOCKET"].includes(code));
+    for (let n = 0; ; n++) try { return await fetch(this.base + p, { redirect: "manual", ...lone, ...init }); } catch (e) { this.resets = (this.resets ?? 0) + 1; if (n === 5 || !again(e.cause?.code)) throw e; }
+  }
   async json(p) { const r = await this.get(p); const t = await r.text(); try { return JSON.parse(t); } catch { return t; } }
 }
 

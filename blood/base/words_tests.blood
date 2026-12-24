@@ -7,6 +7,9 @@ test "text is cut where Rust cuts it" {
     assert trimmed("$nbsp a b$wide\n") == "a b"
     assert trimmed_start(" $nbsp é ") == "é "
     assert trimmed_end(" é $nbsp") == " é"
+    assert trimmed_end("") == "" && trimmed_end(" \t$nbsp\n") == ""
+    assert trimmed_end("a$nbsp b") == "a$nbsp b"
+    assert trimmed_end("é") == "é" && trimmed_end("🙂 ") == "🙂"
     assert trimmed("$nbsp \t") == ""
     assert trimmed("") == ""
     assert trimmed("x${std.text.from_scalar(0x200B)}") == "x${std.text.from_scalar(0x200B)}" // no White_Space
@@ -14,6 +17,8 @@ test "text is cut where Rust cuts it" {
     assert words(" ").is_empty()
     assert split_where(",a,,b,", { c => c == ',' }) == ["", "a", "", "b", ""]
     assert split_where("", { c => c == ',' }) == [""]
+    // by a white space of three bytes and one of one
+    assert split_where("é　日本 🦀　", { c => std.text.is_whitespace(c) }) == ["é", "日本", "🦀", ""]
     assert find_where("éa{b", { c => c == '{' || c == '}' }) == .Some(3)
     assert find_where("éa", { c => c == '{' }) == .None
     assert first_chars("éab", 2) == "éa"

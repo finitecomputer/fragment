@@ -542,7 +542,7 @@ pub fn AccountHost.glob(me: AccountHost) -> str {
 /// host under it.
 pub fn AccountHost.of_metadata(me: AccountHost, metadata: std.json.Value) -> Option<str> {
     let named = js.at(metadata, me.metadata).as_str()?
-    let url: std.url.Url = (try std.url.parse(named)).ok()?
+    let url: std.url.Url = (try base.parsed(named)).ok()?
     // no user and no password: `https://:@host` has neither
     if url.scheme != "https" || url.port.is_some() || !(url.userinfo is "" | ":") {
         return .None

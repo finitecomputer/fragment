@@ -1,5 +1,5 @@
 // Both builds' whole Worker, asked as a browser, a CLI or the mover asks it.
-import { Both, Side, answered } from "./side.mjs";
+import { Both, Side, answered, lone } from "./side.mjs";
 import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +15,7 @@ export const stores = async () => {
 /// A call to code.storage, passed to its side's own fake.
 export const passed = async (call, base) => {
   const h = new Headers(call.headers);
-  const r = await fetch(base + call.path, { method: call.method, headers: h, body: call.bytes.length ? call.bytes : undefined, redirect: "manual" });
+  const r = await fetch(base + call.path, { method: call.method, headers: h, body: call.bytes.length ? call.bytes : undefined, redirect: "manual", ...lone });
   return new Response(await r.arrayBuffer(), { status: r.status, headers: [...r.headers].filter(([k]) => !/^(content-length|transfer-encoding|connection|content-encoding)$/.test(k)) });
 };
 const here = path.dirname(fileURLToPath(import.meta.url));

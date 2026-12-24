@@ -907,7 +907,7 @@ pub fn fragment.cell.fragment.FragmentCell.wipe_membership(me: fragment.cell.fra
     me.exec("DELETE FROM push_subs WHERE principal = ?", [b.principal.bound()])?
     // as themselves: leaving is any member's own (members.rs)
     let identity = fragment.proto.Identity { id: b.principal.clone(), kind: b.kind, owner: .None, held: .None }
-    let url = base.sure((try std.url.parse("https://fragment.internal/wipe/leave")), "a constant URL parses")
+    let url = base.sure((try base.parsed("https://fragment.internal/wipe/leave")), "a constant URL parses")
     let caller = fragment.cell.fragment.Caller { signed: .Some(fragment.cell.routed.Signed.new(identity, .None)), unresolved: .None, url, site: false }
     let left = match (try me.remove_member(caller, "me")) {
         .Ok(_) => true,
