@@ -448,7 +448,7 @@ jobs:
           cargo xtask image preview --output "$RUNNER_TEMP/preview-image.json"
           echo "build=$(jq -r 'any(.[]; .build)' "$RUNNER_TEMP/preview-image.json")" >> "$GITHUB_OUTPUT"
           echo "hermes=$(jq -r .hermes.build "$RUNNER_TEMP/preview-image.json")" >> "$GITHUB_OUTPUT"
-      # its disk freed before it builds (the action says why)
+      # its disk freed before it builds, when it is short (the action says why)
       - if: steps.probe.outputs.build == 'true'
         uses: ./.github/actions/free-disk
       - id: buildx
