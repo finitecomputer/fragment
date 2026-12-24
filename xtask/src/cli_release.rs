@@ -205,11 +205,14 @@ mod tests {
     fn the_key_covers_the_cli_build_and_its_release_workflow() {
         let text = fs::read_to_string(crate::devstack::repo_root().join("images/hermes/Dockerfile")).unwrap();
         let stage = text.lines().skip_while(|l| !l.ends_with(" AS cli")).skip(1).take_while(|l| !l.starts_with("FROM "));
+        // a directory listed covers what is under it, as in the image's own
+        // key (image/preview.rs)
+        let covered = |path: &str| INPUTS.iter().any(|p| path == *p || path.starts_with(&format!("{p}/")));
         for line in stage.filter_map(|l| l.strip_prefix("COPY ")) {
             let fields: Vec<_> = line.split_whitespace().collect();
-            for path in &fields[..fields.len() - 1] { assert!(INPUTS.contains(path), "CLI key lacks {path}"); }
+            for path in &fields[..fields.len() - 1] { assert!(covered(path), "CLI key lacks {path}"); }
         }
         assert!(INPUTS.contains(&".github/workflows/release.yml"));
-        for path in ["cell/src", "cell/shell", "templates/chat", "xtask/src", "crates/e2e/src", "docs"] { assert!(!INPUTS.contains(&path)); }
+        for path in ["cell/src", "cell/shell", "templates/chat", "xtask/src", "crates/e2e/src", "docs"] { assert!(!covered(path), "not an input of the CLI: {path}"); }
     }
 }

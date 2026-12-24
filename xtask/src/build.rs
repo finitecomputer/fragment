@@ -1170,10 +1170,11 @@ mod tests {
     /// cell, the shell, a blessed template, the e2e, xtask or the docs
     /// builds the same image. Method: its CLI stage
     /// (images/hermes/Dockerfile), and the stub's, the same, against
-    /// cargo's own account of the workspace. It copies, whole, the CLI and each workspace crate it
-    /// builds from (its normal and build dependencies by path, and theirs);
-    /// each other member's manifest alone, and stubs exactly those; the
-    /// root manifest and lock; and each template but the platform's own,
+    /// cargo's own account of the workspace. It copies the root manifest and
+    /// lock and every member's manifest, and empties every member's sources,
+    /// for the dependencies' layer; then, whole, the CLI and each workspace
+    /// crate it builds from (its normal and build dependencies by path, and
+    /// theirs), and each template but the platform's own,
     /// which the CLI builds without. Invalid: a new dependency of the CLI's,
     /// a new member or a new template fails here, naming what the stage
     /// lacks, before it fails the image's build or silently leaves it out.
@@ -1223,13 +1224,12 @@ mod tests {
                 templates.insert(format!("templates/{name}"));
             }
         }
-        // both images carry the CLI. Hermes' stage builds it whole, its other
-        // members' manifests and empty sources beside it; the stub's builds
-        // its dependencies first, from every member's manifest and empty
-        // sources (the CLI's a `main`), then the CLI's crates whole
+        // both images carry the CLI, and build its dependencies first, from
+        // every member's manifest and empty sources (the CLI's a `main`),
+        // then the CLI's crates whole
         let every: BTreeSet<String> = whole.union(&stubbed).cloned().collect();
         let emptied: BTreeSet<String> = every.iter().filter(|d| *d != "cli").cloned().collect();
-        for (file, manifests, empties) in [("images/hermes/Dockerfile", &stubbed, &stubbed), ("images/stub/Dockerfile", &every, &emptied)] {
+        for file in ["images/hermes/Dockerfile", "images/stub/Dockerfile"] {
             let dockerfile = std::fs::read_to_string(root.join(file)).expect("the Dockerfile");
             let stage: Vec<&str> = dockerfile.lines().skip_while(|l| !l.starts_with("FROM rust:") || !l.ends_with(" AS cli")).skip(1).take_while(|l| !l.starts_with("FROM ")).collect();
             assert!(!stage.is_empty(), "{file} has its CLI stage (`FROM rust:… AS cli`)");
@@ -1243,9 +1243,16 @@ mod tests {
             let copied_whole: BTreeSet<String> = paths.iter().filter(|p| !p.ends_with("/Cargo.toml") && !p.starts_with("templates/")).map(|p| p.to_string()).collect();
             let copied_manifests: BTreeSet<String> = paths.iter().filter_map(|p| p.strip_suffix("/Cargo.toml")).map(str::to_string).collect();
             assert_eq!(copied_whole, whole, "{file}'s stage copies the CLI and each crate it builds from, whole");
-            assert_eq!(&copied_manifests, manifests, "{file}: and the members' manifests its stage copies alone");
+            assert_eq!(copied_manifests, every, "{file}: and every member's manifest, for the dependencies' layer");
             let stubs = stage.iter().find_map(|l| l.trim().strip_prefix("for m in ").and_then(|l| l.split_once(';'))).map(|(list, _)| list.split_whitespace().map(str::to_string).collect::<BTreeSet<_>>());
-            assert_eq!(stubs.as_ref(), Some(empties), "{file}: and empties exactly those members' sources (`for m in …;`)");
+            assert_eq!(stubs.as_ref(), Some(&emptied), "{file}: and empties those members' sources, the CLI's a `main` of its own (`for m in …;`)");
+            // the manifests, the dependencies' build, then our crates: a
+            // crate copied before that build would build them all again at
+            // every change to it
+            let at = |what: &str| stage.iter().position(|l| l.trim_start().starts_with(what)).unwrap_or_else(|| panic!("{file}'s stage has `{what}`"));
+            let (deps, first_whole) = (at("&& cargo build "), stage.iter().position(|l| l.starts_with("COPY ") && !l.contains("Cargo.")).expect("it copies our crates"));
+            assert!(at("COPY Cargo.toml Cargo.lock ./") < deps && deps < first_whole, "{file}: the dependencies build before our crates are copied");
+            assert!(!stage.iter().any(|l| l.contains("target=/src/target")), "{file}: its target is the layers' own, which CI's cache keeps");
 
             let copied_templates: BTreeSet<String> = paths.iter().filter(|p| p.starts_with("templates/")).map(|p| p.to_string()).collect();
             assert_eq!(copied_templates, templates, "{file}: and each template the CLI scaffolds: every one but the platform's own");

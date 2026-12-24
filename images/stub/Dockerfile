@@ -30,17 +30,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && cp target/release/fake-codex /fake-codex \
  && cp target/release/fake-agy /fake-agy
 
-# The fragment CLI (cli/), static, its agents ask each other with. Its
-# dependencies first, built from the manifests and the lock alone (each of
-# our crates an empty source, the templates' build script none), so the
-# layer that holds them is reused until a dependency changes, and a change
-# to our own crates (the CLI, core, proto) rebuilds only them; then our
-# crates, whole. Its target is the layers' own (no cache mount), so CI's
-# BuildKit cache keeps the dependencies' build. Unoptimized: the stub's
-# agents make a few calls with it, and it builds in a third of the time.
-# Its inputs are the CLI's alone, as our Hermes image's CLI stage is (that
-# one says why each), and xtask's host test
-# `the_cli_stage_copies_what_the_cli_builds_from` keeps them so.
+# The fragment CLI (cli/), static, its agents ask each other with: our
+# Hermes image's CLI stage (that one says why each line), its dependencies
+# in a layer of their own and its inputs the CLI's alone, which xtask's host
+# test `the_cli_stage_copies_what_the_cli_builds_from` keeps so of both.
+# Unoptimized: the stub's agents make a few calls with it, and it builds in
+# a third of the time.
 FROM rust:1.99-alpine AS cli
 WORKDIR /src
 ENV CARGO_PROFILE_RELEASE_OPT_LEVEL=0
