@@ -11315,11 +11315,16 @@ fn diagnose_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: 
         b.viewport(page, 1280, 900, false)
     };
     shoot(b, "off")?;
-    let asked = crate::api::now_ms();
+    // by their computer's own clock, which the checks before moved on
+    let computers = shell(api, session, "GET", "/api/computers", None, &[])?;
+    let id = computers.body["computers"][0]["computer"].as_str().unwrap_or("");
+    let now = || -> Result<i64> { super::computers::clock_of(api, id)?["now"].as_i64().context("its clock") };
+    let asked = now()?;
     b.eval(page, &press)?;
     let on = b.until(page, &says(true), wait);
     let set = until();
-    let day = set.as_i64().is_some_and(|u| u >= asked + 24 * 3_600_000 - 5_000 && u <= crate::api::now_ms() + 24 * 3_600_000);
+    let day_most = now()? + 24 * 3_600_000;
+    let day = set.as_i64().is_some_and(|u| u >= asked + 24 * 3_600_000 - 5_000 && u <= day_most);
     shoot(b, "on")?;
     let shown = b.eval(page, &format!("{rows}.map((r) => r.innerText)"))?;
     b.eval(page, &press)?;

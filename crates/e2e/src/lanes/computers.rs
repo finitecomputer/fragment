@@ -696,7 +696,7 @@ pub(super) fn clock_on(api: &Api, id: &str, ms: i64) -> Result<Value> {
 }
 
 /// Computer `id`'s clock as it stands: `{now, offset, alarm}`.
-fn clock_of(api: &Api, id: &str) -> Result<Value> {
+pub(super) fn clock_of(api: &Api, id: &str) -> Result<Value> {
     let r = lever(api, id, "clock")?;
     anyhow::ensure!(r.status == 200 && r.body["now"].is_i64(), "computer {id}'s clock: {r}");
     Ok(r.body)
