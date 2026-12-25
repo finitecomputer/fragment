@@ -10,7 +10,7 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use fragment_devstack as devstack;
 
-use crate::modules::{self, Module, Tools};
+use crate::modules::{self, Module};
 use crate::{run, shown};
 
 pub const WORKER_BUILD_VERSION: &str = "0.8.5";
@@ -351,7 +351,6 @@ pub fn cell_mark(profile: Profile) -> Result<devstack::built::Mark> {
     let inputs = || auxiliary_inputs(&root, &flags, fragment_templates::TOOLS_INDEX.sha256).ok();
     let key = if profile == Profile::Dev { inputs() } else { None };
     let reuse = reuse_modules(&receipt, key.as_deref(), building.previous.as_ref());
-    let tools = Tools::of(&dir)?;
     let cell = || -> Result<String> {
         run(crate::devstack::outside_cargo("worker-build").args(profile.worker_build_args()).env("CARGO_ENCODED_RUSTFLAGS", &flags).current_dir(&dir))?;
         wasm_built(&out, &local, profile, over, &Wasm::CELL)
@@ -373,7 +372,12 @@ pub fn cell_mark(profile: Profile) -> Result<devstack::built::Mark> {
         Profile::Release => std::thread::scope(|s| -> Result<(String, Vec<String>)> {
             // beside the cell's build, or after it when it has worker-build's
             // tools to fetch for them all
-            let first = if tools.fetched() { None } else { Some(cell()?) };
+            let first = if modules::tools_fetched(&dir)? {
+                None
+            } else {
+                println!("worker-build has tools to fetch: the cell's build goes first, alone");
+                Some(cell()?)
+            };
             let lanes: Vec<_> = modules::LANES.iter().enumerate()
                 .map(|(n, lane)| s.spawn(move || lane.iter().map(|m| module(m, Some(n))).collect::<Result<Vec<_>>>()))
                 .collect();
@@ -383,7 +387,6 @@ pub fn cell_mark(profile: Profile) -> Result<devstack::built::Mark> {
         })?,
         Profile::Dev => (cell()?, modules::LANES.iter().flatten().map(|m| module(m, None)).collect::<Result<Vec<_>>>()?),
     };
-    tools.note();
     let (files, bytes) = fragment_templates::write_assets(&out.join("assets")).context("writing the release's files into cell/build/assets")?;
     // a commit's build only if its tree held that commit throughout
     let made_from = made_from.filter(|c| checkout_commit().as_ref() == Some(c));
