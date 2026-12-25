@@ -4083,7 +4083,7 @@ fn update_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
     let held = super::computers::lever_with(api, &id, json!({ "op": "alive-check", "ms": hold.as_millis() as u64, "freeze": true }))?;
     let before = view()["generation"].as_u64().unwrap_or(0);
     b.eval(page, RESTART_STEPS)?;
-    b.eval(page, &format!("(window.__restartFails = false, {RESTART_ROW}.querySelector('button[data-action=restart]').click(), true)"))?;
+    b.eval(page, &format!("(window.__restartFails = false, {RESTART_ROW}.querySelector('button[data-action=restart]').click(), window.__restartAt = Date.now(), true)"))?;
     let starting = b.until(
         page,
         &format!("{RESTART_ROW}?.querySelector('.restart-status')?.textContent === 'Starting…' && document.querySelector('#settings-page .restart-status')?.textContent === 'Starting…' && !document.querySelector('#settings-page [data-action=restart-ask]') && document.getElementById('settings-page').innerText.includes('Starting')"),
@@ -4110,8 +4110,9 @@ fn update_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
         unread && again,
         json!({ "reads": b.eval(page, "window.__restartReads")?, "band": b.eval(page, "document.getElementById('computer-notices').innerText")? }),
     );
-    // the page's clock moved on past the 30 s, its start still held
-    b.eval(page, "(() => { const now = Date.now; Date.now = () => now() + 30_000; window.__restoreNow = () => { Date.now = now; }; return true; })()")?;
+    // the page's clock held at 30 s from the press, its start still held:
+    // a line that came any later would never show
+    b.eval(page, "(() => { const now = Date.now; Date.now = () => window.__restartAt + 30_000; window.__restoreNow = () => { Date.now = now; }; return true; })()")?;
     let slow = b.until(page, &format!("{RESTART_ROW}?.innerText.includes('A big restore can take a few minutes.') && {RESTART_ROW}.querySelector('.restart-status')?.textContent === 'Starting…'"), hold);
     let _ = b.screenshot(page, &shots.join("computer-restart-slow.png"));
     b.eval(page, "(window.__restoreNow(), true)")?;
