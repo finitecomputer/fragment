@@ -10,3 +10,9 @@ license = "MIT"
 
 [profile.release]
 strip = true
+
+# The fake OpenID provider makes an RSA key as it starts
+# (crates/fakes/src/oidc.rs), which unoptimized arithmetic takes seconds
+# over: 37 of the host tests' 122 seconds in CI were the door's nine tests.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3

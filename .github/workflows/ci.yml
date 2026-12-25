@@ -1,6 +1,7 @@
 # fragment CI on Linux: `cargo xtask check` (every first-party JavaScript
 # file through `node --check` on the pinned Node, host tests and clippy on
-# host and wasm, warnings denied), and `cargo xtask e2e`: the cell under
+# host and wasm, warnings denied), its parts on three runners at once
+# (`check-part`), and `cargo xtask e2e`: the cell under
 # `wrangler dev` (workerd), with fakes only at the vendor boundaries.
 # The celld e2e on macOS is at tag celld-final.
 #
@@ -19,11 +20,12 @@
 # head.
 #
 # Caches are restored on every run and saved only from master's pushes (a
-# PR reads master's, and so does production's). `check`'s Rust cache is
-# Swatinem/rust-cache's, keyed by the job, rustc, and every Cargo.toml and
-# Cargo.lock, and saved at the job's end with only the dependencies'
+# PR reads master's, and so does production's). `check`'s Rust caches are
+# Swatinem/rust-cache's, one a job of `check-part`, keyed by it, rustc,
+# and every Cargo.toml and Cargo.lock, and saved at the job's end with only
+# the dependencies'
 # builds: a checkout's fresh mtimes rebuild the workspace's own crates
-# anyway. It is given the target directories by name (`cache-targets:
+# anyway. Each is given the target directories by name (`cache-targets:
 # false`), not `target` whole: its cleaning would leave target/tools an
 # empty tree, which xtask would take for the pinned Node. The e2e's builds,
 # our own crates' with them, are actions/cache's, one entry per master
@@ -97,7 +99,7 @@ jobs:
   # Schemas): its `check` fails, and nothing deploys. On production too:
   # its last deploy can hold a step its new commit lost (a hotfix's, lost
   # in a merge back), which no run of master's checked against. `check`
-  # takes about two minutes, beside `proven`; the shards are the 15 to 20.
+  # runs beside `proven`, and is done long before the shards would be.
   proven:
     if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/production') }}
     runs-on: ubuntu-latest
@@ -152,25 +154,48 @@ jobs:
           echo "proven=$proven" >> "$GITHUB_OUTPUT"
           echo "build-run=$build" >> "$GITHUB_OUTPUT"
 
-  # on every run, a proven push's too (`proven`, above, says why)
-  check:
+  # `cargo xtask check`, its parts (xtask/src/main.rs, CHECKS) on a runner
+  # each, or a runner shared by short ones: in turn on one they took 11
+  # minutes, most of it one compiler waiting for another. Every part is in
+  # one job (a host test holds the matrix to CHECKS), and `check` below is
+  # green when every job is. On every run, a proven push's too (`proven`,
+  # above, says why).
+  check-part:
+    name: check (${{ matrix.parts }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { job: tests, parts: tests }
+          - { job: cell, parts: cell }
+          - { job: rest, parts: "source,clippy,engine" }
+    env:
+      # a panic's backtrace keeps its files and lines; the rest of the
+      # debug info, which nothing here reads, was over half of what each
+      # run restored and linked
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
           components: clippy
-      # the debug, test and clippy builds of the two workspaces
+      # the debug, test and clippy builds of the three workspaces, a cache
+      # for each job of what its own parts build
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          key: ${{ matrix.job }}
           workspaces: |
             . -> target
             cell -> target
+            crates/finite-agent -> target
           cache-targets: false
           cache-directories: |
             target/debug
             cell/target
+            crates/finite-agent/target
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
       # the pinned Node `node --check` runs on and the pinned pnpm,
@@ -188,14 +213,29 @@ jobs:
           key: js-cache-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'crates/devstack/src/pnpm_release.rs', 'pnpm-lock.yaml') }}
       # the schema lock master holds, which this tree's keeps step for
       # step (xtask/src/schema_lock.rs): a pull request's base, or what a
-      # push moved on from
+      # push moved on from. Every job has it, as the host tests read it too
       - run: git fetch --no-tags --depth=1 origin "$BASE" && echo "FRAGMENT_SCHEMA_BASE=FETCH_HEAD" >> "$GITHUB_ENV"
         env:
           BASE: ${{ github.event_name == 'push' && github.event.before || github.base_ref || 'master' }}
-      - run: cargo xtask check
+      - run: cargo xtask check --only ${{ matrix.parts }}
       # Also exercise image-input resolution on PRs, without secrets or
       # registry writes. The real image job is master-only.
-      - run: cargo xtask image preview --dry-run --output "$RUNNER_TEMP/preview-image-plan.json"
+      - if: contains(matrix.parts, 'source')
+        run: cargo xtask image preview --dry-run --output "$RUNNER_TEMP/preview-image-plan.json"
+
+  # The check named `check`, which master's deploy needs: green when every
+  # job of `check-part` is. It runs whatever they came to, unless the run
+  # was cancelled: one that failed or skipped makes it red, never skipped.
+  check:
+    needs: check-part
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          PARTS: ${{ needs.check-part.result }}
+        run: |
+          test "$PARTS" = success || { echo "the check's parts did not all pass ($PARTS): their logs say why"; exit 1; }
 
   # The e2e's build, once per run but a pull request's
   # (.github/actions/e2e-build): the cell, the CLI and the suite, and the
