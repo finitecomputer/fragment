@@ -541,12 +541,13 @@ jobs:
   # (xtask/src/deploy.rs, `pinned_only`, says why). Nor does it build the
   # cell: it ships the one `e2e-build` built and the e2e ran (below).
   deploy:
-    needs: [proven, check, e2e-build, e2e, preview-image, cli-version, cli-release]
+    needs: [proven, check, e2e-build, e2e-suite, e2e, preview-image, cli-version, cli-release]
     if: >-
       ${{ !cancelled() && github.event_name == 'push'
       && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/production')
       && needs.check.result == 'success'
       && (needs.e2e-build.result == 'success' || needs.proven.outputs.build-run != '')
+      && (needs.e2e-suite.result == 'success' || needs.e2e-suite.result == 'skipped')
       && (github.ref == 'refs/heads/production' || needs.preview-image.result == 'success')
       && ((needs.proven.result == 'success' && needs.proven.outputs.proven == 'true')
       || needs.e2e.result == 'success') }}
