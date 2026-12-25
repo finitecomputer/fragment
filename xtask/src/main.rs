@@ -1080,15 +1080,18 @@ fn no_built_paths(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// One of check's parts: its name, and what runs it from the repo's root.
+type CheckPart = (&'static str, fn(&Path) -> Result<()>);
+
 /// `cargo xtask check`'s parts, in the order it runs them: none needs what
 /// another leaves, so CI gives each its own runner or shares one between
 /// short ones (ci.yml's `check-part`, which a test below holds to this
 /// list), and `--only` runs those named.
-const CHECKS: [(&str, fn(&Path) -> Result<()>); 5] = [("source", check_source), ("tests", check_tests), ("clippy", check_clippy), ("engine", check_engine), ("cell", check_cell)];
+const CHECKS: [CheckPart; 5] = [("source", check_source), ("tests", check_tests), ("clippy", check_clippy), ("engine", check_engine), ("cell", check_cell)];
 
 /// The parts `args` ask for: every one, or `--only <part>[,...]`'s. A part
 /// there is none of, or one named twice, is refused before anything runs.
-fn check_parts(args: &[String]) -> Result<Vec<(&'static str, fn(&Path) -> Result<()>)>> {
+fn check_parts(args: &[String]) -> Result<Vec<CheckPart>> {
     let names = || CHECKS.map(|(name, _)| name).join(", ");
     let only: Vec<&str> = match args {
         [] => return Ok(CHECKS.to_vec()),
