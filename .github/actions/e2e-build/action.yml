@@ -47,6 +47,12 @@ runs:
         cache-directories: ~/.cache/worker-build
         cache-on-failure: true
         save-if: ${{ inputs.save == 'true' && inputs.part == 'cell' }}
+    # xtask's debug build is kept twice, once for each part, so without its
+    # debug info: 257 MB each, not 436. After rust-cache, whose keys hold
+    # the job's CARGO_ variables; pr-preview.yml's jobs set it too, or cargo
+    # would build xtask over again there
+    - shell: bash
+      run: echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
     # The part's builds, our own crates' with them: xtask (target/debug),
     # and the cell's wasm32 builds (cell/target) or the CLI and the suite
     # (target/release), as the newest master commit that saved them left

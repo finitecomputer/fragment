@@ -272,6 +272,10 @@ jobs:
           cache-directories: ~/.cache/worker-build
           save-if: false
 
+      # as the build that is restored here was made (.github/actions/e2e-build)
+      - if: steps.guard_build.outputs.proceed == 'true'
+        run: echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
+
       - if: steps.guard_build.outputs.proceed == 'true'
         uses: actions/cache/restore@v4
         with:
@@ -535,6 +539,10 @@ jobs:
             . -> target
           cache-targets: false
           save-if: false
+
+      # as the build that is restored here was made (.github/actions/e2e-build)
+      - if: steps.guard_teardown.outputs.proceed == 'true'
+        run: echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
 
       - if: steps.guard_teardown.outputs.proceed == 'true'
         uses: actions/cache/restore@v4
