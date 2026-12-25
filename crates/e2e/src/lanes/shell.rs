@@ -3639,6 +3639,10 @@ fn phone_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &st
     Ok(())
 }
 
+/// How long `getting_ready_ui`'s start is held, on its computer's clock:
+/// longer than its shots take.
+const START_HELD_MS: i64 = 25_000;
+
 /// A message to their agent while its computer sleeps (FIN-474 P2): the
 /// chat says calmly that the agent is getting ready while its computer
 /// really starts (its owner's pages told as its phase changes), never that
@@ -3653,7 +3657,7 @@ fn getting_ready_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sess
     let id = computers.body["computers"][0]["computer"].as_str().unwrap_or("").to_string();
     std::thread::sleep(super::computers::QUEUE_DRAIN);
     let slept = shell(api, session, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({})), &[])?;
-    let check = super::computers::lever_with(api, &id, json!({ "op": "alive-check", "ms": 25_000, "freeze": true }))?;
+    let check = super::computers::lever_with(api, &id, json!({ "op": "alive-check", "ms": START_HELD_MS, "freeze": true }))?;
     let said = "while you were away, could you check the tomatoes";
     let sent = b.eval_in_frame(page, host, &format!("(() => {{ const t = document.getElementById('text'); if (!t || t.disabled) return false; t.value = {}; t.dispatchEvent(new Event('input', {{ bubbles: true }})); document.getElementById('say').requestSubmit(); return true; }})()", js(said)))?;
     let line = "document.querySelector('.msg.working')?.textContent ?? ''";
@@ -3675,6 +3679,8 @@ fn getting_ready_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sess
             && lines.iter().all(|l| l.as_str().is_some_and(|t| t.ends_with(" is getting ready…") && !t.contains("computer") && !t.contains("sleep"))),
         json!({ "slept": slept.body["phase"], "phase": starting, "lines": lines }),
     );
+    // seen and shot: the rest of the held start passes on its clock
+    super::computers::clock_on(api, &id, START_HELD_MS)?;
     let echoed = format!("[...document.querySelectorAll('.msg.agent:not(.streaming)')].some((m) => m.textContent.includes('echo:') && m.textContent.includes({}))", js(said));
     let answered = s.eventually(std::time::Duration::from_secs(120), || b.eval_in_frame(page, host, &format!("{echoed} && !document.querySelector('.msg.working')")).ok() == Some(Value::Bool(true)));
     for (width, height, mobile, scheme, name) in [(1280, 800, false, "light", "getting-ready-answered-desktop"), (1280, 800, false, "dark", "getting-ready-answered-desktop-dark"), (390, 844, true, "light", "getting-ready-answered-phone"), (390, 844, true, "dark", "getting-ready-answered-phone-dark")] {
@@ -3872,8 +3878,11 @@ fn storage_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &
     let view = || shell(api, session, "GET", &format!("/api/computers/{id}"), None, &[]).map(|r| r.body).unwrap_or(Value::Null);
     let files = [("work/e2e/downloads/talk.mp4", 48), ("work/e2e/browser-profile/cache.bin", 16), ("work/e2e/home/.cache/pip/wheel.whl", 12)];
     let mut posted = Vec::new();
+    let mut said_at = 0;
     for (n, (path, mib)) in files.iter().enumerate() {
-        posted.push(shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": format!("storage-fill-{n}"), "body": { "text": format!("fill-data {path} {mib}") } })), &[])?.status);
+        let r = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": format!("storage-fill-{n}"), "body": { "text": format!("fill-data {path} {mib}") } })), &[])?;
+        said_at = r.body["record"]["at"].as_i64().unwrap_or(i64::MAX).max(said_at);
+        posted.push(r.status);
     }
     let filled = || {
         shell(api, session, "GET", &format!("/api/f/{chat}/channels/chat?limit=1000"), None, &[])
@@ -3886,7 +3895,11 @@ fn storage_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &
             == files.len()
     };
     let made = s.eventually(std::time::Duration::from_secs(60), filled);
-    // its work over, it saves awake, and reads what takes its disk
+    // its work over, it saves awake, a settle after (driven: one it could
+    // not drive is waited out below), and reads what takes its disk
+    if made {
+        super::computers::drive_settle(s, api, &id, said_at)?;
+    }
     let listed = |v: &Value| files.iter().all(|(path, mib)| v["sizes"]["files"].as_array().is_some_and(|l| l.iter().any(|f| f["path"] == *path && f["bytes"].as_u64() == Some(mib * 1024 * 1024))));
     let read = made && s.eventually(std::time::Duration::from_secs(180), || listed(&view()));
     let sizes = view()["sizes"].clone();
@@ -4070,7 +4083,7 @@ fn update_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
     let held = super::computers::lever_with(api, &id, json!({ "op": "alive-check", "ms": hold.as_millis() as u64, "freeze": true }))?;
     let before = view()["generation"].as_u64().unwrap_or(0);
     b.eval(page, RESTART_STEPS)?;
-    b.eval(page, &format!("(window.__restartFails = false, {RESTART_ROW}.querySelector('button[data-action=restart]').click(), true)"))?;
+    b.eval(page, &format!("(window.__restartFails = false, {RESTART_ROW}.querySelector('button[data-action=restart]').click(), window.__restartAt = Date.now(), true)"))?;
     let starting = b.until(
         page,
         &format!("{RESTART_ROW}?.querySelector('.restart-status')?.textContent === 'Starting…' && document.querySelector('#settings-page .restart-status')?.textContent === 'Starting…' && !document.querySelector('#settings-page [data-action=restart-ask]') && document.getElementById('settings-page').innerText.includes('Starting')"),
@@ -4097,8 +4110,12 @@ fn update_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
         unread && again,
         json!({ "reads": b.eval(page, "window.__restartReads")?, "band": b.eval(page, "document.getElementById('computer-notices').innerText")? }),
     );
-    let slow = b.until(page, &format!("{RESTART_ROW}?.innerText.includes('A big restore can take a few minutes.')"), hold);
+    // the page's clock held at 30 s from the press, its start still held:
+    // a line that came any later would never show
+    b.eval(page, "(() => { const now = Date.now; Date.now = () => window.__restartAt + 30_000; window.__restoreNow = () => { Date.now = now; }; return true; })()")?;
+    let slow = b.until(page, &format!("{RESTART_ROW}?.innerText.includes('A big restore can take a few minutes.') && {RESTART_ROW}.querySelector('.restart-status')?.textContent === 'Starting…'"), hold);
     let _ = b.screenshot(page, &shots.join("computer-restart-slow.png"));
+    b.eval(page, "(window.__restoreNow(), true)")?;
     let steps = b.eval(page, "window.__restartSaid")?;
     let said: Vec<String> = strings(&steps);
     let known = said.iter().all(|t| ["Restarting…", "Saving…", "Starting…", "Starting again…"].contains(&t.as_str()));
@@ -4111,6 +4128,8 @@ fn update_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
         held.status == 200 && starting && slow && known && ordered && state_said && said.iter().any(|t| t == "Starting…"),
         json!({ "steps": said, "states": states, "band": b.eval(page, "document.getElementById('computer-notices').innerText")? }),
     );
+    // seen and shot: the rest of the hold passes on the computer's clock
+    super::computers::clock_on(api, &id, hold.as_millis() as i64)?;
     let restarted = s.eventually(hold + std::time::Duration::from_secs(90), || {
         let v = view();
         v["phase"] == "awake" && v["version"] == latest.as_str() && v["generation"].as_u64().is_some_and(|g| g > before)
@@ -11297,11 +11316,16 @@ fn diagnose_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: 
         b.viewport(page, 1280, 900, false)
     };
     shoot(b, "off")?;
-    let asked = crate::api::now_ms();
+    // by their computer's own clock, which the checks before moved on
+    let computers = shell(api, session, "GET", "/api/computers", None, &[])?;
+    let id = computers.body["computers"][0]["computer"].as_str().unwrap_or("");
+    let now = || -> Result<i64> { super::computers::clock_of(api, id)?["now"].as_i64().context("its clock") };
+    let asked = now()?;
     b.eval(page, &press)?;
     let on = b.until(page, &says(true), wait);
     let set = until();
-    let day = set.as_i64().is_some_and(|u| u >= asked + 24 * 3_600_000 - 5_000 && u <= crate::api::now_ms() + 24 * 3_600_000);
+    let day_most = now()? + 24 * 3_600_000;
+    let day = set.as_i64().is_some_and(|u| u >= asked + 24 * 3_600_000 - 5_000 && u <= day_most);
     shoot(b, "on")?;
     let shown = b.eval(page, &format!("{rows}.map((r) => r.innerText)"))?;
     b.eval(page, &press)?;
