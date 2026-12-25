@@ -251,6 +251,17 @@ jobs:
           compression-level: 0
           retention-days: 30
           if-no-files-found: error
+      # the stub's layers as this run built them, for its shards, which would
+      # else each build again what its tree changed: only master's pushes
+      # write the Actions cache. A week, as they are 30 times the build's
+      # size and a shard run again without them only takes longer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: e2e-stub-layers
+          path: ${{ runner.temp }}/stub-layers
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
 
   e2e-shard:
     name: e2e shard ${{ matrix.shard }}/5
@@ -299,30 +310,21 @@ jobs:
         with:
           path: target/cache
           key: js-cache-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'crates/devstack/src/pnpm_release.rs', 'pnpm-lock.yaml') }}
-      # the builder the computer images build in, and the Actions runtime
-      # its cache needs, handed to the images' step alone, as the build's
-      # are (.github/actions/e2e-build says why each)
+      # the builder the computer images build in (.github/actions/e2e-build
+      # says why), and the images the shard's node builds as it boots, built
+      # ahead from the stub's layers `e2e-build` made; none for a shard whose
+      # sections make no computer
       - id: buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - id: runtime
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      - uses: actions/download-artifact@v4
+        continue-on-error: true # gone after a week: BuildKit says so and builds them
         with:
-          script: |
-            if (process.env.ACTIONS_RUNTIME_TOKEN) core.setSecret(process.env.ACTIONS_RUNTIME_TOKEN);
-            for (const name of ['ACTIONS_RUNTIME_TOKEN', 'ACTIONS_RESULTS_URL', 'ACTIONS_CACHE_URL', 'ACTIONS_CACHE_SERVICE_V2']) {
-              core.setOutput(name, process.env[name] ?? '');
-            }
-      # the images the shard's node builds as it boots, built ahead from the
-      # stub's layers `e2e-build` wrote to the Actions cache (read only
-      # here); none for a shard whose sections make no computer
+          name: e2e-stub-layers
+          path: ${{ runner.temp }}/stub-layers
       - run: target/debug/xtask e2e --images-only --shard ${{ matrix.shard }}/5
         env:
           BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
-          FRAGMENT_IMAGE_CACHE: type=gha,scope=e2e-stub
-          ACTIONS_RUNTIME_TOKEN: ${{ steps.runtime.outputs.ACTIONS_RUNTIME_TOKEN }}
-          ACTIONS_RESULTS_URL: ${{ steps.runtime.outputs.ACTIONS_RESULTS_URL }}
-          ACTIONS_CACHE_URL: ${{ steps.runtime.outputs.ACTIONS_CACHE_URL }}
-          ACTIONS_CACHE_SERVICE_V2: ${{ steps.runtime.outputs.ACTIONS_CACHE_SERVICE_V2 }}
+          FRAGMENT_IMAGE_CACHE: type=local,src=${{ runner.temp }}/stub-layers
       # one shard's sections on a fresh node; the run's scratch (each node
       # boot's log, the lanes' screenshots) is kept when a check fails, and
       # uploaded below
