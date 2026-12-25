@@ -51,9 +51,10 @@
 //!                    --except <section>[,...], or --shard <k>/<n> (the table's, as CI
 //!                    splits it); --rehearse keeps the hosted lane's rules on the
 //!                    local node). The build builds the computer images ahead of
-//!                    the node beside the Rust. CI splits it in two steps, so the
-//!                    cache saves between them: --build-only (builds, runs
-//!                    nothing), then --no-build (runs what the build left)
+//!                    the node beside the Rust. --build-only builds and runs
+//!                    nothing; --no-build runs what a build left. CI builds in two
+//!                    jobs: the cell (`xtask build`) and --suite-only (the CLI, the
+//!                    suite and the images, no cell)
 //!   e2e --hosted --config <file> --branch <name> [--only … | --except …]
 //!       [--dry-run | --sweep] [--max-paid-calls <n>] [--operator-key-file <file>]
 //!       [--upgrade-from <image>]
@@ -865,21 +866,23 @@ fn e2e(args: &[String]) -> Result<()> {
         }
         return run(Command::new(devstack::repo_root().join(E2E_BIN)).args(suite_args));
     }
-    // CI's split (ci.yml): `--build-only` builds once, in a job of its own
-    // (and the cache is saved after it, so a red run still saves); each
-    // shard's runner, given what it built, builds the images its node runs
-    // ahead (`--images-only`, from the Actions cache), then `--no-build`
-    // runs the shard. Given the run's selection (`selection_only`), the
-    // first two build the images that run's node builds; given none, a
-    // whole run's
-    const STEPS: [&str; 3] = ["--build-only", "--images-only", "--no-build"];
+    // CI's split (ci.yml): the cell is built once, in a job of its own
+    // (`cargo xtask build`), and all else, `--suite-only`, in another
+    // beside it (their caches are saved after them, so a red run still
+    // saves); each shard's runner, given what both built, builds the images
+    // its node runs ahead (`--images-only`, from the layers it kept), then
+    // `--no-build` runs the shard. `--build-only` is the two builds at once,
+    // for one machine. Given the run's selection (`selection_only`), the
+    // steps that build images build those that run's node builds; given
+    // none, a whole run's
+    const STEPS: [&str; 4] = ["--build-only", "--suite-only", "--images-only", "--no-build"];
     let steps: Vec<&String> = args.iter().filter(|a| STEPS.contains(&a.as_str())).collect();
     if steps.len() > 1 {
         bail!("{} are steps of one run, one at a time", STEPS.join(", "));
     }
     let step = steps.first().map(|s| s.as_str());
     let suite_args: Vec<&String> = args.iter().filter(|a| !STEPS.contains(&a.as_str())).collect();
-    if matches!(step, Some("--build-only" | "--images-only")) && !selection_only(&suite_args) {
+    if matches!(step, Some("--build-only" | "--suite-only" | "--images-only")) && !selection_only(&suite_args) {
         bail!("{} takes a run's selection alone (--only, --except, --shard and their values), the images its node builds", step.unwrap_or_default());
     }
     if step == Some("--images-only") {
@@ -888,6 +891,9 @@ fn e2e(args: &[String]) -> Result<()> {
     // the pinned Node and node_modules, before the build; the suite finds
     // them in place
     devstack::Tools::locate()?;
+    if step == Some("--suite-only") {
+        return build_beside_cell(&suite_args);
+    }
     if step != Some("--no-build") {
         build_e2e(&suite_args)?;
     }
@@ -916,26 +922,33 @@ fn selection_only(args: &[&String]) -> bool {
     }
 }
 
-/// What the e2e runs: the cell, the CLI (the e2e drives it too) and the
-/// suite beside it, and the images the node's boot builds, built ahead
-/// beside the cell so its build finds every layer cached: those of the
-/// container classes the run's node runs, as the suite plans them for the
-/// run's `selection` (`--containers`: a run whose sections use no computer
-/// builds none).
+/// What the e2e runs: the cell, and beside it all else
+/// (`build_beside_cell`).
 fn build_e2e(selection: &[&String]) -> Result<()> {
     let t0 = std::time::Instant::now();
-    // the suite first, which plans the images, then the CLI beside them
-    // (the two cargo builds share one target, so one at a time)
     let built = std::thread::scope(|s| {
         let cell = s.spawn(build::cell);
-        let rest = build_suite().and_then(|()| {
-            let images = s.spawn(|| build_images(selection));
-            build_cli().and(images.join().expect("the images' build does not panic"))
-        });
+        let rest = build_beside_cell(selection);
         cell.join().expect("the cell's build does not panic").and(rest)
     });
     println!("built the cell, the CLI, the suite and the images in {:.1?}", t0.elapsed());
     built
+}
+
+/// What the e2e runs beside the cell: the CLI (the e2e drives it too), the
+/// suite, and the images the node's boot builds, built ahead so its build
+/// finds every layer cached: those of the container classes the run's node
+/// runs, as the suite plans them for the run's `selection` (`--containers`:
+/// a run whose sections use no computer builds none).
+fn build_beside_cell(selection: &[&String]) -> Result<()> {
+    // the suite first, which plans the images, then the CLI beside them
+    // (the two cargo builds share one target, so one at a time)
+    build_suite()?;
+    std::thread::scope(|s| {
+        let images = s.spawn(|| build_images(selection));
+        let cli = build_cli();
+        cli.and(images.join().expect("the images' build does not panic"))
+    })
 }
 
 /// The images the run's node builds as it boots, built ahead: those of the
