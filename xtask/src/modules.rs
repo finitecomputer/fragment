@@ -95,19 +95,34 @@ pub fn tools_fetched(cell: &Path) -> Result<bool> {
     let lock = std::fs::read_to_string(cell.join("Cargo.lock")).context("read cell/Cargo.lock")?;
     let bindgen = locked_version(&lock, "wasm-bindgen").context("cell/Cargo.lock names no wasm-bindgen")?;
     let cache = worker_build_cache(std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from), std::env::var_os("HOME").map(PathBuf::from), cfg!(target_os = "macos"));
-    Ok(cache.is_some_and(|dir| holds_tools(&dir, &bindgen)))
+    let machine = tools_machine(std::env::consts::OS, std::env::consts::ARCH);
+    Ok(cache.zip(machine).is_some_and(|(dir, machine)| holds_tools(&dir, &machine, &bindgen)))
+}
+
+/// What each tool's directory calls this machine (worker-build 0.8.5's
+/// src/binary.rs, `target`): wasm-bindgen's, wasm-opt's and esbuild's. None
+/// for a machine no release is built on, whose cell then builds first.
+fn tools_machine(os: &str, arch: &str) -> Option<[&'static str; 3]> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some(["x86_64-unknown-linux-musl", "x86_64-linux", "linux-x64"]),
+        ("linux", "aarch64") => Some(["aarch64-unknown-linux-musl", "aarch64-linux", "linux-arm64"]),
+        ("macos", "aarch64") => Some(["aarch64-apple-darwin", "arm64-macos", "darwin-arm64"]),
+        ("macos", "x86_64") => Some(["x86_64-apple-darwin", "x86_64-macos", "darwin-x64"]),
+        _ => None,
+    }
 }
 
 /// `tools_fetched` of the cache at `dir`, for the lockfile's `bindgen`.
-/// Each tool's directory is `<name>-<this machine>-<version>`.
-fn holds_tools(dir: &Path, bindgen: &str) -> bool {
-    let entries: Vec<PathBuf> = std::fs::read_dir(dir).map(|d| d.filter_map(|e| Some(e.ok()?.path())).collect()).unwrap_or_default();
-    [("wasm-bindgen", bindgen, "wasm-bindgen"), ("wasm-opt", WASM_OPT_VERSION, "bin/wasm-opt"), ("esbuild", ESBUILD_VERSION, "bin/esbuild")].iter().all(|(name, version, binary)| {
-        entries.iter().any(|tool| {
-            let named = tool.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            named.starts_with(&format!("{name}-")) && named.ends_with(&format!("-{version}")) && tool.join(binary).is_file()
-        })
-    })
+/// Each tool's directory is `<name>-<machine>-<version>`; another machine's
+/// (an Intel worker-build's, on a Mac that now runs its own) is no use here.
+fn holds_tools(dir: &Path, [bindgen_on, wasm_opt_on, esbuild_on]: &[&str; 3], bindgen: &str) -> bool {
+    [
+        format!("wasm-bindgen-{bindgen_on}-{bindgen}/wasm-bindgen"),
+        format!("wasm-opt-{wasm_opt_on}-{WASM_OPT_VERSION}/bin/wasm-opt"),
+        format!("esbuild-{esbuild_on}-{ESBUILD_VERSION}/bin/esbuild"),
+    ]
+    .iter()
+    .all(|tool| dir.join(tool).is_file())
 }
 
 /// worker-build 0.8.5's cache (its src/binary.rs: `dirs_next::cache_dir()`,
@@ -185,15 +200,20 @@ mod tests {
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             std::fs::write(at, "").unwrap();
         };
-        assert!(!holds_tools(&dir, "0.2.128"), "no cache yet");
+        let linux = tools_machine("linux", "x86_64").unwrap();
+        assert!(!holds_tools(&dir, &linux, "0.2.128"), "no cache yet");
         put("wasm-bindgen-x86_64-unknown-linux-musl-0.2.128", "wasm-bindgen");
         put(&format!("esbuild-linux-x64-{ESBUILD_VERSION}"), "bin/esbuild");
-        assert!(!holds_tools(&dir, "0.2.128"), "as a dev build leaves it: no wasm-opt");
+        assert!(!holds_tools(&dir, &linux, "0.2.128"), "as a dev build leaves it: no wasm-opt");
         std::fs::create_dir_all(dir.join(format!("wasm-opt-x86_64-linux-{WASM_OPT_VERSION}"))).unwrap();
-        assert!(!holds_tools(&dir, "0.2.128"), "its directory alone");
+        assert!(!holds_tools(&dir, &linux, "0.2.128"), "its directory alone");
         put(&format!("wasm-opt-x86_64-linux-{WASM_OPT_VERSION}"), "bin/wasm-opt");
-        assert!(holds_tools(&dir, "0.2.128"));
-        assert!(!holds_tools(&dir, "0.2.129"), "another wasm-bindgen");
+        assert!(holds_tools(&dir, &linux, "0.2.128"));
+        assert!(!holds_tools(&dir, &linux, "0.2.129"), "another wasm-bindgen");
+        for (os, arch) in [("linux", "aarch64"), ("macos", "aarch64"), ("macos", "x86_64")] {
+            assert!(!holds_tools(&dir, &tools_machine(os, arch).unwrap(), "0.2.128"), "another machine's tools: {os} {arch}");
+        }
+        assert_eq!(tools_machine("windows", "x86_64"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
