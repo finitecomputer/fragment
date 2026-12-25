@@ -870,7 +870,7 @@ fn e2e(args: &[String]) -> Result<()> {
     // (`cargo xtask build`), and all else, `--suite-only`, in another
     // beside it (their caches are saved after them, so a red run still
     // saves); each shard's runner, given what both built, builds the images
-    // its node runs ahead (`--images-only`, from the Actions cache), then
+    // its node runs ahead (`--images-only`, from the layers it kept), then
     // `--no-build` runs the shard. `--build-only` is the two builds at once,
     // for one machine. Given the run's selection (`selection_only`), the
     // steps that build images build those that run's node builds; given
