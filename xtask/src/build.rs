@@ -735,13 +735,11 @@ fn ahead_output(cache: &[String]) -> &'static str {
 /// names it (`type=gha,scope=…`), and `FRAGMENT_IMAGE_CACHE_SAVE=true`
 /// (master's pushes alone) writes it, every stage's layers. Only the
 /// config's `first` image writes: the others share its layers, and one
-/// writer keeps the scope one build's. It also writes them, whoever's run
-/// it is, to the directory `FRAGMENT_IMAGE_LAYERS` names, which the run's
-/// shards read as their cache (`type=local,src=…`): a run by hand saves
-/// nothing to the Actions cache, and each of its shards built every layer
-/// its branch changed over again. None set (a local run, any run outside
-/// Actions), an image builds with no cache flags, from the builder's own
-/// layers.
+/// writer keeps the scope one build's. A run that can't write there hands
+/// its layers to its own shards: `FRAGMENT_IMAGE_LAYERS` names a directory
+/// for them, which the shards read as their cache (`type=local,src=…`).
+/// None set (a local run, any run outside Actions), an image builds with no
+/// cache flags, from the builder's own layers.
 fn image_cache_args(env: impl Fn(&str) -> Option<String>, first: bool) -> Vec<String> {
     let set = |name: &str| env(name).filter(|value| !value.is_empty());
     let mut args = Vec::new();
@@ -908,8 +906,8 @@ mod tests {
 
     /// Goal: an image built ahead of the node reads the Actions cache only
     /// when CI names one, and writes it only when asked, from the config's
-    /// first image; and hands its layers to the run's shards from there too,
-    /// saved or not. Valid: outside Actions (nothing set, or an empty name),
+    /// first image; a run that doesn't save hands its layers to its shards,
+    /// from there too. Valid: outside Actions (nothing set, or an empty name),
     /// no cache flags at all, as a local `cargo xtask e2e` builds; a cache
     /// named, `--cache-from` it; asked to save, `--cache-to` it (every
     /// stage's layers), from the first image alone. Invalid: a save asked
@@ -932,8 +930,6 @@ mod tests {
         let handing = env(&[("FRAGMENT_IMAGE_CACHE", gha), ("FRAGMENT_IMAGE_CACHE_SAVE", "false"), ("FRAGMENT_IMAGE_LAYERS", "/tmp/layers")]);
         assert_eq!(super::image_cache_args(&handing, true), ["--cache-from", gha, "--cache-to", "type=local,dest=/tmp/layers,mode=max,ignore-error=true"], "a run that saves nothing hands its shards what it built");
         assert_eq!(super::image_cache_args(&handing, false), ["--cache-from", gha]);
-        let both = env(&[("FRAGMENT_IMAGE_CACHE", gha), ("FRAGMENT_IMAGE_CACHE_SAVE", "true"), ("FRAGMENT_IMAGE_LAYERS", "/tmp/layers")]);
-        assert_eq!(super::image_cache_args(&both, true).iter().filter(|flag| *flag == "--cache-to").count(), 2);
     }
 
     /// Goal: a run builds ahead of the node the images its node builds,

@@ -868,7 +868,7 @@ fn e2e(args: &[String]) -> Result<()> {
     // CI's split (ci.yml): `--build-only` builds once, in a job of its own
     // (and the cache is saved after it, so a red run still saves); each
     // shard's runner, given what it built, builds the images its node runs
-    // ahead (`--images-only`, from the build's layers), then `--no-build`
+    // ahead (`--images-only`, from the layers it kept), then `--no-build`
     // runs the shard. Given the run's selection (`selection_only`), the
     // first two build the images that run's node builds; given none, a
     // whole run's
