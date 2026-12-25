@@ -227,6 +227,7 @@ jobs:
       - uses: ./.github/actions/e2e-build
         with:
           save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+          layers: ${{ needs.proven.outputs.proven != 'true' && format('{0}/stub-layers', runner.temp) || '' }}
           worker-build-version: ${{ env.WORKER_BUILD_VERSION }}
       # what a shard runs, and what the deploy ships: xtask (its debug
       # info stripped: most of its 200 MB), the CLI, the suite and the
@@ -253,15 +254,17 @@ jobs:
           if-no-files-found: error
       # the stub's layers as this run built them, for its shards, which would
       # else each build again what its tree changed: only master's pushes
-      # write the Actions cache. A week, as they are 30 times the build's
-      # size and a shard run again without them only takes longer
-      - uses: actions/upload-artifact@v4
+      # write the Actions cache. A shard without them only takes longer, so
+      # no failure here holds a deploy back, and a week is long enough. None
+      # when a run proved this tree: no shard runs
+      - if: needs.proven.outputs.proven != 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
         with:
           name: e2e-stub-layers
           path: ${{ runner.temp }}/stub-layers
           compression-level: 0
           retention-days: 7
-          if-no-files-found: error
 
   e2e-shard:
     name: e2e shard ${{ matrix.shard }}/5
@@ -316,15 +319,16 @@ jobs:
       # sections make no computer
       - id: buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: actions/download-artifact@v4
-        continue-on-error: true # gone after a week: BuildKit says so and builds them
+      - id: layers
+        uses: actions/download-artifact@v4
+        continue-on-error: true # gone, or cut short: the images build without them
         with:
           name: e2e-stub-layers
           path: ${{ runner.temp }}/stub-layers
       - run: target/debug/xtask e2e --images-only --shard ${{ matrix.shard }}/5
         env:
           BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
-          FRAGMENT_IMAGE_CACHE: type=local,src=${{ runner.temp }}/stub-layers
+          FRAGMENT_IMAGE_CACHE: ${{ steps.layers.outcome == 'success' && format('type=local,src={0}/stub-layers', runner.temp) || '' }}
       # one shard's sections on a fresh node; the run's scratch (each node
       # boot's log, the lanes' screenshots) is kept when a check fails, and
       # uploaded below

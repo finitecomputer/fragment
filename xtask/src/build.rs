@@ -752,7 +752,7 @@ fn image_cache_args(env: impl Fn(&str) -> Option<String>, first: bool) -> Vec<St
         }
     }
     if let Some(dir) = set("FRAGMENT_IMAGE_LAYERS").filter(|_| first) {
-        args.extend(["--cache-to".to_string(), format!("type=local,dest={dir},mode=max")]);
+        args.extend(["--cache-to".to_string(), format!("type=local,dest={dir},mode=max,ignore-error=true")]);
     }
     args
 }
@@ -930,7 +930,7 @@ mod tests {
         assert_eq!(super::image_cache_args(&saving, true), ["--cache-from", gha, "--cache-to", "type=gha,scope=e2e-stub,mode=max,ignore-error=true"]);
         assert_eq!(super::image_cache_args(&saving, false), ["--cache-from", gha], "only the first image writes");
         let handing = env(&[("FRAGMENT_IMAGE_CACHE", gha), ("FRAGMENT_IMAGE_CACHE_SAVE", "false"), ("FRAGMENT_IMAGE_LAYERS", "/tmp/layers")]);
-        assert_eq!(super::image_cache_args(&handing, true), ["--cache-from", gha, "--cache-to", "type=local,dest=/tmp/layers,mode=max"], "a run that saves nothing hands its shards what it built");
+        assert_eq!(super::image_cache_args(&handing, true), ["--cache-from", gha, "--cache-to", "type=local,dest=/tmp/layers,mode=max,ignore-error=true"], "a run that saves nothing hands its shards what it built");
         assert_eq!(super::image_cache_args(&handing, false), ["--cache-from", gha]);
         let both = env(&[("FRAGMENT_IMAGE_CACHE", gha), ("FRAGMENT_IMAGE_CACHE_SAVE", "true"), ("FRAGMENT_IMAGE_LAYERS", "/tmp/layers")]);
         assert_eq!(super::image_cache_args(&both, true).iter().filter(|flag| *flag == "--cache-to").count(), 2);

@@ -12,6 +12,10 @@ inputs:
   save:
     description: "'true' to save this commit's builds, the tools and the stub's layers (master's pushes only: a branch's caches are its own)"
     required: true
+  layers:
+    description: a directory for the stub's layers as this run built them, for its shards; empty when none will run
+    required: false
+    default: ''
   worker-build-version:
     description: worker-build's version (xtask/src/build.rs, WORKER_BUILD_VERSION)
     required: true
@@ -123,7 +127,7 @@ runs:
     # fetched in seconds, not compiled (about 100 s alone, 250 beside the
     # Rust); its CLI stage likewise until the CLI or a crate it builds from
     # changes. Saved when asked, every stage's layers (mode=max), and put
-    # in `$RUNNER_TEMP/stub-layers` always, for the run's shards.
+    # in the directory `layers` names, for the run's shards.
     # A Wasm over its budget is a warning on the run's page here, and the
     # build goes on, so a size overage never holds a fix back from preview
     # or production; a developer's build refuses it (xtask/src/build.rs,
@@ -134,7 +138,7 @@ runs:
         BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
         FRAGMENT_IMAGE_CACHE: type=gha,scope=e2e-stub
         FRAGMENT_IMAGE_CACHE_SAVE: ${{ inputs.save }}
-        FRAGMENT_IMAGE_LAYERS: ${{ runner.temp }}/stub-layers
+        FRAGMENT_IMAGE_LAYERS: ${{ inputs.layers }}
         ACTIONS_RUNTIME_TOKEN: ${{ steps.runtime.outputs.ACTIONS_RUNTIME_TOKEN }}
         ACTIONS_RESULTS_URL: ${{ steps.runtime.outputs.ACTIONS_RESULTS_URL }}
         ACTIONS_CACHE_URL: ${{ steps.runtime.outputs.ACTIONS_CACHE_URL }}
