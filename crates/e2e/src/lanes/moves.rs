@@ -867,19 +867,24 @@ fn box_mover(s: &mut Suite, api: &Api, run: &str) -> Result<()> {
     let (jo_now, kim_now) = (offers(&jo)?, offers(&kim)?);
     let restarted = work()?;
     let (_, again) = mover.push_roster()?;
-    let (kim_agent, kim_yes) = yes(&kim, &x(2))?;
+    let (kim_agent, _) = yes(&kim, &x(2))?;
+    let kim_stage = platform.mailbox()?.into_iter().find(|c| c.old == x(2)).and_then(|c| c.stage).unwrap_or_default();
     let kims = work()?;
+    let kim_opens = api.signed(&kim_agent, "POST", &format!("/api/migrations/stages/{kim_stage}/open"), None)?;
+    let checks = [
+        !taken.replay,
+        said(&to_kim, 2) == "offered: its person has the offer.",
+        !jo_now.iter().any(|(o, _)| o == &x(2)),
+        kim_now.contains(&(x(2), "open".to_string())),
+        restarted.iter().any(|w| w.starts_with(&format!("{} (restart): offered again", x(2)))),
+        again == to_kim,
+        kims.iter().any(|w| w == &format!("{} (stop_and_stage): staged", x(2))),
+        kim_opens.status == 200,
+    ];
     s.ok(
         "IT give a row whose Yes is not importing yet to another address: the box follows the list, offering it to that address's person (the Yes given back, the box mover told the old agent is Finite's to start), the Yes-sayer no longer offered it; the same list again changes nothing; the new person's Yes is staged",
-        !taken.replay
-            && said(&to_kim, 2) == "offered: its person has the offer."
-            && !jo_now.iter().any(|(o, _)| o == &x(2))
-            && kim_now.contains(&(x(2), "open".to_string()))
-            && restarted.iter().any(|w| w.starts_with(&format!("{} (restart): offered again", x(2))))
-            && again == to_kim
-            && kims.iter().any(|w| w == &format!("{} (stop_and_stage): staged", x(2)))
-            && api.signed(&kim_agent, "POST", &format!("/api/migrations/stages/{}.p1.{}/open", x(2), kim_yes["attempt"]), None)?.status == 200,
-        format!("{} | {jo_now:?} {kim_now:?} {restarted:?} {kims:?}", said(&to_kim, 2)),
+        checks.iter().all(|c| *c),
+        format!("{checks:?} {} | {jo_now:?} {kim_now:?} {restarted:?} {kims:?} | {} | {} {kim_opens}", said(&to_kim, 2), to_kim.iter().map(ToString::to_string).collect::<Vec<_>>().join(" | "), again.iter().map(ToString::to_string).collect::<Vec<_>>().join(" | ")),
     );
 
     // ---- one whose files are in an agent already: kept, and IT are told
@@ -937,7 +942,9 @@ fn box_mover(s: &mut Suite, api: &Api, run: &str) -> Result<()> {
 
     // ---- an email passed to someone else: a Yes stays its person's, told
     let fay_was = email(&fay);
-    s.workos.set_email(&s.workos.user(&fay_was).id, &format!("{run}-fay.box.renamed@e2e.test"));
+    let fay_now = format!("{run}-fay.box.renamed@e2e.test");
+    s.workos.set_email(&s.workos.user(&fay_was).id, &fay_now);
+    api.sign_in(&fay_now)?;
     let gus = crate::Keys::generate();
     let session = api.sign_in(&fay_was)?;
     anyhow::ensure!(api.approve(&session, &gus)?.status == 200, "gus signs in with fay's old address");
