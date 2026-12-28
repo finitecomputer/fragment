@@ -370,15 +370,20 @@ priv fn draw_main(s: State, mut v: ui.View<Msg>) {
             v.text("h", "OPERATIONS · ${d.ops.len()}", head)
             for i in 0..d.ops.len() {
                 let op = d.ops[i].clone()
-                v.row("o$i", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    v.text("n", op.name, mono)
-                    ui.kit.badge(mut v, "k", op.kind, tone_of(op.kind), k)
-                    v.space()
-                    v.text("r", who(s.client, op.role), muted)
-                }
-                // what it answers, as its declared output says (none said: nothing shown)
+                // what it answers, as its declared output says (none said: nothing
+                // shown), tucked under its operation so it reads as that one's
                 let said = stranger.flow.shape(op.output)
-                if !said.is_empty() { v.text("a$i", "answers $said", muted) }
+                v.col("o$i", ui.Box { gap: 2.0 }) { mut v =>
+                    v.row("op", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.text("n", op.name, mono)
+                        ui.kit.badge(mut v, "k", op.kind, tone_of(op.kind), k)
+                        v.space()
+                        v.text("r", who(s.client, op.role), muted)
+                    }
+                    if !said.is_empty() {
+                        v.col("a", ui.Box { pad: ui.Insets { left: 16.0 } }) { mut v => v.text("t", "answers $said", muted) }
+                    }
+                }
             }
             v.text("ch", "Channels: ${std.text.join(stranger.flow.readable(s.client, d), ", ")} · ${count(s.records, "record")}", muted)
         }
