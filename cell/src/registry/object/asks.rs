@@ -3,6 +3,7 @@
 //! (FIN-983, decision 72).
 
 use crate::registry::asks::*;
+use fragment_core::owner::Owner;
 use fragment_core::registry::asks::{self as rules, Full};
 use fragment_core::{mail, npub, registry::said};
 use fragment_proto::notice::Notice;
@@ -51,23 +52,35 @@ impl RegistryCell {
 
     /// `/asks/ask`: the request kept against its owner, who is told (their
     /// pages, and a mail while their day allows), unless one is kept
-    /// already (asked again, or dismissed a while ago: nothing told). Every
-    /// check comes before any write.
+    /// already (asked again, or dismissed a while ago: nothing told). An
+    /// org's app's is kept against the org, and its admins, who answer for
+    /// it, are told (FIN-222). Every check comes before any write.
     async fn ask_access(&self, b: AskAccess) -> CellResult<Asked> {
-        if !fragment_proto::valid_fragment_name(&b.fragment) || !npub::is_identity(&b.life) || !npub::is_identity(&b.owner) || b.title.chars().count() > limits::TITLE_MAX_CHARS {
-            return Err(CellError::invalid("a request names a fragment, its life, its owner's identity, and its title"));
+        let org = match Owner::parse(&b.owner) {
+            Some(Owner::Org(org)) => Some(org),
+            _ => None,
+        };
+        if !fragment_proto::valid_fragment_name(&b.fragment) || !npub::is_identity(&b.life) || !(npub::is_identity(&b.owner) || org.is_some()) || b.title.chars().count() > limits::TITLE_MAX_CHARS {
+            return Err(CellError::invalid("a request names a fragment, its life, its owner, and its title"));
         }
         let who = self.by(&b.by)?;
         if who.kind != IdentityKind::Person {
             return Err(CellError::new(ErrorCode::Forbidden, "a person asks for access, on the platform's page: an agent asks its owner"));
         }
-        if who.id == b.owner {
-            return Err(CellError::new(ErrorCode::Conflict, format!("{} is yours", b.fragment)));
-        }
-        let owner = self.stored_identity(&b.owner, "a fragment's owner")?;
-        if owner.kind != IdentityKind::Person {
-            return Err(CellError::host(format!("{} names {} its owner, who is no person", b.fragment, b.owner)));
-        }
+        let owner = match &org {
+            Some(org) if self.apps_admin_of(&who.id)?.as_ref() == Some(org) => {
+                return Err(CellError::new(ErrorCode::Conflict, format!("{} is your org's: you manage it", b.fragment)));
+            }
+            Some(_) => b.owner.clone(),
+            None if who.id == b.owner => return Err(CellError::new(ErrorCode::Conflict, format!("{} is yours", b.fragment))),
+            None => {
+                let owner = self.stored_identity(&b.owner, "a fragment's owner")?;
+                if owner.kind != IdentityKind::Person {
+                    return Err(CellError::host(format!("{} names {} its owner, who is no person", b.fragment, b.owner)));
+                }
+                owner.id
+            }
+        };
         let email = self.email_of(&who.id)?.ok_or_else(|| CellError::new(ErrorCode::Forbidden, "sign in with an email to ask for access: its owner sees you by it"))?;
         // an invite to it waits on them (sent while their page was open):
         // nothing kept, no one told, and their page shows them the invite
@@ -105,16 +118,18 @@ impl RegistryCell {
                 b.fragment.as_str().into(),
                 who.id.as_str().into(),
                 b.life.as_str().into(),
-                owner.id.as_str().into(),
+                owner.as_str().into(),
                 b.title.as_str().into(),
                 SqlStorageValue::Integer(now),
                 SqlStorageValue::Integer(rules::expires(now)),
             ],
         )?;
         self.exec(rules::COUNT_ASKED, vec![who.id.as_str().into(), today])?;
-        self.mail_owner(&owner.id, &email, &b.title, now).await?;
-        self.tell_person(&owner.id).await;
-        self.tell_owners(earlier).await;
+        // its owner, or each admin of the org that owns it
+        for person in self.speakers(&owner)? {
+            self.mail_owner(&person, &email, &b.title, now).await?;
+        }
+        self.tell_owners(earlier.into_iter().chain([OwnerRow { owner }]).collect()).await;
         Ok(Asked { again: false, email, invited: false })
     }
 
@@ -141,20 +156,24 @@ impl RegistryCell {
         Ok(())
     }
 
-    /// `/asks/dismiss`: its owner's no. It stays, dismissed, a while
-    /// (`ACCESS_ASK_QUIET_S`), and is in their notices no more.
+    /// `/asks/dismiss`: its owner's no (an admin's, for their org's app).
+    /// It stays, dismissed, a while (`ACCESS_ASK_QUIET_S`), and is in
+    /// their notices no more.
     async fn dismiss_ask(&self, b: DismissAsk) -> CellResult<()> {
         let who = self.invitee_by(&b.by, b.acting_for.as_deref())?;
         let now = js::now_ms();
         self.sweep_asks(now)?;
-        let key = || vec![b.fragment.as_str().into(), b.requester.as_str().into(), who.id.as_str().into()];
-        if self.count(rules::WAITS, key())? == 0 {
-            return Err(CellError::new(ErrorCode::NotFound, format!("no request for {} from {} waits on you", b.fragment, b.requester)).because(Reason::Gone));
-        }
+        let key = |owner: &str| vec![b.fragment.as_str().into(), b.requester.as_str().into(), owner.into()];
+        let org = self.apps_admin_of(&who.id)?.map(|o| Owner::Org(o).name());
+        let owner = match org {
+            _ if self.count(rules::WAITS, key(&who.id))? > 0 => who.id.clone(),
+            Some(org) if self.count(rules::WAITS, key(&org))? > 0 => org,
+            _ => return Err(CellError::new(ErrorCode::NotFound, format!("no request for {} from {} waits on you", b.fragment, b.requester)).because(Reason::Gone)),
+        };
         let mut binds = vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(rules::quiet_until(now))];
-        binds.extend(key());
+        binds.extend(key(&owner));
         self.exec(rules::DISMISS, binds)?;
-        self.tell_person(&who.id).await;
+        self.tell_owners(vec![OwnerRow { owner }]).await;
         Ok(())
     }
 
@@ -181,9 +200,10 @@ impl RegistryCell {
         Ok(())
     }
 
-    /// The pages of each owner of `owners` told, once each.
+    /// The pages of each owner of `owners` told, once each: a person, or
+    /// each admin of an org.
     async fn tell_owners(&self, owners: Vec<OwnerRow>) {
-        let mut told: Vec<String> = owners.into_iter().map(|o| o.owner).collect();
+        let mut told: Vec<String> = owners.into_iter().flat_map(|o| self.speakers(&o.owner).unwrap_or_default()).collect();
         told.sort();
         told.dedup();
         for owner in told {
