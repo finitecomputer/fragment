@@ -127,7 +127,7 @@
       for (const a of ofMe) {
         const wait = records.find((r) => r.body?.kind === "waiting" && r.body.asks === me.principal && r.body.ref === String(a.id));
         if (!wait) continue;
-        await fragment.post("asks", { kind: "done", answers: { channel: "asks", seq: wait.seq }, ref: String(a.id) }, { id: `wait-${wait.seq}-done` });
+        await fragment.post("asks", { kind: "done", answers: { channel: "asks", seq: wait.seq }, ref: String(a.id) }, { id: `wait:asks:${wait.seq}` });
         answered = true;
       }
       if (!answered) await fragment.call("toggle", { id: t.id });

@@ -120,7 +120,7 @@ export function createWaiting({ api, seg = encodeURIComponent, fragments, me, op
       errors.delete(w.key);
       changed();
       try {
-        await api("POST", `/api/f/${seg(w.name)}/channels/${seg(w.channel)}`, { id: `wait-${w.seq}-${kind}`, body: answerOf(w, kind, d?.ref) });
+        await api("POST", `/api/f/${seg(w.name)}/channels/${seg(w.channel)}`, { id: `wait:${w.channel}:${w.seq}`, body: answerOf(w, kind, d?.ref) });
         answered.add(w.key);
         return true;
       } catch (e) {

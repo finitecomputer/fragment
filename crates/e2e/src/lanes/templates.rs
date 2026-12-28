@@ -467,7 +467,7 @@ fn todo_asks(s: &mut Suite, api: &Api, owner: &Keys, todo: &str) -> Result<()> {
     let seq = w["seq"].as_i64().unwrap_or(0);
     let page = api.signed(&bob, "GET", &format!("/api/f/{todo}/channels/asks?after={}&limit=1", seq - 1), None)?;
     let body = page.body["records"][0]["body"].clone();
-    let answer = json!({ "id": format!("wait-{seq}-done"), "body": { "kind": "done", "answers": { "channel": "asks", "seq": seq }, "ref": body["ref"] } });
+    let answer = json!({ "id": fragment_proto::waiting::answer_id("asks", seq), "body": { "kind": "done", "answers": { "channel": "asks", "seq": seq }, "ref": body["ref"] } });
     let done = api.signed(&bob, "POST", &format!("/api/f/{todo}/channels/asks"), Some(&answer))?;
     let list = || api.op(owner, todo, "list", "q", json!({})).map(|r| r.body["result"].clone()).unwrap_or_default();
     let finished = s.eventually(std::time::Duration::from_secs(20), || {

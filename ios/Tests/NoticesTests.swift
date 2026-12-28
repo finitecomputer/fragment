@@ -399,7 +399,7 @@ struct NoticesTests {
         _ = await library.act(wait, wait.actions[0], api: api)
         let post = try #require(stub.seen.first { $0.method == "POST" })
         #expect(post.path == "/api/f/groceries/channels/asks")
-        #expect(post.json == .object(["id": .string("wait-7-done"), "body": .object(["kind": .string("done"), "answers": .object(["channel": .string("asks"), "seq": .number(7)]), "ref": .string("3")])]))
+        #expect(post.json == .object(["id": .string("wait:asks:7"), "body": .object(["kind": .string("done"), "answers": .object(["channel": .string("asks"), "seq": .number(7)]), "ref": .string("3")])]))
         #expect(library.waitNotices(at: 2000).isEmpty && library.waitOffers.isEmpty, "answered, the read after it has it no more")
         await library.load(api)
         #expect(stub.seen.filter { $0.route == "GET /api/f/groceries/channels/asks" }.count == 1, "nothing read again")

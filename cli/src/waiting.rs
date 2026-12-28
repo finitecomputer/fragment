@@ -101,8 +101,9 @@ pub fn list(c: &Client, of: Option<&str>) -> Result<Vec<Shown>> {
 }
 
 /// Answers the wait at (`fragment`, `channel`, `seq`) with `answer`: one of
-/// its actions' ops, or `dismissed`; its `ref` carried back. The id is the
-/// shell's for the same answer, so the same answer from both is one post.
+/// its actions' ops, or `dismissed`; its `ref` carried back. Its id is the
+/// wait's (`waiting::answer_id`), as the shell's is, so the same answer from
+/// both is one post.
 pub fn answer(c: &Client, fragment: &str, channel: &str, seq: i64, answer: &str) -> Result<Posted> {
     if seq < 1 || !fragment_proto::valid_channel_name(channel) {
         return Err(coded(Code::InvalidUsage, "name the wait by its fragment, channel and seq (`fragment waiting`)"));
@@ -113,6 +114,6 @@ pub fn answer(c: &Client, fragment: &str, channel: &str, seq: i64, answer: &str)
         return Err(coded(Code::InvalidUsage, format!("this wait is answered with one of: {}", offered.join(", "))));
     }
     let body = serde_json::to_value(waiting::answer(answer, channel, seq, w.reference.as_deref()))?;
-    let post = PostRecord { id: format!("wait-{seq}-{answer}"), body };
+    let post = PostRecord { id: waiting::answer_id(channel, seq), body };
     c.call_as(c.post_json_by_id(&format!("/api/f/{fragment}/channels/{channel}"), &post)?)
 }

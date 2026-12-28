@@ -198,6 +198,16 @@ pub fn answer(kind: &str, channel: &str, seq: i64, reference: Option<&str>) -> W
     WaitingAnswer { kind: kind.into(), answers: Answers { channel: channel.into(), seq }, reference: reference.map(str::to_string) }
 }
 
+/// The post id of a person's answer to the wait at (`channel`, `seq`): one
+/// per wait, so the same answer sent again from any client is one post, and
+/// another answer to an answered wait is refused (409). A post id is the
+/// poster's across the whole fragment, so it names the channel too: two
+/// channels number their records apart.
+pub fn answer_id(channel: &str, seq: i64) -> String {
+    assert!(valid_channel_name(channel) && seq >= 1, "an answer's id names a record");
+    format!("wait:{channel}:{seq}")
+}
+
 const _: () = assert!(LISTED_FIELDS.len() <= limits::LISTED_FIELDS_MAX, "a channel can list every field of a wait");
 
 #[cfg(test)]
@@ -262,5 +272,16 @@ mod tests {
         let a = answer("done", "asks", 9, Some("5"));
         assert_eq!(serde_json::to_value(&a).unwrap(), json!({"kind": "done", "answers": {"channel": "asks", "seq": 9}, "ref": "5"}));
         assert_eq!(serde_json::to_value(answer(DISMISSED, "asks", 9, None)).unwrap(), json!({"kind": "dismissed", "answers": {"channel": "asks", "seq": 9}}));
+    }
+
+    /// Goal: two waits with one seq on two channels are answered apart, and
+    /// the longest channel and seq still make a post id.
+    #[test]
+    fn an_answers_id_names_its_channel() {
+        assert_eq!(answer_id("asks", 7), "wait:asks:7");
+        assert_ne!(answer_id("asks", 7), answer_id("chores", 7));
+        let longest = "a".repeat(64);
+        assert!(valid_channel_name(&longest));
+        assert!(crate::valid_op_id(&answer_id(&longest, i64::MAX)));
     }
 }

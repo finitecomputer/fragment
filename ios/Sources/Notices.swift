@@ -156,11 +156,12 @@ struct Wait: Equatable, Sendable {
     }
 
     /// Its answer of `kind` (an answer's op, or `dismissed`), as the post
-    /// that says it: its id the web's, so either's again is the same post.
+    /// that says it: its id the wait's, as the web's is
+    /// (fragment_proto::waiting::answer_id), so either's again is the same post.
     func answer(_ kind: String, ref: String?) -> JSONValue {
         var body: [String: JSONValue] = ["kind": .string(kind), "answers": .object(["channel": .string(channel), "seq": .number(Double(seq))])]
         if let ref { body["ref"] = .string(ref) }
-        return .object(["id": .string("wait-\(seq)-\(kind)"), "body": .object(body)])
+        return .object(["id": .string("wait:\(channel):\(seq)"), "body": .object(body)])
     }
 }
 

@@ -79,12 +79,23 @@ test("a wait's record is read once, then its answer posted and the wait hidden u
   h.waiting.open(w);
   assert.deepEqual(h.opened, [["trip", "/#todo-3"]]);
   assert.equal(await h.waiting.answer(w, "done"), true);
-  assert.deepEqual(h.calls.at(-1), { method: "POST", path: "/api/f/trip/channels/asks", body: { id: "wait-7-done", body: { kind: "done", answers: { channel: "asks", seq: 7 }, ref: "3" } } });
+  assert.deepEqual(h.calls.at(-1), { method: "POST", path: "/api/f/trip/channels/asks", body: { id: "wait:asks:7", body: { kind: "done", answers: { channel: "asks", seq: 7 }, ref: "3" } } });
   assert.equal(h.waiting.list().length, 0, "hidden once its answer is taken");
   h.setRows(list());
   assert.equal(h.waiting.list().length, 0);
   h.setRows(list(row("waiting", { asks: ME, title: "Buy tickets" })));
   assert.equal(h.waiting.list().length, 1, "listed again (asked again): shown again");
+});
+
+test("two waits with one seq on two channels are answered as two posts", async () => {
+  const h = harness();
+  h.setRows(list(row("waiting", { asks: ME, title: "Buy tickets" }), row("waiting", { asks: ME, title: "Sweep" }, { channel: "chores" })));
+  const [a, b] = h.waiting.list();
+  await new Promise((r) => setTimeout(r));
+  await h.waiting.answer(a, "done");
+  await h.waiting.answer(b, "done");
+  const ids = h.calls.filter((c) => c.method === "POST").map((c) => c.body.id);
+  assert.deepEqual(ids, ["wait:asks:7", "wait:chores:7"], "a post id is the poster's across the fragment, so it names the channel");
 });
 
 test("an answer refused keeps the wait, with the platform's words", async () => {
