@@ -88,7 +88,6 @@ priv fn watch_steps(mut l: stranger.live.Live, c: stranger.api.Client, name: str
 
 priv fn run(c: stranger.api.Client, args: Vec<str>) -> str
     needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } fails { Failed } {
-    let wanted = need_flag(args, "--name")?
     let words = need_flag(args, "--text")?
     let op_name = flag(args, "--op") ?? "add"
     let query = flag(args, "--query") ?? "list"
@@ -96,7 +95,11 @@ priv fn run(c: stranger.api.Client, args: Vec<str>) -> str
     let rows = stranger.flow.discover(c)?
     say("discover: ${rows.len()} fragments")
     // Publish
-    let name = stranger.flow.create(c, wanted, "todo")?
+    // a name of its own (the e2e's), or one the platform makes from a label
+    let name = match flag(args, "--name") {
+        .Some(wanted) => stranger.flow.create(c, wanted, "todo")?,
+        .None => stranger.flow.make(c, need_flag(args, "--label")?, "todo")?,
+    }
     let rows = stranger.flow.discover(c)?
     if (rows.find_index { r => r.name == name }) is .None { fail failed("discover: $name is not listed after its create") }
     say("discover: $name listed among ${rows.len()}")
@@ -168,7 +171,7 @@ priv fn main_with(args: Vec<str>) -> u8
         out(summary)?
         return 0u8
     }
-    say("usage: stranger keygen KEY | gaps --wire W | begin --host H --key KEY --wire W | create --host H --key KEY --wire W --label L --template T | run --host H --key KEY --wire W --name N --text T")
+    say("usage: stranger keygen KEY | gaps --wire W | begin --host H --key KEY --wire W | create --host H --key KEY --wire W --label L --template T | run --host H --key KEY --wire W (--name N | --label L) --text T")
     2u8
 }
 

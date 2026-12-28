@@ -63,7 +63,8 @@ blood --frozen build stranger.main -o stranger
 ./stranger keygen key                     # a new key, as hex, in ./key
 ./stranger begin --host http://127.0.0.1:<port> --key key --wire ../../docs/wire/openapi.json
 # type its code at the url it prints, signed in, then:
-./stranger run --host … --key key --wire … --name todo-<yours> --text milk
+./stranger run --host … --key key --wire … --label groceries --text milk
+./stranger create --host … --key key --wire … --label notes --template doc
 ```
 
 The window: `blood build stranger.app.main -o stranger-app`, then
