@@ -196,7 +196,8 @@
         fetch("./__members").then((r) => (r.ok ? r.json() : {})).then((r) => r.members ?? [], () => []),
       ]);
       myName = mine.email ?? myName;
-      const ids = members.map((m) => m.principal).filter((id) => id !== me.principal && !id.startsWith("anon:"));
+      // people alone: an agent in the list (their own, added with them) is asked nothing here
+      const ids = members.filter((m) => m.kind !== "agent").map((m) => m.principal).filter((id) => id !== me.principal && !id.startsWith("anon:"));
       await Promise.all(ids.map(learn));
       others = ids.map((id) => ({ id, name: nameOf(id) }));
     }
