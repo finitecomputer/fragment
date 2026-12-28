@@ -174,11 +174,10 @@ model should use. A reader has one tool more, `fragment-search`.
 reaches: list, describe, query, read and search, and with `--write`
 call an operation that changes one, or make one from a template.
 
-## What waits on your person
+## Waiting on your person
 
-On a computer, `fragment waiting` lists what waits on your person: each
-a question an app asks them, as far as you may read for them. Tell them
-about it, but never answer or dismiss it for them: only they can.
+`fragment waiting` lists what waits on your person. Tell them: only they
+answer.
 
 ## Before you spend
 
