@@ -459,7 +459,10 @@ verification incomplete.
                 "description": "Add an item with this text. Answers its {id}.",
                 "input": { "type": "object", "required": ["text"], "additionalProperties": false,
                            "properties": { "text": { "type": "string", "maxLength": 200 } } } },
-    "list":   { "kind": "query", "role": "public", "description": "Every item, oldest first: {items: [{id, text}]}." },
+    "list":   { "kind": "query", "role": "public", "description": "Every item, oldest first: {items: [{id, text}]}.",
+                "output": { "type": "object", "required": ["items"],
+                            "properties": { "items": { "type": "array", "items": { "type": "object",
+                              "required": ["id", "text"], "properties": { "id": { "type": "integer" }, "text": { "type": "string" } } } } } } },
     "ingest": { "kind": "job", "description": "The inbox's trigger: adds each webhook delivery as an item." }
   },
   "channels": { "activity": { "read": "viewer" } },
@@ -483,6 +486,15 @@ verification incomplete.
 - `input` is a JSON Schema (types, enums, lengths, ranges, `properties`,
   `required`, `additionalProperties`, `items`). A call that does not fit
   is refused before your code runs, naming the field.
+- `output` (a query's or a mutation's) is what it answers, a JSON Schema
+  of the same kinds. Declare it for every query: a person's app and an
+  agent read the shape before they call. Every answer is checked against
+  it, and one that does not fit is never sent: the caller gets
+  `app_failed` (reason `output_mismatch`, naming the field) and your
+  fragment's log an `output.refused` event (`fragment events`). A
+  mutation's change stands, since it committed before it answered.
+  Require only the fields every answer has, and let a value that may be
+  missing say `null` too (`"type": ["string", "null"]`).
 - `"ephemeral": true` on a mutation you call often with a "latest value":
   its calls keep no ledger row (a mutation's id is
   otherwise kept a week in your app's 16 MiB database), so the same id
@@ -871,7 +883,9 @@ codex mcp add my-thing -- fragment mcp my-thing              # Codex (or in ~/.c
 - A tool is an operation with a `description` (The app, above) that
   your role there may call and whose input is an object. Its name and
   description are the operation's, and its input schema is the
-  operation's `input` (any object when it declares none). An operation
+  operation's `input` (any object when it declares none). Its output
+  schema is the operation's `output` when that is an object's, and its
+  answers are then `structuredContent` that fits it. An operation
   without a description is no tool.
 - Read-only by default: only queries. `--write` serves the mutations and
   jobs too, which change state. A call to one without `--write` is

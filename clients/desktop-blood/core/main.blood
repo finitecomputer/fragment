@@ -111,8 +111,10 @@ priv fn run(c: stranger.api.Client, args: Vec<str>) -> str
     let q = stranger.flow.op_named(d, query) ?? fail failed("describe: $name declares no $query")
     if q.kind != "query" { fail failed("describe: $query is a ${q.kind}, not a query") }
     let asked = stranger.flow.query_input(d, query)
+    // what the query answers, as it declares it (`output`): the list it reads by name
+    let list = stranger.flow.list_field(q) ?? fail failed("describe: $query declares no output with a list in it")
     let readable = stranger.flow.readable(c, d)
-    say("describe: role ${d.role}, ${d.ops.len()} operations, channels ${std.text.join(readable, ", ")}")
+    say("describe: role ${d.role}, ${d.ops.len()} operations, channels ${std.text.join(readable, ", ")}; $query answers ${stranger.flow.shape(q.output)}")
     // Files: the manifest it was made with, its bytes whole
     let fs = stranger.flow.files(c, name)?
     let at = fs.paths.find_index { p => p == "fragment.json" } ?? fail failed("files: $name lists no fragment.json")
@@ -139,6 +141,7 @@ priv fn run(c: stranger.api.Client, args: Vec<str>) -> str
     }
     // Read
     let listed = stranger.flow.read(c, name, query, asked)?
+    if !stranger.flow.lists(listed, list) { fail failed("read: $query answered no $list list, as its output declares") }
     if !stranger.flow.holds(listed, words) { fail failed("read: $query does not hold \"$words\"") }
     let records: u64 = loop (i: u64 = 0, n: u64 = 0) {
         if i == readable.len() { break n }
@@ -161,7 +164,9 @@ priv fn run(c: stranger.api.Client, args: Vec<str>) -> str
     summary.push(",\"watchedRecords\":${watched.records},\"readRecords\":$records,\"replayed\":true")
     summary.push(",\"identity\":")
     summary.push(stranger.flow.quote(who.id))
-    summary.push(",\"files\":${fs.paths.len()},\"fileRead\":\"fragment.json\"}")
+    summary.push(",\"files\":${fs.paths.len()},\"fileRead\":\"fragment.json\",\"answers\":")
+    summary.push(stranger.flow.quote(list))
+    summary.push("}")
     summary
 }
 

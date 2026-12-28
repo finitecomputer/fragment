@@ -20,7 +20,22 @@
       "kind": "query",
       "description": "The caller's own entries since a time (ms; by default the last day), and their total: {entries, total}.",
       "role": "viewer",
-      "input": { "type": "object", "additionalProperties": false, "properties": { "since": { "type": "integer", "minimum": 0 } } }
+      "input": { "type": "object", "additionalProperties": false, "properties": { "since": { "type": "integer", "minimum": 0 } } },
+      "output": {
+        "type": "object",
+        "required": ["entries", "total"],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "food", "calories", "at"],
+              "properties": { "id": { "type": "integer" }, "food": { "type": "string" }, "calories": { "type": "number" }, "at": { "type": "integer" } }
+            }
+          },
+          "total": { "type": "number" }
+        }
+      }
     },
     "forget": {
       "kind": "mutation",

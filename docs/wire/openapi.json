@@ -3514,6 +3514,10 @@
           "kind": {
             "$ref": "#/components/schemas/OpKind"
           },
+          "output": {
+            "default": null,
+            "description": "What it answers, a JSON Schema in the subset `input` takes (MCP's\n`outputSchema`; a query's or a mutation's alone): every answer is\nchecked against it, and one it does not admit is refused\n(`app_failed`, reason `output_mismatch`), never passed on. None\nwhen the manifest declares none, and then absent from the wire."
+          },
           "role": {
             "$ref": "#/components/schemas/Role",
             "description": "The weakest role that may call it."
@@ -4206,7 +4210,7 @@
         "x-fragment-direction": "in"
       },
       "Reason": {
-        "description": "A refusal's cause, for the people who read it: billing's, seats', orgs', reach's and a home's. Open: a reason a reader does not know reads as none.",
+        "description": "A refusal's cause, for the people who read it: billing's, seats', orgs', reach's, a home's and an app's answer's. Open: a reason a reader does not know reads as none.",
         "enum": [
           "trial_unknown",
           "trial_ended",
@@ -4237,7 +4241,8 @@
           "unshare_first",
           "trial_seat_of_one",
           "prepaid_seats_taken",
-          "members_only_here"
+          "members_only_here",
+          "output_mismatch"
         ],
         "type": "string",
         "x-fragment-direction": "out",

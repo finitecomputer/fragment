@@ -124,7 +124,8 @@ shadows.
 - **Operations**, named in `fragment.json` and written in `app.mjs`: a
   query reads, a mutation changes the app's SQLite (all or nothing, once
   per id), a job runs durable steps. Each has a `role` (who may call it)
-  and an `input` JSON Schema. Give every operation you write a
+  and an `input` JSON Schema, and a query an `output` JSON Schema: what
+  it answers, checked against every answer. Give every operation you write a
   `description`: what it does and what it answers
   (`"description": "Add a todo with this text. Answers its {id}."`).
   It shows in `fragment status` and makes the operation a tool (below).

@@ -905,10 +905,14 @@ pub enum Reason {
     /// `FRAGMENT_SHARING=members`; FragmentStatus `membersOnlyHere`): no
     /// fragment here is given its link or made public.
     MembersOnlyHere,
+    /// An operation answered what its declared `output` (`OpDecl::output`)
+    /// does not admit: the answer is not passed on, and a mutation's
+    /// change stands (it committed before it answered).
+    OutputMismatch,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 30] = [
+    pub const ALL: [Reason; 31] = [
         Reason::TrialUnknown,
         Reason::TrialEnded,
         Reason::TrialUsed,
@@ -939,6 +943,7 @@ impl Reason {
         Reason::TrialSeatOfOne,
         Reason::PrepaidSeatsTaken,
         Reason::MembersOnlyHere,
+        Reason::OutputMismatch,
     ];
 
     /// Its name on the wire.
@@ -974,6 +979,7 @@ impl Reason {
             Reason::TrialSeatOfOne => "trial_seat_of_one",
             Reason::PrepaidSeatsTaken => "prepaid_seats_taken",
             Reason::MembersOnlyHere => "members_only_here",
+            Reason::OutputMismatch => "output_mismatch",
         }
     }
 
@@ -999,7 +1005,7 @@ impl schemars::JsonSchema for Reason {
 
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
-            "description": "A refusal's cause, for the people who read it: billing's, seats', orgs', reach's and a home's. Open: a reason a reader does not know reads as none.",
+            "description": "A refusal's cause, for the people who read it: billing's, seats', orgs', reach's, a home's and an app's answer's. Open: a reason a reader does not know reads as none.",
             "type": "string",
             "enum": Reason::ALL.map(Reason::as_str),
             "x-fragment-open": true,
@@ -2464,6 +2470,14 @@ pub struct OpDecl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub input: Option<Value>,
+    /// What it answers, a JSON Schema in the subset `input` takes (MCP's
+    /// `outputSchema`; a query's or a mutation's alone): every answer is
+    /// checked against it, and one it does not admit is refused
+    /// (`app_failed`, reason `output_mismatch`), never passed on. None
+    /// when the manifest declares none, and then absent from the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub output: Option<Value>,
     /// A mutation whose calls leave no ledger row (`"ephemeral": true`):
     /// no replay (the same id runs again) and no effects (docs/api.md, Apps).
     #[serde(default, skip_serializing_if = "is_default")]
@@ -4029,6 +4043,7 @@ mod tests {
             (TrialSeatOfOne, "trial_seat_of_one"),
             (PrepaidSeatsTaken, "prepaid_seats_taken"),
             (MembersOnlyHere, "members_only_here"),
+            (OutputMismatch, "output_mismatch"),
         ];
         assert_eq!(all.len(), Reason::ALL.len(), "every reason is named here");
         for (reason, wire) in all {

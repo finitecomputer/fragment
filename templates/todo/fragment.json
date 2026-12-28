@@ -34,7 +34,26 @@
         "properties": { "id": { "type": "integer", "minimum": 1 } }
       }
     },
-    "list": { "kind": "query", "description": "The newest 500 todos, oldest first: {todos: [{id, text, done}]}.", "role": "public", "input": { "type": "object", "additionalProperties": false } }
+    "list": {
+      "kind": "query",
+      "description": "The newest 500 todos, oldest first: {todos: [{id, text, done}]}.",
+      "role": "public",
+      "input": { "type": "object", "additionalProperties": false },
+      "output": {
+        "type": "object",
+        "required": ["todos"],
+        "properties": {
+          "todos": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "text", "done"],
+              "properties": { "id": { "type": "integer" }, "text": { "type": "string" }, "done": { "type": "boolean" } }
+            }
+          }
+        }
+      }
+    }
   },
   "channels": { "activity": { "read": "public" } },
   "meta": { "title": "Todo", "description": "A shared todo list, live for everyone who has it open." }

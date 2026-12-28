@@ -51,6 +51,7 @@ pub fn needs() -> Vec<Need> {
         need("fragments.status", "answer", "role", "describe: the caller's role"),
         need("fragments.status", "answer", "code.operations.{}.kind", "describe: each operation's kind"),
         need("fragments.status", "answer", "code.operations.{}.input", "describe: each operation's input schema"),
+        need("fragments.status", "answer", "code.operations.{}.output", "describe: what each operation answers, its schema"),
         need("fragments.status", "answer", "code.operations.{}.role", "describe: who may call it"),
         need("channels.list", "answer", "channels.[].name", "describe: its channels"),
         need("channels.list", "answer", "channels.[].read", "describe: whether the caller may read each"),

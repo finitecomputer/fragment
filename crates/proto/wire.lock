@@ -171,6 +171,7 @@ bound OpCall.input default null
 bound OpDecl.description default null
 bound OpDecl.ephemeral default false
 bound OpDecl.input default null
+bound OpDecl.output default null
 bound OwnerRef.org.name default null
 bound OwnerRef.person.email default null
 bound PageError.source default null
@@ -657,6 +658,7 @@ field OpDecl.description optional string|null
 field OpDecl.ephemeral optional boolean
 field OpDecl.input optional any
 field OpDecl.kind required OpKind
+field OpDecl.output optional any
 field OpDecl.role required Role
 field OpResult.replayed required boolean
 field OpResult.result required any
@@ -1930,6 +1932,7 @@ value Reason offers_per_day
 value Reason org_full
 value Reason org_not_paying
 value Reason org_pays
+value Reason output_mismatch
 value Reason payer_only
 value Reason pays
 value Reason prepaid_seats_taken

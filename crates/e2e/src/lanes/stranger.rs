@@ -161,6 +161,12 @@ pub fn stranger(s: &mut Suite, api: &Api) -> Result<()> {
         files.status == 200 && listed > 0 && summary["files"] == json!(listed) && summary["fileRead"] == "fragment.json",
         &ran,
     );
+    let status = api.status(&keys, &name)?;
+    s.ok(
+        "it reads the todo's list by the name its declared output gives, as status publishes it",
+        summary["answers"] == "todos" && status.body["code"]["operations"]["list"]["output"]["required"] == json!(["todos"]),
+        &ran,
+    );
 
     // What it did, seen from outside it.
     let read = api.signed(&keys, "POST", &format!("/api/f/{name}/reads/list"), Some(&json!({ "id": "e2e", "input": {} })))?;

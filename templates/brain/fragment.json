@@ -12,10 +12,11 @@
           "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
           "wiki": { "type": "string", "minLength": 1, "maxLength": 128 }
         }
-      }
+      },
+      "output": {"type": "object", "required": ["q", "results", "pending", "indexing", "waiting_ms"], "properties": {"q": {"type": "string"}, "results": {"type": "array", "items": {"type": "object", "required": ["rank", "path"], "properties": {"rank": {"type": "integer"}, "path": {"type": "string"}}}}, "pending": {"type": "integer"}, "indexing": {"type": "boolean"}, "waiting_ms": {"type": "number"}, "hint": {"type": "string"}}}
     },
-    "index_status": { "kind": "query", "input": { "type": "object", "additionalProperties": false, "properties": {} } },
-    "guide": { "kind": "query", "input": { "type": "object", "additionalProperties": false, "properties": {} } },
+    "index_status": { "kind": "query", "input": { "type": "object", "additionalProperties": false, "properties": {} }, "output": {"type": "object", "required": ["line", "busy", "pages", "sections", "pending", "indexing", "running", "waiting_ms", "skipped", "index"], "properties": {"line": {"type": "string"}, "busy": {"type": "boolean"}, "pages": {"type": "integer"}, "sections": {"type": "integer"}, "pending": {"type": "integer"}, "indexing": {"type": "boolean"}, "running": {"type": "boolean"}, "waiting_ms": {"type": "number"}, "skipped": {"type": "array", "items": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}}}}, "index": {"type": "object"}}} },
+    "guide": { "kind": "query", "input": { "type": "object", "additionalProperties": false, "properties": {} }, "output": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}} },
     "changed": {
       "kind": "job",
       "role": "viewer",
@@ -45,7 +46,8 @@
     "reindex": {
       "kind": "query",
       "role": "viewer",
-      "input": { "type": "object", "additionalProperties": false, "properties": { "full": { "type": "boolean" } } }
+      "input": { "type": "object", "additionalProperties": false, "properties": { "full": { "type": "boolean" } } },
+      "output": {"type": "object", "required": ["claimed", "pending", "wait"], "properties": {"claimed": {"type": "integer"}, "pending": {"type": "integer"}, "wait": {"type": "number"}}}
     },
     "ingest": {
       "kind": "job",
@@ -156,7 +158,8 @@
           "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
           "includeSynthesized": { "type": "boolean" }
         }
-      }
+      },
+      "output": {"type": "object", "required": ["captures", "pending", "more"], "properties": {"captures": {"type": "array", "items": {"type": "object", "required": ["id", "path"], "properties": {"id": {"type": "integer"}, "path": {"type": "string"}, "latest": {"type": "boolean"}}}}, "pending": {"type": "integer"}, "more": {"type": "boolean"}}}
     },
     "ack_captures": {
       "kind": "mutation",
@@ -186,7 +189,8 @@
         "properties": {
           "brain": { "type": ["string", "null"], "maxLength": 128 }
         }
-      }
+      },
+      "output": {"type": "object", "required": ["revision", "pending", "totalCaptures"], "properties": {"pending": {"type": "integer"}, "totalCaptures": {"type": "integer"}}}
     },
     "gardener_configure": {
       "kind": "mutation",
@@ -220,7 +224,8 @@
           "agent": { "type": ["string", "null"], "maxLength": 128 },
           "revision": { "type": ["integer", "null"], "minimum": 0 }
         }
-      }
+      },
+      "output": {"type": "object", "required": ["due", "pending", "active", "designated", "revision", "revisionMatches"], "properties": {"due": {"type": "boolean"}, "pending": {"type": "integer"}, "active": {"type": "boolean"}, "designated": {"type": "boolean"}, "revision": {"type": "integer"}, "revisionMatches": {"type": "boolean"}}}
     }
   },
   "triggers": [{ "files": "**", "run": "changed" }, { "installed": true, "run": "changed" }, { "woke": true, "run": "changed" }],

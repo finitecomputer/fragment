@@ -1,7 +1,8 @@
-//! Operation input schemas: a bounded subset of JSON Schema, checked when
-//! `fragment.json` is read and enforced on every call. An operation's
-//! schema is also its tool schema for agents, so the subset is the part
-//! model tool-calling uses.
+//! Operation schemas, `input` and `output`: a bounded subset of JSON
+//! Schema, checked when `fragment.json` is read and enforced on every call,
+//! an input before it runs and an answer before it is passed on. An
+//! operation's schemas are also its tool's for agents (MCP's `inputSchema`
+//! and `outputSchema`), so the subset is the part model tool-calling uses.
 //!
 //! Validation keywords: `type` (one or a list of `null`, `boolean`,
 //! `integer`, `number`, `string`, `array`, `object`), `enum`, `const`,
@@ -120,10 +121,12 @@ fn type_matches(want: &str, v: &Value) -> bool {
     want == got || (want == "number" && got == "integer") || (want == "integer" && v.as_f64().is_some_and(|f| f.fract() == 0.0 && f.is_finite()))
 }
 
-/// Validates `v` against a schema that passed [`check`]. The error names
-/// the JSON pointer of the first offending value.
-pub fn validate(schema: &Value, v: &Value) -> Result<(), String> {
-    validate_at(schema, v, "")
+/// Validates `v` against a schema that passed [`check`]: an operation's
+/// input before it runs, and its answer against its declared `output`. The
+/// error names the JSON pointer of the first offending value, or `root`
+/// (`"the input"`, `"the answer"`) when that is `v` itself.
+pub fn validate(schema: &Value, v: &Value, root: &str) -> Result<(), String> {
+    validate_at(schema, v, "", root)
 }
 
 fn plural(n: u64, noun: &str) -> String {
@@ -134,22 +137,22 @@ fn plural(n: u64, noun: &str) -> String {
     }
 }
 
-fn at_or_root(at: &str) -> &str {
+fn at_or_root<'a>(at: &'a str, root: &'a str) -> &'a str {
     if at.is_empty() {
-        "the input"
+        root
     } else {
         at
     }
 }
 
-fn validate_at(schema: &Value, v: &Value, at: &str) -> Result<(), String> {
+fn validate_at(schema: &Value, v: &Value, at: &str, root: &str) -> Result<(), String> {
     let s = match schema {
         Value::Bool(true) => return Ok(()),
-        Value::Bool(false) => return Err(format!("{}: no value is allowed here", at_or_root(at))),
+        Value::Bool(false) => return Err(format!("{}: no value is allowed here", at_or_root(at, root))),
         Value::Object(o) => o,
         _ => return Ok(()),
     };
-    let fail = |msg: String| Err(format!("{}: {msg}", at_or_root(at)));
+    let fail = |msg: String| Err(format!("{}: {msg}", at_or_root(at, root)));
     let num = |k: &str| s.get(k).and_then(Value::as_f64);
     let count = |k: &str| s.get(k).and_then(Value::as_u64);
     if let Some(t) = s.get("type") {
@@ -211,11 +214,11 @@ fn validate_at(schema: &Value, v: &Value, at: &str) -> Result<(), String> {
             }
             if let Some(item_schema) = s.get("items") {
                 for (i, item) in items.iter().enumerate() {
-                    validate_at(item_schema, item, &format!("{at}/{i}"))?;
+                    validate_at(item_schema, item, &format!("{at}/{i}"), root)?;
                 }
             }
         }
-        Value::Object(fields) => validate_object(s, fields, at)?,
+        Value::Object(fields) => validate_object(s, fields, at, root)?,
         _ => {}
     }
     Ok(())
@@ -271,14 +274,14 @@ fn unique_key(v: &Value, out: &mut String) {
     }
 }
 
-fn validate_object(s: &Map<String, Value>, fields: &Map<String, Value>, at: &str) -> Result<(), String> {
+fn validate_object(s: &Map<String, Value>, fields: &Map<String, Value>, at: &str, root: &str) -> Result<(), String> {
     let n = fields.len() as u64;
     let count = |k: &str| s.get(k).and_then(Value::as_u64);
     if count("minProperties").is_some_and(|m| n < m) {
-        return Err(format!("{}: must have at least {} properties", at_or_root(at), count("minProperties").unwrap_or(0)));
+        return Err(format!("{}: must have at least {} properties", at_or_root(at, root), count("minProperties").unwrap_or(0)));
     }
     if count("maxProperties").is_some_and(|m| n > m) {
-        return Err(format!("{}: must have at most {} properties", at_or_root(at), count("maxProperties").unwrap_or(0)));
+        return Err(format!("{}: must have at most {} properties", at_or_root(at, root), count("maxProperties").unwrap_or(0)));
     }
     for name in s.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
         if !fields.contains_key(name) {
@@ -289,10 +292,10 @@ fn validate_object(s: &Map<String, Value>, fields: &Map<String, Value>, at: &str
     for (name, value) in fields {
         let child = format!("{at}/{name}");
         match props.and_then(|p| p.get(name)) {
-            Some(ps) => validate_at(ps, value, &child)?,
+            Some(ps) => validate_at(ps, value, &child, root)?,
             None => {
                 if let Some(extra) = s.get("additionalProperties") {
-                    validate_at(extra, value, &child).map_err(|e| if extra == &Value::Bool(false) { format!("{child}: is not an allowed property") } else { e })?;
+                    validate_at(extra, value, &child, root).map_err(|e| if extra == &Value::Bool(false) { format!("{child}: is not an allowed property") } else { e })?;
                 }
             }
         }
@@ -345,9 +348,9 @@ mod tests {
     #[test]
     fn validation() {
         let s = todo();
-        validate(&s, &json!({ "text": "milk", "tags": ["a"], "priority": 2, "done": null })).unwrap();
-        validate(&s, &json!({ "text": "milk", "priority": 2.0 })).unwrap();
-        let err = |v: Value| validate(&s, &v).unwrap_err();
+        validate(&s, &json!({ "text": "milk", "tags": ["a"], "priority": 2, "done": null }), "the input").unwrap();
+        validate(&s, &json!({ "text": "milk", "priority": 2.0 }), "the input").unwrap();
+        let err = |v: Value| validate(&s, &v, "the input").unwrap_err();
         assert_eq!(err(json!({})), "/text: is required");
         assert_eq!(err(json!({ "text": "" })), "/text: must be at least 1 character");
         assert_eq!(err(json!({ "text": "toolong" })), "/text: must be at most 5 characters");
@@ -397,10 +400,22 @@ mod tests {
         assert!(input.to_string().len() <= fragment_proto::limits::INPUT_MAX_BYTES);
         let schema = json!({ "type": "array", "uniqueItems": true });
         let t0 = std::time::Instant::now();
-        validate(&schema, &input).unwrap();
+        validate(&schema, &input, "the input").unwrap();
         let mut repeated = input.as_array().cloned().unwrap_or_default();
         repeated.push(json!(42_999));
-        assert_eq!(validate(&schema, &Value::Array(repeated)).unwrap_err(), "the input: item 43000 repeats an earlier item");
+        assert_eq!(validate(&schema, &Value::Array(repeated), "the input").unwrap_err(), "the input: item 43000 repeats an earlier item");
         assert!(t0.elapsed() < std::time::Duration::from_secs(2), "{:?}", t0.elapsed());
+    }
+
+    /// Goal: one validator checks an operation's input and its answer, and
+    /// names each as what it is where the fault is the value itself.
+    #[test]
+    fn the_root_is_named_as_what_it_is() {
+        let s = json!({ "type": "object", "required": ["todos"], "properties": { "todos": { "type": "array" } } });
+        assert_eq!(validate(&s, &json!([]), "the answer").unwrap_err(), "the answer: must be object, not array");
+        assert_eq!(validate(&s, &json!({}), "the answer").unwrap_err(), "/todos: is required");
+        assert_eq!(validate(&s, &json!({ "todos": 3 }), "the answer").unwrap_err().split(':').next(), Some("/todos"));
+        assert!(validate(&s, &json!("x"), "the input").unwrap_err().starts_with("the input: "));
+        validate(&s, &json!({ "todos": [], "more": 1 }), "the answer").unwrap();
     }
 }
