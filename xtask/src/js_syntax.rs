@@ -116,6 +116,7 @@ const SHELL_TESTS: &[&str] = &[
     "cell/shell-tests/telegram-settings.test.mjs",
     "cell/shell-tests/theme.test.mjs",
     "cell/shell-tests/threads.test.mjs",
+    "cell/shell-tests/waiting.test.mjs",
 ];
 
 /// How Node is told to parse a file (`--input-type`).

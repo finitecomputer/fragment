@@ -256,6 +256,7 @@ pub fn posts(s: &mut Suite, api: &Api) -> Result<()> {
     posters_kind(s, api, &owner)?;
     questions(s, api, &owner)?;
     listed(s, api, &owner)?;
+    waiting(s, api, &owner)?;
     newest(s, api, &owner)?;
     retention(s, api, &owner)
 }
@@ -482,7 +483,7 @@ fn listed(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
         "an agent's listed record reaches a member's row, its kind and when, and their open page is told at once",
         start.status == 200
             && changed == Some(json!({ "type": "changed" }))
-            && mine["listed"] == json!([{ "channel": "work", "principal": agent_id, "kind": "turn.start", "at": at }]),
+            && mine["listed"] == json!([{ "channel": "work", "principal": agent_id, "kind": "turn.start", "at": at, "seq": start.body["record"]["seq"], "read": "viewer" }]),
         json!({ "told": changed, "row": mine }),
     );
 
@@ -637,6 +638,112 @@ fn listed(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
     let none = s.eventually(Duration::from_secs(20), || listed_of(api, owner, &name).is_empty() && listed_of(api, &viewer, &name).is_empty());
     s.ok("one that drops a channel's listed (the channel kept) takes its records from every row", none, json!([listed_of(api, owner, &name), listed_of(api, &viewer, &name)]));
     listed_posters(s, api)
+}
+
+/// A fragment whose `asks` any member reads and posts, and whose `vault`
+/// only its owner reads, both listing waits (docs/api.md, "Waiting on you").
+const WAITING_JSON: &str = r#"{"channels":{
+  "asks":{"read":"viewer","post":"viewer","listed":{"kinds":["waiting","waiting.done"],"fields":["asks","title","text","until"]}},
+  "vault":{"read":"owner","post":"owner","listed":{"kinds":["waiting","waiting.done"],"fields":["asks","title","text","until"]}}}}"#;
+
+/// Waiting on you (docs/api.md): a wait is a question carried as a listed
+/// record. Goal: it reaches whom it asks with its place in its channel and
+/// its channel's reader; only they answer it, and once they do it leaves
+/// every row at once (the fail-first: before this rule it stayed until its
+/// poster said something else); an answer to a wait its poster has since
+/// replaced takes nothing; its poster takes it back with their next
+/// record; and an agent reading its owner's list sees what waits on them
+/// only where its own capped role reads. Method: an app of no code; its
+/// owner, a viewer (bob) and his agent, another viewer (carol), and the
+/// owner's agent.
+fn waiting(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
+    let name = s.named(api, owner, "waiting")?;
+    let c = s.create(api, owner, &name)?;
+    let (bob, carol) = (api.person()?, api.person()?);
+    let (owner_id, bob_id, carol_id) = (api.identity(owner)?, api.identity(&bob)?, api.identity(&carol)?);
+    let (bobs_agent, _) = super::delegation::agent_of(api, &bob)?;
+    let (owners_agent, _) = super::delegation::agent_of(api, owner)?;
+    for who in [&bob_id, &carol_id] {
+        let r = api.share(&name, who, "viewer")?;
+        anyhow::ensure!(r.status == 200, "adding {who}: {r}");
+    }
+    redeploy(s, api, &c, &name, WAITING_JSON)?;
+    let seq = |r: &Reply| r.body["record"]["seq"].as_i64().unwrap_or(0);
+    let wait = |asks: &str, title: &str| json!({ "kind": "waiting", "asks": asks, "title": title, "text": "Owner asked you.", "actions": [{ "label": "Done", "op": "done" }], "ref": "r1" });
+    let waits_of = |keys: &Keys| listed_of(api, keys, &name).into_iter().filter(|r| r.2 == "waiting").collect::<Vec<_>>();
+    let answer = |kind: &str, seq: i64| json!({ "kind": kind, "answers": { "channel": "asks", "seq": seq }, "ref": "r1" });
+
+    let asked = post(api, owner, &name, "asks", "w1", wait(&bob_id, "Buy tickets"))?;
+    let s1 = seq(&asked);
+    let reached = s.eventually(Duration::from_secs(10), || !waits_of(&bob).is_empty());
+    let row = row_of(api, &bob, &name)["listed"].as_array().and_then(|l| l.iter().find(|r| r["kind"] == "waiting").cloned()).unwrap_or_default();
+    s.ok(
+        "a wait reaches the rows of the members who read its channel, saying whom it asks, its title and line, its seq and its channel's reader",
+        asked.status == 200
+            && reached
+            && row["principal"] == owner_id.as_str()
+            && row["fields"] == json!({ "asks": bob_id, "title": "Buy tickets", "text": "Owner asked you." })
+            && row["seq"] == s1
+            && row["read"] == "viewer"
+            && waits_of(&carol).len() == 1,
+        json!({ "bob": row, "carol": waits_of(&carol) }),
+    );
+
+    // an agent reads its owner's list as far as its own role reads: bob's
+    // agent sees what waits on bob in a channel bob reads; the owner's
+    // agent, capped below owner, never sees the owner's own vault
+    let vault = post(api, owner, &name, "vault", "v1", wait(&owner_id, "Rotate the key"))?;
+    let for_list = |agent: &Keys, of: &str| -> Vec<Value> {
+        let r = api.signed(agent, "GET", &format!("/api/fragments?for={of}"), None).ok();
+        r.and_then(|r| r.body["fragments"].as_array().and_then(|l| l.iter().find(|f| f["name"] == name.as_str()).map(|f| f["listed"].as_array().cloned().unwrap_or_default()))).unwrap_or_default()
+    };
+    let owners_vault = s.eventually(Duration::from_secs(10), || listed_of(api, owner, &name).iter().any(|r| r.0 == "vault"));
+    let (for_bob, for_owner) = (for_list(&bobs_agent, &bob_id), for_list(&owners_agent, &owner_id));
+    s.ok(
+        "an agent's list read for its owner carries what waits on them where its capped role reads (bob's agent: asks), and nothing it may not (the owner's agent: no vault)",
+        vault.status == 200
+            && owners_vault
+            && for_bob.iter().any(|r| r["kind"] == "waiting" && r["fields"]["asks"] == bob_id.as_str() && r["seq"] == s1)
+            && for_owner.iter().all(|r| r["channel"] != "vault")
+            && !for_owner.is_empty(),
+        json!({ "forBob": for_bob, "forOwner": for_owner, "owner": listed_of(api, owner, &name) }),
+    );
+
+    // only whom it asks answers it, as themselves
+    let by_carol = post(api, &carol, &name, "asks", "a-carol", answer("dismissed", s1))?;
+    let by_agent = post(api, &bobs_agent, &name, "asks", "a-agent", answer("dismissed", s1))?;
+    s.ok(
+        "another member's answer, and bob's agent's, are refused (403), and the wait stays",
+        by_carol.status == 403 && by_agent.status == 403 && waits_of(&bob).len() == 1,
+        json!({ "carol": by_carol.status, "agent": by_agent.status, "bob": waits_of(&bob) }),
+    );
+
+    // answered, it leaves every row at once: its poster says nothing more
+    let dismissed = post(api, &bob, &name, "asks", "a-bob", answer("dismissed", s1))?;
+    let gone = s.eventually(Duration::from_secs(10), || waits_of(&bob).is_empty() && waits_of(&carol).is_empty() && waits_of(owner).iter().all(|r| r.0 != "asks"));
+    s.ok(
+        "whom it asks dismisses it, and it leaves every member's row, with nothing more from its poster",
+        dismissed.status == 200 && gone,
+        json!({ "answer": dismissed.body, "bob": waits_of(&bob), "carol": waits_of(&carol) }),
+    );
+
+    // an answer to a wait its poster has since replaced takes nothing
+    let a2 = post(api, owner, &name, "asks", "w2", wait(&bob_id, "Book the hotel"))?;
+    let a3 = post(api, owner, &name, "asks", "w3", wait(&carol_id, "Rent a car"))?;
+    let carols = s.eventually(Duration::from_secs(10), || waits_of(&carol).iter().any(|r| r.3["asks"] == carol_id.as_str()));
+    let late = post(api, &bob, &name, "asks", "a-late", answer("done", seq(&a2)))?;
+    std::thread::sleep(Duration::from_millis(limits::LISTED_MIN_GAP_MS as u64 + 1000));
+    s.ok(
+        "a wait replaced by its poster's next is theirs to say: bob may answer the old one, and carol's, the newest, stays",
+        a2.status == 200 && a3.status == 200 && carols && late.status == 200 && waits_of(&carol).iter().any(|r| r.3["asks"] == carol_id.as_str()),
+        json!({ "late": late.status, "carol": waits_of(&carol) }),
+    );
+
+    // its poster takes it back with their next listed record
+    let back = post(api, owner, &name, "asks", "w4", json!({ "kind": "waiting.done" }))?;
+    let taken = s.eventually(Duration::from_secs(10), || waits_of(&carol).is_empty());
+    s.ok("its poster takes it back with `waiting.done`, and it leaves the rows", back.status == 200 && taken, json!(listed_of(api, &carol, &name)));
+    Ok(())
 }
 
 /// A listed channel keeps its `LISTED_POSTERS_MAX` posters seen latest.

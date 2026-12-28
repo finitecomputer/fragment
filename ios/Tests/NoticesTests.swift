@@ -356,4 +356,67 @@ struct NoticesTests {
         #expect(library.refusals(at: 119_999).isEmpty, "while its notice shows, its words are under it")
         #expect(library.refusals(at: 120_000).map(\.id) == ["key_paused:elevenlabs"], "its time passed: a line of its own")
     }
+
+    /// A wait on the person (docs/api.md, "Waiting on you"; FIN-1306) is
+    /// drawn as a notice, atop them: from their list's row, only one that
+    /// asks them, with its seq, whose time has not passed; its record read
+    /// once for its answers, its place and its ref. Done posts their own
+    /// answer naming it, the web's same post, and the read after it, its
+    /// row gone, takes it away. Method: a stub platform that lists it,
+    /// then no longer once it is answered.
+    @MainActor @Test func aWaitOnThemIsANoticeTillTheyAnswerIt() async throws {
+        let row = #"{"name":"groceries","kind":"app","title":"Groceries","role":"viewer","listed":["#
+            + #"{"channel":"asks","principal":"id:ann","kind":"waiting","fields":{"asks":"id:bob","title":"Buy tickets","text":"Ann asked you to do this."},"at":5,"seq":7,"read":"viewer"},"#
+            + #"{"channel":"asks","principal":"id:cat","kind":"waiting","fields":{"asks":"id:ann","title":"Not bob's"},"at":6,"seq":8},"#
+            + #"{"channel":"asks","principal":"id:dan","kind":"waiting","fields":{"asks":"id:bob","title":"Over","until":"1000"},"at":7,"seq":9},"#
+            + #"{"channel":"asks","principal":"id:eve","kind":"waiting","fields":{"asks":"id:bob","title":"Older platform"},"at":8}]}"#
+        let stub = Stub { seen, before in
+            switch seen.route {
+            case "GET /api/fragments":
+                let answered = before.contains { $0.method == "POST" }
+                return (200, #"{"fragments":["# + (answered ? #"{"name":"groceries","kind":"app","title":"Groceries","role":"viewer"}"# : row) + "]}")
+            case "GET /api/computers": return (200, #"{"computers":[]}"#)
+            case "GET /api/notices": return (200, #"{"notices":[{"id":"spending","kind":"spending","level":"info","title":"Calls passed $5"}]}"#)
+            case "GET /api/f/groceries/channels/asks":
+                return (200, #"{"records":[{"channel":"asks","seq":7,"at":5,"principal":"id:ann","kind":"waiting","body":{"kind":"waiting","asks":"id:bob","title":"Buy tickets","open":"/#today","actions":[{"label":"Done","op":"done"},{"label":"Sneaky","op":"dismissed"},{"label":"","op":"x"}],"ref":"3"}}]}"#)
+            case "POST /api/f/groceries/channels/asks": return (200, #"{"record":{"seq":10}}"#)
+            default: return (404, #"{"error":"not_found","message":"no route"}"#)
+            }
+        }
+        let api = try stub.api()
+        let library = Library()
+        library.me = "id:bob"
+        await library.load(api)
+        let shown = library.waitNotices(at: 2000)
+        #expect(shown.map(\.title) == ["Buy tickets"], "only its own, with a seq, its time not passed: \(shown.map(\.title))")
+        let wait = try #require(shown.first)
+        #expect(wait.text == "Ann asked you to do this." && wait.detail == "In Groceries" && !wait.mustAnswer && !wait.quiet)
+        #expect(wait.actions.map(\.label) == ["Done", "Open", "Dismiss"], "its answers, Open, Dismiss: \(wait.actions.map(\.label))")
+        #expect(wait.actions[1].page?.name == "groceries", "Open opens its app here")
+        #expect(library.noticeCount(at: 2000) == 2, "atop the notices, and counted with them")
+        let read = stub.seen.filter { $0.route == "GET /api/f/groceries/channels/asks" }
+        #expect(read.count == 1 && read[0].query == ["after": "6", "limit": "1"], "its record, read once: \(read.map(\.query))")
+        _ = await library.act(wait, wait.actions[0], api: api)
+        let post = try #require(stub.seen.first { $0.method == "POST" })
+        #expect(post.path == "/api/f/groceries/channels/asks")
+        #expect(post.json == .object(["id": .string("wait-7-done"), "body": .object(["kind": .string("done"), "answers": .object(["channel": .string("asks"), "seq": .number(7)]), "ref": .string("3")])]))
+        #expect(library.waitNotices(at: 2000).isEmpty && library.waitOffers.isEmpty, "answered, the read after it has it no more")
+        await library.load(api)
+        #expect(stub.seen.filter { $0.route == "GET /api/f/groceries/channels/asks" }.count == 1, "nothing read again")
+    }
+
+    /// What a wait's record offers, as proto reads one (fragment_proto::
+    /// waiting::Waiting::read): three answers at most, a label cut to 32
+    /// characters, no answer named `dismissed` (Dismiss is the client's),
+    /// and a place only in its own site; a seq from an older platform's row
+    /// is none.
+    @Test func whatAWaitOffers() {
+        let many: JSONValue = .object(["actions": .array((1...5).map { .object(["label": .string(String(repeating: "x", count: 40) + "\($0)"), "op": .string("op\($0)")]) }), "open": .string("//elsewhere.test/")])
+        let offer = Wait.Offer(many)
+        #expect(offer.answers.map(\.op) == ["op1", "op2", "op3"] && offer.answers.allSatisfy { $0.label.count == 32 })
+        #expect(offer.open == "/" && offer.ref == nil)
+        #expect(Wait.isPlace("/list?x=1#a") && !Wait.isPlace("//x") && !Wait.isPlace("/\\x") && !Wait.isPlace("x") && !Wait.isPlace("/a\nb"))
+        #expect(!Wait.isPlace("/" + String(repeating: "a", count: Wait.openMaxBytes)))
+        #expect(Wait.isKind("done") && !Wait.isKind("no way") && !Wait.isKind(""))
+    }
 }

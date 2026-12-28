@@ -980,6 +980,8 @@ out. A listed record as a person's list carries it (`ListedFragment.listed`): a 
 | `fields` | `map` of `string` | optional | Its body's listed fields that are strings, each cut to `limits::LISTED_VALUE_MAX_CHARS` characters. |
 | `kind` | `string` | required | Its body's `kind`. |
 | `principal` | `string` | required | Who posted it: a member of the fragment. |
+| `read` | [`Role`](#role) or `null` | optional | The role that reads its channel, so a list read for someone else (an agent's, for its owner) carries only what its reader's own role reads there (`fragment_core::listed::for_role`). None from a fragment before it sent one, which such a read never carries. |
+| `seq` | `integer` or `null` | optional | Its place in its channel, which an answer to it names (docs/api.md, "Questions and answers"): the record whose words these are. None from a fragment before it sent one. |
 
 ### `LiveIn`
 

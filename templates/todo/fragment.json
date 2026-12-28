@@ -34,8 +34,39 @@
         "properties": { "id": { "type": "integer", "minimum": 1 } }
       }
     },
-    "list": { "kind": "query", "description": "The newest 500 todos, oldest first: {todos: [{id, text, done}]}.", "role": "public", "input": { "type": "object", "additionalProperties": false } }
+    "list": { "kind": "query", "description": "The newest 500 todos, oldest first, and the asks open on them: {todos: [{id, text, done}], asks: [{todo, by, who}]}.", "role": "public", "input": { "type": "object", "additionalProperties": false } },
+    "ask": {
+      "kind": "mutation",
+      "description": "Ask a member of this list to do the todo with this id (`who`: their identity; `from`: how you are named to them). It waits on them, in their notifications, with Done and Dismiss. Asking again replaces your ask. Answers {id, who}.",
+      "role": "viewer",
+      "input": {
+        "type": "object",
+        "required": ["id", "who", "from"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "integer", "minimum": 1 },
+          "who": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "from": { "type": "string", "minLength": 1, "maxLength": 80 }
+        }
+      }
+    },
+    "take_back": { "kind": "mutation", "description": "Take back your ask, if you have one: it waits on no one. Answers {taken}.", "role": "viewer", "input": { "type": "object", "additionalProperties": false } },
+    "done": { "kind": "mutation", "description": "Run by the asks channel when whom an ask asks answers it with Done: marks its todo done. Its input is the answer's record.", "role": "editor", "input": { "type": "object" } },
+    "dismissed": { "kind": "mutation", "description": "Run by the asks channel when whom an ask asks dismisses it: the ask is forgotten. Its input is the answer's record.", "role": "editor", "input": { "type": "object" } }
   },
-  "channels": { "activity": { "read": "public" } },
+  "channels": {
+    "activity": { "read": "public" },
+    "asks": {
+      "read": "viewer",
+      "post": "viewer",
+      "signedIn": true,
+      "listed": { "kinds": ["waiting", "waiting.done"], "fields": ["asks", "title", "text", "until"] },
+      "newest": ["waiting"]
+    }
+  },
+  "triggers": [
+    { "channel": "asks", "kinds": ["done"], "run": "done" },
+    { "channel": "asks", "kinds": ["dismissed"], "run": "dismissed" }
+  ],
   "meta": { "title": "Todo", "description": "A shared todo list, live for everyone who has it open." }
 }

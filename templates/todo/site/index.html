@@ -13,8 +13,15 @@
     ul { list-style: none; padding: 0; margin: 0; }
     li { display: flex; align-items: center; gap: .65rem; min-height: 2.75rem; padding: .35rem 0; border-bottom: 1px solid var(--line); }
     li input { width: 1.05rem; height: 1.05rem; margin: 0; flex: none; }
-    li span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-    li.done span { color: var(--faint); text-decoration: line-through; }
+    li .what { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: .1rem; }
+    li .what span { overflow-wrap: anywhere; }
+    li.done .what span { color: var(--faint); text-decoration: line-through; }
+    .asked { color: var(--muted); font-size: var(--text-sm); }
+    .asked button, .ask { min-height: 0; padding: 0 .35rem; background: none; color: var(--muted); font-size: var(--text-sm); font-weight: 500; }
+    .asked button:hover, .ask:hover { background: var(--soft); color: var(--fg); }
+    .picker { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin-top: .3rem; }
+    .picker select { min-width: 0; max-width: 100%; }
+    .picker small { flex-basis: 100%; color: var(--faint); }
     .x { min-height: 0; width: 2rem; height: 2rem; padding: 0; background: none; color: var(--faint); font-size: 1.15rem; font-weight: 400; }
     .x:hover { background: var(--soft); color: var(--fg); }
     #empty { margin: 1rem 0; color: var(--faint); }
@@ -37,20 +44,92 @@
     const $ = (id) => document.getElementById(id);
     const show = (e) => { $("error").textContent = e ? e.message : ""; };
 
-    fragment.live("list", {}, ({ todos }) => {
+    const make = (tag, props = {}) => Object.assign(document.createElement(tag), props);
+    // The list as it last answered, who this page is (its hello), the
+    // list's other members (`__members`, named by `__people`), and the
+    // todo whose Ask… is open.
+    let todos = [], asks = [], me = null, others = [], picking = null;
+
+    function draw() {
       $("empty").hidden = todos.length > 0;
       $("todos").replaceChildren(...todos.map((t) => {
-        const li = document.createElement("li");
-        li.className = t.done ? "done" : "";
+        const li = make("li", { className: t.done ? "done" : "" });
         li.dataset.id = t.id;
-        const box = Object.assign(document.createElement("input"), { type: "checkbox", checked: t.done });
-        box.onchange = () => fragment.call("toggle", { id: t.id }).then(() => show(), show);
-        const text = Object.assign(document.createElement("span"), { textContent: t.text });
-        const x = Object.assign(document.createElement("button"), { className: "x", textContent: "×", title: "Remove" });
+        const ofMe = asks.filter((a) => a.todo === t.id && me && a.who === me.principal);
+        const box = make("input", { type: "checkbox", checked: t.done });
+        box.onchange = () => (box.checked && ofMe.length ? finish(t, ofMe) : fragment.call("toggle", { id: t.id })).then(() => show(), show);
+        const what = make("div", { className: "what" });
+        what.append(make("span", { textContent: t.text }));
+        const mine = asks.find((a) => a.todo === t.id && me && a.by === me.principal);
+        if (mine) {
+          const line = make("small", { className: "asked", textContent: `Waiting on ${nameOf(mine.who)} · ` });
+          const back = make("button", { textContent: "Take back" });
+          back.onclick = () => fragment.call("take_back", {}).then(() => show(), show);
+          line.append(back);
+          what.append(line);
+        }
+        for (const a of ofMe) what.append(make("small", { className: "asked", textContent: `${nameOf(a.by)} asked you` }));
+        if (picking === t.id) what.append(picker(t));
+        const tail = [];
+        if (!t.done && others.length && picking !== t.id) {
+          const ask = make("button", { className: "ask", textContent: "Ask…", title: "Ask someone on this list to do it" });
+          ask.onclick = () => { picking = t.id; draw(); };
+          tail.push(ask);
+        }
+        const x = make("button", { className: "x", textContent: "×", title: "Remove" });
         x.onclick = () => fragment.call("remove", { id: t.id }).then(() => show(), show);
-        li.append(box, text, x);
+        li.append(box, what, ...tail, x);
         return li;
       }));
+    }
+
+    // Whom to ask about `t`: one of the list's other members.
+    function picker(t) {
+      const form = make("form", { className: "picker" });
+      const who = make("select", { ariaLabel: "Who to ask" });
+      who.append(...others.map((o) => make("option", { value: o.id, textContent: o.name })));
+      const cancel = make("button", { type: "button", className: "ask", textContent: "Cancel" });
+      cancel.onclick = () => { picking = null; draw(); };
+      form.append(who, make("button", { textContent: "Ask" }), cancel);
+      const before = asks.find((a) => a.by === me?.principal && a.todo !== t.id);
+      const was = before && todos.find((x) => x.id === before.todo);
+      if (was) form.append(make("small", { textContent: `This takes back your ask about “${was.text}”.` }));
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        try {
+          await fragment.call("ask", { id: t.id, who: who.value, from: myName });
+          picking = null;
+          show();
+        } catch (err) {
+          show(err);
+        }
+        draw();
+      };
+      return form;
+    }
+
+    // `t` done by whom asks ask of: their answer to each wait (Done), as
+    // their own post, which the app's `done` takes; a wait the channel no
+    // longer keeps is done by `toggle`.
+    async function finish(t, ofMe) {
+      const { records = [] } = await fragment.newest("asks");
+      let answered = false;
+      for (const a of ofMe) {
+        const wait = records.find((r) => r.body?.kind === "waiting" && r.body.asks === me.principal && r.body.ref === String(a.id));
+        if (!wait) continue;
+        await fragment.post("asks", { kind: "done", answers: { channel: "asks", seq: wait.seq }, ref: String(a.id) }, { id: `wait-${wait.seq}-done` });
+        answered = true;
+      }
+      if (!answered) await fragment.call("toggle", { id: t.id });
+    }
+
+    fragment.live("list", {}, (r) => {
+      todos = r.todos;
+      asks = r.asks ?? [];
+      draw();
+      // anyone in an ask not named yet, named, then drawn again
+      const unnamed = [...new Set(asks.flatMap((a) => [a.by, a.who]))].filter((id) => !named.has(id));
+      if (unnamed.length) Promise.all(unnamed.map(learn)).then(draw);
     }, show);
 
     $("add").onsubmit = async (e) => {
@@ -68,12 +147,20 @@
 
     // Who did it: the app stores `call.principal` (`by`), and the page
     // shows them by email (a member's, to a member) from `__people`, asked
-    // once a person; an anonymous visitor or a link holder is no one.
-    const emails = new Map();
-    const emailOf = (id) => {
-      if (!emails.has(id)) emails.set(id, fetch(`./__people?id=${encodeURIComponent(id)}`)
-        .then((r) => (r.ok ? r.json() : {})).then((r) => r.profiles?.[id]?.email ?? null, () => null));
-      return emails.get(id);
+    // once a person; an anonymous visitor or a link holder is no one. An
+    // agent is shown by its name.
+    const profiles = new Map();
+    const profileOf = (id) => {
+      if (!profiles.has(id)) profiles.set(id, fetch(`./__people?id=${encodeURIComponent(id)}`)
+        .then((r) => (r.ok ? r.json() : {})).then((r) => r.profiles?.[id] ?? null, () => null));
+      return profiles.get(id);
+    };
+    const emailOf = (id) => profileOf(id).then((p) => p?.email ?? null);
+    const named = new Map();
+    const nameOf = (id) => named.get(id) ?? "a member";
+    const learn = async (id) => {
+      const p = await profileOf(id);
+      named.set(id, p?.email || p?.title || p?.name || "a member");
     };
 
     // the last 20 lines of activity, then live
@@ -92,12 +179,29 @@
       $("here").textContent = code === 4004 ? "this list was deleted" : "this page's access changed: reload it";
     });
 
-    const me = await fragment.me();
+    me = await fragment.me();
     fragment.presence.set({ joined: Date.now() });
     fragment.presence.on((list) => {
       const others = list.filter((p) => p.id !== me.id).length;
       $("here").textContent = others ? `you and ${others} other${others === 1 ? "" : "s"} here` : "just you here";
     });
+
+    // Whom this page may ask: a signed-in member asks the list's other
+    // members, each named; a visitor asks no one. How it is named to them
+    // is its own email, as `__people` gives it.
+    let myName = "Someone";
+    if (me.role !== "public" && !me.principal.startsWith("anon:")) {
+      const [mine, members] = await Promise.all([
+        fragment.me({ email: true }),
+        fetch("./__members").then((r) => (r.ok ? r.json() : {})).then((r) => r.members ?? [], () => []),
+      ]);
+      myName = mine.email ?? myName;
+      const ids = members.map((m) => m.principal).filter((id) => id !== me.principal && !id.startsWith("anon:"));
+      await Promise.all(ids.map(learn));
+      others = ids.map((id) => ({ id, name: nameOf(id) }));
+    }
+    await Promise.all([...new Set(asks.flatMap((a) => [a.by, a.who]))].map(learn));
+    draw();
   </script>
 </body>
 </html>

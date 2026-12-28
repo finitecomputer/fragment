@@ -59,6 +59,8 @@ pub fn templates(s: &mut Suite, api: &Api) -> Result<()> {
         &people,
     );
 
+    todo_asks(s, api, &owner, &todo)?;
+
     let none = s.name("tnone");
     let r = api.create_with(&owner, json!({ "label": none, "template": "nope" }))?;
     s.ok("an unknown template is refused, naming the templates", r.status == 400 && r.message().contains("blank, todo, inbox, calories, doc"), &r);
@@ -432,5 +434,62 @@ fn skills(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
     anyhow::ensure!(r.status == 200, "making a chat: {r}");
     let r = api.signed(owner, "GET", &format!("/api/f/{}/files", r.body["name"].as_str().unwrap_or("")), None)?;
     s.ok("a chat's files are its own alone (its template carries no data)", r.body["files"].as_array().is_some_and(|l| l.iter().all(|f| f["release"].is_null())), &r);
+    Ok(())
+}
+
+/// The todo template's Ask (docs/api.md, "Waiting on you"): one template
+/// that uses a wait for real. Goal: asking a member puts the todo on their
+/// list as a wait; their Done, their own post, runs the app's `done`
+/// through the channel's trigger and marks it done, and the wait leaves
+/// their row; the asker takes an ask back with `take_back`. Method: the
+/// template's list, a viewer added, every step through its operations and
+/// a post, as the shell's inbox and the page make them.
+fn todo_asks(s: &mut Suite, api: &Api, owner: &Keys, todo: &str) -> Result<()> {
+    let bob = api.person()?;
+    let bob_id = api.identity(&bob)?;
+    let r = api.share(todo, &bob_id, "viewer")?;
+    anyhow::ensure!(r.status == 200, "adding bob: {r}");
+    let added = api.op(owner, todo, "add", "t-add", json!({ "text": "Buy tickets" }))?;
+    let id = added.body["result"]["id"].as_i64().unwrap_or(0);
+    let asked = api.op(owner, todo, "ask", "t-ask", json!({ "id": id, "who": bob_id, "from": "the owner" }))?;
+    let wait = || -> Value {
+        let r = api.signed(&bob, "GET", "/api/fragments", None).ok();
+        let row = r.and_then(|r| r.body["fragments"].as_array().and_then(|l| l.iter().find(|f| f["name"] == todo).cloned())).unwrap_or_default();
+        row["listed"].as_array().and_then(|l| l.iter().find(|w| w["kind"] == "waiting").cloned()).unwrap_or(Value::Null)
+    };
+    let reached = s.eventually(std::time::Duration::from_secs(10), || !wait().is_null());
+    let w = wait();
+    s.ok(
+        "a todo asked of a member waits on them: their row carries it, its title the todo's",
+        asked.status == 200 && reached && w["fields"]["asks"] == bob_id.as_str() && w["fields"]["title"] == "Buy tickets" && w["fields"]["text"] == "the owner asked you to do this.",
+        json!({ "ask": asked.body, "wait": w }),
+    );
+    let seq = w["seq"].as_i64().unwrap_or(0);
+    let page = api.signed(&bob, "GET", &format!("/api/f/{todo}/channels/asks?after={}&limit=1", seq - 1), None)?;
+    let body = page.body["records"][0]["body"].clone();
+    let answer = json!({ "id": format!("wait-{seq}-done"), "body": { "kind": "done", "answers": { "channel": "asks", "seq": seq }, "ref": body["ref"] } });
+    let done = api.signed(&bob, "POST", &format!("/api/f/{todo}/channels/asks"), Some(&answer))?;
+    let list = || api.op(owner, todo, "list", "q", json!({})).map(|r| r.body["result"].clone()).unwrap_or_default();
+    let finished = s.eventually(std::time::Duration::from_secs(20), || {
+        let l = list();
+        l["todos"].as_array().is_some_and(|t| t.iter().any(|t| t["id"] == id && t["done"] == true)) && l["asks"].as_array().is_some_and(Vec::is_empty)
+    });
+    let left = s.eventually(std::time::Duration::from_secs(10), || wait().is_null());
+    s.ok(
+        "their Done, their own post, marks the todo done through the app's trigger, the app forgets the ask, and the wait leaves their row",
+        body["actions"] == json!([{ "label": "Done", "op": "done" }]) && done.status == 200 && finished && left,
+        json!({ "record": body, "answer": done.body, "list": list(), "wait": wait() }),
+    );
+    let again = api.op(owner, todo, "add", "t-add2", json!({ "text": "Pack" }))?;
+    let id2 = again.body["result"]["id"].as_i64().unwrap_or(0);
+    let asked = api.op(owner, todo, "ask", "t-ask2", json!({ "id": id2, "who": bob_id, "from": "the owner" }))?;
+    let back_on = s.eventually(std::time::Duration::from_secs(10), || wait()["fields"]["title"] == "Pack");
+    let back = api.op(owner, todo, "take_back", "t-back", json!({}))?;
+    let gone = s.eventually(std::time::Duration::from_secs(10), || wait().is_null());
+    s.ok(
+        "the asker takes an ask back, and it leaves the row of whom it asked",
+        asked.status == 200 && back_on && back.body["result"] == json!({ "taken": true }) && gone && list()["asks"].as_array().is_some_and(Vec::is_empty),
+        json!({ "back": back.body, "wait": wait() }),
+    );
     Ok(())
 }

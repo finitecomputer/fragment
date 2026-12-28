@@ -163,7 +163,7 @@ impl FragmentCell {
         for row in rows {
             let Some((_, read, decl)) = installed.iter().find(|(c, _, _)| *c == row.channel) else { continue };
             let Some(shown) = listed::still(decl, row.shown()?) else { continue };
-            out.push((*read, ListedRecord { channel: row.channel, principal: npub::display(&row.principal), kind: shown.kind, fields: shown.fields, at: row.at, seq: Some(row.seq) }));
+            out.push((*read, ListedRecord { channel: row.channel, principal: npub::display(&row.principal), kind: shown.kind, fields: shown.fields, at: row.at, seq: Some(row.seq), read: Some(*read) }));
         }
         assert!(out.len() <= KEPT_MAX, "the records kept are bounded");
         Ok(out)

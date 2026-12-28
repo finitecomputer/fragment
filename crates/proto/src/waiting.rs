@@ -207,7 +207,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn row(kind: &str, fields: &[(&str, &str)]) -> ListedRecord {
-        ListedRecord { channel: "asks".into(), principal: "npub1alice".into(), kind: kind.into(), fields: fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>(), at: 5, seq: Some(9) }
+        ListedRecord { channel: "asks".into(), principal: "npub1alice".into(), kind: kind.into(), fields: fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>(), at: 5, seq: Some(9), read: Some(crate::Role::Viewer) }
     }
 
     /// Goal: a list's wait is one of `KIND` naming whom it asks and a

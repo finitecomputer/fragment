@@ -113,7 +113,7 @@ use fragment_core::body::{LimitedBody, TooLarge};
 use fragment_core::frames::{self, Framed};
 use fragment_core::npub;
 use fragment_nip98::Payload;
-use fragment_proto::{limits, valid_fragment_name, CreateFragment, ErrorBody, ErrorCode, FragmentList, IdentityKind, ListedFragment, Register, Role};
+use fragment_proto::{limits, valid_fragment_name, CreateFragment, ErrorBody, ErrorCode, FragmentList, IdentityKind, ListedFragment, ListedRecord, Register, Role};
 use futures_util::TryStreamExt;
 use std::collections::HashMap;
 use serde::Deserialize;
@@ -801,10 +801,16 @@ async fn reachable(env: &Env, agent: &Signed, asker: &str) -> CellResult<Fragmen
         .filter_map(|f| {
             let cap = permit::Cap { agent: own.get(&f.name).copied(), owner: owners.get(&f.name).copied() };
             // the asker's own view (their search's preview and unread, their
-            // archiving and their dock) stays theirs, as do the listed
-            // records their role reads: the agent's capped role may read less
+            // archiving and their dock) stays theirs; of the listed records
+            // their role reads, only those of channels the agent's capped
+            // role reads too (what waits on them it may see: docs/api.md,
+            // "Waiting on you"), and none from a fragment before records
+            // named their channel's reader
             let owned = f.role == Role::Owner;
-            permit::listed_role(Some(f.role), cap).map(|role| ListedFragment { role, sharing: None, preview: None, preview_at: None, unread: 0, archived: false, dock: true, pinned: false, microphone: false, only_you: false, owned, listed: vec![], ..f })
+            let role = permit::listed_role(Some(f.role), cap)?;
+            let readable: Vec<(Role, ListedRecord)> = f.listed.iter().filter_map(|r| r.read.map(|read| (read, r.clone()))).collect();
+            let listed = fragment_core::listed::for_role(&readable, role);
+            Some(ListedFragment { role, sharing: None, preview: None, preview_at: None, unread: 0, archived: false, dock: true, pinned: false, microphone: false, only_you: false, owned, listed, ..f })
         })
         .collect();
     Ok(FragmentList { fragments, limits: Some(Config::from_env(env).uploads_for(agent.identity.kind)) })

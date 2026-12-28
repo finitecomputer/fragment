@@ -16,6 +16,7 @@ mod quote;
 mod search;
 mod session;
 mod sync;
+mod waiting;
 mod watch;
 
 #[cfg(test)]
@@ -428,6 +429,17 @@ enum Cmd {
         /// or making a fragment; without it, reads alone
         #[arg(long)]
         write: bool,
+    },
+    /// What waits on you in your fragments (docs/api.md, "Waiting on
+    /// you"): each wait's fragment, channel and seq, its title, and what it
+    /// is answered with. `waiting answer` answers one, as yourself
+    Waiting {
+        #[command(subcommand)]
+        sub: Option<WaitingCmd>,
+        /// Whose: an agent's owner, as far as the agent may read for them
+        /// (on an agent's computer, its owner already)
+        #[arg(long = "for")]
+        whom: Option<String>,
     },
     /// Post a record to a channel fragment.json declares with a post role;
     /// prints the record (a retry with the same --id appends nothing)
@@ -1412,6 +1424,19 @@ enum InviteCmd {
     List { name: String },
     /// Revoke the invite waiting on an email (the owner, or their agent for them)
     Revoke { name: String, email: String },
+}
+
+#[derive(Subcommand)]
+enum WaitingCmd {
+    /// Answer a wait on you: one of its answers, or `dismissed`. Only whom
+    /// it asks answers it, as themselves: an agent never answers for its owner
+    Answer {
+        name: String,
+        channel: String,
+        seq: i64,
+        /// One of the answers `fragment waiting` lists for it
+        answer: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3897,6 +3922,28 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Mcp { name, write } => {
             // stdout carries the protocol's messages and nothing else
             mcp::serve(&c, name.as_deref(), write, std::io::stdin().lock(), std::io::stdout().lock())?;
+        }
+        Cmd::Waiting { sub: None, whom } => {
+            let waits = waiting::list(&c, whom.as_deref())?;
+            json_exit(j, &json!({ "waiting": waits }));
+            if waits.is_empty() {
+                println!("nothing waits on you");
+            }
+            for w in &waits {
+                println!("{}\t{}\t{}\t{}", w.fragment, w.channel, w.seq, w.title);
+                if let Some(text) = &w.text {
+                    println!("  {text}");
+                }
+                println!("  answer: {}", w.answers.join(" | "));
+            }
+        }
+        Cmd::Waiting { sub: Some(WaitingCmd::Answer { name, channel, seq, answer }), whom } => {
+            if whom.is_some() {
+                return Err(usage("a wait is answered by whom it asks, as themselves: no --for"));
+            }
+            let v = waiting::answer(&c, &name, &channel, seq, &answer)?;
+            json_exit(j, &json!({ "record": v.record, "replayed": v.replayed }));
+            println!("answered {name} {channel}/{seq}: {answer}{}", if v.replayed { " (already)" } else { "" });
         }
         Cmd::Post { name, channel, body, id } => {
             let body: Value = serde_json::from_str(&body).map_err(|e| usage(format!("--body must be JSON: {e}")))?;

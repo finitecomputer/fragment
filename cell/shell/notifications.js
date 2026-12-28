@@ -6,7 +6,10 @@
 // mobile or desktop), marks notices read optimistically (`POST /api/notices/read`),
 // dismisses dismissible notices (`POST /api/notices/dismiss`), routes field
 // notices (Vault secret asks) to the banner's input, and links to the
-// deployment's changelog fragment when configured.
+// deployment's changelog fragment when configured. Above them, what any
+// fragment waits on the person for (waiting.js), each drawn the same way
+// whatever it is about: its title and line, the app it is in, its answers
+// and Dismiss; pressing it opens where it says to look.
 
 import { icon } from "./icons.js";
 
@@ -66,6 +69,8 @@ export function createNotifications({
   load,
   timers = globalThis,
   now = () => Date.now(),
+  waits = null,
+  titleOf = (name) => name,
 }) {
   const POLL_MS = 5 * 60_000;
   const MARK_READ_BATCH = 100;
@@ -168,6 +173,59 @@ export function createNotifications({
       errorMsg = "Couldn’t dismiss notification. Try again.";
       render();
     }
+  }
+
+  // A wait on the person (waiting.js): unread until it is answered, which
+  // takes it off their list. Its row opens where it says to look; its
+  // answers wait for its record's read, Dismiss does not.
+  function waitRow(w, t) {
+    const row = el("div", "notif-item unread waiting");
+    row.dataset.id = `wait:${w.key}`;
+    row.setAttribute("tabindex", "0");
+    row.title = `Open ${titleOf(w.name)}`;
+    const go = () => {
+      close();
+      waits.open(w);
+    };
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("a, button")) return;
+      go();
+    });
+    row.addEventListener("keydown", (e) => {
+      if (e.target !== row || (e.key !== "Enter" && e.key !== " ")) return;
+      e.preventDefault();
+      go();
+    });
+    const dot = el("span", "notif-dot");
+    dot.setAttribute("aria-hidden", "true");
+    const body = el("div", "notif-body");
+    const top = el("div", "notif-row");
+    top.append(el("span", "notif-title", w.title));
+    if (w.at) top.append(el("span", "notif-time", agoShort(w.at, t)));
+    body.append(top);
+    if (w.text) body.append(el("p", "notif-desc", w.text));
+    body.append(el("p", "notif-detail", `In ${titleOf(w.name)}`));
+    const err = waits.error(w);
+    if (err) body.append(el("p", "notif-item-error", err));
+    const actions = el("div", "notif-actions");
+    const busy = waits.busy(w);
+    const offered = waits.detail(w)?.actions ?? [];
+    const press = (kind, label, i, solid) => {
+      const b = el("button", solid ? "notif-action solid" : "notif-action", label);
+      b.type = "button";
+      b.dataset.focusRole = `action:${i}`;
+      b.disabled = busy;
+      b.onclick = (e) => {
+        e.stopPropagation();
+        waits.answer(w, kind);
+      };
+      actions.append(b);
+    };
+    offered.forEach((a, i) => press(a.op, a.label, i, i === 0));
+    press("dismissed", "Dismiss", offered.length, false);
+    body.append(actions);
+    row.append(dot, body);
+    return row;
   }
 
   function itemRow(n, t) {
@@ -293,16 +351,18 @@ export function createNotifications({
     const t = now();
     const list = effectiveList(t);
     const unread = list.filter((n) => !n.read);
-    const countText = unread.length > 99 ? "99+" : String(unread.length);
+    const waiting = waits?.list(t) ?? [];
+    const count = unread.length + waiting.length;
+    const countText = count > 99 ? "99+" : String(count);
     badge.textContent = countText;
-    badge.hidden = unread.length === 0;
-    button.setAttribute("aria-label", unread.length ? `Notifications (${unread.length} unread)` : "Notifications");
+    badge.hidden = count === 0;
+    button.setAttribute("aria-label", count ? `Notifications (${count} unread)` : "Notifications");
     if (toggleBadge) {
       toggleBadge.textContent = countText;
-      toggleBadge.hidden = unread.length === 0;
+      toggleBadge.hidden = count === 0;
     }
     if (toggleButton) {
-      toggleButton.setAttribute("aria-label", unread.length ? `Show sidebar (${unread.length} unread notifications)` : "Show sidebar");
+      toggleButton.setAttribute("aria-label", count ? `Show sidebar (${count} unread notifications)` : "Show sidebar");
     }
     if (!open) return;
 
@@ -320,11 +380,13 @@ export function createNotifications({
     if (errorMsg) parts.push(el("p", "notif-error", errorMsg));
 
     const body = el("div", "notif-list");
+    if (waiting.length) body.append(el("div", "notif-section", "Waiting for you"), ...waiting.map((w) => waitRow(w, t)));
+    if (waiting.length && list.length) body.append(el("div", "notif-section", unread.length ? "Unread" : "Earlier"));
     if (list.length) {
       const read = list.filter((n) => n.read);
       if (unread.length && read.length) {
         body.append(
-          el("div", "notif-section", "Unread"),
+          ...(waiting.length ? [] : [el("div", "notif-section", "Unread")]),
           ...unread.map((n) => itemRow(n, t)),
           el("div", "notif-section", "Earlier"),
           ...read.map((n) => itemRow(n, t)),
@@ -332,7 +394,7 @@ export function createNotifications({
       } else {
         body.append(...list.map((n) => itemRow(n, t)));
       }
-    } else {
+    } else if (!waiting.length) {
       const empty = el("div", "notif-empty");
       const mark = el("span", "notif-empty-icon");
       mark.setAttribute("aria-hidden", "true");

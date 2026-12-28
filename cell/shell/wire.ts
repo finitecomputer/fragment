@@ -657,6 +657,19 @@ export type ListedRecord = {
   kind: string;
   /** Who posted it: a member of the fragment. */
   principal: string;
+  /**
+   * The role that reads its channel, so a list read for someone else
+   * (an agent's, for its owner) carries only what its reader's own role
+   * reads there (`fragment_core::listed::for_role`). None from a fragment
+   * before it sent one, which such a read never carries.
+   */
+  read?: Role | null;
+  /**
+   * Its place in its channel, which an answer to it names (docs/api.md,
+   * "Questions and answers"): the record whose words these are. None
+   * from a fragment before it sent one.
+   */
+  seq?: number | null;
 };
 
 /**
