@@ -154,6 +154,20 @@ priv fn load(mut s: State) needs { http.Client, std.sys.Clock, std.sys.Random } 
     }
 }
 
+/// `n` things, "1 item" or "2 items".
+priv fn count(n: u64, one: str) -> str {
+    if n == 1u64 { return "1 $one" }
+    "$n ${one}s"
+}
+
+/// The selected fragment's title, as its list row says, else its name.
+priv fn title_of(s: State) -> str {
+    for i in 0..s.rows.len() {
+        if s.rows[i].name == s.selected && !s.rows[i].title.is_empty() { return s.rows[i].title.clone() }
+    }
+    s.selected.clone()
+}
+
 priv fn short(npub: str) -> str {
     if npub.len() <= 16u64 { return npub.clone() }
     let out: str = npub[0..10].clone()
@@ -168,16 +182,16 @@ priv fn watched_steps(mut l: stranger.live.Live, c: stranger.api.Client, name: s
     needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
     for ch in chans {
         let n = stranger.flow.subscribe(mut l, ch)?
-        log.push("subscribe $ch: $n records, then live")
+        log.push("subscribe $ch: ${count(n, "record")}, then live")
     }
     let id = (std.Uuid.v4() ?? fail stranger.failed("no randomness for an id")).text()
     let called = stranger.flow.call(c, name, op.name, id, stranger.flow.input_for(op, words))?
     log.push("call ${op.name} \"$words\": replayed ${called.replayed}")
     let w = stranger.flow.wait_changed(mut l, op.name)?
-    log.push("changed ${w.changed}, ${w.records} new records")
+    log.push("changed ${w.changed}, ${count(w.records, "new record")}")
     if !query.is_empty() {
         let after = items_of(stranger.flow.live_query(mut l, "after", query, asked)?)
-        log.push("query $query on the socket: ${after.len()} items")
+        log.push("query $query on the socket: ${count(after.len(), "item")}")
     }
 }
 
@@ -199,7 +213,7 @@ priv fn call_and_watch(mut s: State, words: str)
             let principal = (live.hello.get("principal") ?? std.json.Value.Null).as_str() ?? ""
             let role = (live.hello.get("role") ?? std.json.Value.Null).as_str() ?? ""
             let key = stranger.nostr.npub(s.client.keys.pubkey)
-            log.push("hello: signed in as ${stranger.flow.signed_as(short(principal), short(key))}, $role")
+            log.push("hello: signed in as ${stranger.flow.signed_as(short(principal), short(key))} · $role")
             let ran = try watched_steps(mut live, s.client, s.selected, op, s.query, stranger.flow.query_input(d, s.query), words, stranger.flow.readable(s.client, d), mut log)
             live.close()
             if ran is .Err(e) { s.status = "$e" }
@@ -306,7 +320,9 @@ priv fn draw_main(s: State, mut v: ui.View<Msg>) {
     }
     v.col("main", ui.Box { gap: 14.0 }) { mut v =>
         v.row("title", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            v.text("name", d.name, title)
+            let shown = title_of(s)
+            v.text("name", shown.clone(), title)
+            if shown != d.name { v.text("full", d.name, muted) }
             ui.kit.badge(mut v, "role", "You: ${d.role}", .Neutral, k)
         }
         v.col("ops", ui.Box { gap: 8.0, style: card }) { mut v =>
@@ -320,10 +336,10 @@ priv fn draw_main(s: State, mut v: ui.View<Msg>) {
                     v.text("r", who(s.client, op.role), muted)
                 }
             }
-            v.text("ch", "Channels: ${std.text.join(stranger.flow.readable(s.client, d), ", ")} · ${s.records} records", muted)
+            v.text("ch", "Channels: ${std.text.join(stranger.flow.readable(s.client, d), ", ")} · ${count(s.records, "record")}", muted)
         }
         v.col("items", ui.Box { gap: 8.0, style: card }) { mut v =>
-            v.text("h", "${std.text.ascii_upper_str(s.query)} · ${s.items.len()} ITEMS", head)
+            v.text("h", std.text.ascii_upper_str("${s.query} · ${count(s.items.len(), "item")}"), head)
             if s.items.is_empty() { v.text("empty", "Nothing yet", muted) }
             for i in 0..s.items.len() {
                 let it = s.items[i].clone()
