@@ -2391,7 +2391,7 @@ export interface Routes {
     body: undefined;
     answer: ChannelNewest;
   };
-  /** `files.read`: One of a fragment's files at main, its bytes whole (a blob's too), typed by its path's extension; `x-fragment-ref` names the commit read. With no file of its own at the path, a blessed template's data file, `x-fragment-ref` its `release:` version. */
+  /** `files.read`: One of a fragment's files at main, its bytes whole (a blob's too), typed by its path's extension. A file read from git names the commit read in `x-fragment-ref`; a blob's bytes (`blob` in its listing) carry no ref, and its `sha256` as their `etag`. With no file of its own at the path, a blessed template's data file, `x-fragment-ref` its `release:` version. */
   "GET /api/f/{name}/file": {
     query: {
       /** The file's relative repo path, as `files.list` names it: no `.` or `..`. */
