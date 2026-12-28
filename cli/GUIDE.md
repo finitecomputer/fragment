@@ -490,7 +490,8 @@ verification incomplete.
   of the same kinds. Declare it for every query: a person's app and an
   agent read the shape before they call. Every answer is checked against
   it, and one that does not fit is never sent: the caller gets
-  `app_failed` (reason `output_mismatch`, naming the field) and your
+  `app_failed` naming the field (a call's 422 also says reason
+  `output_mismatch`; a live query or a job's step has the message) and your
   fragment's log an `output.refused` event (`fragment events`). Every
   viewer reads that log, so a key your schema doesn't name reads `<key>`. A
   mutation's change stands, since it committed before it answered.
