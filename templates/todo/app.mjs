@@ -56,7 +56,7 @@ export class App extends DurableObject {
   // A wait on `who` about todo `id`, in place of the caller's last.
   ask({ id, who, from }, call) {
     if (call.principal.startsWith("anon:")) throw new Error("sign in to ask someone");
-    if (who === call.principal) throw new Error("ask someone else: this would wait on you");
+    if (who === call.principal) throw new Error("you can't ask yourself: choose someone else on this list");
     const todo = this.#get(id);
     if (todo.done) throw new Error("that todo is done already");
     this.ctx.storage.sql.exec("DELETE FROM asks WHERE by = ?", call.principal);

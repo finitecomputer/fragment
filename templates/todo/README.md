@@ -19,7 +19,8 @@ the author-facing API.
   page shows that person by email from `__people` (a member's, to a
   member). The app keeps no names of its own.
 
-- Ask…: a member asks another to do a todo (`ask`), which publishes a
+- Ask…: shown when the list has another person in it. A member asks
+  another to do a todo (`ask`), which publishes a
   `waiting` record on `asks` (docs/api.md, "Waiting on you"). It shows in
   that person's Finite as a wait with **Done**: their answer, a `done`
   record naming it, runs `done` through the channel's trigger, which marks

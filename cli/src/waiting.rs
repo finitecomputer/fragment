@@ -107,7 +107,7 @@ pub fn answer(c: &Client, fragment: &str, channel: &str, seq: i64, answer: &str)
     if seq < 1 || !fragment_proto::valid_channel_name(channel) {
         return Err(coded(Code::InvalidUsage, "name the wait by its fragment, channel and seq (`fragment waiting`)"));
     }
-    let w = record(c, fragment, channel, seq)?.ok_or_else(|| coded(Code::NotFound, format!("{fragment} keeps no wait at {channel}/{seq}")))?;
+    let w = record(c, fragment, channel, seq)?.ok_or_else(|| coded(Code::NotFound, format!("no wait at {fragment} {channel}/{seq}: `fragment waiting` lists what is waiting for you")))?;
     if answer != waiting::DISMISSED && !w.actions.iter().any(|a| a.op == answer) {
         let offered: Vec<&str> = w.actions.iter().map(|a| a.op.as_str()).chain([waiting::DISMISSED]).collect();
         return Err(coded(Code::InvalidUsage, format!("this wait is answered with one of: {}", offered.join(", "))));

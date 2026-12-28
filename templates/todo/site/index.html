@@ -103,7 +103,7 @@
       form.append(who, go);
       const before = asks.find((a) => a.by === me?.principal && a.todo !== t.id);
       const was = before && todos.find((x) => x.id === before.todo);
-      if (was) form.append(make("small", { textContent: `This takes back your ask about “${was.text}”.` }));
+      if (was) form.append(make("small", { textContent: `One ask at a time: this takes back what you asked ${nameOf(before.who)}, “${was.text}”.` }));
       form.onsubmit = async (e) => {
         e.preventDefault();
         try {

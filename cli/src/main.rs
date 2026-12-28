@@ -430,9 +430,9 @@ enum Cmd {
         #[arg(long)]
         write: bool,
     },
-    /// What waits on you in your fragments (docs/api.md, "Waiting on
-    /// you"): each wait's fragment, channel and seq, its title, and what it
-    /// is answered with. `waiting answer` answers one, as yourself
+    /// List what your apps are waiting on you for (docs/api.md, "Waiting
+    /// on you"): each wait's fragment, channel and seq, its title, and the
+    /// answers it takes. `waiting answer` answers one, as yourself
     Waiting {
         #[command(subcommand)]
         sub: Option<WaitingCmd>,
@@ -1428,8 +1428,8 @@ enum InviteCmd {
 
 #[derive(Subcommand)]
 enum WaitingCmd {
-    /// Answer a wait on you: one of its answers, or `dismissed`. Only whom
-    /// it asks answers it, as themselves: an agent never answers for its owner
+    /// Answer a wait on you with one of its answers, or `dismissed`. Only
+    /// the person it asks can answer it, themselves: never their agent
     Answer {
         name: String,
         channel: String,
@@ -3927,19 +3927,19 @@ fn run(cli: Cli) -> Result<()> {
             let waits = waiting::list(&c, whom.as_deref())?;
             json_exit(j, &json!({ "waiting": waits }));
             if waits.is_empty() {
-                println!("nothing waits on you");
+                println!("nothing is waiting for you");
             }
             for w in &waits {
                 println!("{}\t{}\t{}\t{}", w.fragment, w.channel, w.seq, w.title);
                 if let Some(text) = &w.text {
                     println!("  {text}");
                 }
-                println!("  answer: {}", w.answers.join(" | "));
+                println!("  answers: {}", w.answers.join(" | "));
             }
         }
         Cmd::Waiting { sub: Some(WaitingCmd::Answer { name, channel, seq, answer }), whom } => {
             if whom.is_some() {
-                return Err(usage("a wait is answered by whom it asks, as themselves: no --for"));
+                return Err(usage("only the person a wait asks can answer it, themselves: run this without --for"));
             }
             let v = waiting::answer(&c, &name, &channel, seq, &answer)?;
             json_exit(j, &json!({ "record": v.record, "replayed": v.replayed }));

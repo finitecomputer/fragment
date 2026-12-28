@@ -1278,9 +1278,9 @@ fragment waiting answer groceries asks 12 done        # answer one, as yourself
 fragment waiting answer groceries asks 12 dismissed
 ```
 
-Only whom a wait asks answers it, by their own post: an agent never
-answers for its owner, and app code never answers for anyone. Answered,
-it leaves their list at once.
+Only the person a wait asks can answer or dismiss it, themselves: not
+their agent, and not an app's code. Answered, it leaves their list at
+once.
 
 To ask from an app, declare a channel that lists `waiting` and
 `waiting.done` with the fields `asks`, `title`, `text` and `until`, and
@@ -1288,7 +1288,7 @@ publish a record of kind `waiting`:
 
 ```json
 { "kind": "waiting", "asks": "<identity>", "title": "Buy tickets",
-  "text": "Ann asked you to do this.", "open": "/", "until": "1767225600000",
+  "text": "Ann asked you to do this.", "open": "/",
   "actions": [{ "label": "Done", "op": "done" }], "ref": "42" }
 ```
 
@@ -1297,6 +1297,8 @@ publish a record of kind `waiting`:
   of that kind on the channel, and a trigger on it runs the op of the
   same name. Every wait has Dismiss too (`dismissed`).
 - `ref`: carried back on the answer, so the op knows which ask it was.
+- `until` (optional): when it stops by the clock alone, in ms since 1970
+  as digits (a list carries strings). Past it, no one sees it.
 - A newer `waiting` from the same poster on that channel replaces the
   last; a `waiting.done` takes it back. The todo template's Ask… is one
   (templates/todo).

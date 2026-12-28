@@ -51,13 +51,14 @@ test("an answer is the questions convention's, its ref carried back", () => {
   assert.deepEqual(answerOf(w, DISMISSED, null), { kind: "dismissed", answers: { channel: "asks", seq: 7 } });
 });
 
-function harness({ refuse = false } = {}) {
+function harness({ refuse = false, failReads = 0 } = {}) {
   let rows = list(row("waiting", { asks: ME, title: "Buy tickets", text: "alice asked you." }));
   const calls = [];
   const opened = [];
   let changes = 0;
   const api = async (method, path, body) => {
     calls.push({ method, path, body });
+    if (method === "GET" && failReads-- > 0) throw new Error("offline");
     if (method === "GET") return { records: [{ seq: 7, body: { kind: "waiting", asks: ME, title: "Buy tickets", open: "/#todo-3", actions: [{ label: "Done", op: "done" }], ref: "3" } }] };
     if (refuse) throw Object.assign(new Error("a question is answered only by whom it asks, in their own post"), { status: 403 });
     return { record: { seq: 8 }, replayed: false };
@@ -146,6 +147,35 @@ test("the inbox draws a wait atop its notices, counted in its badge, with its an
     inbox.render();
     assert.equal(badge.textContent, "1", "answered: the notice alone");
     assert.ok(!texts(popover).includes("Waiting for you"), "and no group with nothing in it");
+  } finally {
+    globalThis.document = doc;
+  }
+});
+
+test("a record whose read failed says so with Try again, which reads it again", async () => {
+  const doc = globalThis.document;
+  globalThis.document = { hidden: false, activeElement: null, createElement: (t) => node(t), createElementNS: (_n, t) => node(t), addEventListener() {} };
+  try {
+    const h = harness({ failReads: 1 });
+    const button = node("button"), badge = node("span"), popover = node("div");
+    popover.hidden = true;
+    const inbox = createNotifications({
+      button, badge, popover, el: (t, c, x) => node(t, c || "", x ?? ""), api: async () => ({}),
+      notices: () => [], changelog: () => null, act: () => {}, openLink: () => false, load: async () => {},
+      timers: { setInterval: () => 1, clearInterval() {} }, now: () => 50, waits: h.waiting,
+    });
+    inbox.toggle();
+    await new Promise((r) => setTimeout(r));
+    inbox.render();
+    const shown = texts(popover);
+    assert.ok(shown.includes("Couldn’t load its answers.") && shown.includes("Try again") && shown.includes("Dismiss") && !shown.includes("Done"), shown.join(" | "));
+    const again = all(popover, (x) => x.tagName === "BUTTON" && x.textContent === "Try again")[0];
+    again.onclick({ stopPropagation() {} });
+    await new Promise((r) => setTimeout(r));
+    inbox.render();
+    const after = texts(popover);
+    assert.equal(h.calls.filter((c) => c.method === "GET").length, 2, "read again");
+    assert.ok(after.includes("Done") && !after.includes("Try again") && !after.includes("Couldn’t load its answers."), after.join(" | "));
   } finally {
     globalThis.document = doc;
   }

@@ -222,6 +222,17 @@ export function createNotifications({
       actions.append(b);
     };
     offered.forEach((a, i) => press(a.op, a.label, i, i === 0));
+    if (waits.unread(w)) {
+      // its record not read: what it offers, read again
+      const again = el("button", "notif-action", "Try again");
+      again.type = "button";
+      again.dataset.focusRole = "retry";
+      again.onclick = (e) => {
+        e.stopPropagation();
+        waits.retry(w);
+      };
+      actions.append(again);
+    }
     press("dismissed", "Dismiss", offered.length, false);
     body.append(actions);
     row.append(dot, body);

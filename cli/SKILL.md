@@ -173,9 +173,9 @@ call an operation that changes one, or make one from a template.
 
 ## What waits on your person
 
-On a computer, `fragment waiting` lists what waits on your person: a
-wait, a question an app asks them, as far as you may read for them.
-Tell them, but never answer for them: only they can.
+On a computer, `fragment waiting` lists what waits on your person: each
+a question an app asks them, as far as you may read for them. Tell them
+about it, but never answer or dismiss it for them: only they can.
 
 ## Before you spend
 

@@ -22,6 +22,9 @@ const OPEN_MAX_BYTES = 512;
 // a listed kind (fragment_proto::valid_listed_kind): an action's op
 const KIND_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
+// a record not read: its row offers Try again (`retry`)
+const LOAD_FAILED = "Couldn’t load its answers.";
+
 const text = (v) => (typeof v === "string" && v.trim() ? v : null);
 
 /** The waits on `me` in `fragments` (each row's `listed`) at `now`, the newest first. */
@@ -85,7 +88,7 @@ export function createWaiting({ api, seg = encodeURIComponent, fragments, me, op
       details.set(w.key, record ? offered(record.body) : { open: "/", actions: [], ref: null, gone: true });
     } catch {
       details.delete(w.key);
-      errors.set(w.key, "Couldn’t load this. Try again.");
+      errors.set(w.key, LOAD_FAILED);
     }
     changed();
   }
@@ -106,6 +109,8 @@ export function createWaiting({ api, seg = encodeURIComponent, fragments, me, op
     detail: (w) => (details.get(w.key)?.loading ? null : details.get(w.key) ?? null),
     busy: (w) => answering.has(w.key),
     error: (w) => errors.get(w.key) ?? "",
+    /** Whether `w`'s record could not be read: Try again (`retry`) reads it again. */
+    unread: (w) => errors.get(w.key) === LOAD_FAILED && !details.has(w.key),
     /** The soonest a shown wait stops counting by the clock, or Infinity. */
     nextUntil: (t = now()) => Math.min(...list(t).map((w) => w.until ?? Infinity)),
     async answer(w, kind) {
@@ -119,7 +124,7 @@ export function createWaiting({ api, seg = encodeURIComponent, fragments, me, op
         answered.add(w.key);
         return true;
       } catch (e) {
-        errors.set(w.key, e?.message || "Couldn’t send that. Try again.");
+        errors.set(w.key, e?.message || "Couldn’t send your answer. Try again.");
         return false;
       } finally {
         answering.delete(w.key);
@@ -132,6 +137,7 @@ export function createWaiting({ api, seg = encodeURIComponent, fragments, me, op
     retry(w) {
       errors.delete(w.key);
       read(w);
+      changed();
     },
   };
 }
