@@ -137,6 +137,7 @@ pub const FRAGMENT: Class = Class {
         step!("channel_joins", "fragment/0024_channel_joins.sql"),
         step!("chat_departures", "fragment/0025_chat_departures.sql"),
         step!("chat_subject", "fragment/0026_chat_subject.sql"),
+        step!("meter_batch_payer", "fragment/0027_meter_batch_payer.sql"),
     ],
     variants: &[Variant {
         name: "members",
@@ -178,6 +179,9 @@ pub const REGISTRY: Class = Class {
         step!("place_keys", "registry/0026_place_keys.sql"),
         step!("site_signins_unbound_gone", "registry/0027_site_signins_unbound_gone.sql"),
         step!("vault_binds_gone", "registry/0028_vault_binds_gone.sql"),
+        step!("moves_waiting", "registry/0029_moves_waiting.sql"),
+        step!("move_ids", "registry/0030_move_ids.sql"),
+        step!("org_app_checks", "registry/0031_org_app_checks.sql"),
     ],
     variants: &[],
     kept: &[],
