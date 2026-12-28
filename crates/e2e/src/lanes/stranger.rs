@@ -4,7 +4,8 @@
 //! run is the benchmark of whether every route and type it needs is written
 //! down: built with the pinned Blood (devstack::blood), it says what the
 //! description lacks (`stranger gaps`), then signs in with a key of its own
-//! and discovers, describes, calls, watches and reads a todo.
+//! and says who it is, then discovers, describes, lists and reads the files
+//! of, calls, watches and reads a todo.
 
 use std::fs;
 use std::path::Path;
@@ -142,6 +143,22 @@ pub fn stranger(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok(
         "it discovers its fragments, makes a todo, describes it, calls add, watches the change live and reads it back",
         ran.ok() && summary["fragment"] == json!(name) && summary["called"] == "add" && summary["changed"] == "add" && summary["replayed"] == true,
+        &ran,
+    );
+
+    // Who it said it is, and the files it read, as the platform tells anyone holding its key.
+    let me = api.signed(&keys, "GET", "/api/identities/me", None)?;
+    let own = json!(fragment_core::npub::encode(keys.pubkey_hex()));
+    s.ok(
+        "it says who it signs as, the identity its key was added to and not the key's own npub",
+        me.status == 200 && summary["identity"] == me.body["id"] && summary["identity"] != own,
+        &ran,
+    );
+    let files = api.signed(&keys, "GET", &format!("/api/f/{name}/files"), None)?;
+    let listed = files.body["files"].as_array().map_or(0, Vec::len);
+    s.ok(
+        "it lists the todo's files and reads its fragment.json whole, naming the todo",
+        files.status == 200 && listed > 0 && summary["files"] == json!(listed) && summary["fileRead"] == "fragment.json",
         &ran,
     );
 

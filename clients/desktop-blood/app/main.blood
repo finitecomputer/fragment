@@ -1,9 +1,10 @@
 namespace stranger.app
 
-// The desktop client: a person's fragments (Discover), one fragment's role, operations and
-// channels (Describe), what its query answers (Read), its first mutation with a field
-// (Call), and what its live socket said around that call (Watch). Every route comes from
-// the published wire, as the command line's do (`stranger.flow`).
+// The desktop client: who it is signed in as, a person's fragments (Discover), one
+// fragment's role, operations, channels and files (Describe), what its query answers (Read),
+// its first mutation with a field (Call), and what its live socket said around that call
+// (Watch). Every route comes from the published wire, as the command line's do
+// (`stranger.flow`).
 //
 //   stranger-app --host ORIGIN --key KEY_FILE --wire openapi.json
 //                [--fragment NAME] [--add WORDS] [--theme light|dark] [--size WxH]
@@ -24,9 +25,11 @@ pub struct Item {
 
 pub struct State {
     client: stranger.api.Client
+    me: stranger.flow.Me
     rows: Vec<stranger.flow.Row>
     selected: str
     described: Option<stranger.flow.Described>
+    files: Option<stranger.flow.Files>
     query: str
     items: Vec<Item>
     records: u64
@@ -55,8 +58,8 @@ priv fn client(args: Vec<str>) -> stranger.api.Client needs { std.sys.Fs } fails
     let hex = try { std.sys.Fs.read_text(path)? } catch { _ => fail stranger.failed("can't read the key at $path") }
     let curve = stranger.schnorr.Curve.new()
     let keys = stranger.nostr.Keys.from_hex(curve, hex)?
-    let base = need_flag(args, "--host")?
-    let base = if base.ends_with("/") { base[0..base.len() - 1u64].clone() } else { base }
+    let host = need_flag(args, "--host")?
+    let base = wire.server(host) ?? fail stranger.failed("the published wire names no server the platform fills, so no route has a host")
     stranger.api.Client { base, keys, curve, wire }
 }
 
@@ -128,24 +131,26 @@ priv fn mutation_of(d: stranger.flow.Described) -> Option<stranger.flow.Op> {
     found
 }
 
-priv fn loaded(c: stranger.api.Client, name: str) -> (stranger.flow.Described, str, Vec<Item>, u64)
+priv fn loaded(c: stranger.api.Client, name: str) -> (stranger.flow.Described, stranger.flow.Files, str, Vec<Item>, u64)
     needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
     let d = stranger.flow.describe(c, name)?
+    let files = stranger.flow.files(c, name)?
     let q = query_of(d)
     let items: Vec<Item> = if q.is_empty() { [] } else { items_of(stranger.flow.read(c, name, q, stranger.flow.query_input(d, q))?) }
     let records: u64 = 0
     for ch in stranger.flow.readable(c, d) {
         records = records + stranger.flow.records(c, name, ch)?.len()
     }
-    (d, q, items, records)
+    (d, files, q, items, records)
 }
 
 /// Describe and Read for the selected fragment.
 priv fn load(mut s: State) needs { http.Client, std.sys.Clock, std.sys.Random } {
     let got = try loaded(s.client, s.selected)
     match move got {
-        .Ok((d, q, items, records)) => {
+        .Ok((d, files, q, items, records)) => {
             s.described = .Some(d)
+            s.files = .Some(files)
             s.query = q
             s.items = items
             s.records = records
@@ -166,6 +171,20 @@ priv fn title_of(s: State) -> str {
         if s.rows[i].name == s.selected && !s.rows[i].title.is_empty() { return s.rows[i].title.clone() }
     }
     s.selected.clone()
+}
+
+/// Who the window is signed in as (`identities.me`), and the key it signs with.
+priv fn signed_in(s: State) -> str {
+    let key = stranger.nostr.npub(s.client.keys.pubkey)
+    if s.me.id == key { return "signed in as ${short(key)}, a ${s.me.kind}, by the key it was made with" }
+    "signed in as ${short(s.me.id)}, a ${s.me.kind} · this device's key ${short(key)}, one of its ${s.me.keys.len()}"
+}
+
+/// `n` bytes, as a person reads them.
+priv fn bytes(n: u64) -> str {
+    if n < 1024u64 { return count(n, "byte") }
+    if n < 1048576u64 { return "${(n + 512u64) / 1024u64} KB" }
+    "${(n + 524288u64) / 1048576u64} MB"
 }
 
 priv fn short(npub: str) -> str {
@@ -212,8 +231,9 @@ priv fn call_and_watch(mut s: State, words: str)
         .Ok(live) => {
             let principal = (live.hello.get("principal") ?? std.json.Value.Null).as_str() ?? ""
             let role = (live.hello.get("role") ?? std.json.Value.Null).as_str() ?? ""
-            let key = stranger.nostr.npub(s.client.keys.pubkey)
-            log.push("hello: signed in as ${stranger.flow.signed_as(short(principal), short(key))} · $role")
+            // the socket names who it is as `identities.me` did, or the window says it doesn't
+            let same = if principal == s.me.id { "as signed in above" } else { "not ${short(s.me.id)}, as signed in above" }
+            log.push("hello: ${short(principal)}, $same · $role")
             let ran = try watched_steps(mut live, s.client, s.selected, op, s.query, stranger.flow.query_input(d, s.query), words, stranger.flow.readable(s.client, d), mut log)
             live.close()
             if ran is .Err(e) { s.status = "$e" }
@@ -362,6 +382,21 @@ priv fn draw_main(s: State, mut v: ui.View<Msg>) {
                 }
             }
         }
+        if s.files is .Some(fs) {
+            v.col("files", ui.Box { gap: 6.0, style: card }) { mut v =>
+                let at = if fs.at.len() > 7u64 { fs.at[0..7].clone() } else { fs.at.clone() }
+                v.text("h", "FILES · ${fs.paths.len()} AT $at", head)
+                let shown: u64 = if fs.paths.len() > 6u64 { 6u64 } else { fs.paths.len() }
+                for i in 0..shown {
+                    v.row("f$i", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        v.text("p", fs.paths[i], mono)
+                        v.space()
+                        v.text("z", bytes(fs.sizes[i]), muted)
+                    }
+                }
+                if fs.paths.len() > shown { v.text("more", "and ${fs.paths.len() - shown} more", muted) }
+            }
+        }
         v.col("live", ui.Box { gap: 6.0, style: card }) { mut v =>
             v.text("h", "LIVE", head)
             if s.watch.is_empty() { v.text("empty", "A call made here shows what the live socket said", muted) }
@@ -381,11 +416,14 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
     let brand = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
     let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
     v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
-        v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            v.text("brand", "Fragment", brand)
-            v.text("who", "this device's key ${short(stranger.nostr.npub(s.client.keys.pubkey))} · ${s.client.base}", muted)
-            v.space()
-            ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Ghost }, kit(s), Msg.Refresh)
+        v.col("top", ui.Box { gap: 4.0 }) { mut v =>
+            v.row("bar", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text("brand", "Fragment", brand)
+                v.text("base", s.client.base, muted)
+                v.space()
+                ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Ghost }, kit(s), Msg.Refresh)
+            }
+            v.text("who", signed_in(s), muted)
         }
         if narrow {
             v.scroll("page", ui.Box { h: .Fill }) { mut v =>
@@ -415,6 +453,7 @@ priv fn size_of(args: Vec<str>) -> (f32, f32) {
 priv fn start(args: Vec<str>) -> State
     needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { stranger.Failed } {
     let c = client(args)?
+    let me = stranger.flow.me(c)?
     let rows = stranger.flow.discover(c)?
     let selected = match flag(args, "--fragment") {
         .Some(n) => n,
@@ -422,7 +461,7 @@ priv fn start(args: Vec<str>) -> State
     }
     let (w, _) = size_of(args)
     let s = State {
-        client: c, rows, selected, described: .None, query: "", items: [], records: 0u64, watch: [],
+        client: c, me, rows, selected, described: .None, files: .None, query: "", items: [], records: 0u64, watch: [],
         draft: "", status: "", dark: flag(args, "--theme") == .Some("dark"), width: w, calls: 0u64,
     }
     load(mut s)
@@ -454,6 +493,7 @@ pub fn main() -> u8 {
                             // nothing of the last fragment stays on screen for the next
                             s.selected = s.rows[i].name.clone()
                             s.described = .None
+                            s.files = .None
                             s.query = ""
                             s.items = []
                             s.records = 0u64

@@ -151,19 +151,11 @@ fn coded(code: Code, msg: impl Into<String>) -> anyhow::Error {
 /// never guessed at.
 pub(crate) fn export_sizes(c: &Client, into: &str, head: Option<&str>) -> Result<HashMap<String, u64>> {
     c.call_as::<serde_json::Value>(c.post_json(&format!("/api/f/{into}/refresh"), &fragment_proto::Refresh { moved: Some(MAIN.to_string()) })?)?;
-    let listed: serde_json::Value = c.call_as(c.get(&format!("/api/f/{into}/files"))?)?;
-    if listed["ref"].as_str() != head {
+    let listed: fragment_proto::FileList = c.call_as(c.get(&format!("/api/f/{into}/files"))?)?;
+    if listed.at.as_deref() != head {
         bail!(coded(Code::Conflict, format!("{into}'s files changed as they were counted (another writer, or the platform behind): nothing was written. Run this again")));
     }
-    let files = listed["files"].as_array().ok_or_else(|| anyhow!("{into}'s files listed no files"))?;
-    files
-        .iter()
-        .filter(|f| f["release"] != true)
-        .map(|f| match (f["path"].as_str(), f["size"].as_u64()) {
-            (Some(path), Some(size)) => Ok((path.to_string(), size)),
-            _ => Err(anyhow!("{into}'s files listed one without its path and size: {f}")),
-        })
-        .collect()
+    Ok(listed.files.into_iter().filter(|f| !f.release).map(|f| (f.path, f.size)).collect())
 }
 
 /// What `keep` did, and what it leaves for another storage fragment.

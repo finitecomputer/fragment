@@ -21,7 +21,7 @@ use crate::notice::{DismissNotice, MarkNoticesRead, NoticeList};
 use crate::owner::{AppOwner, MoveAnswered, MoveTo, MovesWaiting, OrgApps};
 use crate::vault::{AnswerAsk, AskSecret, LendSecret, OrgSecretList, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use crate::{
-    AddSchedule, Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelList, ChannelNewest, ChannelPage, CliCode, CreateFragment, Created, Docked, ErrorCode, FireSchedule, FragmentList, FragmentStatus, Lend, MemberList, Microphone,
+    AddSchedule, Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelList, ChannelNewest, ChannelPage, CliCode, CreateFragment, Created, Docked, ErrorCode, FileList, FireSchedule, FragmentList, FragmentStatus, IdentityView, Lend, MemberList, Microphone,
     Pinned, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutCallGrant, PutDraft, ScheduleAdded, ScheduleFired, ScheduleList, ScheduleRemoved, SearchAnswer, Seen, SetArchived,
     SetDock, SetMicrophone, SetPinned, OpCall, OpResult, PairPlace, PlaceKey, PlacePaired, PlaceSign, PlaceSigned, WatchTicket,
 };
@@ -145,9 +145,10 @@ pub enum Answer {
     /// A WebSocket (101): the frames a client sends on it, if any, and the
     /// frames it receives.
     Socket { sends: Option<Ty>, receives: Ty },
-    /// 200, bytes of this media type; a request with a `Range` of them is
-    /// answered 206, that range alone (`x-fragment-bytes`).
-    Bytes { media: &'static str },
+    /// 200, bytes of this media type (`*/*`: any, as the route says);
+    /// `ranges`: a request with a `Range` of them is answered 206, that
+    /// range alone (`x-fragment-bytes`).
+    Bytes { media: &'static str, ranges: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -172,8 +173,9 @@ pub struct Route {
 pub const ANY_ROUTE: [ErrorCode; 2] = [ErrorCode::Deploying, ErrorCode::SchemaRefused];
 
 /// Each group's tag: its name and what its routes are about.
-pub const TAGS: [(&str, &str); 13] = [
+pub const TAGS: [(&str, &str); 15] = [
     ("cli", "A new key's sign-in: the code its person types on a page signed in to the platform, which adds the key to them."),
+    ("identities", "Who signs: an identity, named by the npub of the key it was made with, and the keys that sign as it."),
     ("fragments", "A signer's list of the fragments they hold a role on, and their own view of each."),
     ("notices", "What the platform tells a person, each in its own words, with what they may do about it."),
     ("search", "A signer's search over their own list."),
@@ -181,6 +183,7 @@ pub const TAGS: [(&str, &str); 13] = [
     ("owners", "Who owns an app, a person or an org, and its move from one to the other: offered by its owner, accepted by the new owner."),
     ("schedules", "A fragment's scheduled records, with optional pre-fire guards and manual triggers."),
     ("ops", "A fragment's operations, as its status declares them: called once per id, a query read alone."),
+    ("files", "A fragment's files in git, at main: listed, and each one's bytes."),
     ("channels", "A fragment's channels: its records, read, posted and drafted."),
     ("live", "A fragment's live socket: records as they are appended, presence, drafts and queries."),
     ("migrations", "The move of finite.computer's agents (docs/migrations.md): the mover's roster, mailbox and reports, a person's answers to the offer to bring an old agent over, and a new agent's stage. Removable, with the move."),
@@ -752,6 +755,31 @@ pub const ROUTES: &[Route] = &[
         errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, UnknownOperation, NoCode, TooLarge, AppFailed, RateLimited, NodeFull],
     },
     Route {
+        operation: "files.list",
+        method: Method::Get,
+        path: "/api/f/{name}/files",
+        summary: "A fragment's files at main, in path order, and a blessed template's data from the release beneath them.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: None,
+        answer: Answer::Json(ty::<FileList>()),
+        errors: &[Unauthenticated, Forbidden, NotFound, UpstreamFailed],
+    },
+    Route {
+        operation: "files.read",
+        method: Method::Get,
+        path: "/api/f/{name}/file",
+        summary: "One of a fragment's files at main, its bytes whole (a blob's too), typed by its path's extension; `x-fragment-ref` names the commit read. With no file of its own at the path, a blessed template's data file, `x-fragment-ref` its `release:` version.",
+        auth: SIGNED,
+        params: &[
+            NAME,
+            Param { name: "path", at: ParamAt::Query, required: true, schema: shape::<String>, doc: "The file's relative repo path, as `files.list` names it: no `.` or `..`." },
+        ],
+        request: None,
+        answer: Answer::Bytes { media: "*/*", ranges: false },
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, UpstreamFailed],
+    },
+    Route {
         operation: "live.open",
         method: Method::Get,
         path: "/f/{name}/__live",
@@ -862,7 +890,7 @@ pub const ROUTES: &[Route] = &[
         auth: SIGNATURE,
         params: &[STAGE],
         request: None,
-        answer: Answer::Bytes { media: "application/zip" },
+        answer: Answer::Bytes { media: "application/zip", ranges: true },
         errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, Conflict],
     },
     Route {
@@ -1108,6 +1136,17 @@ pub const ROUTES: &[Route] = &[
         request: None,
         answer: Answer::Json(ty::<CliCode>()),
         errors: &[Unauthenticated, InvalidRequest, Conflict, TooLarge, RateLimited],
+    },
+    Route {
+        operation: "identities.me",
+        method: Method::Get,
+        path: "/api/identities/me",
+        summary: "The signer's own identity, as they see it: the npub that names it, its keys, live and revoked, and a person's agents, sign-ins and places.",
+        auth: SIGNED,
+        params: &[],
+        request: None,
+        answer: Answer::Json(ty::<IdentityView>()),
+        errors: &[Unauthenticated, InvalidRequest, NotFound, RegistryUnavailable],
     },
 ];
 

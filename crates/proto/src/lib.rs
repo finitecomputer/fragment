@@ -1940,6 +1940,7 @@ pub struct Identity {
 /// One of a person's sign-ins, as their identity shows it: the email is an
 /// attribute, refreshed at each sign-in and never the key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Subject {
     /// `workos:<client id>`: the environment that vouches for it.
@@ -1994,70 +1995,91 @@ pub struct CliCode {
     pub expires_at: i64,
 }
 
+/// One of an identity's keys, live or revoked (docs/api.md, Identities).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct KeyView {
     pub npub: String,
+    /// When it was added, in ms.
     pub added_at: i64,
     /// The identity that added it.
     pub added_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub revoked_at: Option<i64>,
     /// The place whose key it is (docs/api.md, "Places"), by its origin:
     /// a private home of its person's, paired with no page between. A
     /// CLI's, an app's or an agent's names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub place: Option<String>,
     /// What its holder is called, where the platform knows: an MCP
     /// client's connection, by the client's name and the host it sends
     /// its person back to (docs/api.md, "Connecting an MCP client").
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub label: Option<String>,
     /// A live connection's: whether its person let it change things.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub writes: Option<bool>,
 }
 
 /// An identity as it, or its owner, sees it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct IdentityView {
+    /// The npub of the key it was made with, which names it for good: a
+    /// key added later (`keys`) signs as this identity, under this name
+    /// (the live socket's `principal`).
     pub id: String,
     pub kind: IdentityKind,
     /// An agent's owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub owner: Option<String>,
     /// A person's email: their latest sign-in's, verified (decision 45).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub email: Option<String>,
     /// Where a person's picture is served (`/api/identities/<npub>/picture`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub picture: Option<String>,
     pub created_at: i64,
+    /// Its keys, live and revoked, the oldest first.
     pub keys: Vec<KeyView>,
-    /// A person's agents.
+    /// A person's agents, by id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub agents: Vec<String>,
     /// A person's sign-ins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub subjects: Vec<Subject>,
     /// Whether this answer made it (a registration's replay answers false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub created: Option<bool>,
     /// `true` on a person's own `GET /api/identities/me` when they may put
     /// an agent on the platform (docs/cloudflare-v1.md, decision 15): one of
     /// the deployment's operators, while it runs agents there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub platform_agents: Option<bool>,
     /// On a person's own `GET /api/identities/me`, their private home,
     /// when the deployment lists one for them (docs/api.md, "A private
     /// agent"): where the shell frames it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub private_home: Option<PrivateHome>,
     /// On a person's own `GET /api/identities/me`, their other places
     /// (docs/api.md, "Places"): each private home the deployment lists for
     /// them, and whether its key is paired. None listed, none named.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub places: Vec<PlaceView>,
     /// On a person's own `GET /api/identities/me`, the messengers they may
     /// set up for their agents here (docs/api.md, "An agent's doors"): each
@@ -2066,6 +2088,7 @@ pub struct IdentityView {
     /// (`fragment_core::connectors::Policy::offered`); `[]` when none.
     /// Absent from a release before it, whose Settings offered all three.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub messengers: Option<Vec<String>>,
 }
 
@@ -2078,6 +2101,7 @@ pub struct IdentityView {
 pub struct PlaceView {
     pub origin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub key: Option<String>,
 }
 
@@ -2155,6 +2179,7 @@ pub struct WatchTicket {
 /// A person's private home, as their own view names it: its origin, which
 /// the shell frames (and its page lets frame it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PrivateHome {
     pub origin: String,
@@ -2708,6 +2733,51 @@ pub struct ChannelList {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub join: Option<ChannelJoin>,
+}
+
+/// `GET /api/f/<name>/files` (a viewer): the fragment's files at main, in
+/// path order, and beneath them a blessed template's data from the release
+/// (`release`), which the fragment holds no file of its own at.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FileList {
+    /// Main's commit they are listed at; null before its first.
+    #[serde(rename = "ref")]
+    pub at: Option<String>,
+    pub files: Vec<ListedFile>,
+}
+
+/// One of a fragment's files as `GET /api/f/<name>/files` lists it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ListedFile {
+    /// A relative repo path.
+    pub path: String,
+    /// Its bytes' length: a blob's, never its pointer's.
+    pub size: u64,
+    /// Its git mode (`100644`, `100755`, `120000`).
+    pub mode: String,
+    /// The commit that last changed it at main, which with its path names
+    /// its bytes; a release's data file's is `release:` and the first 24 hex
+    /// of its SHA-256.
+    pub last_commit_sha: String,
+    /// One of the fragment's own organs (`fragment.json`, `app.mjs`, a
+    /// dotfile, `lib/`…), which its pages never serve
+    /// (`fragment_core::site::is_machinery`).
+    pub machinery: bool,
+    /// Its bytes are a blob (docs/api.md, Blobs): git holds a pointer.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub blob: bool,
+    /// A blob's SHA-256, lower-case hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub sha256: Option<String>,
+    /// A blessed template's data, from the release, not the fragment's git.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub release: bool,
 }
 
 /// A channel as its fragment lists it: its declaration's rules

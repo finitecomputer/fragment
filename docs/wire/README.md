@@ -20,6 +20,18 @@ A new key's sign-in: the code its person types on a page signed in to the platfo
 - Answer: [`CliCode`](#clicode)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 409 `conflict`; 413 `too_large`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`
 
+### identities
+
+Who signs: an identity, named by the npub of the key it was made with, and the keys that sign as it.
+
+#### `identities.me`
+
+`GET /api/identities/me`: The signer's own identity, as they see it: the npub that names it, its keys, live and revoked, and a person's agents, sign-ins and places.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`IdentityView`](#identityview)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
 ### fragments
 
 A signer's list of the fragments they hold a role on, and their own view of each.
@@ -321,6 +333,27 @@ A fragment's operations, as its status declares them: called once per id, a quer
 - Body: [`OpCall`](#opcall)
 - Answer: [`OpResult`](#opresult)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `no_code`, `not_found`, `unknown_operation`; 413 `too_large`; 422 `app_failed`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`, `node_full`
+
+### files
+
+A fragment's files in git, at main: listed, and each one's bytes.
+
+#### `files.list`
+
+`GET /api/f/{name}/files`: A fragment's files at main, in path order, and a blessed template's data from the release beneath them.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`FileList`](#filelist)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 502 `upstream_failed`; 503 `deploying`
+
+#### `files.read`
+
+`GET /api/f/{name}/file`: One of a fragment's files at main, its bytes whole (a blob's too), typed by its path's extension; `x-fragment-ref` names the commit read. With no file of its own at the path, a blessed template's data file, `x-fragment-ref` its `release:` version.
+
+- Credentials: NIP-98, the shell's session
+- Query `path` (`string`, required): The file's relative repo path, as `files.list` names it: no `.` or `..`.
+- Answer: bytes (`*/*`); a `Range` asked is answered 206, that range alone
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 502 `upstream_failed`; 503 `deploying`
 
 ### channels
 
@@ -1005,6 +1038,15 @@ out, open. Every refusal the platform answers with, as `{"error": code, "message
 
 Values: `invalid_request`, `unauthenticated`, `forbidden`, `not_found`, `unknown_operation`, `no_code`, `already_exists`, `conflicting_body`, `conflict`, `too_large`, `app_failed`, `rate_limited`, `host_failed`, `upstream_failed`, `registry_unavailable`, `budget_used_up`, `storage_full`, `node_full`, `wont_wake`, `not_connected`, `schema_refused`, `deploying`.
 
+### `FileList`
+
+out. `GET /api/f/<name>/files` (a viewer): the fragment's files at main, in path order, and beneath them a blessed template's data from the release (`release`), which the fragment holds no file of its own at.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `files` | `array` of [`ListedFile`](#listedfile) | required |  |
+| `ref` | `string` or `null` | required | Main's commit they are listed at; null before its first. |
+
 ### `FireSchedule`
 
 in, closed. `POST /api/f/<name>/schedules/<id>/fire` (editor): trigger a scheduled record immediately outside its regular cron tick.
@@ -1103,6 +1145,41 @@ out. What an identity is (docs/cloudflare-v1.md, R15). A fragment's own key stay
 
 Values: `person`, `agent`.
 
+### `IdentityView`
+
+out. An identity as it, or its owner, sees it.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `agents` | `array` of `string` | optional | A person's agents, by id. |
+| `created` | `boolean` or `null` | optional | Whether this answer made it (a registration's replay answers false). |
+| `createdAt` | `integer` | required |  |
+| `email` | `string` or `null` | optional | A person's email: their latest sign-in's, verified (decision 45). |
+| `id` | `string` | required | The npub of the key it was made with, which names it for good: a key added later (`keys`) signs as this identity, under this name (the live socket's `principal`). |
+| `keys` | `array` of [`KeyView`](#keyview) | required | Its keys, live and revoked, the oldest first. |
+| `kind` | [`IdentityKind`](#identitykind) | required |  |
+| `messengers` | `array` of `string` or `null` | optional | On a person's own `GET /api/identities/me`, the messengers they may set up for their agents here (docs/api.md, "An agent's doors"): each a connector template's id (`simplex`, `telegram`, `slack`) that the deployment's connectors allow and it runs (`fragment_core::connectors::Policy::offered`); `[]` when none. Absent from a release before it, whose Settings offered all three. |
+| `owner` | `string` or `null` | optional | An agent's owner. |
+| `picture` | `string` or `null` | optional | Where a person's picture is served (`/api/identities/<npub>/picture`). |
+| `places` | `array` of [`PlaceView`](#placeview) | optional | On a person's own `GET /api/identities/me`, their other places (docs/api.md, "Places"): each private home the deployment lists for them, and whether its key is paired. None listed, none named. |
+| `platformAgents` | `boolean` or `null` | optional | `true` on a person's own `GET /api/identities/me` when they may put an agent on the platform (docs/cloudflare-v1.md, decision 15): one of the deployment's operators, while it runs agents there. |
+| `privateHome` | [`PrivateHome`](#privatehome) or `null` | optional | On a person's own `GET /api/identities/me`, their private home, when the deployment lists one for them (docs/api.md, "A private agent"): where the shell frames it. |
+| `subjects` | `array` of [`Subject`](#subject) | optional | A person's sign-ins. |
+
+### `KeyView`
+
+out. One of an identity's keys, live or revoked (docs/api.md, Identities).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `addedAt` | `integer` | required | When it was added, in ms. |
+| `addedBy` | `string` | required | The identity that added it. |
+| `label` | `string` or `null` | optional | What its holder is called, where the platform knows: an MCP client's connection, by the client's name and the host it sends its person back to (docs/api.md, "Connecting an MCP client"). |
+| `npub` | `string` | required |  |
+| `place` | `string` or `null` | optional | The place whose key it is (docs/api.md, "Places"), by its origin: a private home of its person's, paired with no page between. A CLI's, an app's or an agent's names none. |
+| `revokedAt` | `integer` or `null` | optional |  |
+| `writes` | `boolean` or `null` | optional | A live connection's: whether its person let it change things. |
+
 ### `LeftBehind`
 
 both. 
@@ -1154,6 +1231,21 @@ out, closed. A channel's `listed`: the kinds of record whose newest, each member
 | --- | --- | --- | --- |
 | `fields` | `array` of `string` | optional | At most `limits::LISTED_FIELDS_MAX`, each `valid_listed_field`, no repeats; a body's field that is no string is left out. |
 | `kinds` | `array` of `string` | required | 1 to `limits::LISTED_KINDS_MAX`, each `valid_listed_kind`, no repeats. |
+
+### `ListedFile`
+
+out. One of a fragment's files as `GET /api/f/<name>/files` lists it.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `blob` | `boolean` | optional | Its bytes are a blob (docs/api.md, Blobs): git holds a pointer. |
+| `lastCommitSha` | `string` | required | The commit that last changed it at main, which with its path names its bytes; a release's data file's is `release:` and the first 24 hex of its SHA-256. |
+| `machinery` | `boolean` | required | One of the fragment's own organs (`fragment.json`, `app.mjs`, a dotfile, `lib/`…), which its pages never serve (`fragment_core::site::is_machinery`). |
+| `mode` | `string` | required | Its git mode (`100644`, `100755`, `120000`). |
+| `path` | `string` | required | A relative repo path. |
+| `release` | `boolean` | optional | A blessed template's data, from the release, not the fragment's git. |
+| `sha256` | `string` or `null` | optional | A blob's SHA-256, lower-case hex. |
+| `size` | `integer` | required | Its bytes' length: a blob's, never its pointer's. |
 
 ### `ListedFragment`
 
@@ -1776,6 +1868,15 @@ out. `POST /api/places/sign`'s answer: the call's `Authorization`, a NIP-98 sign
 | --- | --- | --- | --- |
 | `authorization` | `string` | required |  |
 
+### `PlaceView`
+
+out. One of a person's other places, as their own view names it: its origin, and the key it acts here with once paired (an npub: revoking it unpairs the place), none until then.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `key` | `string` or `null` | optional |  |
+| `origin` | `string` | required |  |
+
 ### `PostRecord`
 
 in, closed. `POST /api/f/<name>/channels/<channel>` (the channel's `post` role): a record the platform appends as the poster. `id` is the poster's own (`^[A-Za-z0-9._:-]{1,128}$`): the same id with the same body answers the record it appended and appends nothing; with another body it is 409.
@@ -1819,6 +1920,14 @@ out. One socket's presence (`data` is never `null` in a `hello`).
 | `data` | `any` | required |  |
 | `id` | `string` | required |  |
 | `principal` | `string` | required |  |
+
+### `PrivateHome`
+
+out. A person's private home, as their own view names it: its origin, which the shell frames (and its page lets frame it).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `origin` | `string` | required |  |
 
 ### `PutCallGrant`
 
@@ -2227,6 +2336,16 @@ out. `GET …/parts`: the parts taken so far, by number.
 | field | type | | |
 | --- | --- | --- | --- |
 | `parts` | `array` of [`StagePart`](#stagepart) | required |  |
+
+### `Subject`
+
+out. One of a person's sign-ins, as their identity shows it: the email is an attribute, refreshed at each sign-in and never the key.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `email` | `string` or `null` | required |  |
+| `issuer` | `string` | required | `workos:<client id>`: the environment that vouches for it. |
+| `linkedAt` | `integer` | required |  |
 
 ### `Until`
 
