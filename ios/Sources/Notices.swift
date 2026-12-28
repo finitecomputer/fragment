@@ -131,6 +131,12 @@ struct Wait: Equatable, Sendable {
         var answers: [Answer] = []
         var open = "/"
         var ref: String?
+        /// Its channel no longer keeps its record (its retention): no record
+        /// says whom it asks, so an answer to it is refused; Open alone.
+        var gone = false
+
+        /// A wait whose record is gone.
+        static let gone: Offer = { var o = Offer(.null); o.gone = true; return o }()
 
         init(_ body: JSONValue) {
             for action in body["actions"].array {
@@ -186,9 +192,10 @@ extension Notice {
         text = wait.text
         detail = "In \(fragment?.displayTitle ?? wait.fragment)"
         until = nil
-        actions = offer.answers.map { Action(label: $0.label, post: post, body: wait.answer($0.op, ref: offer.ref)) }
-            + (page.map { [Action(label: "Open", page: $0)] } ?? [])
-            + [Action(label: "Dismiss", post: post, body: wait.answer(Wait.dismissed, ref: offer.ref))]
+        let open = page.map { [Action(label: "Open", page: $0)] } ?? []
+        actions = offer.gone ? open
+            : offer.answers.map { Action(label: $0.label, post: post, body: wait.answer($0.op, ref: offer.ref)) }
+                + open + [Action(label: "Dismiss", post: post, body: wait.answer(Wait.dismissed, ref: offer.ref))]
         mustAnswer = false
         quiet = false
     }

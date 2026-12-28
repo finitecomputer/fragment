@@ -1468,18 +1468,24 @@ as a listed record, not a mechanism of its own.
   channel, as every listed record.
 - **Its answer** is a post by whom it asks, on its channel: `{kind: <an
   action's op> | "dismissed", answers: {channel, seq}, ref?}`, its `ref`
-  carried back. Only they answer it, as themselves (Questions and answers):
-  never another member, an agent for them, app code or a door. An app acts
-  on an answer through a trigger, and checks the `ref` against what it
-  asked whom, since whoever answers could send any.
+  carried back, its post id the wait's (`waiting::answer_id`:
+  `wait:{channel}:{seq}`), so the same answer from any client is one post
+  and another to an answered wait is refused (409). Only they answer it,
+  as themselves (Questions and answers): never another member, an agent
+  for them, app code or a door. An app acts on an answer through a
+  trigger, and checks the `ref` against what it asked whom, since whoever
+  answers could send any. A wait asked again, however it reads, is a new
+  one: the rows name its own seq.
 - **Its ways out.** Answered, it is listed no more (an action, or Dismiss,
   which every client offers); its poster takes it back with their next
   listed record there (`{kind: "waiting.done"}`); its `until` passes. The
   record and its answer stay in the channel.
 - **A client** draws a list's wait on its person (`asks` them, `until` to
   come) from the row alone, and reads the record itself
-  (`…/channels/{channel}?after={seq − 1}&limit=1`) only for `open`,
-  `actions` and `ref`.
+  (`…/channels/{channel}?after={seq − 1}&limit=1`, with the list's `for`)
+  only for `open`, `actions` and `ref`; it answers only once that is read,
+  so the `ref` goes back. A record its channel no longer keeps offers Open
+  alone: no record says whom it asks, so an answer is refused.
 
 ### Newest records
 

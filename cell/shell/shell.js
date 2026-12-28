@@ -35,7 +35,7 @@ import { createOnboarding, signInHref } from "./onboarding.js";
 import { createComputer } from "./computer.js";
 import { EMBEDDED, framedNotice } from "./embedded.js";
 import { createNotifications, openChangelog } from "./notifications.js";
-import { createWaiting } from "./waiting.js";
+import { createWaiting, untilDelay } from "./waiting.js";
 import { createAgentSettings } from "./agent-settings.js";
 import { createRuntimes, moveAlone } from "./agent-runtimes.js";
 import { createConnections, createAgentHomes, createSimplex, createConnectors, DOOR_CHAT } from "./connections.js";
@@ -2601,7 +2601,7 @@ const waiting = createWaiting({
 function waitsChanged() {
   clearTimeout(waitTimer);
   const next = waiting.nextUntil();
-  if (Number.isFinite(next)) waitTimer = setTimeout(waitsChanged, Math.max(1000, next - Date.now()));
+  if (Number.isFinite(next)) waitTimer = setTimeout(waitsChanged, untilDelay(next, Date.now()));
   renderNotifications();
 }
 const notificationsInbox = createNotifications({

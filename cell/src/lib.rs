@@ -787,7 +787,7 @@ pub(crate) use json_response::{json_answer, json_passed};
 /// reaches for whom it names (docs/cloudflare-v1.md, R17; today only its
 /// owner, see `acting_for`): the asker's, where the
 /// agent or its owner is in too, each with the role the agent acts with
-/// there (`permit::listed_role`). A call decides again, live.
+/// there (`permit::listed_role`, its hold too). A call decides again, live.
 async fn reachable(env: &Env, agent: &Signed, asker: &str) -> CellResult<FragmentList> {
     let owner = agent.owner.as_deref().ok_or_else(|| CellError::host("an agent without an owner"))?;
     let list = principal::calls::List::default();
@@ -807,7 +807,7 @@ async fn reachable(env: &Env, agent: &Signed, asker: &str) -> CellResult<Fragmen
             // "Waiting on you"), and none from a fragment before records
             // named their channel's reader
             let owned = f.role == Role::Owner;
-            let role = permit::listed_role(Some(f.role), cap)?;
+            let role = permit::listed_role(Some(f.role), cap, agent.held)?;
             let readable: Vec<(Role, ListedRecord)> = f.listed.iter().filter_map(|r| r.read.map(|read| (read, r.clone()))).collect();
             let listed = fragment_core::listed::for_role(&readable, role);
             Some(ListedFragment { role, sharing: None, preview: None, preview_at: None, unread: 0, archived: false, dock: true, pinned: false, microphone: false, only_you: false, owned, listed, ..f })

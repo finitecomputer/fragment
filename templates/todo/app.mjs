@@ -73,7 +73,8 @@ export class App extends DurableObject {
       actions: [{ label: "Done", op: "done" }],
       ref: String(ask),
     }, WAITING);
-    call.publish("activity", { did: "asked someone to do", id, text: todo.text, by: call.principal, who });
+    // whom it asks is members' to read (`list`), never the public activity's
+    call.publish("activity", { did: "asked someone to do", id, text: todo.text, by: call.principal });
     return { id, who };
   }
 

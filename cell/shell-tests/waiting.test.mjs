@@ -7,7 +7,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { waitsOn, isPlace, offered, answerOf, createWaiting, DISMISSED } from "../shell/waiting.js";
+import { waitsOn, isPlace, offered, answerOf, createWaiting, untilDelay, DISMISSED } from "../shell/waiting.js";
 import { createNotifications } from "../shell/notifications.js";
 
 const ME = "id:bob";
@@ -49,6 +49,12 @@ test("an answer is the questions convention's, its ref carried back", () => {
   const w = { channel: "asks", seq: 7 };
   assert.deepEqual(answerOf(w, "done", "5"), { kind: "done", answers: { channel: "asks", seq: 7 }, ref: "5" });
   assert.deepEqual(answerOf(w, DISMISSED, null), { kind: "dismissed", answers: { channel: "asks", seq: 7 } });
+});
+
+test("the inbox draws again as a wait's time passes, its timer never past what a browser waits", () => {
+  assert.equal(untilDelay(5_000, 1_000), 4_000);
+  assert.equal(untilDelay(1_200, 1_000), 1_000, "a second at least");
+  assert.equal(untilDelay(30 * 86_400_000, 0), 2 ** 31 - 1, "30 days: woken early, then waits again");
 });
 
 function harness({ refuse = false, failReads = 0 } = {}) {
@@ -179,14 +185,17 @@ test("a record whose read failed says so with Try again, which reads it again", 
     await new Promise((r) => setTimeout(r));
     inbox.render();
     const shown = texts(popover);
-    assert.ok(shown.includes("Couldn’t load its answers.") && shown.includes("Try again") && shown.includes("Dismiss") && !shown.includes("Done"), shown.join(" | "));
+    assert.ok(shown.includes("Couldn’t load its answers.") && shown.includes("Try again") && !shown.includes("Dismiss") && !shown.includes("Done"), shown.join(" | "));
+    // no answer before its record is read: one without its `ref` would leave the app's ask open
+    assert.equal(await h.waiting.answer(h.waiting.list()[0], DISMISSED), false);
+    assert.equal(h.calls.filter((c) => c.method === "POST").length, 0, "nothing posted");
     const again = all(popover, (x) => x.tagName === "BUTTON" && x.textContent === "Try again")[0];
     again.onclick({ stopPropagation() {} });
     await new Promise((r) => setTimeout(r));
     inbox.render();
     const after = texts(popover);
     assert.equal(h.calls.filter((c) => c.method === "GET").length, 2, "read again");
-    assert.ok(after.includes("Done") && !after.includes("Try again") && !after.includes("Couldn’t load its answers."), after.join(" | "));
+    assert.ok(after.includes("Done") && after.includes("Dismiss") && !after.includes("Try again") && !after.includes("Couldn’t load its answers."), after.join(" | "));
   } finally {
     globalThis.document = doc;
   }

@@ -63,6 +63,18 @@ export function offered(body) {
   return { open: isPlace(body?.open) ? body.open : "/", actions, ref: typeof body?.ref === "string" ? body.ref : null };
 }
 
+// The longest a browser's timer waits: past it, setTimeout fires at once.
+const TIMER_MAX_MS = 2 ** 31 - 1;
+
+/**
+ * How long to wait from `t` to draw again as the first wait stops counting
+ * at `next`: a second at least, and never past what a timer can wait (it
+ * wakes early and waits again).
+ */
+export function untilDelay(next, t) {
+  return Math.min(TIMER_MAX_MS, Math.max(1000, next - t));
+}
+
 /** The answer to `w` of `kind` (an action's op, or DISMISSED), its `ref` carried back. */
 export function answerOf(w, kind, ref) {
   return { kind, answers: { channel: w.channel, seq: w.seq }, ...(ref ? { ref } : {}) };
@@ -93,6 +105,11 @@ export function createWaiting({ api, seg = encodeURIComponent, fragments, me, op
     changed();
   }
 
+  function answerable(w) {
+    const d = details.get(w.key);
+    return !!d && !d.loading && !d.gone;
+  }
+
   function list(t = now()) {
     const all = waitsOn(fragments(), me(), t);
     const keys = new Set(all.map((w) => w.key));
@@ -107,6 +124,12 @@ export function createWaiting({ api, seg = encodeURIComponent, fragments, me, op
     list,
     /** What `w`'s record offers: null while it is read. */
     detail: (w) => (details.get(w.key)?.loading ? null : details.get(w.key) ?? null),
+    /**
+     * Whether `w` may be answered: its record read and still kept, so an
+     * answer carries back its `ref` (an app finds what it asked by that)
+     * and names a question the platform can still check.
+     */
+    answerable: (w) => answerable(w),
     busy: (w) => answering.has(w.key),
     error: (w) => errors.get(w.key) ?? "",
     /** Whether `w`'s record could not be read: Try again (`retry`) reads it again. */
@@ -114,7 +137,7 @@ export function createWaiting({ api, seg = encodeURIComponent, fragments, me, op
     /** The soonest a shown wait stops counting by the clock, or Infinity. */
     nextUntil: (t = now()) => Math.min(...list(t).map((w) => w.until ?? Infinity)),
     async answer(w, kind) {
-      if (answering.has(w.key)) return false;
+      if (answering.has(w.key) || !answerable(w)) return false;
       const d = details.get(w.key);
       answering.add(w.key);
       errors.delete(w.key);

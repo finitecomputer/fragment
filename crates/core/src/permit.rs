@@ -567,10 +567,11 @@ fn cap_role(visibility: Visibility, cap: Cap, link: bool) -> Option<Role> {
 
 /// The role an agent acting for someone holds in a fragment it lists for
 /// them, from the memberships alone (the asker's, its own, and its
-/// owner's); `None` leaves the fragment out. A call decides again, with
-/// the fragment's visibility.
-pub fn listed_role(asker: Option<Role>, cap: Cap) -> Option<Role> {
-    let standing = Standing { member: asker, signed: true, cap: Some(cap), ..Standing::default() };
+/// owner's) and its hold (`held`, as a call's standing carries it); `None`
+/// leaves the fragment out. A call decides again, with the fragment's
+/// visibility.
+pub fn listed_role(asker: Option<Role>, cap: Cap, held: Option<Role>) -> Option<Role> {
+    let standing = Standing { member: asker, signed: true, cap: Some(cap), held, ..Standing::default() };
     // every role is at least `public`: what it acts with at all lists it
     match decide(&Facts { visibility: Visibility::Members, standing, action: Action::Act(Role::Public) }) {
         Verdict::Allow(role) => Some(role),
@@ -1688,10 +1689,13 @@ mod tests {
     #[test]
     fn listing_for_an_asker() {
         let cap = |agent, owner| Cap { agent, owner };
-        assert_eq!(listed_role(Some(Owner), cap(None, Some(Owner))), Some(Editor));
-        assert_eq!(listed_role(Some(Viewer), cap(Some(Editor), None)), Some(Viewer));
-        assert_eq!(listed_role(Some(Editor), cap(None, None)), None);
-        assert_eq!(listed_role(None, cap(Some(Editor), Some(Owner))), None);
+        assert_eq!(listed_role(Some(Owner), cap(None, Some(Owner)), None), Some(Editor));
+        assert_eq!(listed_role(Some(Viewer), cap(Some(Editor), None), None), Some(Viewer));
+        assert_eq!(listed_role(Some(Editor), cap(None, None), None), None);
+        assert_eq!(listed_role(None, cap(Some(Editor), Some(Owner)), None), None);
+        // a hold caps it, as it caps a call
+        assert_eq!(listed_role(Some(Owner), cap(None, Some(Owner)), Some(Viewer)), Some(Viewer));
+        assert_eq!(listed_role(Some(Viewer), cap(Some(Editor), None), Some(Editor)), Some(Viewer));
     }
 
     #[test]

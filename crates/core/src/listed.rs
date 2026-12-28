@@ -60,15 +60,18 @@ pub struct Kept {
 /// Whether a member's new record of a listed kind is sent to the lists:
 /// when it shows something other than the one sent, or the same once it is
 /// `LISTED_FRESH_MS` newer, so a list tells a poster still at it from one
-/// gone quiet. Back-to-back records that change nothing send nothing, and
-/// a record no newer than the one kept (a rebuild ahead of it) sends
-/// nothing either: a late record never undoes a newer one.
-pub fn moves(kept: Option<&Kept>, shown: &Shown, seq: i64, at: i64) -> bool {
+/// gone quiet. Back-to-back records that change nothing send nothing,
+/// except a question (`question`: it `asks` someone, `permit::may_answer`),
+/// which is a new one however it reads: whom it asks answers it by its own
+/// seq, which the lists name. A record no newer than the one kept (a
+/// rebuild ahead of it) sends nothing either: a late record never undoes a
+/// newer one.
+pub fn moves(kept: Option<&Kept>, shown: &Shown, seq: i64, at: i64, question: bool) -> bool {
     let Some(kept) = kept else { return true };
     if seq <= kept.seq {
         return false;
     }
-    kept.shown != *shown || at - kept.at >= limits::LISTED_FRESH_MS
+    question || kept.shown != *shown || at - kept.at >= limits::LISTED_FRESH_MS
 }
 
 /// What a kept record shows under `decl` as installed now: nothing when
@@ -143,14 +146,16 @@ mod tests {
     #[test]
     fn a_record_moves_the_list_only_when_it_says_more() {
         let working = shown_of("turn.start", &[("turn", "t1")]);
-        assert!(moves(None, &working, 1, 1000), "a member's first listed record is sent");
+        assert!(moves(None, &working, 1, 1000, false), "a member's first listed record is sent");
         let kept = Kept { shown: working.clone(), seq: 4, at: 1000 };
-        assert!(!moves(Some(&kept), &working, 5, 1000 + limits::LISTED_FRESH_MS - 1), "the same again within a minute sends nothing");
-        assert!(moves(Some(&kept), &working, 5, 1000 + limits::LISTED_FRESH_MS), "the same a minute on is sent, so its time moves");
-        assert!(moves(Some(&kept), &shown_of("turn.end", &[("turn", "t1")]), 5, 1001), "another kind is sent at once");
-        assert!(moves(Some(&kept), &shown_of("turn.start", &[("turn", "t2")]), 5, 1001), "another field is sent at once");
-        assert!(!moves(Some(&kept), &shown_of("turn.end", &[]), 4, 9_999_999), "the record kept, again, sends nothing");
-        assert!(!moves(Some(&kept), &shown_of("turn.end", &[]), 3, 9_999_999), "an older record never undoes a newer one");
+        assert!(!moves(Some(&kept), &working, 5, 1000 + limits::LISTED_FRESH_MS - 1, false), "the same again within a minute sends nothing");
+        assert!(moves(Some(&kept), &working, 5, 1000 + limits::LISTED_FRESH_MS, false), "the same a minute on is sent, so its time moves");
+        assert!(moves(Some(&kept), &shown_of("turn.end", &[("turn", "t1")]), 5, 1001, false), "another kind is sent at once");
+        assert!(moves(Some(&kept), &shown_of("turn.start", &[("turn", "t2")]), 5, 1001, false), "another field is sent at once");
+        assert!(!moves(Some(&kept), &shown_of("turn.end", &[]), 4, 9_999_999, false), "the record kept, again, sends nothing");
+        assert!(!moves(Some(&kept), &shown_of("turn.end", &[]), 3, 9_999_999, false), "an older record never undoes a newer one");
+        assert!(moves(Some(&kept), &working, 5, 1001, true), "a question asked again is a new one, sent at once: its seq is what it is answered by");
+        assert!(!moves(Some(&kept), &working, 4, 1001, true), "and never undoes a newer one either");
     }
 
     /// Goal: a kept record older than the install shows only what is

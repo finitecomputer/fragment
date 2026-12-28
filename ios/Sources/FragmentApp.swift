@@ -393,24 +393,24 @@ final class Library {
         failedNotices = failedNotices.filter { id, f in f.refused || told.contains { $0.id == id } }
     }
     /// What each wait on them offers, from its record, read once
-    /// (waiting.js `read`): those the list no longer has are forgotten; a
-    /// read that fails is tried again by the next load, the wait unshown
-    /// till then. At most `waitReadsMax` a load.
-    static let waitReadsMax = 16
+    /// (waiting.js `read`): every wait the list carries, which bounds them
+    /// (a row's listed records are bounded); those the list no longer has
+    /// are forgotten; a read that fails is tried again by the next load,
+    /// the wait unshown till then.
     private func loadWaits(_ api: FragmentAPI, _ requestID: UUID) async {
         struct Page: Decodable { let records: [ChannelRecord] }
         let waits = Wait.all(fragments, me: me, now: Int64(Date().timeIntervalSince1970 * 1000))
         let keys = Set(waits.map(\.key))
         if waitOffers.keys.contains(where: { !keys.contains($0) }) { waitOffers = waitOffers.filter { keys.contains($0.key) } }
-        for wait in waits.filter({ waitOffers[$0.key] == nil }).prefix(Self.waitReadsMax) {
+        for wait in waits where waitOffers[wait.key] == nil {
             let page: Page
             do {
                 page = try await api.request("api/f/\(wait.fragment)/channels/\(wait.channel)",
                                              query: [URLQueryItem(name: "after", value: String(wait.seq - 1)), URLQueryItem(name: "limit", value: "1")])
             } catch { continue }
             guard loadID == requestID, !Task.isCancelled else { return }
-            // gone from its channel (its retention): still answerable, with nothing to carry back
-            waitOffers[wait.key] = Wait.Offer(page.records.first { $0.seq == wait.seq }?.body ?? .null)
+            // gone from its channel (its retention): Open alone (`Offer.gone`)
+            waitOffers[wait.key] = page.records.first { $0.seq == wait.seq }.map { Wait.Offer($0.body) } ?? .gone
         }
     }
     /// Why an action failed, as its notice says it (Paul, 2026-11-09): the

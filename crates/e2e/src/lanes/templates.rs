@@ -464,6 +464,14 @@ fn todo_asks(s: &mut Suite, api: &Api, owner: &Keys, todo: &str) -> Result<()> {
         asked.status == 200 && reached && w["fields"]["asks"] == bob_id.as_str() && w["fields"]["title"] == "Buy tickets" && w["fields"]["text"] == "the owner asked you to do this.",
         json!({ "ask": asked.body, "wait": w }),
     );
+    // its activity line, which the public reads, says who asked, never whom
+    let activity = api.signed(owner, "GET", &format!("/api/f/{todo}/channels/activity?after=0&limit=100"), None)?;
+    let line = activity.body["records"].as_array().and_then(|l| l.iter().rev().find(|r| r["body"]["did"] == "asked someone to do" && r["body"]["id"] == id).cloned()).unwrap_or_default();
+    s.ok(
+        "the ask's activity line, public to read, names whoever asked and the todo, and never whom it asks",
+        activity.status == 200 && line["body"]["text"] == "Buy tickets" && line["body"]["by"].is_string() && line["body"].get("who").is_none(),
+        json!({ "status": activity.status, "line": line }),
+    );
     let seq = w["seq"].as_i64().unwrap_or(0);
     let page = api.signed(&bob, "GET", &format!("/api/f/{todo}/channels/asks?after={}&limit=1", seq - 1), None)?;
     let body = page.body["records"][0]["body"].clone();

@@ -53,8 +53,9 @@
     const make = (tag, props = {}) => Object.assign(document.createElement(tag), props);
     // The list as it last answered, who this page is (its hello), the
     // list's other members (`__members`, named by `__people`), and the
-    // todo whose Ask… is open.
-    let todos = [], asks = [], me = null, others = [], picking = null;
+    // todo whose Ask… is open, with whom it has chosen (kept as the list
+    // draws again live, so another's change never picks someone else).
+    let todos = [], asks = [], me = null, others = [], picking = null, chosen = null;
 
     function draw() {
       $("empty").hidden = todos.length > 0;
@@ -80,7 +81,7 @@
         // asked already: Take back, not another ask
         if (!t.done && !mine && others.length && picking !== t.id) {
           const ask = make("button", { className: "ask", textContent: "Ask…", title: "Ask someone on this list to do it" });
-          ask.onclick = () => { picking = t.id; draw(); };
+          ask.onclick = () => { picking = t.id; chosen = null; draw(); };
           tail.push(ask);
         }
         const x = make("button", { className: "x", textContent: "×", title: "Remove" });
@@ -95,6 +96,8 @@
       const form = make("form", { className: "picker" });
       const who = make("select", { ariaLabel: "Who to ask" });
       who.append(...others.map((o) => make("option", { value: o.id, textContent: o.name })));
+      if (others.some((o) => o.id === chosen)) who.value = chosen;
+      who.onchange = () => { chosen = who.value; };
       const cancel = make("button", { type: "button", className: "ask", textContent: "Cancel" });
       cancel.onclick = () => { picking = null; draw(); };
       // Ask and Cancel wrap together, under the select on a narrow screen
@@ -180,10 +183,7 @@
       $("activity").prepend(line);
       while ($("activity").children.length > 20) $("activity").lastChild.remove();
       if (r.body.by && !r.body.by.startsWith("anon:")) {
-        // an ask names whom it asked, once both are known
-        Promise.all([emailOf(r.body.by), r.body.who ? emailOf(r.body.who) : null]).then(([email, whom]) => {
-          if (email) line.textContent = whom ? `${email} asked ${whom} to do “${r.body.text}”` : `${email} ${r.body.did} “${r.body.text}”`;
-        });
+        emailOf(r.body.by).then((email) => { if (email) line.textContent = `${email} ${r.body.did} “${r.body.text}”`; });
       }
     }, { last: 20 });
 

@@ -75,7 +75,9 @@ impl FragmentCell {
             return Ok(());
         }
         let kept = self.listed_kept(channel, principal)?;
-        if !listed::moves(kept.as_ref(), &shown, seq, at) {
+        // a question, as the platform reads one (`asks`: channels.rs `asks`)
+        let question = body.get("asks").is_some_and(Value::is_string);
+        if !listed::moves(kept.as_ref(), &shown, seq, at, question) {
             self.exec("UPDATE listed SET last = MAX(last, ?) WHERE channel = ? AND principal = ?", vec![SqlStorageValue::Integer(seq), channel.into(), principal.into()])?;
             return Ok(());
         }

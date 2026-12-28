@@ -233,7 +233,8 @@ export function createNotifications({
       };
       actions.append(again);
     }
-    press("dismissed", "Dismiss", offered.length, false);
+    // Dismiss, as every answer, once its record is read (`answerable`)
+    if (waits.answerable(w)) press("dismissed", "Dismiss", offered.length, false);
     body.append(actions);
     row.append(dot, body);
     return row;

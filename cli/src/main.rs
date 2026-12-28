@@ -3934,7 +3934,10 @@ fn run(cli: Cli) -> Result<()> {
                 if let Some(text) = &w.text {
                     println!("  {text}");
                 }
-                println!("  answers: {}", w.answers.join(" | "));
+                match w.answers.is_empty() {
+                    true => println!("  answers: none (its record is gone: whoever asked can take it back)"),
+                    false => println!("  answers: {}", w.answers.join(" | ")),
+                }
             }
         }
         Cmd::Waiting { sub: Some(WaitingCmd::Answer { name, channel, seq, answer }), whom } => {

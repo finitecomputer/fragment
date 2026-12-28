@@ -405,6 +405,36 @@ struct NoticesTests {
         #expect(stub.seen.filter { $0.route == "GET /api/f/groceries/channels/asks" }.count == 1, "nothing read again")
     }
 
+    /// Every wait the list carries is read in one load (the list bounds
+    /// them), and one whose record its channel no longer keeps offers Open
+    /// alone: an answer to it is refused, as no record says whom it asks.
+    /// Method: a stub listing 18 waits on them, the last one's record gone.
+    @MainActor @Test func everyWaitIsReadAndOneGoneOffersOpenAlone() async throws {
+        let listed = (1...18).map { #"{"channel":"asks","principal":"id:p\#($0)","kind":"waiting","fields":{"asks":"id:bob","title":"Chore \#($0)"},"at":\#($0),"seq":\#($0),"read":"viewer"}"# }
+        let row = #"{"name":"chores","kind":"app","title":"Chores","role":"viewer","listed":["# + listed.joined(separator: ",") + "]}"
+        let stub = Stub { seen, _ in
+            switch seen.route {
+            case "GET /api/fragments": return (200, #"{"fragments":["# + row + "]}")
+            case "GET /api/computers": return (200, #"{"computers":[]}"#)
+            case "GET /api/notices": return (200, #"{"notices":[]}"#)
+            case "GET /api/f/chores/channels/asks":
+                let seq = (Int(seen.query["after"] ?? "") ?? 0) + 1
+                if seq == 18 { return (200, #"{"records":[]}"#) }
+                return (200, #"{"records":[{"channel":"asks","seq":\#(seq),"at":\#(seq),"principal":"id:p\#(seq)","kind":"waiting","body":{"kind":"waiting","asks":"id:bob","title":"Chore \#(seq)","actions":[{"label":"Done","op":"done"}],"ref":"\#(seq)"}}]}"#)
+            default: return (404, #"{"error":"not_found","message":"no route"}"#)
+            }
+        }
+        let api = try stub.api()
+        let library = Library()
+        library.me = "id:bob"
+        await library.load(api)
+        let shown = library.waitNotices(at: 100)
+        #expect(shown.count == 18, "every wait, read in one load: \(shown.count)")
+        let gone = try #require(shown.first { $0.title == "Chore 18" })
+        #expect(gone.actions.map(\.label) == ["Open"], "its record gone: Open alone, \(gone.actions.map(\.label))")
+        #expect(shown.first { $0.title == "Chore 1" }?.actions.map(\.label) == ["Done", "Open", "Dismiss"])
+    }
+
     /// What a wait's record offers, as proto reads one (fragment_proto::
     /// waiting::Waiting::read): three answers at most, a label cut to 32
     /// characters, no answer named `dismissed` (Dismiss is the client's),

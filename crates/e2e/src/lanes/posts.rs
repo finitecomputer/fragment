@@ -644,7 +644,8 @@ fn listed(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
 /// only its owner reads, both listing waits (docs/api.md, "Waiting on you").
 const WAITING_JSON: &str = r#"{"channels":{
   "asks":{"read":"viewer","post":"viewer","listed":{"kinds":["waiting","waiting.done"],"fields":["asks","title","text","until"]}},
-  "vault":{"read":"owner","post":"owner","listed":{"kinds":["waiting","waiting.done"],"fields":["asks","title","text","until"]}}}}"#;
+  "vault":{"read":"owner","post":"owner","listed":{"kinds":["waiting","waiting.done"],"fields":["asks","title","text","until"]}},
+  "desk":{"read":"editor","post":"owner","listed":{"kinds":["waiting","waiting.done"],"fields":["asks","title","text","until"]}}}}"#;
 
 /// Waiting on you (docs/api.md): a wait is a question carried as a listed
 /// record. Goal: it reaches whom it asks with its place in its channel and
@@ -662,7 +663,7 @@ fn waiting(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
     let (bob, carol) = (api.person()?, api.person()?);
     let (owner_id, bob_id, carol_id) = (api.identity(owner)?, api.identity(&bob)?, api.identity(&carol)?);
     let (bobs_agent, _) = super::delegation::agent_of(api, &bob)?;
-    let (owners_agent, _) = super::delegation::agent_of(api, owner)?;
+    let (owners_agent, owners_agent_id) = super::delegation::agent_of(api, owner)?;
     for who in [&bob_id, &carol_id] {
         let r = api.share(&name, who, "viewer")?;
         anyhow::ensure!(r.status == 200, "adding {who}: {r}");
@@ -709,6 +710,19 @@ fn waiting(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
         json!({ "forBob": for_bob, "forOwner": for_owner, "owner": listed_of(api, owner, &name) }),
     );
 
+    // its hold caps it too: held at viewer, the owner's agent lists no
+    // wait of a channel only editors read, as reading it there is refused
+    let held = api.signed(owner, "PUT", &format!("/api/identities/{owners_agent_id}/held"), Some(&json!({ "held": "viewer" })))?;
+    let desk = post(api, owner, &name, "desk", "d1", wait(&owner_id, "Sign the lease"))?;
+    let owners_desk = s.eventually(Duration::from_secs(10), || listed_of(api, owner, &name).iter().any(|r| r.0 == "desk"));
+    let for_held = for_list(&owners_agent, &owner_id);
+    let read = api.signed(&owners_agent, "GET", &format!("/api/f/{name}/channels/desk?for={owner_id}"), None)?;
+    s.ok(
+        "an agent held at viewer lists, for its owner, no wait of a channel only editors read (reading it there is refused: 403), and still those of channels viewers read",
+        held.status == 200 && desk.status == 200 && owners_desk && for_held.iter().all(|r| r["channel"] != "desk") && for_held.iter().any(|r| r["channel"] == "asks") && read.status == 403,
+        json!({ "held": held.status, "desk": desk.status, "forHeld": for_held, "read": read.status }),
+    );
+
     // only whom it asks answers it, as themselves
     let by_carol = post(api, &carol, &name, "asks", "a-carol", answer("dismissed", s1))?;
     let by_agent = post(api, &bobs_agent, &name, "asks", "a-agent", answer("dismissed", s1))?;
@@ -743,6 +757,20 @@ fn waiting(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
     let back = post(api, owner, &name, "asks", "w4", json!({ "kind": "waiting.done" }))?;
     let taken = s.eventually(Duration::from_secs(10), || waits_of(&carol).is_empty());
     s.ok("its poster takes it back with `waiting.done`, and it leaves the rows", back.status == 200 && taken, json!(listed_of(api, &carol, &name)));
+
+    // the same question asked again at once is a new one: the rows name
+    // the newest, and its answer takes it off them
+    let q1 = post(api, owner, &name, "asks", "w5", wait(&bob_id, "Buy milk"))?;
+    let q2 = post(api, owner, &name, "asks", "w6", wait(&bob_id, "Buy milk"))?;
+    let named = |keys: &Keys| row_of(api, keys, &name)["listed"].as_array().and_then(|l| l.iter().find(|r| r["kind"] == "waiting").map(|r| r["seq"].as_i64().unwrap_or(0)));
+    let newest = s.eventually(Duration::from_secs(10), || named(&bob) == Some(seq(&q2)));
+    let milk = post(api, &bob, &name, "asks", "a-milk", answer("done", seq(&q2)))?;
+    let cleared = s.eventually(Duration::from_secs(10), || named(&bob).is_none());
+    s.ok(
+        "the same question asked again at once is a new one: the rows name the newest's seq, and its answer takes it off them",
+        q1.status == 200 && q2.status == 200 && newest && milk.status == 200 && cleared,
+        json!({ "first": seq(&q1), "second": seq(&q2), "bob": named(&bob) }),
+    );
     Ok(())
 }
 
