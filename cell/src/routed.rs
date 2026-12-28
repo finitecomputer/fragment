@@ -25,6 +25,7 @@
 
 use std::ops::Deref;
 
+use fragment_core::ledger::payer::{Hand, Spender};
 use fragment_core::{npub, permit, public_error, release};
 use fragment_proto::{routed, valid_fragment_name, ErrorBody, ErrorCode, Identity, IdentityKind};
 use serde::de::DeserializeOwned;
@@ -97,6 +98,19 @@ impl Signed {
         self.acting_for.as_deref().filter(|a| !self.owner.as_deref().is_some_and(|o| permit::owner_is(a, o)))
     }
 
+    /// Who spends when this signer does (fragment_core::ledger::payer): a
+    /// person, or an agent with its owner and whom else it acts for. An
+    /// agent has an owner from its making on.
+    pub fn spender(&self) -> CellResult<Spender<'_>> {
+        match self.kind {
+            IdentityKind::Person => Ok(Spender::Person(&self.id)),
+            IdentityKind::Agent => {
+                let owner = self.owner.as_deref().ok_or_else(|| CellError::host("an agent without an owner"))?;
+                Ok(Spender::Agent { id: &self.id, owner, other: self.other_asker() })
+            }
+        }
+    }
+
     /// A person signing as themselves (no `for`): never an agent.
     pub fn in_person(&self) -> bool {
         self.kind == IdentityKind::Person && self.acting_for.is_none()
@@ -105,6 +119,15 @@ impl Signed {
     /// `owner` (`permit::owner_is`), in person (`in_person`).
     pub fn owner_in_person(&self, owner: &str) -> bool {
         self.in_person() && permit::owner_is(&self.id, owner)
+    }
+}
+
+/// Whose hand a caller's spend in a fragment is in (fragment_core::ledger::payer):
+/// a signer's, or no one's.
+pub fn hand(signed: Option<&Signed>) -> CellResult<Hand<'_>> {
+    match signed {
+        Some(s) => Ok(Hand::Spender(s.spender()?)),
+        None => Ok(Hand::Anyone),
     }
 }
 

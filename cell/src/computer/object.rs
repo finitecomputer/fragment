@@ -16,6 +16,7 @@ use fragment_core::computer::{
 use fragment_core::computer::fpac;
 use fragment_core::computer::written::{self, Written};
 use fragment_core::computer::start_line::{self, DiskFacts, Facts, SleepFacts, Starts, Woke};
+use fragment_core::ledger::payer::{payer, Cause};
 use fragment_core::ledger::uses;
 use fragment_core::ledger::{Meter, Month, Spend};
 use fragment_core::own_signin;
@@ -1912,14 +1913,19 @@ impl ComputerCell {
         Ok(())
     }
 
+    /// Whose ledger its rows and its wakes bill (fragment_core::ledger::payer):
+    /// its owner's, a person's.
+    fn billed_to(&self) -> CellResult<String> {
+        Ok(payer(&Cause::Computer { owner: &self.must(MetaKey::Owner)? }).payer)
+    }
+
     /// Whether its owner's ledger lets it start (decision 27: at zero
     /// credit, no wakes; `asked` names what asked, for the log). A refusal
     /// is kept as its view's `why` until a start comes up. A ledger that
     /// does not answer lets it (docs/ledger.md).
     async fn may_start(&self, asked: Value) -> CellResult<()> {
-        let owner = self.must(MetaKey::Owner)?;
-        let may = crate::ledger::MaySpend { spend: Spend::Wake, fragment: None, by_owner: true };
-        if let Err(e) = crate::ledger::ask(&self.env, &owner, &may).await {
+        let bill = payer(&Cause::Computer { owner: &self.must(MetaKey::Owner)? });
+        if let Err(e) = crate::ledger::ask(&self.env, &bill.payer, &crate::ledger::MaySpend::of(&bill)).await {
             if e.refused.is_some() {
                 self.set_meta(MetaKey::Note, &e.message)?;
                 self.say(json!({ "computer": self.meta(MetaKey::Id)?, "wake": asked, "refused": e.code }), json!({ "message": e.message }));
@@ -1987,7 +1993,7 @@ impl ComputerCell {
             return;
         }
         self.uses_due_ms.set(i64::MAX);
-        let (Ok(Some(id)), Ok(Some(owner))) = (self.meta(MetaKey::Id), self.meta(MetaKey::Owner)) else { return };
+        let (Ok(Some(id)), Ok(owner)) = (self.meta(MetaKey::Id), self.billed_to()) else { return };
         let (sql, env, due, clock) = (self.sql(), self.env.clone(), self.uses_due_ms.clone(), self.clock());
         worker::wasm_bindgen_futures::spawn_local(async move {
             if let Err(e) = hand_over_uses(&sql, &env, &id, &owner).await {
@@ -2007,7 +2013,7 @@ impl ComputerCell {
     }
 
     async fn try_flush_awake(&self) -> Result<(), crate::ledger::LedgerError> {
-        let (id, owner) = (self.must(MetaKey::Id)?, self.must(MetaKey::Owner)?);
+        let (id, owner) = (self.must(MetaKey::Id)?, self.billed_to()?);
         let rows = self.rows("SELECT from_ms, to_ms FROM awake ORDER BY from_ms LIMIT ?", vec![(METER_ROWS_MAX as i64).into()])?;
         let intervals: Vec<(i64, i64)> = rows.iter().filter_map(|r| Some((r["from_ms"].as_i64()?, r["to_ms"].as_i64()?))).collect();
         let Some((first, _)) = intervals.first().copied() else { return Ok(()) };
@@ -2220,7 +2226,7 @@ impl ComputerCell {
             let stored = self.stored()?;
             return Ok(Box::pin(async move { Ok(stored) }));
         }
-        let (id, owner) = (self.must(MetaKey::Id)?, self.must(MetaKey::Owner)?);
+        let (id, owner) = (self.must(MetaKey::Id)?, self.billed_to()?);
         let mut stored = self.stored()?;
         // never a row owed's: it is made again the same until it is taken
         if back_ms > 0 && stored.owed_from_ms.is_none() {
