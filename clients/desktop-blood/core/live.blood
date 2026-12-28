@@ -1,0 +1,92 @@
+namespace stranger.live
+
+/// A fragment's live socket (`live.open`): JSON text frames both ways.
+pub struct Live {
+    conn: http.WsConn
+    /// Its first frame: who the socket is to the fragment.
+    pub hello: std.json.Value
+}
+
+/// The socket URL of an http(s) URL: the same address, `ws` for `http`.
+pub fn socket_url(url: str) -> str fails { stranger.Failed } {
+    if url.starts_with("https://") {
+        let out = "wss://"
+        out.push(url[8..url.len()])
+        return out
+    }
+    if url.starts_with("http://") {
+        let out = "ws://"
+        out.push(url[7..url.len()])
+        return out
+    }
+    fail stranger.failed("not an http(s) URL: $url")
+}
+
+/// Opens `name`'s live socket, signed, and reads its `hello`.
+pub fn open(c: stranger.api.Client, name: str) -> Live
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { stranger.Failed } {
+    let r = c.wire.route("live.open") ?? fail stranger.failed("live.open: not in the published wire")
+    // The signature names the http(s) URL the upgrade is a request to (the `nip98` scheme).
+    let url = c.url(r, [("name", name.clone())], "")?
+    let auth = c.sign(r.method, url, .None)?
+    let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
+    let ws = socket_url(url)?
+    let conn = try { http.WsConn.connect(ws, [("Authorization", auth)], .None, config)? } catch {
+        e => fail stranger.failed("live.open: $e"),
+    }
+    let live = Live { conn, hello: std.json.Value.Null }
+    let got = try live.next(10000u64)
+    match move got {
+        .Ok(first) => {
+            if kind(first) != "hello" {
+                live.close()
+                fail stranger.failed("live.open: its first frame was not hello: $first")
+            }
+            live.hello = first
+            live
+        },
+        .Err(e) => {
+            live.close()
+            fail e
+        },
+    }
+}
+
+/// A frame's `type`.
+pub fn kind(frame: std.json.Value) -> str {
+    (frame.get("type") ?? std.json.Value.Null).as_str() ?? ""
+}
+
+pub fn Live.send(mut l: Live, frame: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), 10000u64)
+    try { l.conn.send_text(frame, deadline)? } catch { e => fail stranger.failed("live: $e") }
+}
+
+/// The next frame, within `timeout_ms`.
+pub fn Live.next(mut l: Live, timeout_ms: u64) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    loop {
+        let ev = try { l.conn.next_event(deadline)? } catch { e => fail stranger.failed("live: $e") }
+        match move ev {
+            .None => fail stranger.failed("live: the socket closed"),
+            .Some(http.WsEvent.Message(http.WsMessage.Text(t))) => {
+                return std.json.Value.parse(t) ?? fail stranger.failed("live: a frame that is not JSON")
+            },
+            .Some(http.WsEvent.Closed(how)) => fail stranger.failed("live: closed ($how)"),
+            .Some(_) => continue,
+        }
+    }
+}
+
+pub fn Live.close(move l: Live) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let Live { conn, hello: _ } = move l
+    conn.close(http.WsClose.normal(), 2000u64)
+}
+
+test "a socket's URL is its http URL's" {
+    assert socket_url("http://127.0.0.1:8791/f/a/__live")? == "ws://127.0.0.1:8791/f/a/__live"
+    assert socket_url("https://x.example/f/a/__live")? == "wss://x.example/f/a/__live"
+    let refused = try { socket_url("ftp://x")? } catch { _ => "refused" }
+    assert refused == "refused"
+}

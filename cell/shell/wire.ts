@@ -123,6 +123,58 @@ export type CallGrantRemoved = {
 };
 
 /**
+ * Where a person's own direct membership starts reading a channel: the
+ * first subscription reads after `after`, the last seq at their join.
+ * Progress saved for the same fragment's life (`fragment`, its npub),
+ * person, channel and `version` resumes; `version` grows when they join
+ * again and stays on a role change. It grants nothing: reads still check.
+ */
+export type ChannelJoin = {
+  after: number;
+  channel: string;
+  fragment: string;
+  /** The person's npub. */
+  principal: string;
+  role: Role;
+  version: number;
+};
+
+/**
+ * `GET /api/f/<name>/channels` (a viewer): the fragment's channels, the
+ * built-ins (`events`, `ops`, `inbox`) first, then the app's. `join`: with
+ * `?joined=<channel>`, where a person's own membership starts reading that
+ * channel (docs/api.md, Channels), when the platform knows it.
+ */
+export type ChannelList = {
+  channels: ChannelListed[];
+  /** None without `?joined=`, or when the platform knows no start. */
+  join?: ChannelJoin | null;
+};
+
+/**
+ * A channel as its fragment lists it: its declaration's rules
+ * (`ChannelDecl`, each null where it declares none) and its newest seq.
+ */
+export type ChannelListed = {
+  /** Only this kind of member posts; null: whoever holds `post`. */
+  from: IdentityKind | null;
+  /** What its members' lists show of it; null: nothing. */
+  listed: ListedDecl | null;
+  name: string;
+  /** The weakest role that may post to it; null: it takes no posts. */
+  post: Role | null;
+  /**
+   * The weakest role that may read its records: the caller reads them
+   * when their role is at least this one (`Role` is ordered).
+   */
+  read: Role;
+  /** Its newest record's seq; 0 while it has none. */
+  seq: number;
+  /** Only a signed-in poster's post is appended. */
+  signedIn: boolean;
+};
+
+/**
  * `GET /api/f/<name>/channels/<channel>/newest` (the channel's reader):
  * each poster's newest record of each kind the channel keeps the newest
  * of (`ChannelDecl::newest`), the newest first, at most
@@ -199,6 +251,18 @@ export type ChannelRecord = {
   seq: number;
 };
 
+/**
+ * `POST <platform>/cli/begin`'s answer (signed by a new key, which no one
+ * holds yet): the code its person types at `url`, a page signed in to the
+ * platform, by `expires_at` (ms), once.
+ */
+export type CliCode = {
+  /** As shown: `WDJB-MJHT`. */
+  code: string;
+  expiresAt: number;
+  url: string;
+};
+
 /** The app code installed from the `live` pin. */
 export type CodeStatus = {
   /** Why the latest live commit's code was not installed, if it was not. */
@@ -268,6 +332,62 @@ export type Counts = {
   files: number;
   /** Its members. */
   members: number;
+};
+
+/**
+ * `POST /api/fragments`. The fragment's own key is made by the node's
+ * `KEYS` and stays sealed there; no client sends one.
+ */
+export type CreateFragment = {
+  /**
+   * One of its maker's own agents (its identity), an editor from the
+   * first moment: in every list row of the fragment, and its computer
+   * told it joined once its template is installed, as `PUT
+   * /api/f/{name}/members/{agent}` does after. Anyone else's is refused,
+   * as it is with a connector's template, and nothing is made.
+   */
+  agent?: string | null;
+  /**
+   * The label of a fragment the platform names (`todo` makes
+   * `todo-k3x9`, its suffix random: decision 47). A create names a
+   * label or a name, never both.
+   */
+  label?: string | null;
+  /**
+   * The name to make, in full (`todo-k3x9`), for a client that must
+   * know it beforehand (an ask's chat, a test); a name taken is 409.
+   * Empty: the platform makes one from `label`.
+   */
+  name?: string;
+  /**
+   * Starts the fragment from one of the platform's templates (`todo`,
+   * `blank`, …): its files are the first commit, and live. A blessed
+   * template (`chat`, `agent`: decision 40) is named, not copied: the
+   * first commit is a `fragment.json` that names it.
+   */
+  template?: string | null;
+  /**
+   * With `template`, the fragment's title, over the template's (at most
+   * `limits::TITLE_MAX_CHARS`): its face's from its making.
+   */
+  title?: string | null;
+  visibility?: Visibility | null;
+};
+
+/** The answer to a create. */
+export type Created = {
+  canonical: string;
+  inboxToken: string;
+  name: string;
+  npub: string;
+  owner: string;
+  /**
+   * Its code.storage repo: `""` while not made yet (a chat's, made
+   * after the create answers: docs/api.md, Names).
+   */
+  repo: string;
+  viewToken: string;
+  visibility: Visibility;
 };
 
 /** `POST /api/notices/dismiss`: dismiss a dismissible notice. */
@@ -527,6 +647,22 @@ export type ListWatchFrame = {
   type: "changed";
 } | {
   type: "invited";
+};
+
+/**
+ * A channel's `listed`: the kinds of record whose newest, each member's,
+ * its members' lists show, and the fields of its body they carry. A
+ * record's kind here is its body's `kind` (a string), as a template
+ * writes it (a post's record kind is always `message`).
+ */
+export type ListedDecl = {
+  /**
+   * At most `limits::LISTED_FIELDS_MAX`, each `valid_listed_field`, no
+   * repeats; a body's field that is no string is left out.
+   */
+  fields?: string[];
+  /** 1 to `limits::LISTED_KINDS_MAX`, each `valid_listed_kind`, no repeats. */
+  kinds: string[];
 };
 
 /**
@@ -1113,6 +1249,21 @@ export type OldSite = {
   public: boolean;
 };
 
+/**
+ * `POST /api/f/<name>/ops/<op>` (and `reads/<op>`, a query alone): one
+ * call of an operation the fragment's status declares.
+ */
+export type OpCall = {
+  /**
+   * The caller's for this call, `^[A-Za-z0-9._:-]{1,128}$` and not
+   * starting `job:`: the same id again answers the first call's result
+   * (`replayed`) and runs nothing.
+   */
+  id: string;
+  /** What the operation's `input` schema asks; none when it declares none. */
+  input?: unknown;
+};
+
 /** An operation as `fragment.json` declares it. */
 export type OpDecl = {
   /**
@@ -1134,6 +1285,14 @@ export type OpDecl = {
 };
 
 export type OpKind = ("query" | "mutation") | "job";
+
+/** An operation's answer. */
+export type OpResult = {
+  /** True when this operation id already ran and the stored result is returned. */
+  replayed: boolean;
+  /** What it answered: the app's own JSON; a job's is `{run, status}`. */
+  result: unknown;
+};
 
 /**
  * `GET /api/vault/org`: the asker's org (its name, and its id, which a
@@ -1885,6 +2044,15 @@ export type WatchTicket = {
 
 /** Each route the wire names, as `<METHOD> <path>` (its parameters in braces): what it takes and what it answers on success. */
 export interface Routes {
+  /** `channels.list`: A fragment's channels: who may read and post each, and its newest seq. */
+  "GET /api/f/{name}/channels": {
+    query: {
+      /** A channel of the app's that viewers read: the answer's `join` says where the signer's own membership starts reading it, when they are a person and a direct member and the platform knows where. */
+      joined?: string;
+    };
+    body: undefined;
+    answer: ChannelList;
+  };
   /** `channels.read`: A page of a channel's records, always ascending. */
   "GET /api/f/{name}/channels/{channel}": {
     query: {
@@ -1943,6 +2111,16 @@ export interface Routes {
     body: Lend;
     answer: Lend;
   };
+  /** `ops.call`: Call one of a fragment's operations (a query, a mutation or a job) as the signer, once per id. */
+  "POST /api/f/{name}/ops/{op}": {
+    body: OpCall;
+    answer: OpResult;
+  };
+  /** `ops.read`: Run one of a fragment's queries as the signer; any other kind is refused (403) and nothing runs. */
+  "POST /api/f/{name}/reads/{op}": {
+    body: OpCall;
+    answer: OpResult;
+  };
   /** `schedules.list`: A fragment's scheduled records whose channels the caller may read, oldest first. */
   "GET /api/f/{name}/schedules": {
     body: undefined;
@@ -1976,6 +2154,11 @@ export interface Routes {
     };
     body: undefined;
     answer: FragmentList;
+  };
+  /** `fragments.create`: Make a fragment, the signer its owner: named, or named by the platform from a label, and started from a template if one is named. */
+  "POST /api/fragments": {
+    body: CreateFragment;
+    answer: Created;
   };
   /** `fragments.watch`: A socket that says when the signer's list, or what they are told, changes. */
   "GET /api/fragments/watch": {
@@ -2234,6 +2417,11 @@ export interface Routes {
   "PUT /api/vault/{secret}/apps/{app}": {
     body: LendSecret;
     answer: Secret;
+  };
+  /** `cli.begin`: A new key asks for the code its person types at `url`, on a page signed in to the platform, which adds the key to them; signed by that key, which no one holds yet. */
+  "POST /cli/begin": {
+    body: undefined;
+    answer: CliCode;
   };
   /** `live.open`: A fragment's live socket: subscribe to channels, share presence, run queries. */
   "GET /f/{name}/__live": {

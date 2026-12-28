@@ -1,0 +1,329 @@
+namespace stranger.wire
+
+/// The published description of Fragment's wire: docs/wire/openapi.json. The client learns
+/// every route from it at run time, by operationId, and never from anywhere else.
+pub struct Wire {
+    doc: std.json.Value
+}
+
+/// A route the description names.
+pub struct Route {
+    pub id: str
+    /// Upper case, as NIP-98's `method` tag carries it.
+    pub method: str
+    /// The path, its parameters still `{name}`.
+    pub path: str
+    spec: std.json.Value
+}
+
+/// One thing the client reads or writes, which the description must name. `at` is where:
+/// `route` (only that it exists), `answer`, `body`, `sends` or `receives` (a socket's frames).
+/// `field` is a path of steps (see `Wire.has`).
+pub struct Need {
+    pub op: str
+    pub at: str
+    pub field: str
+    pub why: str
+}
+
+priv fn need(op: str, at: str, field: str, why: str) -> Need {
+    Need { op: op.clone(), at: at.clone(), field: field.clone(), why: why.clone() }
+}
+
+/// Everything the client needs from the wire, verb by verb. Its gaps are the benchmark.
+pub fn needs() -> Vec<Need> {
+    [
+        need("cli.begin", "answer", "code", "sign in: the code a person types to add this key"),
+        need("cli.begin", "answer", "url", "sign in: where they type it"),
+        need("fragments.list", "answer", "fragments.[].name", "discover: each fragment's name"),
+        need("fragments.list", "answer", "fragments.[].role", "discover: the signer's role on it"),
+        need("fragments.list", "answer", "fragments.[].kind", "discover: what it is"),
+        need("fragments.create", "body", "name", "publish: the new fragment's name"),
+        need("fragments.create", "body", "template", "publish: the template it starts from"),
+        need("fragments.create", "answer", "name", "publish: the name it was given"),
+        need("fragments.status", "answer", "role", "describe: the caller's role"),
+        need("fragments.status", "answer", "code.operations.{}.kind", "describe: each operation's kind"),
+        need("fragments.status", "answer", "code.operations.{}.input", "describe: each operation's input schema"),
+        need("fragments.status", "answer", "code.operations.{}.role", "describe: who may call it"),
+        need("channels.list", "answer", "channels.[].name", "describe: its channels"),
+        need("channels.list", "answer", "channels.[].read", "describe: whether the caller may read each"),
+        need("ops.call", "body", "id", "call: the call's id, which makes it idempotent"),
+        need("ops.call", "body", "input", "call: its input"),
+        need("ops.call", "answer", "result", "call: what the operation answered"),
+        need("ops.call", "answer", "replayed", "call: whether the id had run before"),
+        need("ops.read", "body", "input", "read: a query's input"),
+        need("ops.read", "answer", "result", "read: what the query answered"),
+        need("channels.read", "answer", "records.[].seq", "read: a record's place"),
+        need("channels.read", "answer", "records.[].body", "read: a record's body"),
+        need("live.open", "sends", "@query.op", "watch: run a query on the socket"),
+        need("live.open", "sends", "@subscribe.channel", "watch: follow a channel"),
+        need("live.open", "receives", "@hello.principal", "watch: who the socket is"),
+        need("live.open", "receives", "@hello.role", "watch: its role"),
+        need("live.open", "receives", "@changed.op", "watch: a mutation applied"),
+        need("live.open", "receives", "@result.result", "watch: a query's answer"),
+        need("live.open", "receives", "@record.seq", "watch: a new record"),
+        need("live.open", "receives", "@subscribed.more", "watch: the socket is live on a channel"),
+    ]
+}
+
+pub fn Wire.parse(text: str) -> Wire fails { stranger.Failed } {
+    let doc = std.json.Value.parse(text) ?? fail stranger.failed("the wire description is not JSON")
+    if !(doc.get_view("paths") is .Some(_)) {
+        fail stranger.failed("the wire description has no paths")
+    }
+    Wire { doc }
+}
+
+pub fn Wire.load(path: str) -> Wire needs { std.sys.Fs } fails { stranger.Failed } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => fail stranger.failed("can't read the wire description at $path") }
+    Wire.parse(text)?
+}
+
+/// `v[k0][k1]...`, or `Null`.
+priv fn at(v: std.json.Value, keys: [str]) -> std.json.Value {
+    let cur = v.clone()
+    for k in keys {
+        cur = cur.get(k) ?? std.json.Value.Null
+    }
+    cur
+}
+
+priv fn text_of(v: std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+
+/// The route whose operationId is `id`.
+pub fn Wire.route(w: Wire, id: str) -> Option<Route> {
+    let paths = at(w.doc, ["paths"])
+    let .Object { keys, values } = paths else { return .None }
+    for i in 0..keys.len() {
+        let .Object { keys: methods, values: ops } = values[i] else { continue }
+        for j in 0..methods.len() {
+            if text_of(at(ops[j], ["operationId"])) == id {
+                return .Some(Route {
+                    id: id.clone(),
+                    method: std.text.ascii_upper_str(methods[j]),
+                    path: keys[i].clone(),
+                    spec: ops[j].clone(),
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Every operationId the description names, in its order.
+pub fn Wire.operations(w: Wire) -> Vec<str> {
+    let out: Vec<str> = []
+    let paths = at(w.doc, ["paths"])
+    let .Object { keys: _, values } = paths else { return out }
+    for i in 0..values.len() {
+        let .Object { keys: _, values: ops } = values[i] else { continue }
+        for j in 0..ops.len() {
+            let id = text_of(at(ops[j], ["operationId"]))
+            if !id.is_empty() { out.push(id) }
+        }
+    }
+    out
+}
+
+/// The schema at `where` of a route: its `answer` (the first 2xx JSON answer), its `body`, or
+/// a socket's `sends` and `receives`.
+pub fn Wire.schema(w: Wire, r: Route, where: str) -> std.json.Value {
+    if where == "body" {
+        return at(r.spec, ["requestBody", "content", "application/json", "schema"])
+    }
+    if where == "sends" || where == "receives" {
+        return at(r.spec, ["x-fragment-socket", where.clone()])
+    }
+    let responses = at(r.spec, ["responses"])
+    let .Object { keys, values } = responses else { return std.json.Value.Null }
+    for i in 0..keys.len() {
+        if keys[i].starts_with("2") {
+            let s = at(values[i], ["content", "application/json", "schema"])
+            if !s.is_null() { return s }
+        }
+    }
+    std.json.Value.Null
+}
+
+/// The schema a `$ref` names (one hop), or `Null`. In OpenAPI 3.1 a `$ref` may sit beside
+/// other keywords, and both apply: so a ref is one more branch, never a replacement.
+priv fn Wire.target(w: Wire, s: std.json.Value) -> std.json.Value {
+    let prefix = "#/components/schemas/"
+    let target = text_of(at(s, ["$$ref"]))
+    if !target.starts_with(prefix) { return std.json.Value.Null }
+    let name: str = target[prefix.len()..target.len()].clone()
+    at(w.doc, ["components", "schemas", name])
+}
+
+/// The schemas that also apply where `s` does: its ref's, and its `allOf`, `anyOf` and
+/// `oneOf`'s (for a field that is there, any one of them will do).
+priv fn Wire.branches(w: Wire, s: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let t = w.target(s)
+    if !t.is_null() { out.push(t) }
+    for key in ["allOf", "anyOf", "oneOf"] {
+        if at(s, [key.clone()]) is .List { items } {
+            for k in 0..items.len() { out.push(items[k].clone()) }
+        }
+    }
+    out
+}
+
+/// The `type` constant a tagged variant carries, looking through its ref and `allOf`.
+priv fn Wire.tag_of(w: Wire, s: std.json.Value, depth: u64) -> str {
+    if depth > 64u64 { return "" }
+    let t = at(s, ["properties", "type"])
+    let c = text_of(at(t, ["const"]))
+    if !c.is_empty() { return c }
+    if at(t, ["enum"]) is .List { items } {
+        if items.len() == 1u64 { return text_of(items[0]) }
+    }
+    let parts: Vec<std.json.Value> = []
+    let r = w.target(s)
+    if !r.is_null() { parts.push(r) }
+    if at(s, ["allOf"]) is .List { items } {
+        for k in 0..items.len() { parts.push(items[k].clone()) }
+    }
+    for part in parts {
+        let found = w.tag_of(part, depth + 1u64)
+        if !found.is_empty() { return found }
+    }
+    ""
+}
+
+priv fn Wire.walk(w: Wire, s: std.json.Value, steps: Vec<str>, i: u64, depth: u64) -> bool {
+    if s.is_null() || depth > 64u64 { return false }
+    if i == steps.len() { return true }
+    let step = steps[i].clone()
+    if step.starts_with("@") {
+        if w.tag_of(s, 0u64) == step[1..step.len()] {
+            if w.walk(s, steps, i + 1u64, depth + 1u64) { return true }
+        }
+    } else if step == "[]" {
+        if w.walk(at(s, ["items"]), steps, i + 1u64, depth + 1u64) { return true }
+    } else if step == "{}" {
+        if w.walk(at(s, ["additionalProperties"]), steps, i + 1u64, depth + 1u64) { return true }
+    } else {
+        // `{}` (any JSON) and `true` are schemas too: a field that is there.
+        if w.walk(at(s, ["properties", step]), steps, i + 1u64, depth + 1u64) { return true }
+    }
+    for b in w.branches(s) {
+        if w.walk(b, steps, i, depth + 1u64) { return true }
+    }
+    false
+}
+
+/// Whether `schema` has the field `path`: steps joined by `.`, each a property name, `[]` (an
+/// array's items), `{}` (a map's values), or `@tag` (the variant whose `type` is `tag`).
+pub fn Wire.has(w: Wire, schema: std.json.Value, path: str) -> bool {
+    w.walk(schema, path.split("."), 0u64, 0u64)
+}
+
+/// The roles the description names, weakest first, as its `Role` schema orders them.
+pub fn Wire.roles(w: Wire) -> Vec<str> {
+    let out: Vec<str> = []
+    if at(w.doc, ["components", "schemas", "Role", "enum"]) is .List { items } {
+        for i in 0..items.len() {
+            let r = text_of(items[i])
+            if !r.is_empty() { out.push(r) }
+        }
+    }
+    out
+}
+
+/// Whether `have` is at least `need` in the description's order of roles. A role it doesn't
+/// name is neither.
+pub fn Wire.may(w: Wire, have: str, need: str) -> bool {
+    let roles = w.roles()
+    let h: Option<u64> = .None
+    let n: Option<u64> = .None
+    for i in 0..roles.len() {
+        if roles[i] == have { h = .Some(i) }
+        if roles[i] == need { n = .Some(i) }
+    }
+    match (h, n) {
+        (.Some(a), .Some(b)) => a >= b,
+        _ => false,
+    }
+}
+
+/// What the description lacks of `needs()`, a line each; empty when it has it all.
+pub fn Wire.gaps(w: Wire) -> Vec<str> {
+    let out: Vec<str> = []
+    if w.roles().len() < 2u64 {
+        out.push("Role: no order of roles (describe: whether the caller may read a channel or call an operation)")
+    }
+    for n in needs() {
+        let .Some(r) = w.route(n.op) else {
+            out.push("${n.op}: no such operation (${n.why})")
+            continue
+        }
+        if n.at == "route" { continue }
+        let s = w.schema(r, n.at)
+        if s.is_null() {
+            out.push("${n.op}: no ${n.at} schema (${n.why})")
+        } else if !w.has(s, n.field) {
+            out.push("${n.op}: its ${n.at} has no ${n.field} (${n.why})")
+        }
+    }
+    out
+}
+
+test "routes are found by operationId, schemas through refs and variants" {
+    let text = r##"{
+        "paths": {
+            "/api/f/{name}/ops/{op}": {"post": {
+                "operationId": "ops.call",
+                "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/OpCall"}}}},
+                "responses": {"200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/OpResult"}}}}}
+            }},
+            "/f/{name}/__live": {"get": {
+                "operationId": "live.open",
+                "responses": {"101": {"description": "a socket"}},
+                "x-fragment-socket": {"receives": {"$ref": "#/components/schemas/LiveOut"}}
+            }}
+        },
+        "components": {"schemas": {
+            "OpCall": {"type": "object", "properties": {"id": {"type": "string"}, "input": {}}},
+            "OpResult": {"type": "object", "properties": {"result": true, "replayed": {"type": "boolean"}}},
+            "Rec": {"type": "object", "properties": {"seq": {"type": "integer"}}},
+            "LiveOut": {"oneOf": [
+                {"type": "object", "properties": {"type": {"type": "string", "const": "changed"}, "op": {"type": "string"}}},
+                {"$ref": "#/components/schemas/Rec", "type": "object", "properties": {"type": {"const": "record"}}},
+                {"allOf": [{"$ref": "#/components/schemas/Rec"}, {"type": "object", "properties": {"type": {"const": "old"}}}]}
+            ]}
+        }}
+    }"##
+    let w = Wire.parse(text)?
+    let r = w.route("ops.call") ?? fail stranger.failed("no ops.call")
+    assert r.method == "POST"
+    assert r.path == "/api/f/{name}/ops/{op}"
+    assert w.has(w.schema(r, "body"), "id")
+    assert w.has(w.schema(r, "body"), "input")
+    assert w.has(w.schema(r, "answer"), "result")
+    assert !w.has(w.schema(r, "answer"), "nope")
+    let live = w.route("live.open") ?? fail stranger.failed("no live.open")
+    assert w.schema(live, "answer").is_null()
+    let out = w.schema(live, "receives")
+    assert w.has(out, "@changed.op")
+    assert w.has(out, "@record.seq")
+    assert w.has(out, "@old.seq")
+    assert !w.has(out, "@record.op")
+    assert !w.has(out, "@changed.seq")
+    assert !w.has(out, "@hello.principal")
+    assert w.route("cli.begin") is .None
+    assert w.operations().len() == 2u64
+    assert w.roles().is_empty()
+    assert !w.may("owner", "public")
+}
+
+test "roles compare in the description's order" {
+    let w = Wire.parse(r#"{"paths": {}, "components": {"schemas": {"Role": {"enum": ["public", "viewer", "editor", "owner"]}}}}"#)?
+    assert w.may("owner", "viewer")
+    assert w.may("viewer", "viewer")
+    assert !w.may("viewer", "editor")
+    assert !w.may("stranger", "public")
+    assert !w.may("owner", "root")
+}

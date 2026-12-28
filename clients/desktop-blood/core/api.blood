@@ -1,0 +1,98 @@
+namespace stranger.api
+
+/// A signer talking to one platform, knowing the wire only from its published description.
+pub struct Client {
+    /// The platform's origin, such as `http://127.0.0.1:8791`: every route's path is on it.
+    pub base: str
+    pub keys: stranger.nostr.Keys
+    pub curve: stranger.schnorr.Curve
+    pub wire: stranger.wire.Wire
+}
+
+/// An answer: its status and its text.
+pub struct Reply {
+    pub status: u16
+    pub text: str
+}
+
+priv fn method_of(m: str) -> http.Method fails { stranger.Failed } {
+    if m == "GET" { return http.Method.Get }
+    if m == "POST" { return http.Method.Post }
+    if m == "PUT" { return http.Method.Put }
+    if m == "DELETE" { return http.Method.Delete }
+    if m == "PATCH" { return http.Method.Patch }
+    fail stranger.failed("a method this client doesn't send: $m")
+}
+
+/// The URL of a route, its parameters filled in, and a query string if any.
+pub fn Client.url(c: Client, r: stranger.wire.Route, params: [(str, str)], query: str) -> str fails { stranger.Failed } {
+    let path = r.path.clone()
+    for p in params {
+        let slot = "{"
+        slot.push(p.0)
+        slot.push("}")
+        path = path.replace(slot, p.1)
+    }
+    if path.contains("{") {
+        fail stranger.failed("${r.id}: no value for a parameter of ${r.path}")
+    }
+    let url = c.base.clone()
+    url.push(path)
+    if !query.is_empty() {
+        url.push("?")
+        url.push(query)
+    }
+    url
+}
+
+/// Seconds since 1970, for NIP-98's `created_at`.
+pub fn unix_now() -> u64 needs { std.sys.Clock } {
+    (std.time.wall_ns() / 1000000000i64).to_u64()
+}
+
+/// A NIP-98 `Authorization` value for `method` on `url` over `body`.
+pub fn Client.sign(c: Client, method: str, url: str, body: Option<[u8]>) -> str needs { std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let aux = std.sys.Random.bytes(32u64) ?? fail stranger.failed("no randomness for a signature")
+    stranger.nostr.authorization(c.curve, c.keys, method, url, body, unix_now(), aux)
+}
+
+/// Calls the route `id`, signed, and answers whatever it answered.
+pub fn Client.send(c: Client, id: str, params: [(str, str)], query: str, body: Option<str>) -> Reply
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let r = c.wire.route(id) ?? fail stranger.failed("$id: not in the published wire")
+    let url = c.url(r, params, query)?
+    let bytes: Vec<u8> = match body {
+        .Some(b) => std.bytes.of_str(b),
+        .None => [],
+    }
+    let auth = c.sign(r.method, url, .Some(bytes.view_of()))?
+    let req = http.ClientRequest.new(method_of(r.method)?, url)
+    let req = try { req.with_header("Authorization", auth)? } catch { _ => fail stranger.failed("$id: a header the client can't send") }
+    let req = if body is .Some(b) { req.with_json_body(b) } else { req }
+    let resp = try { http.Client.execute(req)? } catch { e => fail stranger.failed("$id: $e") }
+    let text = resp.text() ?? ""
+    Reply { status: resp.status, text }
+}
+
+/// Calls the route `id` and reads its 200 answer as JSON; any other status fails with its words.
+pub fn Client.json(c: Client, id: str, params: [(str, str)], query: str, body: Option<str>) -> std.json.Value
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let reply = c.send(id, params, query, body)?
+    if reply.status != 200u16 {
+        fail stranger.failed("$id answered ${reply.status}: ${reply.text}")
+    }
+    std.json.Value.parse(reply.text) ?? fail stranger.failed("$id: its answer is not JSON")
+}
+
+test "a route's URL fills its parameters" {
+    let text = r##"{"paths": {"/api/f/{name}/ops/{op}": {"post": {"operationId": "ops.call"}}}}"##
+    let wire = stranger.wire.Wire.parse(text)?
+    let curve = stranger.schnorr.Curve.new()
+    let keys = stranger.nostr.Keys.from_hex(curve, "0000000000000000000000000000000000000000000000000000000000000003")?
+    let c = Client { base: "http://h:1", keys, curve, wire }
+    let r = c.wire.route("ops.call") ?? fail stranger.failed("no route")
+    assert c.url(r, [("name", "todo-1"), ("op", "add")], "")? == "http://h:1/api/f/todo-1/ops/add"
+    assert c.url(r, [("name", "todo-1"), ("op", "add")], "a=1")? == "http://h:1/api/f/todo-1/ops/add?a=1"
+    let missing = try { c.url(r, [("name", "todo-1")], "")? } catch { _ => "refused" }
+    assert missing == "refused"
+}

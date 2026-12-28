@@ -1,0 +1,192 @@
+namespace stranger.schnorr
+
+priv struct Jac {
+    x: std.bigint.BigInt
+    y: std.bigint.BigInt
+    z: std.bigint.BigInt
+}
+
+pub struct Curve {
+    p: std.bigint.BigInt
+    n: std.bigint.BigInt
+    g: Jac
+}
+
+priv fn big(hex: str) -> std.bigint.BigInt {
+    std.bigint.BigInt.parse_radix(hex, 16) ?? std.bigint.BigInt.zero()
+}
+
+pub fn Curve.new() -> Curve {
+    Curve {
+        p: big("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F"),
+        n: big("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141"),
+        g: Jac {
+            x: big("79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798"),
+            y: big("483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8"),
+            z: std.bigint.BigInt.one(),
+        },
+    }
+}
+
+priv fn md(a: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    let r = a.rem(m) ?? std.bigint.BigInt.zero()
+    if r.is_neg() { r.add(m) } else { r }
+}
+
+priv fn mulm(a: std.bigint.BigInt, b: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    md(a.mul(b), m)
+}
+
+priv fn subm(a: std.bigint.BigInt, b: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    md(a.sub(b), m)
+}
+
+priv fn powm(base: std.bigint.BigInt, e: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    let r = std.bigint.BigInt.one()
+    let bits = e.bit_len()
+    for i in 0..bits {
+        let k = bits - 1 - i
+        r = mulm(r, r, m)
+        let bit = e.shr(k).bit_and(std.bigint.BigInt.one())
+        if !bit.is_zero() { r = mulm(r, base, m) }
+    }
+    r
+}
+
+priv fn infinity() -> Jac {
+    Jac { x: std.bigint.BigInt.zero(), y: std.bigint.BigInt.one(), z: std.bigint.BigInt.zero() }
+}
+
+priv fn double(c: Curve, a: Jac) -> Jac {
+    let p = c.p.clone()
+    if a.z.is_zero() || a.y.is_zero() { return infinity() }
+    let yy = mulm(a.y, a.y, p)
+    let s = mulm(mulm(a.x, yy, p), std.bigint.BigInt.from_u64(4), p)
+    let m = mulm(mulm(a.x, a.x, p), std.bigint.BigInt.from_u64(3), p)
+    let x3 = subm(mulm(m, m, p), mulm(s, std.bigint.BigInt.from_u64(2), p), p)
+    let y4 = mulm(yy, yy, p)
+    let y3 = subm(mulm(m, subm(s, x3, p), p), mulm(y4, std.bigint.BigInt.from_u64(8), p), p)
+    let z3 = mulm(mulm(a.y, a.z, p), std.bigint.BigInt.from_u64(2), p)
+    Jac { x: x3, y: y3, z: z3 }
+}
+
+priv fn add(c: Curve, a: Jac, b: Jac) -> Jac {
+    if a.z.is_zero() { return b.clone() }
+    if b.z.is_zero() { return a.clone() }
+    let p = c.p.clone()
+    let z1z1 = mulm(a.z, a.z, p)
+    let z2z2 = mulm(b.z, b.z, p)
+    let u1 = mulm(a.x, z2z2, p)
+    let u2 = mulm(b.x, z1z1, p)
+    let s1 = mulm(a.y, mulm(b.z, z2z2, p), p)
+    let s2 = mulm(b.y, mulm(a.z, z1z1, p), p)
+    if u1 == u2 {
+        if s1 == s2 { return double(c, a) }
+        return infinity()
+    }
+    let h = subm(u2, u1, p)
+    let r = subm(s2, s1, p)
+    let hh = mulm(h, h, p)
+    let hhh = mulm(hh, h, p)
+    let u1hh = mulm(u1, hh, p)
+    let x3 = subm(subm(mulm(r, r, p), hhh, p), mulm(u1hh, std.bigint.BigInt.from_u64(2), p), p)
+    let y3 = subm(mulm(r, subm(u1hh, x3, p), p), mulm(s1, hhh, p), p)
+    let z3 = mulm(mulm(h, a.z, p), b.z, p)
+    Jac { x: x3, y: y3, z: z3 }
+}
+
+priv fn mul_g(c: Curve, k: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    let acc = infinity()
+    let bits = k.bit_len()
+    for i in 0..bits {
+        let at = bits - 1 - i
+        acc = double(c, acc)
+        let bit = k.shr(at).bit_and(std.bigint.BigInt.one())
+        if !bit.is_zero() { acc = add(c, acc, c.g) }
+    }
+    let p = c.p.clone()
+    let zi = powm(acc.z, p.sub(std.bigint.BigInt.from_u64(2)), p)
+    let zi2 = mulm(zi, zi, p)
+    let x = mulm(acc.x, zi2, p)
+    let y = mulm(acc.y, mulm(zi2, zi, p), p)
+    (x, y)
+}
+
+priv fn to32(x: std.bigint.BigInt) -> Vec<u8> {
+    let hex = x.to_str_radix(16)
+    let padded = ""
+    for _ in hex.len()..64 { padded.push("0") }
+    padded.push(hex)
+    std.enc.hex_decode_vec(padded) ?? []
+}
+
+priv fn from_bytes(b: [u8]) -> std.bigint.BigInt {
+    big(std.enc.hex_str(b))
+}
+
+priv fn tagged(tag: str, data: [u8]) -> [u8; 32] {
+    let th = std.crypto.sha256(std.bytes.of_str(tag))
+    let h = std.crypto.Sha256.new()
+    h.update(th)
+    h.update(th)
+    h.update(data)
+    h.finish()
+}
+
+priv fn is_even(y: std.bigint.BigInt) -> bool {
+    y.bit_and(std.bigint.BigInt.one()).is_zero()
+}
+
+/// The x-only public key of a 32-byte secret key.
+pub fn public_key(c: Curve, secret: [u8]) -> Vec<u8> {
+    let (x, _) = mul_g(c, from_bytes(secret))
+    to32(x)
+}
+
+/// A BIP-340 signature (64 bytes) of a 32-byte message.
+pub fn sign(c: Curve, secret: [u8], msg: [u8], aux: [u8]) -> Vec<u8> {
+    let n = c.n.clone()
+    let d0 = from_bytes(secret)
+    let (px, py) = mul_g(c, d0)
+    let d = if is_even(py) { d0 } else { n.sub(d0) }
+    let dbytes = to32(d)
+    let ah = tagged("BIP0340/aux", aux)
+    let t: Vec<u8> = []
+    for i in 0..32u64 { t.push(dbytes[i] ^ ah[i]) }
+    let pxb = to32(px)
+    let buf: Vec<u8> = []
+    for b in t { buf.push(b) }
+    for b in pxb { buf.push(b) }
+    for b in msg { buf.push(b) }
+    let k0 = md(from_bytes(tagged("BIP0340/nonce", buf)), n)
+    let (rx, ry) = mul_g(c, k0)
+    let k = if is_even(ry) { k0 } else { n.sub(k0) }
+    let rxb = to32(rx)
+    let cb: Vec<u8> = []
+    for b in rxb { cb.push(b) }
+    for b in pxb { cb.push(b) }
+    for b in msg { cb.push(b) }
+    let e = md(from_bytes(tagged("BIP0340/challenge", cb)), n)
+    let s = md(k.add(e.mul(d)), n)
+    let sig: Vec<u8> = []
+    for b in rxb { sig.push(b) }
+    for b in to32(s) { sig.push(b) }
+    sig
+}
+
+test "BIP-340 vectors 0 to 3 sign as published" {
+    let c = Curve.new()
+    let rows = [
+        ("0000000000000000000000000000000000000000000000000000000000000003", "F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9", "0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000", "E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA821525F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0"),
+        ("B7E151628AED2A6ABF7158809CF4F3C762E7160F38B4DA56A784D9045190CFEF", "DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659", "0000000000000000000000000000000000000000000000000000000000000001", "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89", "6896BD60EEAE296DB48A229FF71DFE071BDE413E6D43F917DC8DCF8C78DE33418906D11AC976ABCCB20B091292BFF4EA897EFCB639EA871CFA95F6DE339E4B0A"),
+        ("C90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B14E5C9", "DD308AFEC5777E13121FA72B9CC1B7CC0139715309B086C960E18FD969774EB8", "C87AA53824B4D7AE2EB035A2B5BBBCCC080E76CDC6D1692C4B0B62D798E6D906", "7E2D58D8B3BCDF1ABADEC7829054F90DDA9805AAB56C77333024B9D0A508B75C", "5831AAEED7B44BB74E5EAB94BA9D4294C49BCF2A60728D8B4C200F50DD313C1BAB745879A5AD954A72C45A91C3A51D3C7ADEA98D82F8481E0E1E03674A6F3FB7"),
+        ("0B432B2677937381AEF05BB02A66ECD012773062CF3FA2549E44F58ED2401710", "25D1DFF95105F5253C4022F628A996AD3A0D95FBF21D468A1B33F8C160D8F517", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF", "7EB0509757E246F19449885651611CB965ECC1A187DD51B64FDA1EDC9637D5EC97582B9CB13DB3933705B32BA982AF5AF25FD78881EBB32771FC5922EFC66EA3"),
+    ]
+    for row in rows {
+        let sk = std.enc.hex_decode_vec(row.0)?
+        let aux = std.enc.hex_decode_vec(row.2)?
+        let msg = std.enc.hex_decode_vec(row.3)?
+        assert std.enc.hex_str_in(public_key(c, sk), .Upper) == row.1
+        assert std.enc.hex_str_in(sign(c, sk, msg, aux), .Upper) == row.4
+    }
+}

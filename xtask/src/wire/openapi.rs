@@ -13,6 +13,10 @@ use schemars::generate::SchemaSettings;
 use schemars::SchemaGenerator;
 use serde_json::{json, Map, Value};
 
+/// How a request is signed, whole, for a client that reads only the wire
+/// (crates/nip98 is what checks it; change the two together).
+const NIP98: &str = "NIP-98: `Authorization: Nostr <event>`, the event's JSON in standard base64 (padded). The event: `kind` 27235, empty `content`, `created_at` (unix seconds) within 60 s of the platform's clock (`limits::AUTH_WINDOW_S`), and the tags `[\"u\", <the absolute URL called>]`, `[\"method\", <its method, upper case>]` and, for a request with a body, `[\"payload\", <the lower-case hex SHA-256 of its bytes>]`; no body, no `payload` tag. `id` is NIP-01's, the lower-case hex SHA-256 of the compact JSON `[0, pubkey, created_at, kind, tags, content]`, and `sig` its BIP-340 Schnorr signature by `pubkey` (x-only, lower-case hex). The `u` names the origin, the path and the query the request arrives on, the query as sent (a lone `?` is none); a socket names its `http` or `https` URL, never `ws` or `wss`. Each field is required; anything else is 401.";
+
 /// Where the components live, as every `$ref` names them.
 pub const COMPONENTS: &str = "#/components/schemas/";
 
@@ -88,7 +92,7 @@ pub fn document() -> Result<Value> {
                 "nip98": {
                     "type": "http",
                     "scheme": "Nostr",
-                    "description": "NIP-98: `Authorization: Nostr <base64 event>`, a kind-27235 event signed over the method, the URL and the body's SHA-256 (crates/nip98).",
+                    "description": NIP98,
                 },
                 "session": {
                     "type": "apiKey",

@@ -1,0 +1,184 @@
+namespace stranger.nostr
+
+/// NIP-98's event kind (docs/wire: the `nip98` security scheme).
+pub const AUTH_KIND: u64 = 27235
+
+/// A signer: a secp256k1 secret key and its x-only public key, in hex.
+pub struct Keys {
+    secret: Vec<u8>
+    pub pubkey: str
+}
+
+/// The keys of a secret key written as 64 hex characters.
+pub fn Keys.from_hex(c: stranger.schnorr.Curve, hex: str) -> Keys fails { stranger.Failed } {
+    let secret = std.enc.hex_decode_vec(hex.trim()) ?? fail stranger.failed("a key is 64 hex characters")
+    if secret.len() != 32u64 {
+        fail stranger.failed("a key is 32 bytes")
+    }
+    let pubkey = std.enc.hex_str(stranger.schnorr.public_key(c, secret))
+    Keys { secret, pubkey }
+}
+
+priv fn push_tags(mut out: std.bytes.Bytes, tags: [Vec<str>]) {
+    out.push_str("[")
+    let first = true
+    for tag in tags {
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str("[")
+        let inner = true
+        for part in tag {
+            if !inner { out.push_str(",") }
+            inner = false
+            std.json.push_str(mut out, part)
+        }
+        out.push_str("]")
+    }
+    out.push_str("]")
+}
+
+/// NIP-01's event id: the SHA-256 of `[0,pubkey,created_at,kind,tags,content]` as compact JSON.
+pub fn event_id(pubkey: str, created_at: u64, kind: u64, tags: [Vec<str>], content: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[0,")
+    std.json.push_str(mut out, pubkey)
+    out.push_str(",")
+    out.push_u64(created_at)
+    out.push_str(",")
+    out.push_u64(kind)
+    out.push_str(",")
+    push_tags(mut out, tags)
+    out.push_str(",")
+    std.json.push_str(mut out, content)
+    out.push_str("]")
+    let digest = std.crypto.sha256(out.view_of())
+    let id: Vec<u8> = []
+    for b in digest { id.push(b) }
+    id
+}
+
+/// The tags a NIP-98 event carries: the absolute URL, the method and, with a body, its SHA-256.
+pub fn auth_tags(method: str, url: str, body: Option<[u8]>) -> Vec<Vec<str>> {
+    let tags: Vec<Vec<str>> = [["u", url.clone()], ["method", method.clone()]]
+    if body is .Some(b) {
+        if b.len() > 0u64 {
+            tags.push(["payload", std.enc.hex_str(std.crypto.sha256(b))])
+        }
+    }
+    tags
+}
+
+/// The signed event as JSON, for `Authorization: Nostr <base64 of it>`.
+pub fn auth_event(c: stranger.schnorr.Curve, keys: Keys, method: str, url: str, body: Option<[u8]>, created_at: u64, aux: [u8]) -> str {
+    let tags = auth_tags(method, url, body)
+    let id = event_id(keys.pubkey, created_at, AUTH_KIND, tags, "")
+    let sig = stranger.schnorr.sign(c, keys.secret, id, aux)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, std.enc.hex_str(id))
+    out.push_str(",\"pubkey\":")
+    std.json.push_str(mut out, keys.pubkey)
+    out.push_str(",\"created_at\":")
+    out.push_u64(created_at)
+    out.push_str(",\"kind\":")
+    out.push_u64(AUTH_KIND)
+    out.push_str(",\"tags\":")
+    push_tags(mut out, tags)
+    out.push_str(",\"content\":\"\",\"sig\":")
+    std.json.push_str(mut out, std.enc.hex_str(sig))
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+/// The `Authorization` header's value.
+pub fn authorization(c: stranger.schnorr.Curve, keys: Keys, method: str, url: str, body: Option<[u8]>, created_at: u64, aux: [u8]) -> str {
+    let event = auth_event(c, keys, method, url, body, created_at, aux)
+    let header = "Nostr "
+    header.push(std.enc.base64_str(std.bytes.of_str(event), .Standard))
+    header
+}
+
+test "an event id is the hash of its compact serialization" {
+    let pubkey = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+    let body = std.bytes.of_str("{\"id\":\"a\",\"input\":{\"text\":\"milk \\\"2%\\\"\"}}")
+    let tags = auth_tags("POST", "http://127.0.0.1:8791/api/f/x/ops/add", .Some(body.view_of()))
+    assert tags[2][1] == "571afdb078f36ad8e2917e7e38dd976dc388207a2aee34b87e84b46b456ea97f"
+    let id = event_id(pubkey, 1700000000u64, AUTH_KIND, tags, "")
+    assert std.enc.hex_str(id) == "b838427101f8921177027b69dfa6cae25e33940f3a2755d12069f11f9940adb4"
+}
+
+test "an empty body carries no payload tag" {
+    let empty: Vec<u8> = []
+    assert auth_tags("GET", "http://h/api/fragments", .None).len() == 2u64
+    assert auth_tags("GET", "http://h/api/fragments", .Some(empty.view_of())).len() == 2u64
+}
+
+test "the header decodes to the event it signed" {
+    let c = stranger.schnorr.Curve.new()
+    let keys = Keys.from_hex(c, "0000000000000000000000000000000000000000000000000000000000000003")?
+    assert keys.pubkey == "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+    let aux: Vec<u8> = Vec.filled(32u64, 0u8)
+    let header = authorization(c, keys, "GET", "http://h/api/fragments", .None, 1700000000u64, aux)
+    assert header.starts_with("Nostr ")
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(header[6..header.len()]), .Standard)?
+    let event = std.json.Value.parse(std.text.from_utf8(raw)?)?
+    assert event.get("kind")?.as_u64() == .Some(27235u64)
+    assert event.get("pubkey")?.as_str() == .Some(keys.pubkey.clone())
+}
+
+// ---- npub (NIP-19): bech32 of the x-only key, how people are shown
+
+priv fn polymod(values: Vec<u64>) -> u64 {
+    let gen: [u64] = [0x3b6a57b2u64, 0x26508e6du64, 0x1ea119fau64, 0x3d4233ddu64, 0x2a1462b3u64]
+    let chk: u64 = 1
+    for v in values {
+        let top = chk >> 25u64
+        chk = ((chk & 0x1ffffffu64) << 5u64) ^ v
+        for i in 0..5u64 {
+            if ((top >> i) & 1u64) == 1u64 { chk = chk ^ gen[i] }
+        }
+    }
+    chk
+}
+
+/// The bech32 text (BIP-173) of `data` under `hrp`.
+pub fn bech32(hrp: str, data: [u8]) -> str {
+    let charset = std.bytes.of_str("qpzry9x8gf2tvdw0s3jn54khce6mua7l")
+    let five: Vec<u64> = []
+    let acc: u64 = 0
+    let bits: u64 = 0
+    for b in data {
+        acc = ((acc << 8u64) | b.to_u64()) & 0xfffu64
+        bits = bits + 8u64
+        while bits >= 5u64 {
+            bits = bits - 5u64
+            five.push((acc >> bits) & 31u64)
+        }
+    }
+    if bits > 0u64 { five.push((acc << (5u64 - bits)) & 31u64) }
+    let check: Vec<u64> = []
+    for i in 0..hrp.len() { check.push(hrp.byte(i).to_u64() >> 5u64) }
+    check.push(0u64)
+    for i in 0..hrp.len() { check.push(hrp.byte(i).to_u64() & 31u64) }
+    for v in five { check.push(v) }
+    for _ in 0..6u64 { check.push(0u64) }
+    let pm = polymod(check) ^ 1u64
+    let out = hrp.clone()
+    out.push("1")
+    let tail = std.bytes.Bytes.new()
+    for v in five { tail.push_byte(charset[v]) }
+    for i in 0..6u64 { tail.push_byte(charset[(pm >> (5u64 * (5u64 - i))) & 31u64]) }
+    out.push(tail.to_str() ?? "")
+    out
+}
+
+/// The npub of an x-only public key.
+pub fn npub(pubkey: [u8]) -> str {
+    bech32("npub", pubkey)
+}
+
+test "an npub is NIP-19's" {
+    // NIP-19's own example.
+    let key = std.enc.hex_decode_vec("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d")?
+    assert npub(key) == "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
+}
