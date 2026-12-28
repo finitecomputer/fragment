@@ -78,7 +78,7 @@ pub(crate) async fn simplex_move(env: &Env, cfg: &Config, url: &Url, by: &str, p
     }
     let asked: Value = crate::orgs::body(bytes)?;
     let agent = asked["agent"].as_str().filter(|a| fragment_proto::valid_fragment_name(a)).ok_or_else(|| CellError::invalid("name its agent"))?.to_string();
-    let m = Move { env, cfg, url, by, person: Signed::new(Identity { id: person.into(), kind: IdentityKind::Person, owner: None, held: None }, None), computer: fragment_core::computer::default_computer_of(person), agent };
+    let m = Move { env, cfg, url, by, person: Signed::new(Identity { id: person.into(), kind: IdentityKind::Person, owner: None, held: None, admin_of: None }, None), computer: fragment_core::computer::default_computer_of(person), agent };
     match asked["act"].as_str().unwrap_or("") {
         "plan" => m.plan().await,
         "go" => m.go().await,

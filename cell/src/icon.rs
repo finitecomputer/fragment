@@ -20,7 +20,6 @@
 use base64::Engine;
 use fragment_core::icon::{self, Flaw, Refusal};
 use fragment_core::ledger::payer::{payer, Cause, Within};
-use fragment_core::ledger::Spend;
 use fragment_core::price::Usage;
 use fragment_core::{blob, decide, face, phone};
 use fragment_proto::{ErrorCode, FragmentKind, Role};
@@ -133,9 +132,9 @@ impl FragmentCell {
     /// One meter row of a making (`op`, `operation`), on the owner's
     /// ledger; a row not kept is said and the making goes on (it was
     /// bought either way).
-    fn icon_charge(&self, key: &str, op: &str, call: &str, usage: Usage) {
+    fn icon_charge(&self, owner: &str, key: &str, op: &str, call: &str, usage: Usage) {
         let reference = icon::meter_ref(key, op, call);
-        if let Err(e) = self.outbox(&reference, usage, js::now_ms(), None) {
+        if let Err(e) = self.outbox_for(owner, &reference, usage, js::now_ms()) {
             console_error!("{}", json!({ "event": "ledger.unknown-usage", "ref": reference, "error": e.code }));
         }
     }
@@ -153,7 +152,7 @@ impl FragmentCell {
         // nor one at its cap for anyone but its owner and their agents
         // asked by no one else (FIN-720)
         let bill = payer(&Cause::Work { by: crate::routed::hand(caller.signed.as_ref())?, within: Within { fragment: &self.name()?, owner: &owner } });
-        crate::ledger::may(&self.env, &bill.payer, &MaySpend::of(Spend::AiStep, &bill)).await?;
+        crate::ledger::may(&self.env, &bill.payer, &MaySpend::of(&bill)).await?;
         // admitted against the hour's starts as they are once the ledger
         // has answered: read, counted and kept with no wait between, so
         // makings asked at once each count the others'
@@ -195,7 +194,7 @@ impl FragmentCell {
             Ok((200, bytes, _)) => {
                 let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                 if let Some(usage) = fragment_core::models::usage_of(icon::SUBJECT_MODEL, &answer["usage"]) {
-                    self.icon_charge(key, op, "subject", usage);
+                    self.icon_charge(owner, key, op, "subject", usage);
                 }
                 icon::subject_of(&answer)
             }
@@ -224,13 +223,13 @@ impl FragmentCell {
         if status != 200 {
             return Err(failed("draw", &format!("status {status}")));
         }
-        self.icon_charge(key, op, &format!("draw-{n}"), icon::neurons(neurons.as_deref()));
+        self.icon_charge(owner, key, op, &format!("draw-{n}"), icon::neurons(neurons.as_deref()));
         let answer: Value = serde_json::from_slice(&bytes).map_err(|_| failed("draw", "not JSON"))?;
         drop(bytes);
         let drawing = answer["image"].as_str().and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok()).ok_or_else(|| failed("draw", "no image in its answer"))?;
         let images = |steps: Vec<Value>, format: &'static str, call: String, from: Vec<u8>| async move {
             let out = js::images(self.env.as_ref(), &from, &steps, format).await.map_err(|e| failed(&call, &format!("{:?}", e.code)))?;
-            self.icon_charge(key, op, &call, Usage::Images { count: 1 });
+            self.icon_charge(owner, key, op, &call, Usage::Images { count: 1 });
             Ok::<Vec<u8>, Flaw>(out)
         };
         let cut = images(vec![json!({ "segment": "foreground" })], "image/png", format!("cut-{n}"), drawing).await?;
@@ -252,7 +251,7 @@ impl FragmentCell {
         }
         let response: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         if let Some(usage) = call.usage(&response) {
-            self.icon_charge(key, op, &format!("check-{n}"), usage);
+            self.icon_charge(owner, key, op, &format!("check-{n}"), usage);
         }
         let answer = call.answer(&response).map_err(|_| failed("check", "its answer unread"))?;
         Ok((png, icon::judged(&answer)?))
@@ -266,6 +265,7 @@ impl FragmentCell {
     pub(crate) async fn icon_put(&self, caller: &Caller, req: &mut Request) -> CellResult<Response> {
         self.require(caller, false, Role::Editor)?;
         self.icon_taker()?;
+        let owner = self.must(MetaKey::Owner)?;
         self.writable().await?;
         let bytes = crate::read_body(req, icon::UPLOAD_MAX_BYTES).await?;
         face::picture_type(&bytes).ok_or_else(|| refused(Refusal::NotAnImage))?;
@@ -274,7 +274,7 @@ impl FragmentCell {
             bytes
         } else {
             let fitted = js::images(self.env.as_ref(), &bytes, &icon::fit(None), icon::MEDIA_TYPE).await.map_err(|e| CellError::invalid(format!("the image could not be read: {}", e.message)))?;
-            self.icon_charge(&self.meter_key()?, &operation(js::now_ms()), "upload", Usage::Images { count: 1 });
+            self.icon_charge(&owner, &self.meter_key()?, &operation(js::now_ms()), "upload", Usage::Images { count: 1 });
             fitted
         };
         if png.len() > icon::ICON_MAX_BYTES {

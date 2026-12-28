@@ -80,6 +80,7 @@ mod members;
 mod meter;
 mod migrations;
 mod models;
+mod moves;
 mod pipe;
 mod notices;
 mod oauth;
@@ -622,7 +623,7 @@ pub(crate) async fn create_fragment(env: &Env, cfg: &Config, url: &Url, mut crea
         IdentityKind::Person => (principal, None),
         IdentityKind::Agent => {
             let owner = principal.owner.clone().ok_or_else(|| CellError::host(format!("{} {} has no owner", principal.kind.as_str(), principal.id)))?;
-            let identity = fragment_proto::Identity { id: owner, kind: IdentityKind::Person, owner: None, held: None };
+            let identity = fragment_proto::Identity { id: owner, kind: IdentityKind::Person, owner: None, held: None, admin_of: None };
             (Signed::new(identity, None), Some(principal.identity.id))
         }
     };
@@ -724,8 +725,8 @@ async fn watch_list(req: &Request, env: &Env, cfg: &Config, url: &Url) -> CellRe
 async fn may_create(env: &Env, maker: &str) -> CellResult<()> {
     use fragment_core::ledger::payer::{payer, Cause};
     // its hosting, which its maker will own
-    let bill = payer(&Cause::Hosting { owner: maker });
-    match ledger::ask(env, &bill.payer, &ledger::MaySpend::of(fragment_core::ledger::Spend::Create, &bill)).await {
+    let bill = payer(&Cause::Making { owner: maker });
+    match ledger::ask(env, &bill.payer, &ledger::MaySpend::of(&bill)).await {
         Ok(_) => Ok(()),
         Err(e) if e.refused.is_some() => Err(CellError::new(e.code, e.message)),
         Err(e) => {
@@ -1669,6 +1670,11 @@ pub(crate) async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, 
         (_, ["api", "invites", rest @ ..]) => {
             let rest = rest.to_vec();
             share::invites(req, env, &url, &rest).await
+        }
+        // the moves of apps waiting on the signer or their org, theirs to answer (moves.rs)
+        (_, ["api", "moves", rest @ ..]) => {
+            let rest = rest.to_vec();
+            moves::route(req, env, &url, &rest).await
         }
         // a request for access to the signer's fragment, theirs to dismiss (share.rs)
         (_, ["api", "access-requests", rest @ ..]) => {

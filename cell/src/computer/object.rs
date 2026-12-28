@@ -1925,7 +1925,7 @@ impl ComputerCell {
     /// does not answer lets it (docs/ledger.md).
     async fn may_start(&self, asked: Value) -> CellResult<()> {
         let bill = payer(&Cause::Computer { owner: &self.must(MetaKey::Owner)? });
-        if let Err(e) = crate::ledger::ask(&self.env, &bill.payer, &crate::ledger::MaySpend::of(Spend::Wake, &bill)).await {
+        if let Err(e) = crate::ledger::ask(&self.env, &bill.payer, &crate::ledger::MaySpend::of(&bill)).await {
             if e.refused.is_some() {
                 self.set_meta(MetaKey::Note, &e.message)?;
                 self.say(json!({ "computer": self.meta(MetaKey::Id)?, "wake": asked, "refused": e.code }), json!({ "message": e.message }));

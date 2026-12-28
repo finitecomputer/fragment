@@ -38,10 +38,20 @@ struct AppSettingsView: View {
     let library: Library
     let api: FragmentAPI
     @State private var details: AppDetails?
+    @State private var owned: AppOwner?
+    @State private var moving = false
+    @State private var giving = false
+    @State private var email = ""
     @State private var title = ""
     @State private var busy = false
     @State private var error: String?
-    private var app: FragmentSummary { library.fragments.first { $0.name == fragment.name } ?? fragment }
+    private var listed: FragmentSummary? { library.fragments.first { $0.name == fragment.name } }
+    private var app: FragmentSummary { listed ?? fragment }
+    private var subtitle: String {
+        if let owned, owned.owner.isOrg { return owned.owner.shown }
+        return details?.role == "owner" ? "Your app" : "Shared with you"
+    }
+    private var recipient: String { email.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var canEdit: Bool { details?.canEdit ?? false }
     var body: some View {
         Form {
@@ -50,7 +60,7 @@ struct AppSettingsView: View {
                     FragmentIcon(fragment: app, fallback: "app", size: 56)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(app.displayTitle).font(.headline)
-                        Text(details?.role == "owner" ? "Your app" : "Shared with you").font(.subheadline).foregroundStyle(.secondary)
+                        Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
                     }
                 }.padding(.vertical, 8)
             }
@@ -60,11 +70,13 @@ struct AppSettingsView: View {
                     Button("Save name") { Task { await change { try await api.rename(app, title: title) } } }
                         .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title == app.displayTitle)
                 }
-                Toggle("Show in Your Apps", isOn: Binding(
-                    get: { app.dock != false },
-                    set: { value in Task { await change { let _: JSONValue = try await api.request("api/fragments/\(app.name)/dock", method: "PUT", body: .object(["dock": .bool(value)])) } } }
-                )).tint(.green).disabled(app.archived == true).accessibilityIdentifier("appShown")
-                if app.archived == true { Text("Unarchive this app to show it in Your Apps.").font(.footnote).foregroundStyle(.secondary) }
+                if listed != nil {
+                    Toggle("Show in Your Apps", isOn: Binding(
+                        get: { app.dock != false },
+                        set: { value in Task { await change { let _: JSONValue = try await api.request("api/fragments/\(app.name)/dock", method: "PUT", body: .object(["dock": .bool(value)])) } } }
+                    )).tint(.green).disabled(app.archived == true).accessibilityIdentifier("appShown")
+                    if app.archived == true { Text("Unarchive this app to show it in Your Apps.").font(.footnote).foregroundStyle(.secondary) }
+                }
             }
             Section {
                 NavigationLink {
@@ -73,6 +85,29 @@ struct AppSettingsView: View {
                 NavigationLink {
                     AppAppearanceView(fragment: app, library: library, api: api)
                 } label: { Label("Icon & Preview", systemImage: "photo") }.accessibilityIdentifier("appAppearance")
+                if let owned, details?.role == "owner" {
+                    if let waiting = owned.moving {
+                        LabeledContent("Waiting for \(waiting.to.shown)") {
+                            Button("Withdraw") { transfer(nil) }.accessibilityIdentifier("ownerWithdraw")
+                        }
+                    } else if owned.owner.isOrg {
+                        Button("Give to…", systemImage: "person") { email = ""; giving = true }
+                            .accessibilityIdentifier("ownerGive")
+                            .alert("Give “\(app.displayTitle)” to…", isPresented: $giving) {
+                                TextField("Email address", text: $email).keyboardType(.emailAddress)
+                                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                Button("Cancel", role: .cancel) {}
+                                Button("Give") { transfer(["kind": .string("person"), "email": .string(recipient)]) }
+                                    .disabled(recipient.isEmpty)
+                            }
+                    } else if let org = owned.yourOrg {
+                        Button("Move to \(org.name)", systemImage: "building.2") { moving = true }
+                            .accessibilityIdentifier("ownerMoveToOrg")
+                            .confirmationDialog("Move “\(app.displayTitle)” to \(org.name)?", isPresented: $moving, titleVisibility: .visible) {
+                                Button("Move") { transfer(["kind": .string("org"), "id": .string(org.id)]) }
+                            }
+                    }
+                }
             }
             if let address = details?.urls.canonical {
                 Section("App address") {
@@ -80,11 +115,13 @@ struct AppSettingsView: View {
                     ShareLink(item: address) { Label("Share app address", systemImage: "square.and.arrow.up") }
                 }
             }
-            Section {
-                Button(app.archived == true ? "Unarchive app" : "Archive app", systemImage: "archivebox") {
-                    Task { await change { let _: JSONValue = try await api.request("api/fragments/\(app.name)/archived", method: "PUT", body: .object(["archived": .bool(app.archived != true)])) } }
-                }.accessibilityIdentifier("archiveApp")
-            } footer: { Text("Showing, hiding, and archiving change your own app list. They don’t change who can access the app.") }
+            if listed != nil {
+                Section {
+                    Button(app.archived == true ? "Unarchive app" : "Archive app", systemImage: "archivebox") {
+                        Task { await change { let _: JSONValue = try await api.request("api/fragments/\(app.name)/archived", method: "PUT", body: .object(["archived": .bool(app.archived != true)])) } }
+                    }.accessibilityIdentifier("archiveApp")
+                } footer: { Text("Showing, hiding, and archiving change your own app list. They don’t change who can access the app.") }
+            }
             if busy { ProgressView("Saving…") }
             if let error { Section { Text(error).font(.footnote).foregroundStyle(.secondary); Button("Try again") { Task { await load() } } } }
         }
@@ -92,8 +129,19 @@ struct AppSettingsView: View {
         .navigationTitle("App Settings").navigationBarTitleDisplayMode(.inline)
         .task { if details == nil { title = app.displayTitle; await load() } }
     }
+    private func transfer(_ to: [String: JSONValue]?) {
+        Task { await change {
+            let path = "api/f/\(app.name)/owner"
+            if let to { owned = try await api.request(path, method: "POST", body: .object(to)) }
+            else { owned = try await api.request("\(path)/move", method: "DELETE") }
+        } }
+    }
     private func load() async {
-        do { details = try await api.appDetails(app.name); error = nil }
+        do {
+            details = try await api.appDetails(app.name)
+            owned = details?.role == "owner" ? try await api.appOwner(app.name) : nil
+            error = nil
+        }
         catch { self.error = error.localizedDescription }
     }
     private func change(_ action: () async throws -> Void) async {

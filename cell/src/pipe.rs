@@ -23,7 +23,7 @@
 //! keeps each row in the fragment's own storage, beside what it bought,
 //! until its ledger has it.
 
-use fragment_core::ledger::{payer, Meter, MeterBatch, MeterRow, Spend};
+use fragment_core::ledger::{payer, Meter, MeterBatch, MeterRow};
 use fragment_core::price::Usage;
 use futures_util::StreamExt;
 use serde_json::json;
@@ -54,13 +54,15 @@ impl Bill {
     }
 }
 
-/// Asks the gate, beside the call, whether `bill`'s payer may make an
-/// agent's paid call, and the cap that holds it if one does (`payer::Cap`,
-/// decision 26): the payer's own fragment's, on its ledger, or another
-/// owner's, asked of theirs. The two are asked side by side
-/// (`gate::asked_together`), the payer's refusal said first.
+/// Asks the gate, beside the call, whether `bill`'s payer may make its
+/// paid call (an agent's turn, or a fragment's own work, its index's
+/// embeddings, asked as an AI step: fragment_core::ledger::payer), and the
+/// cap that holds it if one does (`payer::Cap`, decision 26): the payer's
+/// own fragment's, on its ledger, or another owner's, asked of theirs. The
+/// two are asked side by side (`gate::asked_together`), the payer's
+/// refusal said first.
 pub async fn gate(env: &Env, bill: &payer::Bill, after: &dyn Background) -> CellResult<()> {
-    let may = MaySpend::of(Spend::AgentTurn, bill);
+    let may = MaySpend::of(bill);
     let open = bill.open().map(|(owner, fragment)| (owner, FragmentOpen { fragment: fragment.to_string() }));
     let theirs = open.as_ref().map(|(owner, open)| ledger::may_beside(env, owner, open, after));
     fragment_core::ledger::gate::asked_together(ledger::may_beside(env, &bill.payer, &may, after), theirs).await?;

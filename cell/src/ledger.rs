@@ -224,12 +224,12 @@ pub struct MaySpend {
 }
 
 impl MaySpend {
-    /// What `bill`'s payer's ledger is asked before `spend`
+    /// What `bill`'s payer's ledger is asked before its spend
     /// (fragment_core::ledger::payer): its standing, and its own fragment's
     /// cap when that holds the spend.
-    pub fn of(spend: Spend, bill: &fragment_core::ledger::payer::Bill) -> MaySpend {
+    pub fn of(bill: &fragment_core::ledger::payer::Bill) -> MaySpend {
         let fragment = bill.capped().map(str::to_string);
-        MaySpend { spend, by_owner: fragment.is_none(), fragment }
+        MaySpend { spend: bill.spend, by_owner: fragment.is_none(), fragment }
     }
 }
 
