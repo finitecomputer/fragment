@@ -88,7 +88,7 @@ priv fn run(c: stranger.api.Client, args: Vec<str>) -> str
     let op_name = flag(args, "--op") ?? "add"
     let query = flag(args, "--query") ?? "list"
     // Who
-    let mine = stranger.nostr.npub(c.keys.pubkey)
+    let mine = c.keys.npub()
     let who = stranger.flow.me(c)?
     if (who.keys.find_index { k => k == mine }) is .None { fail failed("who: ${who.id} lists no key $mine") }
     say("who: ${stranger.flow.signed_as(who.id, mine)}, a ${who.kind} with ${who.keys.len()} keys")
@@ -130,7 +130,7 @@ priv fn run(c: stranger.api.Client, args: Vec<str>) -> str
         live.close()
         fail failed("watch: the hello says $principal, not ${who.id}")
     }
-    say("watch: hello as ${stranger.flow.signed_as(principal, stranger.nostr.npub(c.keys.pubkey))}, role ${(live.hello.get("role") ?? std.json.Value.Null).as_str() ?? ""}")
+    say("watch: hello as ${stranger.flow.signed_as(principal, c.keys.npub())}, role ${(live.hello.get("role") ?? std.json.Value.Null).as_str() ?? ""}")
     let got = try watch_steps(mut live, c, name, add, query, asked.clone(), words, id, readable)
     live.close()
     let watched = match move got {

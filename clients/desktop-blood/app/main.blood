@@ -175,7 +175,7 @@ priv fn title_of(s: State) -> str {
 
 /// Who the window is signed in as (`identities.me`), and the key it signs with.
 priv fn signed_in(s: State) -> str {
-    let key = stranger.nostr.npub(s.client.keys.pubkey)
+    let key = s.client.keys.npub()
     if s.me.id == key { return "signed in as ${short(key)}, a ${s.me.kind}, by the key it was made with" }
     "signed in as ${short(s.me.id)}, a ${s.me.kind} · this device's key ${short(key)}, one of its ${s.me.keys.len()}"
 }
