@@ -620,7 +620,9 @@ impl Sim {
 
     fn new_cap(&mut self) {
         let fragment = FRAGMENTS[self.rng.below(4) as usize].to_string();
-        let micros = self.rng.chance(80).then(|| self.rng.range(0, 6) as i64 * USD / 2);
+        // drawn only for a cap that is set: `then_some` would draw for each,
+        // and give every seed another run
+        let micros = if self.rng.chance(80) { Some(self.rng.range(0, 6) as i64 * USD / 2) } else { None };
         let id = self.id("cap");
         self.send(Op::Cap(SetFragmentCap { id, fragment, micros }));
     }
