@@ -71,7 +71,8 @@
         for (const a of ofMe) what.append(make("small", { className: "asked", textContent: `${nameOf(a.by)} asked you` }));
         if (picking === t.id) what.append(picker(t));
         const tail = [];
-        if (!t.done && others.length && picking !== t.id) {
+        // asked already: Take back, not another ask
+        if (!t.done && !mine && others.length && picking !== t.id) {
           const ask = make("button", { className: "ask", textContent: "Ask…", title: "Ask someone on this list to do it" });
           ask.onclick = () => { picking = t.id; draw(); };
           tail.push(ask);
@@ -170,7 +171,10 @@
       $("activity").prepend(line);
       while ($("activity").children.length > 20) $("activity").lastChild.remove();
       if (r.body.by && !r.body.by.startsWith("anon:")) {
-        emailOf(r.body.by).then((email) => { if (email) line.textContent = `${email} ${r.body.did} “${r.body.text}”`; });
+        // an ask names whom it asked, once both are known
+        Promise.all([emailOf(r.body.by), r.body.who ? emailOf(r.body.who) : null]).then(([email, whom]) => {
+          if (email) line.textContent = whom ? `${email} asked ${whom} to do “${r.body.text}”` : `${email} ${r.body.did} “${r.body.text}”`;
+        });
       }
     }, { last: 20 });
 
