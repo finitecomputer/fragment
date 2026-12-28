@@ -184,6 +184,9 @@ pub struct Config {
     /// it opens to the internet (crates/devstack/src/public_inbox.rs).
     /// Absent, senders use the platform's.
     pub inbox_url: Option<String>,
+    /// Retirement: the debt ledger's "finite.chat frames a private home's
+    /// page".
+    ///
     /// `FRAGMENT_EMBEDDED_BY` (optional): the one other site's origin whose
     /// page may frame this platform's own (a private home's, framed by
     /// finite.chat: docs/api.md, "Embedded"): the shell's page names it in

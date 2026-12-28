@@ -1938,9 +1938,11 @@ we have not scheduled, and a move still under way carry no date.
   sealed bucket is FIN-1254's gap 12, and macrofiche's git there is
   FPAC's.
 - **Risk:** the host cannot read the disk, but can lose or delete it. A
-  lost disk loses every passkey the home's people hold, so none of them
-  can sign in to what is still in its bucket, and its git; certificates
-  are only issued again.
+  lost disk loses the door's records of every account and its passkeys
+  (crates/identity-door/src/passkeys/store.rs), so the passkeys people's
+  devices still hold open nothing: none of them can sign in to what is
+  still in its bucket. It loses its git too; certificates are only issued
+  again.
 - **Delete when:** the door's accounts and macrofiche's git are in the
   home's sealed bucket (FIN-1254, gap 12; FPAC), and its disk holds
   nothing a boot does not make again.
@@ -1951,15 +1953,17 @@ we have not scheduled, and a move still under way carry no date.
   config (`private_homes.homes`, `FRAGMENT_PRIVATE_HOMES`: `[{npub,
   door}]`, at most 64; `fragment_core::private_home`), read by the cell
   as it starts. Making, moving or ending a home is an edit to that
-  config and a deploy; the registry, which knows each person, does not
-  know their home.
+  config and a deploy. The registry learns a home's origin only once the
+  home pairs a key there (docs/api.md, "Places"); whose home it is, and
+  whether it is listed, is the config's.
 - **Why:** the first homes are the deployment's operators' own, a
   handful, each made by hand (FIN-622). A home made when a person asks
   needs a row the registry keeps.
 - **Risk:** each change waits on someone editing the config and a
   deploy. A home ended but still listed keeps its New private agent for
   its person, and its door in every shell's `frame-src`, until then. A
-  65th home is refused: the cell panics reading its config.
+  65th home is refused by `cargo xtask deploy` (xtask/src/deploy.rs);
+  a list past 64 that reached the cell another way would panic it.
 - **Delete when:** a home is a registry row, made, moved and ended
   through the registry's routes (FIN-622), and `FRAGMENT_PRIVATE_HOMES`
   is gone.
@@ -1971,8 +1975,9 @@ we have not scheduled, and a move still under way carry no date.
   `openPrivateHome`), which the home allows by `FRAGMENT_EMBEDDED_BY`
   (docs/api.md, "Embedded") and its door by `passkeys.embedded_by`, two
   settings that must name the same origin. Places are the other way a
-  home and finite.chat meet (docs/api.md, "Places"), where each shell
-  shows the other's things through a key it holds.
+  home and finite.chat meet (docs/api.md, "Places"), the other way
+  round: the home's own shell shows finite.chat's things through a key
+  it holds there.
 - **Why:** framing was how a person first saw their home from finite.chat
   (FIN-622). Places came after (FIN-1266), and their redirect, which
   takes a home's owner from finite.chat's sign-in to their home, is not
