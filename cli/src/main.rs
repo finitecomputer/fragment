@@ -1512,7 +1512,8 @@ enum VaultCmd {
     /// for a new secret, or for one they already keep Allow, Replace (a new
     /// value) and Decline (ask by its name to add a host); you never see
     /// the value. If a provider refused the one they keep, ask again with
-    /// `--replace`
+    /// `--replace`. A key their org lets your agents use is given at once,
+    /// with no card
     /// Waits for their answer (at most 10 minutes) unless `--no-wait` is
     /// given, then prints the stand-in to send in its place, toward the
     /// hosts it works with
@@ -1567,17 +1568,34 @@ fn vault_ask(c: &api::Client, j: bool, ask: fragment_proto::vault::AskSecret, no
         return Ok(());
     }
     let at: SecretAsk = c.call_as(c.post_json("/api/vault/asks", &ask)?)?;
-    if no_wait {
-        json_exit(j, &json!({ "ask": at }));
-        println!("asked your person for {} (id: {}): its card is on their screen in Finite", at.name, at.id);
-        println!("only over Telegram or SimpleX, send them its link: {}", at.url);
-        println!("wait for their answer with: fragment vault wait {}", at.id);
-        return Ok(());
-    }
-    if !j {
-        eprintln!("asked your person for {}: its card is on their screen in Finite; waiting for their answer (at most 10 minutes)\nonly over Telegram or SimpleX, send them its link: {}", at.name, at.url);
+    match ask_waiting_said(&at, no_wait) {
+        Some(said) if no_wait => {
+            json_exit(j, &json!({ "ask": at }));
+            println!("{said}");
+            return Ok(());
+        }
+        Some(said) if !j => eprintln!("{said}"),
+        _ => {}
     }
     finish_vault_ask(c, &me, j, at)
+}
+
+/// What `fragment vault ask` tells its agent of an ask on its person's
+/// card: with `--no-wait`, its link and how to wait for it; else that it
+/// waits. None for one answered as it was made (their org's key gives it,
+/// FIN-1299): no card to send them or wait on, its stand-in printed as
+/// after a Save.
+fn ask_waiting_said(at: &fragment_proto::vault::SecretAsk, no_wait: bool) -> Option<String> {
+    if at.state != fragment_proto::vault::AskState::Waiting {
+        return None;
+    }
+    Some(match no_wait {
+        true => format!(
+            "asked your person for {} (id: {}): its card is on their screen in Finite\nonly over Telegram or SimpleX, send them its link: {}\nwait for their answer with: fragment vault wait {}",
+            at.name, at.id, at.url, at.id
+        ),
+        false => format!("asked your person for {}: its card is on their screen in Finite; waiting for their answer (at most 10 minutes)\nonly over Telegram or SimpleX, send them its link: {}", at.name, at.url),
+    })
 }
 
 /// `fragment vault wait <id>`: poll an existing ask until it ends, then
@@ -1614,8 +1632,8 @@ fn finish_vault_ask(c: &api::Client, me: &str, j: bool, mut at: fragment_proto::
     };
     json_exit(j, &json!({ "ask": at, "placeholder": given.as_ref().map(|g| &g.placeholder), "hosts": given.as_ref().map(|g| &g.hosts) }));
     match (at.state, given) {
-        (AskState::Saved, Some(g)) => println!("{name} saved: send {} in its place, toward {}. You never see the secret itself", g.placeholder, g.hosts.join(", ")),
-        (AskState::Saved, None) => println!("{name} saved, and sent nowhere yet: ask your person to say where it goes"),
+        (AskState::Saved, Some(g)) => println!("{name} is ready: send {} in its place, toward {}. You never see the secret itself", g.placeholder, g.hosts.join(", ")),
+        (AskState::Saved, None) => println!("{name} is kept, but may go to no host yet: ask your person where it should go"),
         (AskState::Declined, _) => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Forbidden, msg: format!("your person declined {name}") })),
         _ => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Conflict, msg: format!("no answer for {name}: nobody answered its card in 10 minutes, or a newer ask by the same name replaced it. Ask your person in chat before asking again, and ask by the same name") })),
     }
@@ -3587,7 +3605,7 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 };
                 let is_conn = conn.is_some();
-                let set: Secret = c.call_as(c.put_json(&format!("/api/vault/{name}"), &PutVault { value, hosts, place, agents, apps, connection: conn, held: None, renew: vec![] })?)?;
+                let set: Secret = c.call_as(c.put_json(&format!("/api/vault/{name}"), &PutVault { value, hosts, place, agents, apps, people: vec![], connection: conn, held: None, renew: vec![] })?)?;
                 // what was set, never the value
                 json_exit(j, &set);
                 let users = set.agents.iter().cloned().chain(set.apps.iter().map(|a| format!("{} as {}", a.app, a.key))).collect::<Vec<_>>().join(", ");
@@ -4723,6 +4741,22 @@ mod tests {
             }
         }
         entries
+    }
+
+    /// An ask on its person's card is told as one (its link, how to wait);
+    /// one answered as it was made (their org's key, FIN-1299) sends them
+    /// no link and waits on nothing.
+    #[test]
+    fn an_ask_answered_as_it_was_made_tells_of_no_card() {
+        use fragment_proto::vault::{AskState, SecretAsk};
+        let at = |state| SecretAsk { id: "0123456789abcdef0123456789abcdef".into(), name: "linear".into(), state, expires_at: 1, url: "https://finite.test/vault/ask/0123456789abcdef0123456789abcdef".into() };
+        let later = ask_waiting_said(&at(AskState::Waiting), true).unwrap_or_default();
+        assert!(later.contains("/vault/ask/0123456789abcdef0123456789abcdef") && later.contains("fragment vault wait 0123456789abcdef0123456789abcdef"), "{later}");
+        assert!(ask_waiting_said(&at(AskState::Waiting), false).is_some_and(|s| s.contains("waiting for their answer")));
+        for state in [AskState::Saved, AskState::Declined, AskState::Expired] {
+            assert_eq!(ask_waiting_said(&at(state), true), None, "{state:?}");
+            assert_eq!(ask_waiting_said(&at(state), false), None, "{state:?}");
+        }
     }
 
     /// Goal: a secret's value and an inbox token never come from argv,

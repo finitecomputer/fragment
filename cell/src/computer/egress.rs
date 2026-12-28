@@ -583,10 +583,11 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str,
             let p = Placeholder { connection: s.connection, provider: s.provider, tag: s.tag };
             answered.push((p, s.secret));
         }
-        let calls::Found { agent, owner, identity, accounts, .. } = answer;
-        // a Vault's secrets, asked of the agent's person's Vault: each bound
-        // to this agent, toward this host; a signature over the request as
-        // it goes, over https
+        let calls::Found { agent, owner, identity, accounts, org, .. } = answer;
+        // a Vault's secrets, asked of the agent's person's Vault, and of
+        // their org's beside it (FIN-1299): each bound to this agent or its
+        // person, toward this host, their own first (`vault::pick`); a
+        // signature over the request as it goes, over https
         let vaulted: Vec<&Placeholder> = found.iter().filter(|p| vault_s(cfg, p)).collect();
         // `accounts`: `permit::may_use`'s, asked by the computer as it swapped
         if !vaulted.is_empty() && !accounts {
@@ -597,13 +598,30 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str,
             let ask = crate::vault::FillAsk {
                 agent: agent.clone(),
                 life: identity.clone(),
+                person: owner.clone(),
                 host: host.clone(),
                 names: vaulted.iter().map(|p| p.provider.clone()).collect(),
                 method: method.as_ref().to_string(),
                 url: format!("https://{host}{}{query}", url.path()),
                 body_sha256: (!body.is_empty()).then(|| hex::encode(Sha256::digest(&body))),
             };
-            for (p, crate::vault::Filled(secret, place, is_signed)) in vaulted.iter().zip(crate::vault::fill(env, &owner, &ask).await?) {
+            let of_org = async {
+                match &org {
+                    Some(org) => Some(crate::vault::fill(env, &fragment_core::vault::org_vault(org), &ask).await),
+                    None => None,
+                }
+            };
+            let (mine, of_org) = futures_util::future::join(crate::vault::fill(env, &owner, &ask), of_org).await;
+            let mut of_org = of_org.map(|o| o.map(Vec::into_iter));
+            for (p, mine) in vaulted.iter().zip(mine?) {
+                let theirs = match &mut of_org {
+                    None => None,
+                    Some(Ok(org)) => org.next(),
+                    // an org's Vault that did not answer fails a secret their own grants not
+                    Some(Err(e)) if matches!(mine, fragment_core::vault::Fill::Refused { granted: false, .. }) => return Err(CellError::new(e.code, e.message.clone())),
+                    Some(Err(_)) => None,
+                };
+                let crate::vault::Filled(secret, place, is_signed) = fragment_core::vault::pick(mine, theirs)?;
                 let (placing, _) = fragment_core::vault::placing(&place).map_err(|e| CellError::host(format!("a Vault secret's place: {e}")))?;
                 let placement = placing.placement();
                 if matches!(placement, fragment_core::catalog::Placement::Basic { .. }) {

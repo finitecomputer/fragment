@@ -246,7 +246,7 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             // #1345); with the hand-over gone, the two may be asked at once
             let mut own = told_computers(env, who, &told).await?;
             let states = told.connections.unwrap_or_default();
-            own.extend(crate::vault::names(env, who, &[]).await?.1);
+            own.extend(crate::vault::names(env, who, who, &[]).await?.1);
             let providers = cfg
                 .providers
                 .providers()

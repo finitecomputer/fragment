@@ -404,10 +404,31 @@ impl RegistryCell {
                 Push::Cancel => self.queue_cancel(&snapshot.id, org, WHY_NO_SEAT)?,
             }
         }
-        self.seats_changed(|| {
+        let dropped = self.seats_changed(|| {
             seat_log::by(seat_log::By::System, seat_log::SYSTEM)?;
             self.drop_if_empty(org)
-        })
+        })?;
+        if dropped {
+            self.org_vault_wiped(org).await;
+        }
+        Ok(())
+    }
+
+    /// An org dropped: its Vault (FIN-1299) wiped as a person's is (vault.rs
+    /// `wipe`), so no secret of its outlives it. Logged, never failed: the
+    /// org is gone and no org takes its id again, so a Vault a failed wipe
+    /// leaves holds sealed values no one reaches (docs/secrets.md, "An
+    /// org's Vault").
+    async fn org_vault_wiped(&self, org: &str) {
+        #[derive(Deserialize)]
+        struct Wiped {
+            held: bool,
+        }
+        let vault = fragment_core::vault::org_vault(org);
+        match crate::routed::ask_object::<Wiped>(&self.env, "VAULT", &vault, "wipe/end", &()).await {
+            Ok(w) => console_log!("{}", json!({ "org-vault-wiped": org, "held": w.held })),
+            Err(e) => console_error!("{}", json!({ "org-vault-wiped": org, "failed": e.code, "message": e.message })),
+        }
     }
 
     /// An org no one is in or offered goes once nothing of it bills (no
@@ -415,22 +436,22 @@ impl RegistryCell {
     /// (content.rs `has_content`): its row, who paid, its queued push. Its
     /// Stripe customer is kept (invoices, tax, refunds); the registry's
     /// link to it goes with the row.
-    pub(super) fn drop_if_empty(&self, org: &str) -> CellResult<()> {
+    pub(super) fn drop_if_empty(&self, org: &str) -> CellResult<bool> {
         if self.count("SELECT COUNT(*) AS n FROM org_members WHERE org = ?", vec![org.into()])? > 0 {
-            return Ok(());
+            return Ok(false);
         }
         // its content outlives its billing (decision 69): its people, its
         // ledger and what it owns stay the org's
         if self.has_content(org)? {
-            return Ok(());
+            return Ok(false);
         }
-        let Some(sub) = self.org_sub(org)? else { return Ok(()) };
+        let Some(sub) = self.org_sub(org)? else { return Ok(false) };
         if let Some(id) = &sub.subscription {
             let status = sub.status.as_deref().and_then(Status::parse).ok_or_else(|| CellError::host(format!("orgs.status of {org} is {:?}", sub.status)))?;
             let canceling = self.count("SELECT COUNT(*) AS n FROM stripe_cancels WHERE subscription = ?", vec![id.as_str().into()])? > 0;
             if !status.is_ended() || canceling {
                 // its cancel is queued (`push_quantities`): it goes once that lands
-                return Ok(());
+                return Ok(false);
             }
         }
         self.seat_exec(org, "DELETE FROM orgs WHERE id = ?", vec![org.into()])?;
@@ -439,7 +460,7 @@ impl RegistryCell {
         self.exec("DELETE FROM quantity_syncs WHERE org = ?", vec![org.into()])?;
         console_log!("{}", json!({ "org-ended": org }));
         assert!(self.org_sub(org)?.is_none(), "an org dropped is gone");
-        Ok(())
+        Ok(true)
     }
 
     /// One queued push of `r.org`'s counts; the queue's row goes once it
@@ -654,7 +675,7 @@ impl RegistryCell {
                     // its queue row goes in the same transaction as what the
                     // cancel changes here: one that rolls back keeps it queued
                     // (a cancel landed is answered as it is, asked again)
-                    self.seats_changed(|| {
+                    let dropped = self.seats_changed(|| {
                         seat_log::by(seat_log::By::System, seat_log::SYSTEM)?;
                         self.exec("DELETE FROM stripe_cancels WHERE subscription = ?", vec![r.subscription.as_str().into()])?;
                         // read again: its org may have changed across the cancel's awaits
@@ -667,6 +688,9 @@ impl RegistryCell {
                         }
                         self.drop_if_empty(&r.org)
                     })?;
+                    if dropped {
+                        self.org_vault_wiped(&r.org).await;
+                    }
                 }
                 Err(e) => {
                     left = true;

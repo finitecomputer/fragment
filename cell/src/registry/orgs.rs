@@ -22,7 +22,7 @@
 //! Comped seats are an operator's (the router checked who asks). Paid
 //! seats, and an org's own admins changing them, come with Stripe.
 
-use fragment_proto::org::{CompSeat, Comped, MySeat, OrgMember, OrgView, SeatKind};
+use fragment_proto::org::{CompSeat, Comped, MySeat, OrgMember, OrgRef, OrgView, SeatKind};
 use serde::Serialize;
 
 use super::calls::{Call, By};
@@ -110,6 +110,27 @@ pub(crate) struct OrgOf {
 impl Call for OrgOf {
     const PATH: &'static str = "/orgs/view";
     type Answer = OrgView;
+}
+
+/// `POST /orgs/vault`: the org `person` is in now, whose Vault their agents
+/// use beside theirs (FIN-1299; vault.rs `org`), whether they admin it, and
+/// which of `named` are none of its people. Asked at each use, never kept.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OrgVault {
+    pub person: String,
+    pub named: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OrgVaulted {
+    pub org: Option<OrgRef>,
+    pub admin: bool,
+    pub strangers: Vec<String>,
+}
+
+impl Call for OrgVault {
+    const PATH: &'static str = "/orgs/vault";
+    type Answer = OrgVaulted;
 }
 
 /// `POST /orgs/sync`: a person's plan is pushed again, if they hold a seat
