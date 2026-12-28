@@ -196,7 +196,8 @@ fn bytes_are_raw_in_the_document() {
                 bodies.push(&op["requestBody"]["content"][media]);
             }
             if let Some(media) = op["x-fragment-bytes"].as_str() {
-                bodies.extend(["200", "206"].map(|s| &op["responses"][s]["content"][media]));
+                // a 206 only where the route answers a Range (`Answer::Bytes::ranges`)
+                bodies.extend(["200", "206"].into_iter().filter_map(|s| op["responses"].get(s)).map(|r| &r["content"][media]));
             }
             for body in bodies {
                 assert_eq!(body, &serde_json::json!({}), "{method} {path}: raw bytes, no text schema");
@@ -204,7 +205,10 @@ fn bytes_are_raw_in_the_document() {
             }
         }
     }
-    assert_eq!(seen, 3, "the part's upload, and the zip's 200 and 206");
+    assert_eq!(seen, 4, "the part's upload, the zip's 200 and 206, and a file's 200");
+    let responses = |path: &str| &doc["paths"][path]["get"]["responses"];
+    assert!(responses("/api/migrations/stages/{stage}/zip").get("206").is_some(), "the zip answers a Range");
+    assert!(responses("/api/f/{name}/file").get("206").is_none(), "a file is read whole: no 206");
 }
 
 #[test]
