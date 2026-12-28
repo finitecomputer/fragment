@@ -394,24 +394,37 @@ final class Library {
     }
     /// What each wait on them offers, from its record, read once
     /// (waiting.js `read`): every wait the list carries, which bounds them
-    /// (a row's listed records are bounded); those the list no longer has
-    /// are forgotten; a read that fails is tried again by the next load,
-    /// the wait unshown till then.
+    /// (a row's listed records are bounded), `waitReadsAtOnce` at a time,
+    /// so many waits hold the load (and the watch after it) little; those
+    /// the list no longer has are forgotten; a read that fails is tried
+    /// again by the next load, the wait unshown till then.
+    static let waitReadsAtOnce = 8
     private func loadWaits(_ api: FragmentAPI, _ requestID: UUID) async {
-        struct Page: Decodable { let records: [ChannelRecord] }
         let waits = Wait.all(fragments, me: me, now: Int64(Date().timeIntervalSince1970 * 1000))
         let keys = Set(waits.map(\.key))
         if waitOffers.keys.contains(where: { !keys.contains($0) }) { waitOffers = waitOffers.filter { keys.contains($0.key) } }
-        for wait in waits where waitOffers[wait.key] == nil {
-            let page: Page
-            do {
-                page = try await api.request("api/f/\(wait.fragment)/channels/\(wait.channel)",
-                                             query: [URLQueryItem(name: "after", value: String(wait.seq - 1)), URLQueryItem(name: "limit", value: "1")])
-            } catch { continue }
+        let unread = waits.filter { waitOffers[$0.key] == nil }
+        for start in stride(from: 0, to: unread.count, by: Self.waitReadsAtOnce) {
+            let batch = Array(unread[start..<min(start + Self.waitReadsAtOnce, unread.count)])
+            let read = await withTaskGroup(of: (String, Wait.Offer?).self) { group in
+                for wait in batch {
+                    group.addTask { (wait.key, await Self.offer(of: wait, api)) }
+                }
+                var out: [(String, Wait.Offer?)] = []
+                for await one in group { out.append(one) }
+                return out
+            }
             guard loadID == requestID, !Task.isCancelled else { return }
-            // gone from its channel (its retention): Open alone (`Offer.gone`)
-            waitOffers[wait.key] = page.records.first { $0.seq == wait.seq }.map { Wait.Offer($0.body) } ?? .gone
+            for case let (key, offer?) in read { waitOffers[key] = offer }
         }
+    }
+    /// What `wait`'s record offers, read; `nil` when the read failed. Gone
+    /// from its channel (its retention): Open alone (`Offer.gone`).
+    nonisolated private static func offer(of wait: Wait, _ api: FragmentAPI) async -> Wait.Offer? {
+        struct Page: Decodable, Sendable { let records: [ChannelRecord] }
+        let query = [URLQueryItem(name: "after", value: String(wait.seq - 1)), URLQueryItem(name: "limit", value: "1")]
+        guard let page: Page = try? await api.request("api/f/\(wait.fragment)/channels/\(wait.channel)", query: query) else { return nil }
+        return page.records.first { $0.seq == wait.seq }.map { Wait.Offer($0.body) } ?? .gone
     }
     /// Why an action failed, as its notice says it (Paul, 2026-11-09): the
     /// server's own words for its refusal, else this page's for a call that

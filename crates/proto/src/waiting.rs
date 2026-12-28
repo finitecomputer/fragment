@@ -164,23 +164,36 @@ impl Listed<'_> {
 }
 
 impl Waiting {
-    /// `body` as a wait, if it is one, keeping only what a client may
-    /// offer: actions whose `op` is a kind (`valid_listed_kind`) and not
-    /// `DISMISSED`, the first `ACTIONS_MAX`, labels cut to
-    /// `LABEL_MAX_CHARS`; an `open` that is no path in the site is none.
+    /// `body` as a wait, if it is one (of `KIND`, naming whom it asks and
+    /// a title), keeping only what a client may offer: actions whose `op`
+    /// is a kind (`valid_listed_kind`) and not `DISMISSED`, the first
+    /// `ACTIONS_MAX`, labels cut to `LABEL_MAX_CHARS`. Every other field is
+    /// read alone, as the shell's and iOS's reads take it: one that is no
+    /// string (an `open` no path in the site, `actions` no list) is none,
+    /// and the wait still a wait.
     pub fn read(body: &Value) -> Option<Waiting> {
-        let mut w: Waiting = serde_json::from_value(body.clone()).ok()?;
-        if w.kind != KIND || w.asks.trim().is_empty() || w.title.trim().is_empty() {
+        let text = |k: &str| body.get(k).and_then(Value::as_str);
+        let said = |k: &str| text(k).filter(|v| !v.trim().is_empty()).map(str::to_string);
+        if text("kind") != Some(KIND) {
             return None;
         }
-        w.actions.retain(|a| valid_listed_kind(&a.op) && a.op != DISMISSED && !a.label.trim().is_empty());
-        w.actions.truncate(ACTIONS_MAX);
-        for a in &mut w.actions {
-            a.label = a.label.chars().take(LABEL_MAX_CHARS).collect();
-        }
-        w.open = w.open.filter(|p| place(p));
-        assert!(w.actions.len() <= ACTIONS_MAX, "a wait offers a bounded number of actions");
-        Some(w)
+        let action = |a: &Value| -> Option<WaitingAction> {
+            let label = a.get("label")?.as_str().filter(|l| !l.trim().is_empty())?;
+            let op = a.get("op")?.as_str().filter(|op| valid_listed_kind(op) && *op != DISMISSED)?;
+            Some(WaitingAction { label: label.chars().take(LABEL_MAX_CHARS).collect(), op: op.into() })
+        };
+        let actions: Vec<WaitingAction> = body.get("actions").and_then(Value::as_array).map(|l| l.iter().filter_map(action).take(ACTIONS_MAX).collect()).unwrap_or_default();
+        assert!(actions.len() <= ACTIONS_MAX, "a wait offers a bounded number of actions");
+        Some(Waiting {
+            kind: KIND.into(),
+            asks: said("asks")?,
+            title: said("title")?,
+            text: text("text").map(str::to_string),
+            until: text("until").map(str::to_string),
+            open: text("open").filter(|p| place(p)).map(str::to_string),
+            actions,
+            reference: text("ref").map(str::to_string),
+        })
     }
 }
 
@@ -252,6 +265,10 @@ mod tests {
         assert_eq!(w.actions[1].label.chars().count(), LABEL_MAX_CHARS);
         assert_eq!((w.open, w.reference.as_deref()), (None, Some("5")));
         assert!(Waiting::read(&json!({"kind": "waiting", "asks": "npub1bob"})).is_none());
+        // a field malformed is none, the wait still a wait (as the shell reads it)
+        let odd = Waiting::read(&json!({"kind": "waiting", "asks": "npub1bob", "title": "Review", "actions": null, "open": 5, "ref": 7, "text": ["x"]})).unwrap();
+        assert_eq!((odd.actions.len(), odd.open, odd.reference, odd.text), (0, None, None, None));
+        assert_eq!(Waiting::read(&json!({"kind": "waiting", "asks": "npub1bob", "title": "Review", "actions": [5, {"label": "Done", "op": "done"}]})).unwrap().actions.len(), 1);
         assert!(Waiting::read(&json!({"kind": "turn.asked", "asks": "npub1bob", "title": "x"})).is_none());
     }
 
