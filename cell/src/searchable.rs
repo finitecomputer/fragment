@@ -47,10 +47,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use fragment_core::ledger::payer::{payer, Bill, Cause, Hand, Within};
 use fragment_core::search_index as engine;
 use fragment_core::searchable as rules;
 use fragment_proto::search as wire;
-use fragment_proto::{ErrorCode, IdentityKind, Role};
+use fragment_proto::{ErrorCode, Role};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -58,7 +59,7 @@ use worker::*;
 
 use crate::error::{CellError, CellResult};
 use crate::fragment::{json_response, Caller, FragmentCell, MetaKey};
-use crate::models::{embedded, Embedding, InFragment};
+use crate::models::{embedded, Embedding};
 use crate::search_index::{self as index, Wrote};
 
 /// Forgotten sources a pass deletes from the index, at most.
@@ -75,28 +76,12 @@ enum By<'a> {
     App,
 }
 
-/// Who a caller is, as search pays and counts it.
-struct Asker {
-    /// The person whose ledger pays (an agent's owner), if any.
-    payer: Option<String>,
-    /// The agent asking, if one is.
-    agent: Option<String>,
-}
-
-fn asker(caller: &Caller) -> Asker {
-    match caller.signed.as_ref() {
-        None => Asker { payer: None, agent: None },
-        Some(s) if s.identity.kind == IdentityKind::Agent => Asker { payer: s.identity.owner.clone(), agent: Some(s.identity.id.clone()) },
-        Some(s) => Asker { payer: Some(s.identity.id.clone()), agent: None },
-    }
-}
-
-impl By<'_> {
-    /// Who pays, given the fragment's `owner`.
-    fn asker(self, owner: &str) -> Asker {
+impl<'a> By<'a> {
+    /// Whose hand its spend here is in (fragment_core::ledger::payer).
+    fn hand(self) -> CellResult<Hand<'a>> {
         match self {
-            By::Caller(c) => asker(c),
-            By::App => Asker { payer: Some(owner.to_string()), agent: None },
+            By::Caller(c) => crate::routed::hand(c.signed.as_ref()),
+            By::App => Ok(Hand::App),
         }
     }
 }
@@ -214,13 +199,13 @@ impl FragmentCell {
     }
 
     /// `todo`'s vectors, held as an index holds them (by their hashes),
-    /// embedded on the deployment's slot, paid by `payer`.
-    async fn search_embed(&self, todo: &[&rules::Chunk], payer: &str, agent: Option<&str>, fragment: &InFragment<'_>) -> CellResult<HashMap<String, String>> {
+    /// embedded on the deployment's slot, paid as `bill` says.
+    async fn search_embed(&self, todo: &[&rules::Chunk], bill: &Bill) -> CellResult<HashMap<String, String>> {
         let mut out = HashMap::new();
         // as many a call as the slot's model takes
         for batch in todo.chunks(self.cfg.models.embeddings.inputs_max) {
             let inputs: Vec<String> = batch.iter().map(|c| c.input.clone()).collect();
-            match embedded(&self.env, &inputs, payer, agent, Some(fragment), &self.state, None).await? {
+            match embedded(&self.env, &inputs, bill, &self.state, None).await? {
                 Embedding::Vectors { vectors, .. } => {
                     for (c, v) in batch.iter().zip(vectors) {
                         let held = engine::hold(&v).ok_or_else(|| CellError::new(ErrorCode::UpstreamFailed, "the embeddings model answered a vector with no direction"))?;
@@ -266,10 +251,8 @@ impl FragmentCell {
         self.search_forget_first(&scope, &up.source).await?;
         let [owner] = self.metas([MetaKey::Owner])?;
         let owner = owner.ok_or_else(|| crate::fragment::missing(MetaKey::Owner))?;
-        let who = by.asker(&owner);
-        let acts_for_another = matches!(by, By::Caller(c) if c.signed.as_ref().is_some_and(|s| s.acting_for.as_deref().is_some_and(|f| !fragment_core::permit::owner_is(f, &owner))));
-        let by_owner = who.payer.as_deref().is_some_and(|p| fragment_core::permit::owner_is(p, &owner)) && !acts_for_another;
-        let fragment = InFragment { name: &facts.name, owner: &owner, by_owner };
+        // the fragment's own work: its owner pays, whoever writes
+        let bill = payer(&Cause::Work { by: by.hand()?, within: Within { fragment: &facts.name, owner: &owner } });
         let space = self.search_space();
         let slot = &self.cfg.models.embeddings;
         let chunks = rules::chunked(&up, slot.max_input_tokens, slot.document_prefix.as_deref());
@@ -285,7 +268,7 @@ impl FragmentCell {
                 let held: HashSet<&str> = held.known.iter().map(String::as_str).collect();
                 let mut seen = HashSet::new();
                 let todo: Vec<&rules::Chunk> = chunks.iter().filter(|c| !held.contains(c.hash.as_str()) && !vectors.contains_key(&c.hash) && seen.insert(c.hash.as_str())).collect();
-                vectors.extend(self.search_embed(&todo, &owner, who.agent.as_deref(), &fragment).await?);
+                vectors.extend(self.search_embed(&todo, &bill).await?);
             }
             // the life it began in, still: else nothing is sent
             self.search_same_life(life)?;
@@ -492,12 +475,17 @@ impl FragmentCell {
     async fn search_embed_question(&self, by: By<'_>, name: &str, q: &str, laps: &mut crate::js::Laps) -> CellResult<Option<String>> {
         let [owner] = self.metas([MetaKey::Owner])?;
         let owner = owner.ok_or_else(|| crate::fragment::missing(MetaKey::Owner))?;
-        let who = by.asker(&owner);
-        let Some(payer) = &who.payer else { return Ok(None) };
-        let fragment = InFragment { name, owner: &owner, by_owner: fragment_core::permit::owner_is(payer, &owner) };
+        let within = Within { fragment: name, owner: &owner };
+        let bill = match by.hand() {
+            Ok(Hand::Spender(by)) => payer(&Cause::Call { by, within: Some(within) }),
+            // the app's: its fragment's own work
+            Ok(Hand::App) => payer(&Cause::Work { by: Hand::App, within }),
+            // no one to pay (an anonymous reader, an agent with no owner): its words alone
+            Ok(Hand::Anyone) | Err(_) => return Ok(None),
+        };
         // after the slot's query prefix, as its chunks after its document prefix
         let question = self.cfg.models.embeddings.question(q);
-        match embedded(&self.env, &[question], payer, who.agent.as_deref(), Some(&fragment), &self.state, Some(laps)).await? {
+        match embedded(&self.env, &[question], &bill, &self.state, Some(laps)).await? {
             Embedding::Vectors { vectors, .. } => Ok(vectors.into_iter().next().map(|v| rules::vector_b64(&v))),
             // its status, never the vendor's words, which may echo the query
             Embedding::Refused { status, .. } => {

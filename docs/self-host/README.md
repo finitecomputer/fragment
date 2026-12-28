@@ -25,6 +25,9 @@ Read the guides in this order:
 6. [connections.md](connections.md): letting people connect Google,
    Salesforce and Slack, with apps you create in your own accounts.
    Optional, and any time after the install.
+7. [move-agents.md](move-agents.md), if your people have agents on
+   Finite's hosted service: each brings theirs to your box with one Yes,
+   when your list says it's ready.
 
 Each release of Fragment for your Macs is on
 [github.com/finitecomputer/fragment-in-a-box/releases](https://github.com/finitecomputer/fragment-in-a-box/releases).

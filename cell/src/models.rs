@@ -84,7 +84,8 @@
 
 use fragment_core::models::{self as bounds, Bounded, Model, Named, Stream, Tried, Tries, Upstream};
 use fragment_core::price::Usage;
-use fragment_core::{decide, embed, multipart, permit, transcribe};
+use fragment_core::ledger::payer::{payer, Bill, Cause, Spender, Within};
+use fragment_core::{decide, embed, multipart, transcribe};
 use fragment_proto::{valid_fragment_name, ErrorCode, IdentityKind};
 use futures_util::future::LocalBoxFuture;
 use futures_util::StreamExt;
@@ -107,23 +108,11 @@ const ANSWER_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// document).
 const REFUSAL_MAX_CHARS: usize = 4096;
 
-/// The fragment a call is spent in: its name and owner, and whether the
-/// spender is that owner, or an agent of theirs acting for them (caps
-/// stop everyone else's: decision 26).
-pub struct InFragment<'a> {
-    pub name: &'a str,
-    pub owner: &'a str,
-    pub by_owner: bool,
-}
-
-/// One model call: who pays, which agent makes it, where, on which route's
-/// slot, the client's OpenAI-shaped body, and whether it streams.
-pub struct ModelCall<'a> {
-    /// The person whose ledger pays: the agent's owner.
-    pub payer: &'a str,
-    /// The agent making the call (its identity), when one does.
-    pub agent: Option<&'a str>,
-    pub fragment: Option<InFragment<'a>>,
+/// One model call: who pays, which agent makes it and where
+/// (fragment_core::ledger::payer), on which route's slot, the client's
+/// OpenAI-shaped body, and whether it streams.
+pub struct ModelCall {
+    pub bill: Bill,
     pub named: Named,
     /// The route its caller runs on (its `x-fragment-tier`), by its place
     /// in `Models::routes`: whose `vision` and `fallback` it runs
@@ -202,11 +191,11 @@ impl Charge {
     }
 }
 
-/// Asks the pipe's gate whether `payer` may make an agent's call
+/// Asks the pipe's gate whether `bill`'s payer may make an agent's call
 /// (`pipe::gate`, beside it), and the call's charge.
-async fn gate(env: &Env, payer: &str, agent: Option<&str>, fragment: Option<&InFragment<'_>>, model: &'static str, name: &'static str, after: &dyn Background) -> CellResult<Charge> {
-    let fragment = crate::pipe::gate(env, payer, fragment, after).await?;
-    let bill = crate::pipe::Bill { payer: payer.to_string(), reference: format!("aig:{}", js::random_hex::<16>()), agent: agent.map(str::to_string), fragment, computer: None };
+async fn gate(env: &Env, bill: &Bill, model: &'static str, name: &'static str, after: &dyn Background) -> CellResult<Charge> {
+    crate::pipe::gate(env, bill, after).await?;
+    let bill = crate::pipe::Bill::of(bill.clone(), format!("aig:{}", js::random_hex::<16>()), None);
     Ok(Charge { env: env.clone(), bill, model, name, t0: js::now_ms(), calls: 1, first_ms: None })
 }
 
@@ -240,7 +229,7 @@ fn passed(status: u16, text: String) -> CellResult<Response> {
 /// reads it, OpenAI's shape. It is charged by `after`, after its answer
 /// (a stream's at its `[DONE]`, whether or not the client read it to its
 /// end).
-pub async fn complete(env: &Env, call: ModelCall<'_>, after: &dyn Background) -> CellResult<Response> {
+pub async fn complete(env: &Env, call: ModelCall, after: &dyn Background) -> CellResult<Response> {
     let cfg = Config::from_env(env);
     let body_bytes = encoded_len(&call.body);
     if body_bytes > MODEL_BODY_MAX_BYTES {
@@ -248,8 +237,8 @@ pub async fn complete(env: &Env, call: ModelCall<'_>, after: &dyn Background) ->
     }
     let model = cfg.models.capped_for(call.named, call.route);
     let bounded = bounds::bound(model, call.body, call.stream).map_err(refused)?;
-    let mut charge = gate(env, call.payer, call.agent, call.fragment.as_ref(), bounded.model.id(), cfg.models.name_of(call.named), after).await?;
-    let meta = Metadata { user_id: opaque(call.payer), agent_id: call.agent.map(opaque) };
+    let mut charge = gate(env, &call.bill, bounded.model.id(), cfg.models.name_of(call.named), after).await?;
+    let meta = Metadata { user_id: opaque(&call.bill.payer), agent_id: call.bill.agent.as_deref().map(opaque) };
     // as its slot falls back, however the call named it (#589's review)
     let fallback = cfg.models.fallback_for_input(bounded.model.slot, &bounded.input);
     let (answer, model, calls) = tried(env, cfg, &bounded, fallback, &meta).await;
@@ -584,7 +573,7 @@ pub(crate) async fn route(mut req: Request, env: &Env, url: &Url, after: &dyn Ba
     };
     let named = named.map_err(|e| CellError::invalid(e.message()))?;
     let stream = v.get("stream") == Some(&Value::Bool(true));
-    let call = ModelCall { payer: &caller.owner, agent: Some(&caller.agent), fragment: caller.in_fragment(), named, route, body: v, stream };
+    let call = ModelCall { bill: caller.bill(), named, route, body: v, stream };
     complete(env, call, after).await
 }
 
@@ -601,19 +590,21 @@ pub(crate) async fn list_route(req: Request, env: &Env, url: &Url) -> CellResult
 }
 
 /// Who calls an agent's route (`route`, `decide_route`): the signer, an
-/// agent (`for` names whom it acts for); its owner, who pays; and the
+/// agent, its owner, whom else it acts for (`for`, a mandate); and the
 /// fragment `fragment` names, one it is in, where the call is spent.
 struct Caller {
     agent: String,
     owner: String,
-    /// The fragment named: its name, its owner, and whether that owner
-    /// spends there (the agent as itself, or for its owner, in its owner's).
-    fragment: Option<(String, String, bool)>,
+    other: Option<String>,
+    /// The fragment named: its name and its owner.
+    fragment: Option<(String, String)>,
 }
 
 impl Caller {
-    fn in_fragment(&self) -> Option<InFragment<'_>> {
-        self.fragment.as_ref().map(|(name, owner, by_owner)| InFragment { name, owner, by_owner: *by_owner })
+    /// Who pays for its call, and whose cap holds it.
+    fn bill(&self) -> Bill {
+        let by = Spender::Agent { id: &self.agent, owner: &self.owner, other: self.other.as_deref() };
+        payer(&Cause::Call { by, within: self.fragment.as_ref().map(|(fragment, owner)| Within { fragment, owner }) })
     }
 }
 
@@ -625,12 +616,13 @@ async fn caller(env: &Env, req: &Request, url: &Url, body: &[u8]) -> CellResult<
         return Err(CellError::new(ErrorCode::Forbidden, "the model route is an agent's: its owner pays for its calls"));
     }
     let owner = agent.owner.clone().ok_or_else(|| CellError::host("an agent without an owner"))?;
+    let other = agent.other_asker().map(str::to_string);
     let mut fragments = url.query_pairs().filter(|(k, _)| k == "fragment").map(|(_, v)| v.into_owned());
     let named = fragments.next();
     if fragments.next().is_some() {
         return Err(CellError::invalid("`fragment` is named once"));
     }
-    let Some(name) = named else { return Ok(Caller { agent: agent.id.clone(), owner, fragment: None }) };
+    let Some(name) = named else { return Ok(Caller { agent: agent.id.clone(), owner, other, fragment: None }) };
     if !valid_fragment_name(&name) {
         return Err(CellError::invalid("`fragment` is a fragment's name, <label>--<suffix>"));
     }
@@ -642,10 +634,7 @@ async fn caller(env: &Env, req: &Request, url: &Url, body: &[u8]) -> CellResult<
     if !whose.member {
         return Err(CellError::new(ErrorCode::Forbidden, format!("a model call names a fragment its agent is in, and it is not in {name}")));
     }
-    // the owner's own: the agent acting as itself, or for its owner, in its owner's fragment
-    let for_owner = agent.acting_for.as_deref().is_none_or(|asker| permit::owner_is(asker, &owner));
-    let by_owner = permit::owner_is(&whose.owner, &owner) && for_owner;
-    Ok(Caller { agent: agent.id.clone(), owner, fragment: Some((name, whose.owner, by_owner)) })
+    Ok(Caller { agent: agent.id.clone(), owner, other, fragment: Some((name, whose.owner)) })
 }
 
 /// `POST /api/models/v1/decide[?fragment=<name>]`: an agent's decision
@@ -665,7 +654,7 @@ pub(crate) async fn decide_route(mut req: Request, env: &Env, url: &Url, after: 
     let call = decide::bound(&asked, decide::Asker::Agent).map_err(|why| CellError::invalid(why.message()))?;
     drop(asked);
     let model = call.model;
-    let mut charge = gate(env, &caller.owner, Some(&caller.agent), caller.in_fragment().as_ref(), model.id(), DECIDE, after).await?;
+    let mut charge = gate(env, &caller.bill(), model.id(), DECIDE, after).await?;
     let input = call.input(vec![]);
     let answered = run(env, model.id(), &input, &caller.owner, Some(&caller.agent)).await;
     drop(input);
@@ -700,7 +689,7 @@ pub(crate) async fn embeddings_route(mut req: Request, env: &Env, url: &Url, aft
     let slot = &Config::from_env(env).models.embeddings;
     let bounded = embed::bound(&asked, slot).map_err(|why| CellError::invalid(why.message()))?;
     drop(asked);
-    match embedded(env, &bounded.inputs, &caller.owner, Some(&caller.agent), caller.in_fragment().as_ref(), after, None).await? {
+    match embedded(env, &bounded.inputs, &caller.bill(), after, None).await? {
         Embedding::Vectors { vectors, usage } => Ok(Response::from_json(&embed::reply(slot, bounded.format, &vectors, usage.as_ref()))?),
         Embedding::Refused { status, text, .. } => passed(status, text),
     }
@@ -717,14 +706,14 @@ pub(crate) enum Embedding {
 }
 
 /// `inputs` (bounded: `embed::bound`) embedded on the deployment's
-/// embeddings slot, metered to `payer` as a model call is (`gate`, then
+/// embeddings slot, metered to `bill`'s payer as a model call is (`gate`, then
 /// charged after its answer at its input tokens); refused, 403, on a
 /// deployment that embeds nothing (`Models::embeddings_refused`: its routes
 /// are private and its slot is not). An answer that is not
 /// the slot's (another count, another length) is charged, as it was paid
 /// for, and refused 502: a vector of another space is never passed on.
 /// `laps`, if given, takes its waits: `gate`, `key` and `embed`.
-pub(crate) async fn embedded(env: &Env, inputs: &[String], payer: &str, agent: Option<&str>, fragment: Option<&InFragment<'_>>, after: &dyn Background, mut laps: Option<&mut js::Laps>) -> CellResult<Embedding> {
+pub(crate) async fn embedded(env: &Env, inputs: &[String], bill: &Bill, after: &dyn Background, mut laps: Option<&mut js::Laps>) -> CellResult<Embedding> {
     let cfg = Config::from_env(env);
     if let Some(why) = cfg.models.embeddings_refused() {
         return Err(CellError::new(ErrorCode::Forbidden, why));
@@ -736,10 +725,10 @@ pub(crate) async fn embedded(env: &Env, inputs: &[String], payer: &str, agent: O
     };
     let slot = &cfg.models.embeddings;
     let t0 = js::now_ms();
-    let mut charge = gate(env, payer, agent, fragment, slot.upstream.model(), embed::EMBEDDINGS, after).await?;
+    let mut charge = gate(env, bill, slot.upstream.model(), embed::EMBEDDINGS, after).await?;
     took("gate", t0);
     let request = embed::request(slot, inputs);
-    let meta = Metadata { user_id: opaque(payer), agent_id: agent.map(opaque) };
+    let meta = Metadata { user_id: opaque(&bill.payer), agent_id: bill.agent.as_deref().map(opaque) };
     let mut t0 = js::now_ms();
     let answered = match &slot.upstream {
         Upstream::WorkersAi { model } => workers_ai(env, cfg, model, &request, &meta).await,
@@ -795,7 +784,7 @@ pub(crate) async fn transcription_route(mut req: Request, env: &Env, url: &Url, 
     if agent.kind != IdentityKind::Agent {
         return Err(CellError::new(ErrorCode::Forbidden, "the model route is an agent's: its owner pays for its calls"));
     }
-    let owner = agent.owner.clone().ok_or_else(|| CellError::host("an agent without an owner"))?;
+    let bill = payer(&Cause::Call { by: agent.spender()?, within: None });
     let cfg = Config::from_env(env);
     let Some(slot) = &cfg.models.transcription else {
         return Err(CellError::new(ErrorCode::NotFound, "this deployment transcribes nothing: its models name no transcription slot (models.transcription)"));
@@ -826,8 +815,8 @@ pub(crate) async fn transcription_route(mut req: Request, env: &Env, url: &Url, 
     drop(parts);
     drop(body);
     let model = slot.upstream.model();
-    let mut charge = gate(env, &owner, Some(&agent.id), None, model, transcribe::WHISPER, after).await?;
-    let meta = Metadata { user_id: opaque(&owner), agent_id: Some(opaque(&agent.id)) };
+    let mut charge = gate(env, &bill, model, transcribe::WHISPER, after).await?;
+    let meta = Metadata { user_id: opaque(&bill.payer), agent_id: bill.agent.as_deref().map(opaque) };
     let (answer, calls) = transcribed(env, cfg, model, &sent, &meta).await;
     drop(sent);
     charge.calls = calls;

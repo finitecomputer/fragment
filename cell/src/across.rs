@@ -14,9 +14,9 @@
 //! fragment, holds nothing, and adds no index.
 
 use fragment_core::across;
+use fragment_core::ledger::payer::{payer, Cause};
 use fragment_core::searchable as rules;
 use fragment_proto::search::{self as wire, Across, Asked, Forwarded, Reached};
-use fragment_proto::IdentityKind;
 use futures_util::future::join_all;
 use serde_json::{json, Value};
 use worker::*;
@@ -99,14 +99,12 @@ async fn question_vector(env: &Env, cfg: &Config, who: &Signed, asked: &Across, 
     if asked.mode == wire::Mode::Lexical || cfg.models.embeddings_refused().is_some() {
         return Ok(None);
     }
-    let (payer, agent) = match who.identity.kind {
-        IdentityKind::Agent => (who.identity.owner.clone(), Some(who.identity.id.as_str())),
-        _ => (Some(who.identity.id.clone()), None),
-    };
-    let Some(payer) = payer else { return Ok(None) };
+    // no one to pay (an agent with no owner): its words alone
+    let Ok(by) = who.spender() else { return Ok(None) };
+    let bill = payer(&Cause::Call { by, within: None });
     // after the slot's query prefix, as each child's chunks after its
     // document prefix (searchable.rs)
-    Ok(match embedded(env, &[cfg.models.embeddings.question(&asked.q)], &payer, agent, None, ctx, Some(laps)).await? {
+    Ok(match embedded(env, &[cfg.models.embeddings.question(&asked.q)], &bill, ctx, Some(laps)).await? {
         Embedding::Vectors { vectors, .. } => vectors.into_iter().next().map(|v| rules::vector_b64(&v)),
         // its status, never the vendor's words, which may echo the query
         Embedding::Refused { status, .. } => {

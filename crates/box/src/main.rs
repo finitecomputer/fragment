@@ -27,14 +27,22 @@
 //!   fragment-box version
 //!                    this release's version, commit, schema, celld and
 //!                    agents' image
+//!   fragment-box mover key|check|run --config <file>
+//!                    the box mover (mover.rs; docs/self-host/move-agents.md),
+//!                    run by IT where Finite delivers their people's old
+//!                    agents: `key` makes its key once and prints its npub,
+//!                    `check` reads its settings, IT's list and the staged
+//!                    files and asks the box whether it knows the key,
+//!                    pushing nothing, and `run` offers what the list says
+//!                    and uploads each agent its person says Yes to
 
-use fragment_box::{config, release, stack};
+use fragment_box::{config, mover, release, stack};
 
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 
-const USAGE: &str = "usage: fragment-box run --config <file> | check --config <file> | activate [--trusted-images <file>] | rollback [--trusted-images <file>] | version";
+const USAGE: &str = "usage: fragment-box run --config <file> | check --config <file> | activate [--trusted-images <file>] | rollback [--trusted-images <file>] | version | mover key|check|run --config <file>";
 
 fn config_arg(args: &[String]) -> Result<PathBuf> {
     match args {
@@ -106,6 +114,26 @@ fn cli(args: &[String]) -> Result<()> {
                 r.manifest.computer_image.as_deref().unwrap_or("none named")
             );
             Ok(())
+        }
+        "mover" => {
+            let Some((sub, rest)) = rest.split_first() else { bail!("{USAGE}") };
+            let config = mover::MoverConfig::read(&config_arg(rest)?)?;
+            match sub.as_str() {
+                "key" => {
+                    let keys = mover::key(&config.key_file, true)?;
+                    println!("{}", mover::npub(&keys));
+                    Ok(())
+                }
+                "check" => {
+                    for line in mover::check(&config)? {
+                        println!("{line}");
+                    }
+                    println!("ok");
+                    Ok(())
+                }
+                "run" => mover::run(&config),
+                _ => bail!("{USAGE}"),
+            }
         }
         _ => bail!("{USAGE}"),
     }

@@ -223,6 +223,16 @@ pub struct MaySpend {
     pub by_owner: bool,
 }
 
+impl MaySpend {
+    /// What `bill`'s payer's ledger is asked before its spend
+    /// (fragment_core::ledger::payer): its standing, and its own fragment's
+    /// cap when that holds the spend.
+    pub fn of(bill: &fragment_core::ledger::payer::Bill) -> MaySpend {
+        let fragment = bill.capped().map(str::to_string);
+        MaySpend { spend: bill.spend, by_owner: fragment.is_none(), fragment }
+    }
+}
+
 /// Is a fragment this ledger's person owns open to spenders other than
 /// its owner (under its cap) this month?
 #[derive(Debug, Serialize, Deserialize)]

@@ -273,17 +273,22 @@ pub struct Roster {
     pub snapshot: String,
     /// When the mover read the old platform, ms since the epoch.
     pub observed_ms: i64,
-    /// At most `ROSTER_PEOPLE_MAX`, each WorkOS id once.
+    /// At most `ROSTER_PEOPLE_MAX`, each person once (by their WorkOS id,
+    /// or their email where the deployment binds by email).
     pub people: Vec<RosterPerson>,
 }
 
 /// A person on the roster: their WorkOS user (the one both platforms sign
-/// them in as) and their live old agents.
+/// them in as), or on a deployment that binds by email (a self-hosted
+/// box), the email they sign in with there; and their live old agents.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RosterPerson {
+    /// Their WorkOS user's id; empty, and not read, where the deployment
+    /// binds by email.
     pub workos_id: String,
-    /// Their email on the old platform: where phase 2's mail goes.
+    /// Their email: where phase 2's mail goes, and on a deployment that
+    /// binds by email, who they are (the email they sign in with there).
     pub email: String,
     /// At most `ROSTER_AGENTS_MAX`, each old id once in the roster.
     pub agents: Vec<RosterAgent>,
@@ -357,13 +362,45 @@ pub struct Has {
 /// The roster's answer: the rows it offered at once (new rows of a person
 /// bound here already: a person is bound when they open the move), the
 /// rows it withdrew, and whether it was the last snapshot again (then
-/// nothing changed).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// nothing changed); and where each of its rows' moves is now, read at
+/// every push, a replay's too, so a mover can tell whoever keeps its list
+/// (a box's IT) what their list came to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RosterTaken {
     pub bound: u32,
     pub withdrawn: u32,
     pub replay: bool,
+    /// Each old agent the roster names, in its order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
+    pub rows: Vec<RosterRow>,
+}
+
+/// One old agent a roster named, as its move is after the push: its state,
+/// why it is held, and whether the person the roster names is not the
+/// move's (`kept`): a move stays with the person who said Yes to it, so a
+/// roster naming someone else, or an email passed to someone else since,
+/// leaves it theirs until staff (on a box, its IT) offer it again
+/// (`restart-old`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RosterRow {
+    pub old: String,
+    pub state: MoveState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub reason: Option<HeldReason>,
+    /// Its person said Yes, and the roster's row names someone else now.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub kept: bool,
+    /// Staff may start its old agent again and offer it again
+    /// (`restart-old` takes it). A kept one that may not (an archive's
+    /// import, a retirement begun) stays with the person who said Yes.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub restartable: bool,
 }
 
 /// `GET /api/migrations/mover/mailbox`: what the mover is told to do,

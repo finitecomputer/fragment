@@ -44,27 +44,38 @@ we have not scheduled, and a move still under way carry no date.
 
 ## A move's chat is a meta row
 
-- **Shortcut:** two per-move hints are kept in the Migrations object's
+- **Shortcut:** three per-move facts are kept in the Migrations object's
   `meta` rather than columns of `moves`: the chat a move's Yes named for
-  its import (FIN-702, `chat:<old>`, cell/src/migrations.rs `chat_key`)
-  and whether staff's retry began from a finished upgrade waiting for
-  `retire` (FIN-1136, `repair:<old>`, `repair_key`). A Yes writes
-  `chat:<old>` and clears `repair:<old>`; staff's `retry` on a waiting
+  its import (FIN-702, `chat:<old>`, cell/src/migrations.rs `chat_key`),
+  whether staff's retry began from a finished upgrade waiting for
+  `retire` (FIN-1136, `repair:<old>`, `repair_key`), and the person who
+  said Yes to it (FIN-957, `yes:<old>`, `yes_key`), so a box's move stays
+  theirs whoever its email's row names later. A Yes writes `chat:<old>`
+  and `yes:<old>` and clears `repair:<old>`; staff's `retry` on a waiting
   `retiring` move sets `repair:<old>`; leaving the import/held cycle or
-  forgetting the move clears it; `routine` reads both.
+  forgetting the move clears it, and a move whose agent is let go (a
+  restart) clears `chat:<old>` and `yes:<old>`; `routine` reads the first
+  two, and whose a move is (`Parts::whose`) the third.
 - **Why:** a Migrations step would have the object refuse the release
   before, and production keeps its rollback (docs/MODEL.md, "Schemas").
   A release before `chat:<old>` ignores it (its routines name no chat and
   its `/move` opens the agent's own chat); the release before `repair:<old>`
   already reads `chat:<old>` and ignores `repair:<old>` (its routines send
-  the plain import sentence while preserving chat routing).
+  the plain import sentence while preserving chat routing). The release
+  before `yes:<old>` ignores it, and reads whose a move is from its key's
+  person, as it did; a Yes it took has no `yes:<old>`, so a box refuses
+  to pass its email to someone new (`bind`) until it ends.
 - **Risk:** a move forgotten under the release before (a rollback) leaves
-  its row behind: `chat:<old>` clears on the next Yes, and `repair:<old>`
-  clears on Yes or any exit out of `asked`/`staging`/`importing`/`held`.
+  its row behind: `chat:<old>` and `yes:<old>` are written again on the
+  next Yes, and `repair:<old>` clears on Yes or any exit out of
+  `asked`/`staging`/`importing`/`held`. A restart under the release
+  before leaves `yes:<old>`, which is read only while a Yes binds an
+  agent, and is written again by the next.
 - **Delete when:** the next Migrations step that makes its release
   forward only lands, and by 2027-03-31 with a step of its own if none
-  has. That step adds `moves.chat` and `moves.repair`, copies each meta
-  row into them and deletes them, and `chat_key` / `repair_key` go.
+  has. That step adds `moves.chat`, `moves.repair` and `moves.yes_by`,
+  copies each meta row into them and deletes them, and `chat_key`,
+  `repair_key` and `yes_key` go.
 - **Retire by:** 2027-03-31.
 
 ## Two install lines name a CLI release by hand
@@ -1393,15 +1404,20 @@ we have not scheduled, and a move still under way carry no date.
   purpose, and the egress's hold on a stage read (`HEARD`, FIN-868).
   finite-mono carries `finite-mover`, `finite-mover-host`,
   their keys, its database role, Core's `moved` column and two CLI
-  subcommands.
+  subcommands. For self-hosted boxes: the box config's `migrations`,
+  binding by email (`FRAGMENT_MIGRATIONS_BINDS_BY`, `email_key`), the
+  move's celld e2e rung, docs/self-host/move-agents.md, and finite-mono's
+  box mover (`finite-mover box`).
 - **Risk:** Wasm while it lives; one more global object asked by
   `GET /api/notices` (with F4); the mover's key can upload a stage for
   an old agent it was told to stage, into a consenting person's new
   agent. It holds no bucket credential and reads no stage.
 - **Delete when:** every roster agent is `moved`, `withdrawn` or
-  `expired`, phase 2's 90 days have passed, and no move is `held`. Then,
-  in order:
-  1. Turn the mover off; remove `migrations` from the config.
+  `expired`, phase 2's 90 days have passed, and no move is `held`, on
+  finite.chat and on every self-hosted box that moved agents (every
+  box's moves ended). Then, in order:
+  1. Turn the mover off; remove `migrations` from the config, and from
+     each box's config (the box config then refuses it again).
   2. Delete the class with a `deleted_classes` tag (xtask learns to
      retire a class's steps from `schema.lock`).
   3. Retire its wire facts in `wire.retired`.
@@ -1415,8 +1431,8 @@ we have not scheduled, and a move still under way carry no date.
      Vault's `receipts` table (a step that drops it) with `vault/handoff`.
   8. Delete the `STAGE` bucket (Paul).
   9. Remove the SPECIAL-CASE-INVENTORY row and this entry.
-  10. In finite-mono: the mover, the host reader, the database role and
-      the ssh account.
+  10. In finite-mono: the mover and the box mover, the host reader, the
+      database role and the ssh account.
 
   What stays: `fragment home`, the `import-agent-home` skill and its
   `hermes` layout, must-answer notices, the comp's `until`, the vault,
@@ -1905,3 +1921,111 @@ we have not scheduled, and a move still under way carry no date.
 - **Delete when:** production has served the page that sends none for a
   week: every page open then has reloaded.
 - **Retire by:** 2027-01-31.
+
+## Preview's private homes run a render no branch builds
+
+- **Shortcut:** preview's private homes (FIN-622) run a cell, an identity
+  door and a config made by `cargo xtask home render` from an open draft
+  (#1835) and commits never pushed, packed into each home's image by hand
+  on its host with home scripts that are not on sandcastle's main. Nothing
+  on `master` builds what they run, and their config is a file edited by
+  hand.
+- **Why:** they were the first proof that a home boots measured, attests,
+  opens its disk and sleeps (FIN-1254, gap 1). A home that is the
+  self-hosted box's release, built by CI, with its box config and a host's
+  binding, is its own work (FIN-1222), and a paying person's home waits
+  for it (decided 2026-12-28).
+- **Risk:** a fix on `master` reaches them only by hand, and no one can
+  rebuild what they run. Preview alone, and they hold nothing that must
+  be kept: they are torn down and made fresh, not moved.
+- **Delete when:** a private home runs a box release CI built, its box
+  config and its host's binding alone; preview's homes are made fresh
+  that way; and the render, its draft and those commits are gone.
+- **Retire by:** 2027-02-28 (FIN-1222).
+
+## A private home keeps its door's accounts, git and certificates on its host's disk
+
+- **Shortcut:** a private home's cells are in its sealed bucket, but its
+  identity door's accounts (each person's passkeys: the door's
+  `passkeys.state_dir`, crates/identity-door), its macrofiche git and its
+  TLS certificates are on a data disk its host attaches, encrypted with
+  the home's key, with no backup.
+- **Why:** the door keeps its accounts in files; putting them in the
+  sealed bucket is FIN-1254's gap 12, and macrofiche's git there is
+  FPAC's.
+- **Risk:** the host cannot read the disk, but can lose or delete it. A
+  lost disk loses the door's records of every account and its passkeys
+  (crates/identity-door/src/passkeys/store.rs), so the passkeys people's
+  devices still hold open nothing: none of them can sign in to what is
+  still in its bucket. It loses its git too; certificates are only issued
+  again.
+- **Delete when:** the door's accounts and macrofiche's git are in the
+  home's sealed bucket (FIN-1254, gap 12; FPAC), and its disk holds
+  nothing a boot does not make again.
+
+## Which private home is whose is a list in the deploy config
+
+- **Shortcut:** a deployment's private homes are a list in its deploy
+  config (`private_homes.homes`, `FRAGMENT_PRIVATE_HOMES`: `[{npub,
+  door}]`, at most 64; `fragment_core::private_home`), read by the cell
+  as it starts. Making, moving or ending a home is an edit to that
+  config and a deploy. The registry learns a home's origin only once the
+  home pairs a key there (docs/api.md, "Places"); whose home it is, and
+  whether it is listed, is the config's.
+- **Why:** the first homes are the deployment's operators' own, a
+  handful, each made by hand (FIN-622). A home made when a person asks
+  needs a row the registry keeps.
+- **Risk:** each change waits on someone editing the config and a
+  deploy. A home ended but still listed keeps its New private agent for
+  its person, and its door in every shell's `frame-src`, until then. A
+  65th home is refused by `cargo xtask deploy` (xtask/src/deploy.rs);
+  a list past 64 that reached the cell another way would panic it.
+- **Delete when:** a home is a registry row, made, moved and ended
+  through the registry's routes (FIN-622), and `FRAGMENT_PRIVATE_HOMES`
+  is gone.
+
+## finite.chat frames a private home's page
+
+- **Shortcut:** a person's private home shows in finite.chat's sidebar as
+  a row that frames the home's own page (cell/shell/shell.js,
+  `openPrivateHome`), which the home allows by `FRAGMENT_EMBEDDED_BY`
+  (docs/api.md, "Embedded") and its door by `passkeys.embedded_by`, two
+  settings that must name the same origin. Places are the other way a
+  home and finite.chat meet (docs/api.md, "Places"), the other way
+  round: the home's own shell shows finite.chat's things through a key
+  it holds there.
+- **Why:** framing was how a person first saw their home from finite.chat
+  (FIN-622). Places came after (FIN-1266), and their redirect, which
+  takes a home's owner from finite.chat's sign-in to their home, is not
+  built yet.
+- **Risk:** two ways to show one home, each with its own rules. A framed
+  page can be laid under the embedder's clicks, so every grant there is
+  pressed in the home's own tab (cell/shell/embedded.js), and its
+  sign-in keeps cookies partitioned under the embedder (`auth::Jar`).
+- **Delete when:** a home's owner who signs in to finite.chat is taken to
+  their home (FIN-1266's redirect), and the framed row,
+  `FRAGMENT_EMBEDDED_BY`, cell/shell/embedded.js and the door's
+  `embedded_by` go together.
+- **Retire by:** 2027-02-28 (FIN-1266).
+
+## A box keeps its cells on its own disk
+
+- **Shortcut:** a self-hosted box runs its cells with `celld dev`
+  (crates/devstack/src/celld.rs), every person's data in its state
+  directory's `node/.celld/dev` on the box's own disk, kept by restic
+  backups (docs/self-host/operate.md, "Backups"). A private home keeps
+  its cells in a sealed bucket instead (celld's sealed bucket: each
+  object sealed, written before it is acknowledged), so the cells have
+  two ways to last.
+- **Why:** every box keeps its cells in a sealed bucket, one way, homes
+  first (decided 2026-12-28). A Mac box whose people's agents are still
+  moving onto it changes no storage until that move has ended; a release
+  after it moves those boxes onto an S3-compatible store, since celld's
+  fleet node cannot use `celld dev`'s local store.
+- **Risk:** a box's cells are as safe as its disk and its last backup, a
+  restore is the box's own procedure, and a change to how cells last is
+  made and proven twice.
+- **Delete when:** every box keeps its cells in a sealed bucket on an
+  S3-compatible store, the boxes running now moved there by a release,
+  and `celld dev` runs in development and the e2e alone.
+- **Retire by:** 2027-03-31 (FIN-1222).

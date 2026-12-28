@@ -723,8 +723,10 @@ async fn watch_list(req: &Request, env: &Env, cfg: &Config, url: &Url) -> CellRe
 /// does (meter.rs `writable`): making a fragment is the product, and an
 /// outage lets at most a guest's fragment through, billed nothing.
 async fn may_create(env: &Env, maker: &str) -> CellResult<()> {
-    let may = ledger::MaySpend { spend: fragment_core::ledger::Spend::Create, fragment: None, by_owner: true };
-    match ledger::ask(env, maker, &may).await {
+    use fragment_core::ledger::payer::{payer, Cause};
+    // its hosting, which its maker will own
+    let bill = payer(&Cause::Making { owner: maker });
+    match ledger::ask(env, &bill.payer, &ledger::MaySpend::of(&bill)).await {
         Ok(_) => Ok(()),
         Err(e) if e.refused.is_some() => Err(CellError::new(e.code, e.message)),
         Err(e) => {
@@ -817,12 +819,11 @@ async fn reachable(env: &Env, agent: &Signed, asker: &str) -> CellResult<Fragmen
     Ok(FragmentList { fragments, limits: Some(Config::from_env(env).uploads_for(agent.identity.kind)) })
 }
 
-/// Whose ledger a signer reads: a person's own; an agent's owner's.
+/// Whose ledger a signer reads: the one its calls bill
+/// (fragment_core::ledger::payer), a person's own, an agent's owner's.
 fn payer_of(who: &Signed) -> CellResult<String> {
-    match who.kind {
-        IdentityKind::Person => Ok(who.id.clone()),
-        IdentityKind::Agent => who.owner.clone().ok_or_else(|| CellError::host("an agent without an owner")),
-    }
+    use fragment_core::ledger::payer::{payer, Cause};
+    Ok(payer(&Cause::Call { by: who.spender()?, within: None }).payer)
 }
 
 /// An operator's command id, kept apart from every other kind's on the
