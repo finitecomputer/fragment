@@ -2503,6 +2503,12 @@ pub struct ListedRecord {
     /// When it was posted (ms); a poster who posts the same again moves it
     /// at most `limits::LISTED_FRESH_MS` behind.
     pub at: i64,
+    /// Its place in its channel, which an answer to it names (docs/api.md,
+    /// "Questions and answers"): the record whose words these are. None
+    /// from a fragment before it sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub seq: Option<i64>,
 }
 
 /// A listed kind: `^[A-Za-z0-9._-]{1,64}$` (a chat's `turn.start`).
@@ -3305,6 +3311,7 @@ pub mod org;
 pub mod routes;
 pub mod search;
 pub mod vault;
+pub mod waiting;
 pub mod wipe;
 
 #[cfg(test)]
@@ -3573,8 +3580,11 @@ mod tests {
         let bare: ListedDecl = serde_json::from_str(r#"{"kinds":["a"]}"#).unwrap();
         assert!(bare.fields.is_empty() && serde_json::to_string(&bare).unwrap() == r#"{"kinds":["a"]}"#, "no fields: none written");
         assert!(serde_json::from_str::<ListedDecl>(r#"{"kinds":["a"],"what":1}"#).is_err(), "a listed names only kinds and fields");
-        let record = ListedRecord { channel: "work".into(), principal: "npub1x".into(), kind: "turn.end".into(), fields: Default::default(), at: 5 };
+        let record = ListedRecord { channel: "work".into(), principal: "npub1x".into(), kind: "turn.end".into(), fields: Default::default(), at: 5, seq: None };
         assert_eq!(serde_json::to_string(&record).unwrap(), r#"{"channel":"work","principal":"npub1x","kind":"turn.end","at":5}"#);
+        let placed = ListedRecord { seq: Some(12), ..record.clone() };
+        assert_eq!(serde_json::to_string(&placed).unwrap(), r#"{"channel":"work","principal":"npub1x","kind":"turn.end","at":5,"seq":12}"#, "its place, once a fragment sends it");
+        assert_eq!(serde_json::from_str::<ListedRecord>(r#"{"channel":"work","principal":"npub1x","kind":"turn.end","at":5}"#).unwrap(), record, "a row from before it reads as placed nowhere");
     }
 
     #[test]
@@ -3673,12 +3683,12 @@ mod tests {
         assert_eq!(serde_json::from_value::<FragmentList>(value(&with_store_parts)).unwrap(), with_store_parts);
         let sharing = Sharing { visibility: Visibility::Link, members: 3, guests: 1, invites: Some(2), reach: false };
         let listed = FragmentList {
-            fragments: vec![ListedFragment { name: "todo-k3x9".into(), role: Role::Owner, kind: FragmentKind::Chat, title: Some("Todo".into()), picture: None, agent_role: None, agents: vec!["npub1juniper".into()], preview: Some("hi".into()), preview_at: Some(1_760_000_000_000), unread: 3, sharing: Some(sharing), archived: true, dock: true, pinned: false, microphone: false, chat_release: false, only_you: false, owned: false, listed: vec![ListedRecord { channel: "work".into(), principal: "npub1juniper".into(), kind: "turn.asked".into(), fields: [("asks".to_string(), "npub1me".to_string())].into(), at: 1_760_000_000_001 }] }],
+            fragments: vec![ListedFragment { name: "todo-k3x9".into(), role: Role::Owner, kind: FragmentKind::Chat, title: Some("Todo".into()), picture: None, agent_role: None, agents: vec!["npub1juniper".into()], preview: Some("hi".into()), preview_at: Some(1_760_000_000_000), unread: 3, sharing: Some(sharing), archived: true, dock: true, pinned: false, microphone: false, chat_release: false, only_you: false, owned: false, listed: vec![ListedRecord { channel: "work".into(), principal: "npub1juniper".into(), kind: "turn.asked".into(), fields: [("asks".to_string(), "npub1me".to_string())].into(), at: 1_760_000_000_001, seq: Some(3) }] }],
             limits: None,
         };
         assert_eq!(
             value(&listed),
-            serde_json::json!({ "fragments": [{ "name": "todo-k3x9", "role": "owner", "kind": "chat", "title": "Todo", "agents": ["npub1juniper"], "preview": "hi", "previewAt": 1_760_000_000_000_i64, "unread": 3, "sharing": { "visibility": "link", "members": 3, "guests": 1, "invites": 2 }, "archived": true, "listed": [{ "channel": "work", "principal": "npub1juniper", "kind": "turn.asked", "fields": { "asks": "npub1me" }, "at": 1_760_000_000_001_i64 }] }] })
+            serde_json::json!({ "fragments": [{ "name": "todo-k3x9", "role": "owner", "kind": "chat", "title": "Todo", "agents": ["npub1juniper"], "preview": "hi", "previewAt": 1_760_000_000_000_i64, "unread": 3, "sharing": { "visibility": "link", "members": 3, "guests": 1, "invites": 2 }, "archived": true, "listed": [{ "channel": "work", "principal": "npub1juniper", "kind": "turn.asked", "fields": { "asks": "npub1me" }, "at": 1_760_000_000_001_i64, "seq": 3 }] }] })
         );
         // a row not archived leaves the flag out, and reads back so
         let read: ListedFragment = serde_json::from_value(serde_json::json!({ "name": "notes-k3x9", "role": "viewer" })).unwrap();

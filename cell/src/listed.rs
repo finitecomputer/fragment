@@ -22,7 +22,8 @@
 //! `LISTED_MIN_GAP_MS`, else at that gap's end from the alarm, carrying
 //! every move till then (`listed_send`), so a turn's records cost a few
 //! fan-outs, not one each. A member who leaves takes theirs with them
-//! (`listed_left`).
+//! (`listed_left`), and a question answered is listed no more
+//! (`listed_answered`).
 
 use fragment_core::listed::{self, Kept, Shown};
 use fragment_core::npub;
@@ -162,7 +163,7 @@ impl FragmentCell {
         for row in rows {
             let Some((_, read, decl)) = installed.iter().find(|(c, _, _)| *c == row.channel) else { continue };
             let Some(shown) = listed::still(decl, row.shown()?) else { continue };
-            out.push((*read, ListedRecord { channel: row.channel, principal: npub::display(&row.principal), kind: shown.kind, fields: shown.fields, at: row.at }));
+            out.push((*read, ListedRecord { channel: row.channel, principal: npub::display(&row.principal), kind: shown.kind, fields: shown.fields, at: row.at, seq: Some(row.seq) }));
         }
         assert!(out.len() <= KEPT_MAX, "the records kept are bounded");
         Ok(out)
@@ -202,6 +203,24 @@ impl FragmentCell {
         }
         self.reindex()?;
         self.set_meta(MetaKey::Listed, &now)
+    }
+
+    /// A record just appended that answers a question (`permit::answers`;
+    /// admitted before its append, as only whom it asks may answer:
+    /// `answer_admitted`), in its append's turn: the question is listed no
+    /// more, so a list stops saying it waits once it is answered (a wait's
+    /// Done or Dismiss: docs/api.md, "Waiting on you"). Only while it is
+    /// still its poster's newest there: a record that replaced it is theirs
+    /// to say. The channel's readers' rows go again without it.
+    pub(crate) fn listed_answered(&self, body: &Value) -> CellResult<()> {
+        let Some(Ok(question)) = fragment_core::permit::answers(body) else { return Ok(()) };
+        let gone = self.rows("DELETE FROM listed WHERE channel = ? AND seq = ? RETURNING principal", vec![question.channel.as_str().into(), SqlStorageValue::Integer(question.seq)])?;
+        assert!(gone.len() <= 1, "a record is one poster's");
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let read = self.channel_read_role(&question.channel)?;
+        self.listed_send(read)
     }
 
     /// A member who left takes their listed records with them: when they

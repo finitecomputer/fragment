@@ -169,7 +169,7 @@ mod tests {
     /// editors' channel, read at each role.
     #[test]
     fn a_row_carries_what_its_role_reads() {
-        let record = |channel: &str, at: i64| ListedRecord { channel: channel.into(), principal: "npub1x".into(), kind: "k".into(), fields: BTreeMap::new(), at };
+        let record = |channel: &str, at: i64| ListedRecord { channel: channel.into(), principal: "npub1x".into(), kind: "k".into(), fields: BTreeMap::new(), at, seq: Some(at) };
         let all = vec![(Role::Editor, record("secret", 3)), (Role::Viewer, record("work", 2)), (Role::Public, record("wall", 1))];
         let channels = |role| for_role(&all, role).into_iter().map(|r| r.channel).collect::<Vec<_>>();
         assert_eq!(channels(Role::Owner), ["secret", "work", "wall"]);
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn a_list_takes_only_valid_records() {
         let npub = crate::npub::encode(&"ab".repeat(32));
-        let good = ListedRecord { channel: "work".into(), principal: npub, kind: "turn.asked".into(), fields: [("asks".to_string(), "npub1p".to_string())].into(), at: 1 };
+        let good = ListedRecord { channel: "work".into(), principal: npub, kind: "turn.asked".into(), fields: [("asks".to_string(), "npub1p".to_string())].into(), at: 1, seq: Some(1) };
         assert!(valid(&good));
         let bad: Vec<ListedRecord> = vec![
             ListedRecord { channel: "Work".into(), ..good.clone() },
