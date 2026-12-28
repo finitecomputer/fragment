@@ -444,7 +444,7 @@ jobs:
           CHROME_BIN: /usr/bin/google-chrome
       # the Blood a missed restore left the shard running `stranger` to
       # fetch, from that shard when green, so its packages are whole
-      - if: success() && (github.event_name == 'push' && github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch') && steps.blood.outputs.cache-hit != 'true' && hashFiles('target/tools/blood-*/README.md') != ''
+      - if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.blood.outputs.cache-hit != 'true' && hashFiles('target/tools/blood-*/README.md') != ''
         uses: actions/cache/save@v4
         with:
           path: |
