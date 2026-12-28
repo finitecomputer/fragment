@@ -53,6 +53,7 @@ use std::sync::Arc;
 
 use fragment_core::permit::{self, Action, Standing, Verdict};
 use fragment_core::npub;
+use fragment_core::owner::Owner;
 use fragment_core::seed;
 use fragment_proto::{
     limits, search, valid_fragment_name, CodeStatus, Counts, CreateFragment, Created, ErrorCode, FragmentStatus, IdentityKind, Pins, Role, Urls,
@@ -152,6 +153,8 @@ pub struct FragmentCell {
     /// waits where it chooses its card's shot (`on_alarm`), and whether one
     /// is waiting now. In memory, as `test_hold_install`.
     pub(crate) test_hold_card: Cell<(bool, bool)>,
+    /// A test can leave outgoing list changes waiting in the outbox.
+    pub(crate) test_hold_index: Cell<bool>,
     /// A launch is under way (`launch_queued`): one at a time, without an
     /// await before its `createBatch`; another finding one leaves its runs
     /// queued for the alarm's next pass.
@@ -196,6 +199,7 @@ impl DurableObject for FragmentCell {
             test_hold_install: Cell::new((false, false)),
             test_hold_launch: Cell::new((false, false)),
             test_hold_card: Cell::new((false, false)),
+            test_hold_index: Cell::new(false),
             launching: Cell::new(false),
             dw_noted: RefCell::new(None),
             schema,
@@ -341,7 +345,9 @@ pub(crate) enum MetaKey {
     /// When the fragment was created, its incarnation: a fragment exists
     /// once it has this row, written last.
     CreatedAt,
-    /// The identity that created it.
+    /// Who owns it, by name (`fragment_core::owner::Owner`): a person's
+    /// identity, who made it, or `org:<id>` once it moved into their org
+    /// (FIN-222). The one record of it, and of the ledger it bills.
     Owner,
     /// The fragment's own key.
     Npub,
@@ -546,6 +552,10 @@ pub(crate) enum MetaKey {
     /// The last minute whose open request count was folded into its row
     /// (meter.rs `fold_open`): a count at or below it is never folded again.
     MeterFolded,
+    /// The dynamic workers noted today, `<day>:<id>,<id>…` (meter.rs
+    /// `note_dynamic_worker`): one a version and day across restarts, so a
+    /// move between never bills its next owner for it again.
+    DynamicWorkerNoted,
     /// When storage was last sampled (meter.rs).
     StorageSampledAt,
     /// The preview card and its schedule (card.rs: `fragment_core::card::Cards`, as JSON).
@@ -661,6 +671,7 @@ impl MetaKey {
 
             MetaKey::MeterClosed => "meter_closed",
             MetaKey::MeterFolded => "meter_folded",
+            MetaKey::DynamicWorkerNoted => "dynamic_worker_noted",
             MetaKey::StorageSampledAt => "storage_sampled_at",
             MetaKey::Cards => "cards",
             MetaKey::TestFailCards => "test_fail_cards",
@@ -922,9 +933,17 @@ impl FragmentCell {
         Visibility::parse(stored).ok_or_else(|| CellError::host(format!("stored visibility {stored:?}")))
     }
 
-    /// Whether `who` is its owner (`permit::owner_is`).
+    /// Whether `who` is its owner (`permit::owner_is`): a person. An org's
+    /// app is no one's by this test.
     pub(crate) fn owned_by(&self, who: &str) -> CellResult<bool> {
         Ok(permit::owner_is(who, &self.must(MetaKey::Owner)?))
+    }
+
+    /// Who owns it (FIN-222): its `owner` meta row, a person's identity or
+    /// `org:<id>`, which names its ledger and its owner's list.
+    pub(crate) fn owner(&self) -> CellResult<Owner> {
+        let name = self.must(MetaKey::Owner)?;
+        Owner::parse(&name).ok_or_else(|| CellError::host(format!("its owner row names {name:?}")))
     }
 
     pub(crate) fn member_role(&self, principal: &str) -> CellResult<Option<Role>> {
@@ -973,6 +992,13 @@ impl FragmentCell {
         let row = rows.into_iter().next().expect("a SELECT without FROM answers one row");
         let role = |r: Option<String>| r.as_deref().and_then(Role::parse);
         let (member, person_role) = (role(row.role), role(row.person_role));
+        let (member, person_role) = match signed.admin_of.as_deref() {
+            None => (member, person_role),
+            Some(org) => {
+                let as_person = signed.in_person() || (signed.acting_for.is_some() && signed.other_asker().is_none());
+                permit::app_roles(row.owner.as_deref(), org, as_person, signed.kind == IdentityKind::Agent, member, person_role)
+            }
+        };
         // read only on a connector, where it lifts the viewer ceiling
         let owner_in_person = match (&row.door, row.owner) {
             (None, _) => false,
@@ -995,14 +1021,31 @@ impl FragmentCell {
         })
     }
 
+    /// Resolve an admin only for an org's app. Never carry another
+    /// fragment's answer through a forwarded request.
+    async fn app_admin(&self, signed: &Signed) -> CellResult<Option<String>> {
+        if !self.meta(MetaKey::Owner)?.is_some_and(|o| o.starts_with(fragment_core::ledger::org::ORG_LEDGER_PREFIX)) {
+            return Ok(None);
+        }
+        let person = match signed.kind {
+            IdentityKind::Person => signed.id.clone(),
+            IdentityKind::Agent => match &signed.owner {
+                Some(owner) => owner.clone(),
+                None => return Ok(None),
+            },
+        };
+        crate::ask_registry(&self.env, &crate::registry::orgs::AppsAdminOf { person }).await
+    }
+
     /// Whom a request acts as here: as the router named it, but an
     /// agent's for its owner where its owner holds no membership and it
     /// holds one is its own (`permit::acts_as_itself`): from here it reads,
     /// acts and is named as the agent alone, as if it had signed without
     /// `for`, so an app is never told its owner with the agent's role.
     /// Anyone else who asked it is themselves here, never the agent (FIN-720).
-    pub(crate) fn as_whom(&self, signed: Option<Signed>) -> CellResult<Option<Signed>> {
+    pub(crate) async fn as_whom(&self, signed: Option<Signed>) -> CellResult<Option<Signed>> {
         let Some(mut signed) = signed else { return Ok(None) };
+        signed.identity.admin_of = self.app_admin(&signed).await?;
         let Some(owner) = signed.acting_for.as_deref().filter(|_| signed.other_asker().is_none()) else { return Ok(Some(signed)) };
         #[derive(serde::Deserialize)]
         struct Row {
@@ -1051,6 +1094,7 @@ impl FragmentCell {
     pub(crate) async fn identified<'a>(&self, caller: &'a Caller, name: &str) -> CellResult<Cow<'a, Caller>> {
         let Some(credential) = &caller.unresolved else { return Ok(Cow::Borrowed(caller)) };
         let signed = credential.clone().resolve(&self.env, name).await?;
+        let signed = self.as_whom(signed).await?;
         let signed = self.signed_here(signed)?;
         Ok(Cow::Owned(Caller { signed, unresolved: None, url: caller.url.clone(), site: caller.site }))
     }
@@ -1209,6 +1253,7 @@ impl FragmentCell {
             AgentMade::PATH => reply::<AgentMade>(self.agent_with_person(decode(body)?).await),
             calls::AgentJoined::PATH => reply::<calls::AgentJoined>(self.agent_joined(decode(body)?).await),
             calls::AgentWake::PATH => reply::<calls::AgentWake>(self.agent_wake(decode(body)?).await),
+            calls::ApplyMove::PATH => reply::<calls::ApplyMove>(self.apply_move(decode(body)?).await),
             InviteAnswer::PATH => {
                 let answer: InviteAnswer = decode(body)?;
                 reply::<InviteAnswer>(match answer.yes {
@@ -1219,6 +1264,10 @@ impl FragmentCell {
             Report::PATH => reply::<Report>(self.delivery_report(&decode(body)?)),
             calls::Deliverable::PATH => reply::<calls::Deliverable>(self.deliverable(decode(body)?).await),
             calls::Acked::PATH => reply::<calls::Acked>(self.meter_acked(&decode(body)?).await),
+            calls::CurrentOwner::PATH => {
+                let _held = self.plane.lock().await;
+                reply::<calls::CurrentOwner>(self.meta(MetaKey::Owner))
+            }
             Whose::PATH => reply::<Whose>(self.whose(&decode::<Whose>(body)?.principal)),
             Routine::PATH => reply::<Routine>(self.move_routine(decode(body)?).await),
             JobAdvance::PATH => reply::<JobAdvance>(self.job_advance(decode(body)?).await),
@@ -1273,7 +1322,7 @@ impl FragmentCell {
         // a site session the router resolved for another life of the name
         // (one made again since) is nobody's here
         let signed = self.signed_here(signed)?;
-        let caller = Caller { signed: self.as_whom(signed)?, unresolved: credential, url, site: path.starts_with("/serve/") };
+        let caller = Caller { signed: self.as_whom(signed).await?, unresolved: credential, url, site: path.starts_with("/serve/") };
         // every request the router hands a fragment is its owner's to pay for
         self.count_request().await;
         self.meter_soon().await;
@@ -1323,7 +1372,10 @@ impl FragmentCell {
                 let body = body_json(&mut req).await?;
                 self.ask_access(&caller, body).await
             }
-            (Method::Get, ["api", "status"]) => self.status(&caller),
+            (Method::Get, ["api", "status"]) => json_response(&self.status(&caller)?),
+            // Only the platform's share handler routes here, after its
+            // session and form checks. One caller for the entire sheet.
+            (Method::Post, ["share", "sheet"]) => crate::share::serve_sheet(self, &caller, &routed_name, body_json(&mut req).await?).await,
             (Method::Get, ["api", "grants"]) => self.grants_api(&caller),
             (Method::Put, ["api", "grants"]) => {
                 let body = body_json(&mut req).await?;
@@ -1336,7 +1388,7 @@ impl FragmentCell {
                 self.claim_address(&caller, body).await
             }
             (Method::Get, ["api", "manifest"]) => self.manifest(&caller),
-            (Method::Get, ["api", "members"]) => self.members(&caller).await,
+            (Method::Get, ["api", "members"]) => json_response(&self.members(&caller).await?),
             (Method::Put, ["api", "members", who]) => {
                 let body = body_json(&mut req).await?;
                 self.set_member(&caller, who, body).await
@@ -1348,9 +1400,16 @@ impl FragmentCell {
             }
             (Method::Post, ["api", "invites"]) => {
                 let body = body_json(&mut req).await?;
-                self.create_invite(&caller, body).await
+                json_response(&self.create_invite(&caller, body).await?)
             }
-            (Method::Get, ["api", "invites"]) => self.invites(&caller).await,
+            (Method::Get, ["api", "invites"]) => json_response(&self.invites(&caller).await?),
+            // who owns it, and its move to another owner (moves.rs)
+            (Method::Get, ["api", "owner"]) => self.owner_get(&caller).await,
+            (Method::Post, ["api", "owner"]) => {
+                let body = body_json(&mut req).await?;
+                self.owner_offer(&caller, body).await
+            }
+            (Method::Delete, ["api", "owner", "move"]) => self.owner_withdraw(&caller).await,
             (Method::Delete, ["api", "invites", email]) => self.revoke_invite(&caller, email).await,
             (Method::Put, ["api", "cap"]) => {
                 let body = body_json(&mut req).await?;
@@ -1852,11 +1911,11 @@ impl FragmentCell {
         Ok(CodeStatus { sha: text("sha"), id: text("loader_id"), operations: self.operations()?, error: self.meta(MetaKey::CodeError)? })
     }
 
-    fn status(&self, caller: &Caller) -> CellResult<Response> {
+    pub(crate) fn status(&self, caller: &Caller) -> CellResult<FragmentStatus> {
         let facts = self.facts()?;
         let role = decide(facts.visibility, self.standing(caller, false)?, Action::Read(Role::Viewer))?;
         let [npub, owner, inbox_token] = self.metas([MetaKey::Npub, MetaKey::Owner, MetaKey::InboxToken])?;
-        json_response(&FragmentStatus {
+        Ok(FragmentStatus {
             kind: self.kind()?,
             title: self.title()?,
             agent_role: self.agent_role()?,

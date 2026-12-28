@@ -27,8 +27,12 @@ const SHARED: &str = "It is shared, so it does not run as an agent: make it memb
 impl FragmentCell {
     /// Why it is its owner's alone, if it is: an agent fragment.
     pub(crate) fn alone(&self) -> CellResult<Option<&'static str>> {
-        let agent = self.kind()? == FragmentKind::Agent || self.meta(MetaKey::AgentIdentity)?.is_some();
-        Ok(agent.then_some(AGENT))
+        Ok((self.private_kind()? == FragmentKind::Agent).then_some(AGENT))
+    }
+
+    /// A computer's agent stays private even with an app manifest.
+    pub(crate) fn private_kind(&self) -> CellResult<FragmentKind> {
+        if self.meta(MetaKey::AgentIdentity)?.is_some() { Ok(FragmentKind::Agent) } else { self.kind() }
     }
 
     /// Sharing it past its owner and their own agents, refused while it is

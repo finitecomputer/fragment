@@ -68,6 +68,7 @@ pub mod notice;
 pub mod npub;
 pub mod oauth;
 pub mod own_signin;
+pub mod owner;
 pub mod connection_accounts;
 pub mod connection_signin;
 pub mod org;
