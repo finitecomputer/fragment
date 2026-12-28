@@ -175,13 +175,18 @@ pub struct Move {
     /// Missing from the last roster (or listed by none yet): staff's
     /// withdrawal taken back leaves it withdrawn, the roster's (`include`).
     pub dropped: bool,
+    /// Whether its files reached its Yes's agent: set as an import begins
+    /// (`importing`), kept through a retry's new stage, gone with the Yes
+    /// (`restart_old`). A roster naming someone else leaves it then
+    /// (`Move::imported`).
+    pub arrived: bool,
 }
 
 /// A move's columns in the object's `moves` table, in order: the last,
 /// its deadline, derived from the rest (`Move::deadline`), for the alarm
 /// to find it by.
-pub const COLUMNS: [&str; 22] = [
-    "old", "workos_id", "state", "reason", "held_from", "phase", "attempt", "agent", "command", "seq", "since_ms", "progress_ms", "staged_ms", "routine_ms", "routines", "opened", "expires_ms", "by_staff", "generation", "why", "dropped", "deadline_ms",
+pub const COLUMNS: [&str; 23] = [
+    "old", "workos_id", "state", "reason", "held_from", "phase", "attempt", "agent", "command", "seq", "since_ms", "progress_ms", "staged_ms", "routine_ms", "routines", "opened", "expires_ms", "by_staff", "generation", "why", "dropped", "arrived", "deadline_ms",
 ];
 
 /// A column's value, as SQLite takes it.
@@ -220,6 +225,7 @@ impl Move {
             Col::Int(i64::from(self.generation)),
             opt_text(self.why.as_deref()),
             Col::Int(i64::from(self.dropped)),
+            Col::Int(i64::from(self.arrived)),
             opt_int(self.deadline()),
         ]
     }
@@ -260,6 +266,7 @@ impl Move {
             generation: int("generation").and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
             why: text("why").map(str::to_string),
             dropped: int("dropped") == Some(1),
+            arrived: int("arrived") == Some(1),
         })
     }
 }
@@ -354,6 +361,7 @@ impl Move {
             generation: 0,
             why: None,
             dropped: false,
+            arrived: false,
         }
     }
 
@@ -438,6 +446,27 @@ impl Move {
     /// Whether its person may still be asked (or the cutoff take it).
     pub fn unasked(&self) -> bool {
         matches!(self.state, MoveState::Listed | MoveState::Open | MoveState::Later | MoveState::Never)
+    }
+
+    /// Whether its move began: a Yes bound its agent, or the cutoff made it
+    /// phase 2.
+    pub fn begun(&self) -> bool {
+        self.agent.is_some() || self.phase == Phase::P2
+    }
+
+    /// Whether its person said Yes: its agent is bound. Once its import
+    /// began it is theirs, whoever a roster names (`reowned`); until then,
+    /// an archive the cutoff made too, whose it is stays the roster's word.
+    pub fn said_yes(&self) -> bool {
+        self.agent.is_some()
+    }
+
+    /// Whether its files reached its person's agent: an import began, and
+    /// may have ended, been held, or been tried again from a new stage
+    /// (`arrived`). Until then a Yes can be given back whole
+    /// (`restart_old`), so a roster naming someone else is followed.
+    pub fn imported(&self) -> bool {
+        self.arrived
     }
 
     /// A good import whose old agent waits, stopped, for staff's word to
@@ -556,6 +585,7 @@ impl Move {
             routines: 1,
             opened: false,
             generation: self.generation + 1,
+            arrived: true,
             ..self.clone()
         };
         let stage = to.stage().expect("an import is of an attempt");
@@ -612,16 +642,92 @@ pub fn withdrawn(m: &Move, now: i64) -> Option<Step> {
 }
 
 /// Listed again (by `workos_id`'s roster row) after a roster withdrew it:
-/// offered again. One staff withdrew stays withdrawn, no longer dropped,
-/// and one withdrawn ahead of any roster takes its person from it.
+/// offered again, to the person that row names. One staff withdrew stays
+/// withdrawn, no longer dropped, and is that person's too, for `include`
+/// to offer it to, unless its move began (`Move::begun`: its person's).
 pub fn relisted(m: &Move, workos_id: &str, bound: bool, now: i64) -> Option<Step> {
     let to = match (m.state, m.by_staff) {
         (MoveState::Withdrawn, false) => m.moved(if bound { MoveState::Open } else { MoveState::Listed }, now),
         (MoveState::Withdrawn, true) if m.dropped => m.clone(),
         _ => return None,
     };
-    let workos_id = if m.rostered() { m.workos_id.clone() } else { workos_id.to_string() };
+    let workos_id = if m.rostered() && m.begun() { m.workos_id.clone() } else { workos_id.to_string() };
     Some(Step { to: Move { workos_id, dropped: false, ..to }, effects: vec![] })
+}
+
+/// Named by a roster under another key (`workos_id`'s row): whose an old
+/// agent is stays the roster's word until its files reach someone's agent
+/// (a box's IT correct an address in their list). Unasked, it is theirs
+/// now, open when they are known here (`bound`), listed otherwise, its
+/// last person's Not now or Never gone with it. A Yes whose files reached
+/// no agent yet follows the row too, as staff's `restart_old` would: the
+/// old agent given back, the row's person asked. An archive the cutoff
+/// made, no Yes yet, is theirs too, archived still: nothing of it is
+/// anyone's yet. One staff withdrew stays withdrawn, theirs, for `include`
+/// to offer it to; one the roster withdrew is `relisted`'s. Once an import
+/// began it is its person's: the key is taken only when it is theirs too
+/// (`theirs`: the person it names is the one who said Yes, as when IT move
+/// them to a new address), and anyone else's leaves it as it was (`kept`,
+/// which the roster's answer tells).
+pub fn reowned(m: &Move, workos_id: &str, bound: bool, theirs: bool, now: i64) -> Option<Step> {
+    if !m.rostered() || m.workos_id == workos_id {
+        return None;
+    }
+    assert!(!workos_id.is_empty(), "a roster's row names its person");
+    let state = if bound { MoveState::Open } else { MoveState::Listed };
+    let to = match m.state {
+        _ if m.said_yes() && theirs => m.clone(),
+        _ if m.said_yes() && !m.imported() => {
+            let back = restart_old(m, now).ok()??;
+            return Some(Step { to: Move { workos_id: workos_id.to_string(), ..back.to.moved(state, now) }, effects: back.effects });
+        }
+        _ if m.said_yes() => return None,
+        _ if m.unasked() => m.moved(state, now),
+        MoveState::Withdrawn if m.by_staff && !m.dropped => m.clone(),
+        MoveState::Withdrawn => return None,
+        _ if m.phase == Phase::P2 => m.clone(),
+        _ => return None,
+    };
+    Some(Step { to: Move { workos_id: workos_id.to_string(), ..to }, effects: vec![] })
+}
+
+/// Whether a roster's row leaves `m` as it was, with its person and not
+/// the one the row names: its person said Yes, and the row names someone
+/// else (`theirs` false: another person, or no one known here yet), by a
+/// new key its import began before (`reowned`), or by one that passed to
+/// someone else since. It stays theirs until staff offer it again
+/// (`restart_old`).
+pub fn kept(m: &Move, theirs: bool) -> bool {
+    m.said_yes() && !theirs
+}
+
+/// An email's row, its holder changed (a box: IT gave the address to
+/// someone new): its last holder's Not now or Never is theirs, not the
+/// new holder's, who is asked afresh, open. Any other state stays.
+pub fn passed(m: &Move, now: i64) -> Option<Step> {
+    matches!(m.state, MoveState::Later | MoveState::Never).then(|| Step { to: m.moved(MoveState::Open, now), effects: vec![] })
+}
+
+/// The key a deployment that binds people by email (its config's
+/// `migrations.binds_by`, `email`: a box, whose sign-in door's WorkOS ids
+/// no one outside it can know) keeps a roster's person under, and finds a
+/// signed-in person by: `mail_` and 32 hex digits of a hash of the email
+/// as the registry keeps it (trimmed, lower case). A hash, so it is of
+/// the old ids' alphabet (a path segment as it is), and staff's list of
+/// moves names no one's email. `None`: no email (an `@` inside it).
+pub fn email_key(email: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let email = email.trim().to_ascii_lowercase();
+    let at = email.find('@')?;
+    if at == 0 || at + 1 == email.len() || email.len() > TEXT_MAX_BYTES {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(b"fragment-migrations/email\0");
+    h.update(email.as_bytes());
+    let key = format!("mail_{}", hex::encode(&h.finalize()[..16]));
+    assert!(fragment_proto::migrations::valid_old(&key), "an email's key is of the old ids' alphabet");
+    Some(key)
 }
 
 // ---- its person's answers
@@ -1016,22 +1122,28 @@ pub fn retry_into(m: &Move, bound_elsewhere: bool, now: i64) -> Outcome {
     Ok(step)
 }
 
-/// The old agent started again and offered again: a person who changed
-/// their mind after Yes, or a move staff give up on (a good import's too,
-/// until staff retire it). Never once its retirement began.
-pub fn restart_old(m: &Move, now: i64) -> Outcome {
-    let restartable = match m.state {
+/// Whether staff may start its old agent again and offer it again
+/// (`restart_old`): a phase 1 move until its retirement began. An
+/// archive's (phase 2) has no old agent left to start.
+pub fn restartable(m: &Move) -> bool {
+    match m.state {
         MoveState::Asked | MoveState::Staging | MoveState::Importing => m.phase == Phase::P1,
         MoveState::Retiring => m.phase == Phase::P1 && m.awaits_retire(),
         MoveState::Held => m.phase == Phase::P1 && matches!(m.held_from, Some(MoveState::Asked | MoveState::Staging | MoveState::Importing)),
         _ => false,
-    };
-    if !restartable {
+    }
+}
+
+/// The old agent started again and offered again: a person who changed
+/// their mind after Yes, or a move staff give up on (a good import's too,
+/// until staff retire it). Never once its retirement began.
+pub fn restart_old(m: &Move, now: i64) -> Outcome {
+    if !restartable(m) {
         return Err(Refused::NotNow(m.state));
     }
     let mut effects = vec![];
     let from = m.clone().swept(&mut effects);
-    let to = Move { agent: None, command: Some(Act::Restart), seq: 0, progress_ms: None, routine_ms: None, routines: 0, opened: false, ..from.moved(MoveState::Open, now) };
+    let to = Move { agent: None, command: Some(Act::Restart), seq: 0, progress_ms: None, routine_ms: None, routines: 0, opened: false, arrived: false, ..from.moved(MoveState::Open, now) };
     Ok(Some(Step { to, effects }))
 }
 
@@ -1077,7 +1189,7 @@ pub fn include(m: &Move, bound: bool, now: i64) -> Outcome {
     if m.state != MoveState::Withdrawn || !m.by_staff {
         return Ok(None);
     }
-    if m.agent.is_some() || m.phase == Phase::P2 {
+    if m.begun() {
         return Err(Refused::Begun);
     }
     if !m.rostered() {
@@ -1705,8 +1817,209 @@ mod tests {
         assert_eq!(withdrawn(&dropped, T0 + 5), None, "replay");
         let back = relisted(&dropped, "user_9", false, T0 + 6).expect("listed again").to;
         assert_eq!((back.state, back.by_staff, back.dropped, back.workos_id.as_str()), (MoveState::Withdrawn, true, false, "user_9"));
-        // a roster never changes whose it is once it named them
-        assert_eq!(relisted(&dropped, "user_other", false, T0 + 6).expect("listed again").to.workos_id, "user_9");
+        // listed again under another person: theirs, still withdrawn
+        let other = relisted(&dropped, "user_other", false, T0 + 6).expect("listed again").to;
+        assert_eq!((other.state, other.by_staff, other.workos_id.as_str()), (MoveState::Withdrawn, true, "user_other"));
+        assert_eq!(reowned(&dropped, "user_other", true, false, T0 + 6), None, "dropped: relisted's");
+    }
+
+    /// Goal: staff's withdrawal keeps an offer from everyone, but not whose
+    /// it is: a roster that names it under another person while it waits
+    /// makes it theirs, so taking the withdrawal back offers it to them,
+    /// never to the person the roster no longer names. Replay: the same
+    /// roster row again changes nothing. Invalid: one whose move began stays
+    /// its person's, under any roster.
+    #[test]
+    fn staffs_withdrawn_offer_follows_its_roster_row() {
+        let w = to(withdraw(&open_move(), WHY, T0));
+        let theirs = reowned(&w, "user_new", false, false, T0 + 1).expect("theirs now").to;
+        assert_eq!((theirs.state, theirs.by_staff, theirs.why.as_deref(), theirs.workos_id.as_str(), theirs.since_ms), (MoveState::Withdrawn, true, Some(WHY), "user_new", w.since_ms), "withdrawn still");
+        assert_eq!(reowned(&theirs, "user_new", false, false, T0 + 2), None, "replay");
+        assert_eq!(bind(&theirs, T0 + 2), None, "still offered to no one");
+        let back = to(include(&theirs, true, T0 + 3));
+        assert_eq!((back.state, back.workos_id.as_str()), (MoveState::Open, "user_new"), "offered to whom the roster names last");
+        // begun (a Yes, then held), withdrawn by staff: its person's
+        let asked = to(yes(&open_move(), AGENT, T0));
+        let held = tick(&restarted(&asked), T0 + STOP_MS).expect("the mover down").to;
+        let begun = to(withdraw(&held, WHY, T0 + STOP_MS));
+        assert!(begun.begun());
+        assert_eq!(reowned(&begun, "user_new", true, false, T0 + STOP_MS + 1), None);
+        let dropped = withdrawn(&begun, T0 + STOP_MS + 1).expect("dropped").to;
+        assert_eq!(relisted(&dropped, "user_new", true, T0 + STOP_MS + 2).expect("listed again").to.workos_id, begun.workos_id);
+    }
+
+    /// Goal: whose an old agent is stays the roster's word until its files
+    /// reach its person's agent (a box's IT corrects an address in its
+    /// list). Valid: one listed, open, later or never under one person,
+    /// named under another, is theirs, open if they are known here, else
+    /// listed, asked afresh; one a roster withdrew, listed again under
+    /// another, is theirs. Replay: the same row again changes nothing.
+    /// Invalid: importing, done, or withdrawn by staff, it stays whose it
+    /// was (a Yes not yet importing: `a_list_moves_what_no_one_has_yet`).
+    #[test]
+    fn an_unasked_offer_follows_its_roster_row() {
+        let open = open_move();
+        assert!(!open.workos_id.is_empty() && open.workos_id != "user_new");
+        let theirs = reowned(&open, "user_new", true, false, T0 + 1).expect("theirs now").to;
+        assert_eq!((theirs.state, theirs.workos_id.as_str(), theirs.since_ms), (MoveState::Open, "user_new", T0 + 1));
+        assert_eq!(reowned(&theirs, "user_new", true, false, T0 + 2), None, "replay");
+        assert_eq!(reowned(&open, "user_new", false, false, T0 + 1).expect("not known here").to.state, MoveState::Listed);
+        for unasked in [to(later(&open, T0)), to(never(&open, T0))] {
+            let moved = reowned(&unasked, "user_new", true, false, T0 + 1).expect("theirs now").to;
+            assert_eq!((moved.state, moved.workos_id.as_str()), (MoveState::Open, "user_new"), "the last person's answer goes with it");
+            assert_eq!(moved.deadline(), None, "nothing asks again on the last person's clock");
+        }
+        let importing = to(yes(&open, AGENT, T0)).importing(AGENT.into(), T0, T0).to;
+        assert_eq!(reowned(&importing, "user_new", true, false, T0 + 1), None, "its import began: its person's");
+        assert_eq!(reowned(&Move::unlisted("prj_9", T0), "user_new", true, false, T0), None, "no person yet: the roster's listing fills it in");
+        // the roster's own withdrawal, listed again under another person
+        let w = withdrawn(&open, T0 + 1).expect("withdrawn").to;
+        let back = relisted(&w, "user_new", true, T0 + 2).expect("listed again").to;
+        assert_eq!((back.state, back.workos_id.as_str()), (MoveState::Open, "user_new"));
+        assert_eq!(reowned(&w, "user_new", true, false, T0 + 2), None, "withdrawn: relisted's");
+    }
+
+    /// Goal: a box's IT keep whose each agent is, in their list, and the
+    /// move follows it wherever nothing of it is in anyone's agent yet.
+    /// Valid: a Yes whose person the list now names by a new address of
+    /// theirs takes that address, as it was otherwise; a Yes the list gives
+    /// to someone else before its import began is theirs, its old agent
+    /// given back as restart-old would; an archive the cutoff made, no Yes
+    /// yet, is whoever the list names now, archived still. Invalid: once
+    /// its import began, a Yes the list gives to someone else, or to no one
+    /// known here, stays its person's, kept, and only staff's restart-old
+    /// offers it to the one the list names (then it is unasked: theirs at
+    /// the next roster). Replay: the same row again changes nothing.
+    #[test]
+    fn a_list_moves_what_no_one_has_yet() {
+        let asked = to(yes(&open_move(), AGENT, T0));
+        // their own new address
+        let renamed = reowned(&asked, "mail_new", true, true, T0 + 1).expect("their new address").to;
+        assert_eq!(renamed, Move { workos_id: "mail_new".into(), ..asked.clone() }, "the address alone: its state, clock and agent as they were");
+        assert_eq!(reowned(&renamed, "mail_new", true, true, T0 + 2), None, "replay");
+        assert!(!kept(&renamed, true));
+        // someone else's, or no one's yet, before its files reached its
+        // agent: it follows the list, its Yes given back as staff's
+        // restart_old would
+        let staging = Move { state: MoveState::Staging, ..asked.clone() };
+        let held = staging.held(HeldReason::StageFailed, T0);
+        for begun in [&asked, &staging, &held] {
+            assert!(!begun.imported() && kept(begun, false), "{:?}", begun.state);
+            for (bound, state) in [(true, MoveState::Open), (false, MoveState::Listed)] {
+                let back = to(restart_old(begun, T0 + 1));
+                let s = reowned(begun, "mail_other", bound, false, T0 + 1).expect("the list's address");
+                assert_eq!(s.to, Move { workos_id: "mail_other".into(), ..back.moved(state, T0 + 1) }, "{:?}", begun.state);
+                assert_eq!((s.to.agent.clone(), s.to.command), (None, Some(Act::Restart)), "the old agent given back");
+                assert!(!kept(&s.to, false), "nothing kept: it is the row's");
+                assert_eq!(reowned(&s.to, "mail_other", bound, false, T0 + 2), None, "replay");
+            }
+        }
+        // once its import began, it stays its person's, and the roster is
+        // told: a held import tried again, or a good one waiting for its
+        // retire, stages again (asked), its files in its agent all the same
+        let importing = asked.importing(AGENT.into(), T0 + 1, T0 + 1).to;
+        let waits = Move { state: MoveState::Retiring, command: None, ..importing.clone() };
+        let moved = Move { state: MoveState::Moved, command: None, ..importing.clone() };
+        let restaged = to(retry(&importing.held(HeldReason::ImportFailed, T0 + 2), T0 + 3));
+        let redone = to(retry(&waits, T0 + 3));
+        assert_eq!((restaged.state, redone.state), (MoveState::Asked, MoveState::Asked), "tried again from a new stage");
+        assert!(!asked.imported() && !Move { state: MoveState::Importing, ..asked.clone() }.imported(), "its state alone never says its files arrived");
+        for imported in [importing.clone(), waits, moved, importing.held(HeldReason::ImportFailed, T0), restaged.clone(), Move { state: MoveState::Staging, ..restaged }, redone] {
+            assert!(imported.imported(), "{:?}", imported.state);
+            for bound in [true, false] {
+                assert_eq!(reowned(&imported, "mail_other", bound, false, T0 + 1), None, "{:?}: theirs", imported.state);
+            }
+            assert!(kept(&imported, false), "{:?}: the roster is told it stays theirs", imported.state);
+        }
+        assert!(!kept(&open_move(), false), "nothing is kept that no one said Yes to");
+        // staff offer an imported one again: unasked, it follows the list
+        let again = to(restart_old(&importing, T0 + 2));
+        assert!(!again.said_yes() && !again.imported() && !kept(&again, false), "its Yes given back, and what arrived with it");
+        let theirs = reowned(&again, "mail_other", true, false, T0 + 3).expect("theirs now").to;
+        assert_eq!((theirs.state, theirs.workos_id.as_str()), (MoveState::Open, "mail_other"));
+        // an archive no one said Yes to: whoever the list names now
+        let cut = T0 + DAY_MS;
+        let archiving = cutoff(&Move::listed("o", "mail_nobody", false, T0), cut, cut).expect("archiving").to;
+        let archived = Move { state: MoveState::Archived, staged_ms: Some(cut), expires_ms: Some(cut + ARCHIVE_KEEP_MS), ..archiving.clone() };
+        for a in [archiving, archived] {
+            let moved = reowned(&a, "mail_new", false, false, cut + 1).expect("the list's address").to;
+            assert_eq!(moved, Move { workos_id: "mail_new".into(), ..a.clone() }, "{:?}: the address alone", a.state);
+            assert_eq!(reowned(&moved, "mail_new", true, false, cut + 2), None, "replay");
+            assert!(!kept(&moved, false));
+        }
+        // its Yes made it theirs
+        let late = Move { state: MoveState::Importing, agent: Some(AGENT.into()), arrived: true, ..cutoff(&Move::listed("o", "mail_a", true, T0), cut, cut).unwrap().to };
+        assert_eq!(reowned(&late, "mail_new", true, false, cut + 1), None);
+        assert!(kept(&late, false));
+    }
+
+    /// Goal: step 8 marks each move whose files reached its Yes's agent
+    /// before it (`arrived`): an import begun, ended or held, and one tried
+    /// again from a new stage (an agent, and an import so far). Not one
+    /// whose Yes is not importing yet, nor one staff restarted (no agent),
+    /// nor an unasked one. Read back as the cell reads it: `imported`.
+    #[test]
+    fn step_8_marks_what_arrived_before_it() {
+        use crate::migrate::{self, host::Lite, Db, MIGRATIONS};
+        let db = Lite::new();
+        let seven = migrate::Class { steps: &MIGRATIONS.steps[..7], ..MIGRATIONS };
+        assert!(db.transaction(|db| migrate::migrate(db, &seven, 0)).is_ok());
+        let rows = [
+            ("importing", "importing", "NULL", "'a'", 1, true),
+            ("held_import", "held", "'importing'", "'a'", 1, true),
+            ("retiring", "retiring", "NULL", "'a'", 1, true),
+            ("moved", "moved", "NULL", "'a'", 1, true),
+            ("retried", "asked", "NULL", "'a'", 1, true),
+            ("retried_staging", "staging", "NULL", "'a'", 1, true),
+            ("retried_held", "held", "'staging'", "'a'", 1, true),
+            ("asked", "asked", "NULL", "'a'", 0, false),
+            ("held_stage", "held", "'staging'", "'a'", 0, false),
+            ("restarted", "open", "NULL", "NULL", 1, false),
+            ("listed", "listed", "NULL", "NULL", 0, false),
+        ];
+        for (old, state, held_from, agent, generation, _) in rows {
+            db.harness(&format!("INSERT INTO moves (old, workos_id, state, held_from, phase, attempt, agent, seq, since_ms, routines, opened, by_staff, offer, generation) VALUES ('{old}', 'mail_x', '{state}', {held_from}, 'p1', 1, {agent}, 0, 0, 0, 0, 0, '{{}}', {generation})"));
+        }
+        assert!(db.transaction(|db| migrate::migrate(db, &MIGRATIONS, 0)).is_ok());
+        for (old, .., arrived) in rows {
+            let m = Move::read(&db.rows(&format!("SELECT * FROM moves WHERE old = '{old}'")).expect("moves read")[0]).expect("a move");
+            assert_eq!(m.imported(), arrived, "{old}");
+        }
+        assert!(matches!(db.transaction(|db| migrate::migrate(db, &MIGRATIONS, 0)), Ok(migrate::Ran::Current { .. })), "replay: nothing runs again");
+    }
+
+    /// Goal: an email's new holder is asked afresh: its last holder's Not
+    /// now or Never opens, nothing else moves. Replay: open, nothing.
+    #[test]
+    fn an_emails_new_holder_is_asked_afresh() {
+        let open = open_move();
+        for answered in [to(later(&open, T0)), to(never(&open, T0))] {
+            let theirs = passed(&answered, T0 + 1).expect("asked afresh").to;
+            assert_eq!((theirs.state, theirs.since_ms, theirs.deadline(), theirs.workos_id.as_str()), (MoveState::Open, T0 + 1, None, open.workos_id.as_str()));
+            assert_eq!(passed(&theirs, T0 + 2), None, "replay");
+        }
+        let asked = to(yes(&open, AGENT, T0));
+        let w = to(withdraw(&open, WHY, T0));
+        for stays in [Move::listed("prj_1", "user_1", false, T0), asked, w] {
+            assert_eq!(passed(&stays, T0 + 1), None, "{:?}", stays.state);
+        }
+    }
+
+    /// Goal: a box's people are found by their email, as the registry keeps
+    /// it: the same key however it is written, another for another email,
+    /// of the old ids' alphabet, never naming the email; no `@` inside, no
+    /// key. Replay: the same key each time.
+    #[test]
+    fn an_email_has_one_key() {
+        let key = email_key("Ann@Example.com").expect("an email");
+        assert_eq!(email_key(" ann@example.com\n").as_deref(), Some(key.as_str()), "as the registry keeps it");
+        assert_eq!(email_key("ann@example.com").as_deref(), Some(key.as_str()), "replay");
+        assert_ne!(email_key("bob@example.com"), Some(key.clone()));
+        assert!(key.starts_with("mail_") && key.len() == 37 && fragment_proto::migrations::valid_old(&key) && !key.contains("ann"), "{key}");
+        for none in ["", "ann", "@example.com", "ann@", "  @ "] {
+            assert_eq!(email_key(none), None, "{none:?}");
+        }
+        assert_eq!(email_key(&format!("{}@example.com", "a".repeat(TEXT_MAX_BYTES))), None, "past a roster's text");
     }
 
     /// `include` takes back staff's withdrawal alone: offered again (open

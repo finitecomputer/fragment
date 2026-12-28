@@ -44,27 +44,38 @@ we have not scheduled, and a move still under way carry no date.
 
 ## A move's chat is a meta row
 
-- **Shortcut:** two per-move hints are kept in the Migrations object's
+- **Shortcut:** three per-move facts are kept in the Migrations object's
   `meta` rather than columns of `moves`: the chat a move's Yes named for
-  its import (FIN-702, `chat:<old>`, cell/src/migrations.rs `chat_key`)
-  and whether staff's retry began from a finished upgrade waiting for
-  `retire` (FIN-1136, `repair:<old>`, `repair_key`). A Yes writes
-  `chat:<old>` and clears `repair:<old>`; staff's `retry` on a waiting
+  its import (FIN-702, `chat:<old>`, cell/src/migrations.rs `chat_key`),
+  whether staff's retry began from a finished upgrade waiting for
+  `retire` (FIN-1136, `repair:<old>`, `repair_key`), and the person who
+  said Yes to it (FIN-957, `yes:<old>`, `yes_key`), so a box's move stays
+  theirs whoever its email's row names later. A Yes writes `chat:<old>`
+  and `yes:<old>` and clears `repair:<old>`; staff's `retry` on a waiting
   `retiring` move sets `repair:<old>`; leaving the import/held cycle or
-  forgetting the move clears it; `routine` reads both.
+  forgetting the move clears it, and a move whose agent is let go (a
+  restart) clears `chat:<old>` and `yes:<old>`; `routine` reads the first
+  two, and whose a move is (`Parts::whose`) the third.
 - **Why:** a Migrations step would have the object refuse the release
   before, and production keeps its rollback (docs/MODEL.md, "Schemas").
   A release before `chat:<old>` ignores it (its routines name no chat and
   its `/move` opens the agent's own chat); the release before `repair:<old>`
   already reads `chat:<old>` and ignores `repair:<old>` (its routines send
-  the plain import sentence while preserving chat routing).
+  the plain import sentence while preserving chat routing). The release
+  before `yes:<old>` ignores it, and reads whose a move is from its key's
+  person, as it did; a Yes it took has no `yes:<old>`, so a box refuses
+  to pass its email to someone new (`bind`) until it ends.
 - **Risk:** a move forgotten under the release before (a rollback) leaves
-  its row behind: `chat:<old>` clears on the next Yes, and `repair:<old>`
-  clears on Yes or any exit out of `asked`/`staging`/`importing`/`held`.
+  its row behind: `chat:<old>` and `yes:<old>` are written again on the
+  next Yes, and `repair:<old>` clears on Yes or any exit out of
+  `asked`/`staging`/`importing`/`held`. A restart under the release
+  before leaves `yes:<old>`, which is read only while a Yes binds an
+  agent, and is written again by the next.
 - **Delete when:** the next Migrations step that makes its release
   forward only lands, and by 2027-03-31 with a step of its own if none
-  has. That step adds `moves.chat` and `moves.repair`, copies each meta
-  row into them and deletes them, and `chat_key` / `repair_key` go.
+  has. That step adds `moves.chat`, `moves.repair` and `moves.yes_by`,
+  copies each meta row into them and deletes them, and `chat_key`,
+  `repair_key` and `yes_key` go.
 - **Retire by:** 2027-03-31.
 
 ## Two install lines name a CLI release by hand
@@ -1393,15 +1404,20 @@ we have not scheduled, and a move still under way carry no date.
   purpose, and the egress's hold on a stage read (`HEARD`, FIN-868).
   finite-mono carries `finite-mover`, `finite-mover-host`,
   their keys, its database role, Core's `moved` column and two CLI
-  subcommands.
+  subcommands. For self-hosted boxes: the box config's `migrations`,
+  binding by email (`FRAGMENT_MIGRATIONS_BINDS_BY`, `email_key`), the
+  move's celld e2e rung, docs/self-host/move-agents.md, and finite-mono's
+  box mover (`finite-mover box`).
 - **Risk:** Wasm while it lives; one more global object asked by
   `GET /api/notices` (with F4); the mover's key can upload a stage for
   an old agent it was told to stage, into a consenting person's new
   agent. It holds no bucket credential and reads no stage.
 - **Delete when:** every roster agent is `moved`, `withdrawn` or
-  `expired`, phase 2's 90 days have passed, and no move is `held`. Then,
-  in order:
-  1. Turn the mover off; remove `migrations` from the config.
+  `expired`, phase 2's 90 days have passed, and no move is `held`, on
+  finite.chat and on every self-hosted box that moved agents (every
+  box's moves ended). Then, in order:
+  1. Turn the mover off; remove `migrations` from the config, and from
+     each box's config (the box config then refuses it again).
   2. Delete the class with a `deleted_classes` tag (xtask learns to
      retire a class's steps from `schema.lock`).
   3. Retire its wire facts in `wire.retired`.
@@ -1415,8 +1431,8 @@ we have not scheduled, and a move still under way carry no date.
      Vault's `receipts` table (a step that drops it) with `vault/handoff`.
   8. Delete the `STAGE` bucket (Paul).
   9. Remove the SPECIAL-CASE-INVENTORY row and this entry.
-  10. In finite-mono: the mover, the host reader, the database role and
-      the ssh account.
+  10. In finite-mono: the mover and the box mover, the host reader, the
+      database role and the ssh account.
 
   What stays: `fragment home`, the `import-agent-home` skill and its
   `hermes` layout, must-answer notices, the comp's `until`, the vault,

@@ -366,7 +366,9 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         cli_version: release.manifest.cli.clone(),
         operators: Some(operators.join(",")),
         allowed_emails: None,
-        migrations: None,
+        // the move from the old platform, when the config turns it on: its
+        // roster names people by the email the door signs them in with
+        migrations: config.migrations.as_ref().map(|m| devstack::Migrations { mover: m.mover.clone(), cutoff_ms: m.cutoff_ms, by_email: true }),
         signins_pending_max: None,
         cli_begins_per_ip_minute: None,
         test_secret: None,
@@ -1185,7 +1187,7 @@ mod tests {
         fleet.secrets = devstack::Secrets::Vars;
         fleet.configure(None, &state.node()).unwrap();
         let vars = fs::read_to_string(state.node().join(".dev.vars")).unwrap();
-        for absent in ["FRAGMENT_EGRESS_LOCAL", "FRAGMENT_AI_URL", "FRAGMENT_MAIL_URL", "STRIPE", "FRAGMENT_TEST_SECRET", "FRAGMENT_PROVIDERS", "s3cret"] {
+        for absent in ["FRAGMENT_EGRESS_LOCAL", "FRAGMENT_AI_URL", "FRAGMENT_MAIL_URL", "STRIPE", "FRAGMENT_TEST_SECRET", "FRAGMENT_PROVIDERS", "FRAGMENT_MIGRATIONS", "s3cret"] {
             assert!(!vars.contains(absent), "{absent} in {vars}");
         }
         for present in ["CODESTORAGE_API_URL=http://127.0.0.1:8792", "CODESTORAGE_ORG=fragment-box", "FRAGMENT_PLATFORM_URL=https://chat.example.net", "FRAGMENT_HOST_SUFFIX=apps.example.net", "WORKOS_API_URL=https://door.example.net", "FRAGMENT_DEPLOY_ID=r1", "FRAGMENT_CLI_VERSION=0.15.26", "FRAGMENT_COMPUTER_IMAGE=hermes", "FRAGMENT_POLL_INTERVAL_S=300", "FRAGMENT_PRICES=list"] {
@@ -1217,6 +1219,16 @@ mod tests {
         assert_eq!(again.fleet.host_secret, secrets[0]);
         assert_eq!(again.fleet.workos.as_ref().unwrap().api_key, secrets[3]);
         assert!(again.fleet.operators.unwrap().starts_with("npub1"));
+        // the move, once its config turns it on: the box mover's key, and
+        // its roster's people bound by the email the door signs them in with
+        let mover = fragment_core::npub::encode(&"ab".repeat(32));
+        let mut moving = config;
+        moving.migrations = Some(crate::config::Migrations { mover: mover.clone(), cutoff_ms: None });
+        let mut fleet = plan(&moving, &release, &state).unwrap().fleet;
+        fleet.secrets = devstack::Secrets::Vars;
+        fleet.configure(None, &state.node()).unwrap();
+        let vars = fs::read_to_string(state.node().join(".dev.vars")).unwrap();
+        assert!(vars.contains(&format!("FRAGMENT_MIGRATIONS_MOVER={mover}")) && vars.contains("FRAGMENT_MIGRATIONS_BINDS_BY=email") && !vars.contains("FRAGMENT_MIGRATIONS_CUTOFF_MS"), "{vars}");
         fs::remove_dir_all(&root).unwrap();
     }
 

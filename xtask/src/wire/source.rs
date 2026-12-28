@@ -112,11 +112,12 @@ pub const HAND_WRITTEN: [(&str, &str); 11] = [
 /// values the lock lets pass for their readers read past one they do not
 /// know, and where each reader does: a claim of the clients, not of serde,
 /// so each is listed. A new one fails generation until it is.
-pub const OPEN: [(&str, &str); 8] = [
+pub const OPEN: [(&str, &str); 9] = [
     ("Author", "read as `Other` (`#[serde(other)]`, a lock fact); the bridge reads it as text, and only `code` takes a word away"),
     ("CommandKind", "left in the mailbox by the mover, done by no one, until the move's deadline holds it (docs/migrations.md)"),
     ("ErrorCode", "read by its HTTP status (the CLI's `Resp::refusal`)"),
     ("FragmentKind", "read as `Other` (`#[serde(other)]`, a lock fact)"),
+    ("HeldReason", "shown as it is written (`fragment operator moves`); the box mover reads a roster's row it can't read as one it can't say (crates/box/src/mover.rs `Platform::push_roster`)"),
     ("LiveOut", "skipped (the CLI's `channel --follow`, cell/client.mjs, the iOS app)"),
     ("ListWatchFrame", "ignored (the shell's list, the iOS app)"),
     ("MoveState", "taken as a state the reader does not act on (the mover)"),

@@ -1081,6 +1081,48 @@
         "type": "object",
         "x-fragment-direction": "in"
       },
+      "HeldReason": {
+        "description": "Why a move is held for staff.\n\nOpen (`x-fragment-open`, docs/wire): a reader shows a reason it does\nnot know as it is written.",
+        "oneOf": [
+          {
+            "const": "mover_down",
+            "description": "The mover never said it stopped the old agent.",
+            "type": "string"
+          },
+          {
+            "const": "stage_failed",
+            "description": "Staging failed, or stalled, `ATTEMPTS_MAX` times.",
+            "type": "string"
+          },
+          {
+            "const": "not_opened",
+            "description": "The new agent never opened its stage.",
+            "type": "string"
+          },
+          {
+            "const": "import_failed",
+            "description": "The new agent said its import failed.",
+            "type": "string"
+          },
+          {
+            "const": "import_timed_out",
+            "description": "The new agent never said it was done.",
+            "type": "string"
+          },
+          {
+            "const": "retire_timed_out",
+            "description": "The mover never said it retired the old agent (each failure is\nasked again until this).",
+            "type": "string"
+          },
+          {
+            "const": "archive_failed",
+            "description": "Phase 2's stage or retirement failed.",
+            "type": "string"
+          }
+        ],
+        "x-fragment-direction": "out",
+        "x-fragment-open": true
+      },
       "IdentityKind": {
         "description": "What an identity is (docs/cloudflare-v1.md, R15). A fragment's own key\nstays the fragment's and is not registered. An agent has a designated\nowner, a person.",
         "enum": [
@@ -3772,7 +3814,7 @@
             "type": "integer"
           },
           "people": {
-            "description": "At most `ROSTER_PEOPLE_MAX`, each WorkOS id once.",
+            "description": "At most `ROSTER_PEOPLE_MAX`, each person once (by their WorkOS id,\nor their email where the deployment binds by email).",
             "items": {
               "$ref": "#/components/schemas/RosterPerson"
             },
@@ -3850,7 +3892,7 @@
         "x-fragment-direction": "in"
       },
       "RosterPerson": {
-        "description": "A person on the roster: their WorkOS user (the one both platforms sign\nthem in as) and their live old agents.",
+        "description": "A person on the roster: their WorkOS user (the one both platforms sign\nthem in as), or on a deployment that binds by email (a self-hosted\nbox), the email they sign in with there; and their live old agents.",
         "properties": {
           "agents": {
             "description": "At most `ROSTER_AGENTS_MAX`, each old id once in the roster.",
@@ -3860,10 +3902,11 @@
             "type": "array"
           },
           "email": {
-            "description": "Their email on the old platform: where phase 2's mail goes.",
+            "description": "Their email: where phase 2's mail goes, and on a deployment that\nbinds by email, who they are (the email they sign in with there).",
             "type": "string"
           },
           "workos_id": {
+            "description": "Their WorkOS user's id; empty, and not read, where the deployment\nbinds by email.",
             "type": "string"
           }
         },
@@ -3875,8 +3918,46 @@
         "type": "object",
         "x-fragment-direction": "in"
       },
+      "RosterRow": {
+        "description": "One old agent a roster named, as its move is after the push: its state,\nwhy it is held, and whether the person the roster names is not the\nmove's (`kept`): a move stays with the person who said Yes to it, so a\nroster naming someone else, or an email passed to someone else since,\nleaves it theirs until staff (on a box, its IT) offer it again\n(`restart-old`).",
+        "properties": {
+          "kept": {
+            "default": false,
+            "description": "Its person said Yes, and the roster's row names someone else now.",
+            "type": "boolean"
+          },
+          "old": {
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HeldReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "restartable": {
+            "default": false,
+            "description": "Staff may start its old agent again and offer it again\n(`restart-old` takes it). A kept one that may not (an archive's\nimport, a retirement begun) stays with the person who said Yes.",
+            "type": "boolean"
+          },
+          "state": {
+            "$ref": "#/components/schemas/MoveState"
+          }
+        },
+        "required": [
+          "old",
+          "state"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
       "RosterTaken": {
-        "description": "The roster's answer: the rows it offered at once (new rows of a person\nbound here already: a person is bound when they open the move), the\nrows it withdrew, and whether it was the last snapshot again (then\nnothing changed).",
+        "description": "The roster's answer: the rows it offered at once (new rows of a person\nbound here already: a person is bound when they open the move), the\nrows it withdrew, and whether it was the last snapshot again (then\nnothing changed); and where each of its rows' moves is now, read at\nevery push, a replay's too, so a mover can tell whoever keeps its list\n(a box's IT) what their list came to.",
         "properties": {
           "bound": {
             "format": "uint32",
@@ -3885,6 +3966,14 @@
           },
           "replay": {
             "type": "boolean"
+          },
+          "rows": {
+            "default": [],
+            "description": "Each old agent the roster names, in its order.",
+            "items": {
+              "$ref": "#/components/schemas/RosterRow"
+            },
+            "type": "array"
           },
           "withdrawn": {
             "format": "uint32",
