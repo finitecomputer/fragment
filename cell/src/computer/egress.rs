@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use fragment_core::catalog::{self, Kind};
+use fragment_core::ledger::payer::{self as paying, Cause, Spender};
 use fragment_core::ledger::uses::{self, Used};
 use fragment_core::price::Usage;
 use fragment_core::swap::{self, Placeholder, Plan};
@@ -729,6 +730,12 @@ pub(crate) async fn egress_vendor(mut req: Request, env: &Env, ctx: &Context) ->
     send_swapped(swapped, cfg, env, ctx, None).await
 }
 
+/// Who pays for an operator key's call (fragment_core::ledger::payer): the
+/// agent's owner, in no fragment.
+fn key_bill(owner: &str, identity: &str) -> paying::Bill {
+    paying::payer(&Cause::Call { by: Spender::Agent { id: identity, owner, other: None }, within: None })
+}
+
 /// A swap, planned from its request's parts as they came: the credentials
 /// resolved for its placeholders (`answered`, a Vault's `vault_rows` and
 /// what it `filled`), whose ledger its keys' calls go on (`payer`: agent
@@ -813,8 +820,8 @@ async fn send_swapped(swapped: Swapped, cfg: &'static Config, env: &Env, ctx: &C
     let out = Request::new_with_init(&target, &init)?;
     // the operator's keys among them, and the gate asked for them last
     let keys: Vec<&Placeholder> = plan.wanted.iter().filter(|p| cfg.providers.named(&p.provider, p.connection).is_some_and(|row| row.kind == Kind::Operator)).collect();
-    if let (Some((_, owner, _)), Some(first)) = (&payer, keys.first()) {
-        crate::pipe::gate(env, owner, None, ctx).await.map_err(|e| CellError::new(e.code, format!("{}'s call is not made: {}", first.provider, e.message)))?;
+    if let (Some((_, owner, identity)), Some(first)) = (&payer, keys.first()) {
+        crate::pipe::gate(env, &key_bill(owner, identity), ctx).await.map_err(|e| CellError::new(e.code, format!("{}'s call is not made: {}", first.provider, e.message)))?;
     }
     // a key whose row has calls an hour counts this call as it goes, beside
     // it (`Computer::called`): no wait added, the vendor's being the longer
@@ -916,7 +923,7 @@ async fn send_swapped(swapped: Swapped, cfg: &'static Config, env: &Env, ctx: &C
                     uses::Use { provider: p.provider.clone(), micros }
                 })
                 .collect();
-            let bill = |usage| (crate::pipe::Bill { payer: owner.clone(), reference: format!("key:{}:{}", computer.as_deref().unwrap_or("platform"), js::random_hex::<12>()), agent: Some(identity.clone()), fragment: None, computer: computer.clone() }, Some(usage));
+            let bill = |usage| (crate::pipe::Bill::of(key_bill(&owner, &identity), format!("key:{}:{}", computer.as_deref().unwrap_or("platform"), js::random_hex::<12>()), computer.clone()), Some(usage));
             crate::pipe::settle(&env, used.into_iter().filter_map(|(_, usage)| usage.map(bill)).collect()).await;
             if uses.is_empty() {
                 return;

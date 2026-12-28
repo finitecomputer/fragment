@@ -4,10 +4,10 @@
 //!
 //! One ledger per payer: a person, or an org (`org`: credit it bought or
 //! was given, a budget, and none of a person's plan, seat, overdraft,
-//! agents or computer). The caller decides who pays (an agent's model
-//! and compute bill the agent's owner; a fragment's hosting bills the
-//! fragment's owner) and sends each row to that payer's ledger, which
-//! keys on nothing else. Money is integer micro-dollars, months are UTC,
+//! agents or computer). One rule decides who pays (`payer`: an agent's
+//! model and compute bill the agent's owner; a fragment's hosting and own
+//! work bill the fragment's owner), and the cell sends each row to that
+//! payer's ledger, which keys on nothing else. Money is integer micro-dollars, months are UTC,
 //! and time is an argument, never read here: the ledger is a pure state
 //! machine that the cell's Ledger Durable Object runs and the tests
 //! simulate.
@@ -65,6 +65,7 @@ use crate::price::{self, dollars, PriceBook, PriceError, Priced, Usage, UsageFau
 
 pub mod gate;
 pub mod org;
+pub mod payer;
 pub mod quote;
 pub mod said;
 pub mod uses;

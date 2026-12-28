@@ -50,7 +50,8 @@ routes are docs/api.md, Ledger; seats and Stripe are docs/billing.md.
   ledger (`CAP_DEFAULT` until the owner sets one), counting every charge
   in that fragment, the owner's own agents' included. At it, the
   fragment is closed to AI steps and agent turns by anyone but its owner
-  and the owner's agents. A call that started under it is charged past
+  and the owner's agents acting for no one else (a mandate's asker is
+  someone else: FIN-720). A call that started under it is charged past
   it. A cap never stops writes or wakes.
 - **Zero** (decision 27): at a balance of zero or less, agents stop: no
   turns, wakes or AI steps. **Read-only**: at minus the overdraft
@@ -80,9 +81,12 @@ who passes it.
 
 ## Who pays
 
-The caller decides who pays a row and sends it to that payer's ledger
-(decision 36). Each source keeps its rows in an outbox and sends them on
-the ledger queue under a batch id of its own until the ledger has them.
+One rule decides who pays and whose cap holds the spend
+(`fragment_core::ledger::payer`, from its cause: a paid call, a
+fragment's own work, its hosting, a computer), and each source sends its
+rows to that payer's ledger (decision 36). Each source keeps its rows in
+an outbox and sends them on the ledger queue under a batch id of its own
+until the ledger has them.
 
 | What | Usage | Reference | Payer |
 |---|---|---|---|
@@ -379,10 +383,12 @@ of credit may overspend by what starts within the minute, and one who
 topped up waits up to a minute.
 
 - An agent's paid call (its chat, vision, decision, transcription and
-  embeddings, a search's embeddings, and an operator key's call through
-  its computer's swap) asks `agent_turn` of its payer, beside it.
-- A job's AI step asks `ai_step` of the fragment's owner, capped when
-  the run's principal is neither the owner nor an agent of theirs.
+  embeddings, a person's or an agent's search question, and an operator
+  key's call through its computer's swap) asks `agent_turn` of its payer,
+  beside it.
+- A job's AI step, an icon's making, a search write's embeddings and an
+  app's own search question ask `ai_step` of the fragment's owner, capped
+  unless the owner's own hand starts it (`payer`).
 - A fragment's write asks `write` of its owner (402 past the overdraft).
 
 A paid credit pack becomes `GrantCredit {id: "pack:<Checkout's id>", by:

@@ -35,7 +35,7 @@ use crate::Suite;
 const MODEL: &str = fragment_core::embed::MODEL_DEFAULT;
 
 /// How many texts the embeddings model was asked for since `from`.
-fn embedded(s: &Suite, from: usize) -> usize {
+pub(super) fn embedded(s: &Suite, from: usize) -> usize {
     s.ai.calls()[from..].iter().filter(|c| c.model == MODEL).map(|c| c.body["text"].as_array().map_or(0, Vec::len)).sum()
 }
 
@@ -55,11 +55,11 @@ fn timed_parts(r: &crate::api::Reply) -> Option<Vec<&'static str>> {
     Some(parts)
 }
 
-fn upsert(source: &str, revision: &str, sections: Value) -> Value {
+pub(super) fn upsert(source: &str, revision: &str, sections: Value) -> Value {
     json!({ "source": source, "revision": revision, "title": "Trip planning", "fields": { "kind": "chat" }, "sections": sections })
 }
 
-fn turns() -> Value {
+pub(super) fn turns() -> Value {
     json!([
         { "id": "t0", "text": "Person: the harbour lantern audit moved to the north annex\nAgent: noted", "at": "2026-10-29T10:00:00.000Z", "location": { "from": 0, "to": 1 } },
         { "id": "t1", "text": "Person: taxes are due in april\nAgent: I will remind you", "location": { "from": 2, "to": 3 } },

@@ -23,7 +23,6 @@
 //! stay: they are the app's. Its agents, chats and skills never move
 //! (`org_may_own`): an org's app never installs as one (plane.rs).
 
-use fragment_core::ledger::Spend;
 use fragment_core::owner::{self, Owner};
 use fragment_proto::owner::MoveTo;
 use fragment_proto::{ErrorCode, Role};
@@ -289,8 +288,10 @@ pub(crate) async fn org_apps(env: &Env, by: crate::registry::calls::By) -> CellR
 /// a money refusal (402) in plain words, any other (a guest's, a fault)
 /// as the ledger said it.
 pub(crate) async fn new_owner_takes(env: &Env, to: &Owner) -> CellResult<()> {
-    let pays = serde_json::to_string(&MaySpend { spend: Spend::Create, fragment: None, by_owner: true }).expect("a gate's question serializes");
-    let Err(e) = ledger::asked(env, &to.name(), <MaySpend as ledger::Route>::PATH, pays).await else { return Ok(()) };
+    // its hosting from now on, which its new owner pays (fragment_core::ledger::payer)
+    let bill = fragment_core::ledger::payer::payer(&fragment_core::ledger::payer::Cause::Making { owner: &to.name() });
+    let pays = serde_json::to_string(&MaySpend::of(&bill)).expect("a gate's question serializes");
+    let Err(e) = ledger::asked(env, &bill.payer, <MaySpend as ledger::Route>::PATH, pays).await else { return Ok(()) };
     // the ledger's own words are ours, in the log; a person reads why,
     // which waiting will not change
     console_log!("{}", json!({ "event": "owner.move-unpaid", "to": to.name(), "code": e.code, "ledger": e.message }));
