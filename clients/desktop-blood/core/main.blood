@@ -154,12 +154,18 @@ priv fn main_with(args: Vec<str>) -> u8
         begin(client(args)?)?
         return 0u8
     }
+    if verb == "create" {
+        let c = client(args)?
+        let made = stranger.flow.make(c, need_flag(args, "--label")?, need_flag(args, "--template")?)?
+        out(made)?
+        return 0u8
+    }
     if verb == "run" {
         let summary = run(client(args)?, args)?
         out(summary)?
         return 0u8
     }
-    say("usage: stranger keygen KEY | gaps --wire W | begin --host H --key KEY --wire W | run --host H --key KEY --wire W --name N --text T")
+    say("usage: stranger keygen KEY | gaps --wire W | begin --host H --key KEY --wire W | create --host H --key KEY --wire W --label L --template T | run --host H --key KEY --wire W --name N --text T")
     2u8
 }
 

@@ -89,6 +89,9 @@ pub fn stranger(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("the client's packages are fetched as its lock pins them", fetched.ok(), &fetched);
     let tested = bounded(blood_in(&["--frozen", "test"]), &dir, "test", BUILD_LIMIT)?;
     s.ok("its own tests pass: BIP-340's vectors, a NIP-98 event, the wire's lookups", tested.ok(), &tested);
+    // the window (app/) draws what the core answers: it must keep up with it
+    let checked = bounded(blood_in(&["--frozen", "check"]), &dir, "check", BUILD_LIMIT)?;
+    s.ok("its desktop window checks against its core", checked.ok(), &checked);
     let built = bounded(blood_in(&["--frozen", "build", "stranger.main", "-o", &bin.to_string_lossy()]), &dir, "build", BUILD_LIMIT)?;
     s.ok("it builds with the pinned Blood", built.ok() && bin.is_file(), &built);
     if !bin.is_file() {

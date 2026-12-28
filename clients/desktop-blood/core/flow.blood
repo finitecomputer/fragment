@@ -82,10 +82,11 @@ pub fn discover(c: stranger.api.Client) -> Vec<Row> needs { http.Client, std.sys
     rows
 }
 
-/// Publish: a new fragment from a template; answers its name.
-pub fn create(c: stranger.api.Client, name: str, template: str) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
-    let body = "{\"name\":"
-    body.push(quote(name))
+priv fn created(c: stranger.api.Client, key: str, value: str, template: str) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let body = "{"
+    body.push(quote(key))
+    body.push(":")
+    body.push(quote(value))
     body.push(",\"template\":")
     body.push(quote(template))
     body.push("}")
@@ -93,6 +94,16 @@ pub fn create(c: stranger.api.Client, name: str, template: str) -> str needs { h
     let got = text(made, "name")
     if got.is_empty() { fail stranger.failed("fragments.create: its answer names no fragment") }
     got
+}
+
+/// Publish: a new fragment named `name` from a template; answers its name.
+pub fn create(c: stranger.api.Client, name: str, template: str) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    created(c, "name", name, template)?
+}
+
+/// Publish: a new fragment the platform names from `label`; answers the name it gave.
+pub fn make(c: stranger.api.Client, label: str, template: str) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    created(c, "label", label, template)?
 }
 
 /// Describe: the caller's role, the operations and the channels of `name`.

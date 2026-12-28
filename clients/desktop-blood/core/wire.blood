@@ -39,6 +39,7 @@ pub fn needs() -> Vec<Need> {
         need("fragments.list", "answer", "fragments.[].role", "discover: the signer's role on it"),
         need("fragments.list", "answer", "fragments.[].kind", "discover: what it is"),
         need("fragments.create", "body", "name", "publish: the new fragment's name"),
+        need("fragments.create", "body", "label", "publish: a label the platform names it from"),
         need("fragments.create", "body", "template", "publish: the template it starts from"),
         need("fragments.create", "answer", "name", "publish: the name it was given"),
         need("fragments.status", "answer", "role", "describe: the caller's role"),
