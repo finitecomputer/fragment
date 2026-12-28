@@ -23,8 +23,7 @@
 //! keeps each row in the fragment's own storage, beside what it bought,
 //! until its ledger has it.
 
-use fragment_core::ledger::{Meter, MeterBatch, MeterRow, Spend};
-use fragment_core::permit;
+use fragment_core::ledger::{payer, Meter, MeterBatch, MeterRow, Spend};
 use fragment_core::price::Usage;
 use futures_util::StreamExt;
 use serde_json::json;
@@ -34,7 +33,7 @@ use crate::error::CellResult;
 use crate::js;
 use crate::ledger::{self, FragmentOpen, MaySpend};
 use crate::meter::QUEUE_BINDING;
-use crate::models::{Background, InFragment};
+use crate::models::Background;
 
 /// One paid call's charge, made after its answer: who pays, under which
 /// reference, as which agent, counted in which of the payer's fragments,
@@ -48,20 +47,24 @@ pub struct Bill {
     pub computer: Option<String>,
 }
 
-/// Asks the gate whether `payer` may make an agent's paid call, beside it:
-/// whose cap applies is the payer's own fragment's, on its ledger, or
-/// another owner's, asked of theirs, unless the spender is that owner's
-/// (decision 26). The two are asked side by side (`gate::asked_together`),
-/// the payer's refusal said first. Its answer is the payer's own fragment
-/// the call is in, which the call's bill names.
-pub async fn gate(env: &Env, payer: &str, fragment: Option<&InFragment<'_>>, after: &dyn Background) -> CellResult<Option<String>> {
-    let own = fragment.filter(|f| permit::owner_is(payer, f.owner));
-    let capped = own.filter(|f| !f.by_owner).map(|f| f.name.to_string());
-    let may = MaySpend { spend: Spend::AgentTurn, by_owner: capped.is_none(), fragment: capped };
-    let open = fragment.filter(|f| !permit::owner_is(payer, f.owner) && !f.by_owner).map(|f| (f.owner, FragmentOpen { fragment: f.name.to_string() }));
+impl Bill {
+    /// The charge of a call the payer rule billed (fragment_core::ledger::payer).
+    pub fn of(bill: payer::Bill, reference: String, computer: Option<String>) -> Bill {
+        Bill { payer: bill.payer, reference, agent: bill.agent, fragment: bill.fragment, computer }
+    }
+}
+
+/// Asks the gate, beside the call, whether `bill`'s payer may make an
+/// agent's paid call, and the cap that holds it if one does (`payer::Cap`,
+/// decision 26): the payer's own fragment's, on its ledger, or another
+/// owner's, asked of theirs. The two are asked side by side
+/// (`gate::asked_together`), the payer's refusal said first.
+pub async fn gate(env: &Env, bill: &payer::Bill, after: &dyn Background) -> CellResult<()> {
+    let may = MaySpend::of(Spend::AgentTurn, bill);
+    let open = bill.open().map(|(owner, fragment)| (owner, FragmentOpen { fragment: fragment.to_string() }));
     let theirs = open.as_ref().map(|(owner, open)| ledger::may_beside(env, owner, open, after));
-    fragment_core::ledger::gate::asked_together(ledger::may_beside(env, payer, &may, after), theirs).await?;
-    Ok(own.map(|f| f.name.to_string()))
+    fragment_core::ledger::gate::asked_together(ledger::may_beside(env, &bill.payer, &may, after), theirs).await?;
+    Ok(())
 }
 
 /// Charges each bill its call's usage, after the call answered, never in

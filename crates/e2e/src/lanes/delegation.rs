@@ -188,6 +188,9 @@ pub fn delegation(s: &mut Suite, api: &Api) -> Result<()> {
 /// an altered mandate, another agent carrying Juniper's, one beside `for`,
 /// and one where `for` is not honored are refused; with Ben's, Juniper
 /// reaches nothing of Ana's he cannot, makes no fragment, and never leaves.
+/// Where levers and fakes are, at a $0 cap on the shared app, Juniper's
+/// search questions on Ana's mandate pass it, and on Ben's the next is
+/// refused (402): Ana pays, and only her own hand passes her cap.
 fn mandates(s: &mut Suite, api: &Api) -> Result<()> {
     let (ana, ben) = (api.person()?, api.person()?);
     let (ana_id, ben_id) = (api.identity(&ana)?, api.identity(&ben)?);
@@ -295,6 +298,43 @@ fn mandates(s: &mut Suite, api: &Api) -> Result<()> {
             && bens_again.body["result"] == bens_run.body["result"],
         format!("{anas_run} {bens_run} {bens_again}"),
     );
+    // a search question for someone else meets the fragment's cap, as the
+    // agent's model calls and writes there do (fragment_core::ledger::payer):
+    // its owner pays, and only their own hand passes the cap
+    if s.meets(crate::Need::Levers) && s.meets(crate::Need::Fakes) {
+        let w = api.signed(&ana, "POST", &format!("/api/f/{shared}/search/upsert"), Some(&super::search::upsert("sessions/a.json", "r1", super::search::turns())))?;
+        anyhow::ensure!(w.status == 200, "a source in Ana's shared app: {w}");
+        let cap = |id: &str, micros: Option<u64>| -> Result<()> {
+            let r = api.signed(&ana, "PUT", &format!("/api/f/{shared}/cap"), Some(&json!({ "id": id, "micros": micros })))?;
+            anyhow::ensure!(r.status == 200, "Ana's shared app's cap: {r}");
+            Ok(())
+        };
+        cap("m0", Some(0))?;
+        // its answer, and how many texts it embedded
+        let question = |mandate: &str| -> Result<(Reply, usize)> {
+            let calls = s.ai.calls().len();
+            let r = carrying(&juniper, mandate, "POST", &format!("/api/f/{shared}/search"), Some(json!({ "q": "harbour lantern audit" })))?;
+            Ok((r, super::search::embedded(s, calls)))
+        };
+        super::ledger::forget_gate(api, &ana_id)?;
+        let (own, own_again) = (question(&anas)?, question(&anas)?);
+        super::ledger::forget_gate(api, &ana_id)?;
+        let first = question(&bens)?;
+        let heard = super::ledger::gate_hears(s, api, &ana_id, "refused");
+        let next = question(&bens)?;
+        cap("m1", None)?;
+        let by_meaning = |(r, embedded): &(Reply, usize)| r.status == 200 && r.body["semantic"] == "on" && *embedded == 1;
+        s.ok(
+            "Ana's shared app at a $0 cap: Juniper's search questions on Ana's mandate are her own hand's and pass it, each answered by meaning",
+            by_meaning(&own) && by_meaning(&own_again),
+            format!("{} {}", own.0, own_again.0),
+        );
+        s.ok(
+            "on Ben's mandate, Juniper's question meets the cap Ana pays under: the first goes on, the refusal heard beside it refuses the next, 402, nothing embedded",
+            by_meaning(&first) && (heard || !s.one_isolate()) && next.0.status == 402 && next.0.message().contains("cap this month") && next.1 == 0,
+            json!({ "first": first.0.status, "heard": heard, "next": next.0.body, "embedded": next.1 }),
+        );
+    }
     let unreached = whoami(&juniper, &bens, "w5")?;
     let made = carrying(&juniper, &bens, "POST", "/api/fragments", Some(json!({ "name": s.named(api, &ben, "made")?, "template": "blank" })))?;
     let left = carrying(&juniper, &bens, "DELETE", &format!("/api/f/{shared}/members/me"), None)?;

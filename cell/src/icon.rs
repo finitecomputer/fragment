@@ -19,10 +19,11 @@
 
 use base64::Engine;
 use fragment_core::icon::{self, Flaw, Refusal};
+use fragment_core::ledger::payer::{payer, Cause, Within};
 use fragment_core::ledger::Spend;
 use fragment_core::price::Usage;
-use fragment_core::{blob, decide, face, permit, phone};
-use fragment_proto::{ErrorCode, FragmentKind, IdentityKind, Role};
+use fragment_core::{blob, decide, face, phone};
+use fragment_proto::{ErrorCode, FragmentKind, Role};
 use fragment_templates::File;
 use serde_json::{json, Value};
 use worker::*;
@@ -42,16 +43,6 @@ fn refused(r: Refusal) -> CellError {
         Refusal::Hint | Refusal::NotAnImage | Refusal::Agent => ErrorCode::InvalidRequest,
     };
     CellError::new(code, r.message())
-}
-
-/// Whether the caller spends here as the fragment's owner: they, or an
-/// agent of theirs asked by no one else (FIN-720). Anyone else's making is
-/// held to the fragment's cap, as a job's AI step is (ai.rs `paying`;
-/// docs/ledger.md, Caps).
-fn spends_as_owner(caller: &Caller, owner: &str) -> bool {
-    let theirs = caller.signed.as_ref().is_none_or(|s| s.other_asker().is_none());
-    let is_owner = |who: Option<&str>| who.is_some_and(|w| permit::owner_is(w, owner));
-    theirs && (is_owner(caller.principal()) || (caller.kind() == Some(IdentityKind::Agent) && is_owner(caller.owner())))
 }
 
 /// A making's or an upload's own name in its meter rows: when it started
@@ -157,11 +148,12 @@ impl FragmentCell {
         let hint = icon::hint(&body).map_err(refused)?;
         self.icon_taker()?;
         let owner = self.must(MetaKey::Owner)?;
-        // asked as a job's AI step is: a guest's fragment makes none, nor
-        // one at its cap for anyone but its owner and their agents
-        let by_owner = spends_as_owner(caller, &owner);
-        let fragment = if by_owner { None } else { Some(self.name()?) };
-        crate::ledger::may(&self.env, &owner, &MaySpend { spend: Spend::AiStep, fragment, by_owner }).await?;
+        // the fragment's own work, asked as a job's AI step is
+        // (fragment_core::ledger::payer): a guest's fragment makes none,
+        // nor one at its cap for anyone but its owner and their agents
+        // asked by no one else (FIN-720)
+        let bill = payer(&Cause::Work { by: crate::routed::hand(caller.signed.as_ref())?, within: Within { fragment: &self.name()?, owner: &owner } });
+        crate::ledger::may(&self.env, &bill.payer, &MaySpend::of(Spend::AiStep, &bill)).await?;
         // admitted against the hour's starts as they are once the ledger
         // has answered: read, counted and kept with no wait between, so
         // makings asked at once each count the others'

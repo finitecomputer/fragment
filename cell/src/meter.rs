@@ -39,6 +39,7 @@
 //! fragment asks through the gate (ledger.rs `may`): its isolate asks the
 //! owner's ledger at most once a minute, rather than on every write.
 
+use fragment_core::ledger::payer::{payer, Bill, Cause};
 use fragment_core::ledger::{Meter, MeterBatch, MeterRow, Refused, Spend};
 use fragment_core::price::{StorageClass, Usage};
 use fragment_proto::ledger::{PutCap, SetFragmentCap, Why};
@@ -328,7 +329,7 @@ impl FragmentCell {
         let rows: Vec<Row> = self.typed("SELECT row FROM meter_rows WHERE batch = ? ORDER BY ref", vec![SqlStorageValue::Integer(batch.id)])?;
         let rows: Vec<MeterRow> = rows.iter().map(|r| crate::json_text(&r.row)).collect::<Result<_, _>>().map_err(|e| CellError::host(format!("a meter row: {e}")))?;
         assert!(!rows.is_empty() && rows.len() <= BATCH_ROWS as usize, "a batch holds 1 to BATCH_ROWS rows");
-        let message = MeterBatch { payer: self.must(MetaKey::Owner)?, source: self.name()?, seq: batch.id, meter: Meter { batch: format!("frag:{key}:{}", batch.id), rows } };
+        let message = MeterBatch { payer: self.hosting()?.payer, source: self.name()?, seq: batch.id, meter: Meter { batch: format!("frag:{key}:{}", batch.id), rows } };
         let body = serde_json::to_value(&message).expect("a batch serializes");
         match js::queue_send(self.env.as_ref(), QUEUE_BINDING, &[body]).await {
             Ok(()) => self.exec("UPDATE meter_batches SET sent_at = ? WHERE id = ?", vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(batch.id)]),
@@ -446,6 +447,12 @@ impl FragmentCell {
         }
     }
 
+    /// Who pays for the fragment's hosting, and for the rows its outbox
+    /// keeps (fragment_core::ledger::payer): its owner.
+    pub(crate) fn hosting(&self) -> CellResult<Bill> {
+        Ok(payer(&Cause::Hosting { owner: &self.must(MetaKey::Owner)? }))
+    }
+
     /// Why the owner's fragments are read-only, when they are: the gate's
     /// answer to `may_spend(write)` (ledger.rs `may`: what this isolate
     /// heard within the minute, or the owner's ledger now). A ledger that
@@ -453,8 +460,8 @@ impl FragmentCell {
     /// costs cents at most. Any other refusal is none too: a guest's
     /// fragments are billed nothing and take writes.
     pub(crate) async fn read_only(&self) -> CellResult<Option<Why>> {
-        let owner = self.must(MetaKey::Owner)?;
-        match ledger::may(&self.env, &owner, &MaySpend { spend: Spend::Write, fragment: None, by_owner: true }).await {
+        let bill = self.hosting()?;
+        match ledger::may(&self.env, &bill.payer, &MaySpend::of(Spend::Write, &bill)).await {
             Err(e) => match e.refused {
                 Some(Refused::ReadOnly { why }) => Ok(Some(why)),
                 _ => Ok(None),
