@@ -48,11 +48,16 @@ pub fn shown(decl: &ListedDecl, body: &Value) -> Option<Shown> {
 }
 
 /// What a record is about, the key its poster's records on `channel` are
-/// kept by, one each: its body's `ref` (a string, cut as a listed value
-/// is), else its channel.
+/// kept by, one each: its body's `ref` (a string; one longer than a listed
+/// value is kept by its SHA-256, so two never share a key by a prefix),
+/// else its channel.
 pub fn about(channel: &str, body: &Value) -> String {
     match body.get("ref").and_then(Value::as_str) {
-        Some(r) if !r.is_empty() => cut(r),
+        Some(r) if r.chars().count() > limits::LISTED_VALUE_MAX_CHARS => {
+            use sha2::{Digest, Sha256};
+            format!("sha256:{}", hex::encode(Sha256::digest(r.as_bytes())))
+        }
+        Some(r) if !r.is_empty() => r.to_string(),
         _ => channel.to_string(),
     }
 }
@@ -252,8 +257,13 @@ mod tests {
         for none in [json!({ "kind": "turn.asked" }), json!({ "ref": "" }), json!({ "ref": 7 }), json!({ "ref": null }), json!("x")] {
             assert_eq!(about("work", &none), "work", "{none} is about its channel");
         }
-        let long = "r".repeat(limits::LISTED_VALUE_MAX_CHARS + 9);
-        assert_eq!(about("asks", &json!({ "ref": long })).chars().count(), limits::LISTED_VALUE_MAX_CHARS, "cut as a listed value is");
+        let long = "r".repeat(limits::LISTED_VALUE_MAX_CHARS);
+        assert_eq!(about("asks", &json!({ "ref": long })), long, "a ref as long as a listed value is itself");
+        let (one, two) = (format!("{long}1"), format!("{long}2"));
+        let (a, b) = (about("asks", &json!({ "ref": one })), about("asks", &json!({ "ref": two })));
+        assert!(a.starts_with("sha256:") && a.chars().count() <= limits::LISTED_VALUE_MAX_CHARS, "a longer one is kept by its digest: {a}");
+        assert_ne!(a, b, "two refs sharing a listed value's prefix are two things");
+        assert_eq!(a, about("asks", &json!({ "ref": one })), "and the same ref is the same thing");
         assert_eq!(asks(&json!({ "asks": "npub1bob" })).as_deref(), Some("npub1bob"));
         assert_eq!(asks(&json!({ "asks": 3 })), None);
     }

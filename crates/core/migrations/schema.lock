@@ -31,7 +31,7 @@ step Fragment 24 channel_joins a05d34138dab4744
 step Fragment 25 chat_departures 537328bcdf3ef061
 step Fragment 26 chat_subject 8aac9bf3a0f4f7be
 step Fragment 27 meter_batch_payer 88102f2c6549d30b
-step Fragment 28 listed_refs 4716e7bba637b0f4
+step Fragment 28 listed_refs 3ff1894c4e5740f4
 step Registry 1 baseline fd5a79e5c834a15d
 step Registry 2 connection_signins e9d1f862c2e3e4ed
 step Registry 3 trial_hold_attempts 07e123e05a049abe
@@ -138,7 +138,6 @@ Fragment table index_outbox: CREATE TABLE index_outbox ( principal TEXT PRIMARY 
 Fragment table invites: CREATE TABLE invites ( email TEXT PRIMARY KEY, role TEXT NOT NULL, expires_at INTEGER NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL)
 Fragment table joined_outbox: CREATE TABLE joined_outbox ( principal TEXT PRIMARY KEY, owner TEXT NOT NULL, added_at INTEGER NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL)
 Fragment table lent_once: CREATE TABLE lent_once ( ask TEXT PRIMARY KEY, agent TEXT NOT NULL, asker TEXT NOT NULL, what TEXT NOT NULL, after INTEGER NOT NULL, request INTEGER)
-Fragment table listed: CREATE TABLE listed ( channel TEXT NOT NULL, principal TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, fields TEXT NOT NULL, last INTEGER NOT NULL, PRIMARY KEY (channel, principal))
 Fragment table listed_refs: CREATE TABLE listed_refs ( channel TEXT NOT NULL, principal TEXT NOT NULL, about TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, fields TEXT NOT NULL, asks TEXT, last INTEGER NOT NULL, PRIMARY KEY (channel, principal, about))
 Fragment table making: CREATE TABLE making (key TEXT PRIMARY KEY, run INTEGER NOT NULL, attempt INTEGER NOT NULL, at INTEGER NOT NULL)
 Fragment table members: CREATE TABLE members ( principal TEXT PRIMARY KEY, role TEXT NOT NULL, added_by TEXT NOT NULL, added_at INTEGER NOT NULL, kind TEXT, owner TEXT, lend INTEGER)

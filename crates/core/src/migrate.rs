@@ -758,9 +758,11 @@ mod tests {
     }
 
     /// Goal: step 28 keeps listed records by what each is about, starting
-    /// from step 2's, each about its channel with whom it asks, and leaves
-    /// step 2's table for a release before it (cell/src/listed.rs). Method:
-    /// a fragment one step short with two members' records, migrated.
+    /// from step 2's: each about its record's `ref` (else its channel: none,
+    /// one longer than a listed value, or a record the channel no longer
+    /// keeps), with whom it asks, and step 2's table goes (cell/src/listed.rs).
+    /// Method: a fragment one step short with four members' records, three
+    /// of them still in the channel, migrated, then restarted.
     #[test]
     fn listed_records_are_kept_by_what_each_is_about_from_step_28() {
         let at = FRAGMENT.steps.iter().position(|s| s.name == "listed_refs").expect("the step") + 1;
@@ -768,21 +770,29 @@ mod tests {
         let fragment = Lite::new();
         let before = with(&FRAGMENT.steps[..at - 1]);
         assert_eq!(migrated(&fragment, &before, 1), Ok(Ran::Made { version: at as u32 - 1 }));
+        let long = "r".repeat(129);
         fragment
-            .exec(
-                "INSERT INTO listed (channel, principal, seq, at, kind, fields, last) VALUES
-                 ('work', 'npub1a', 3, 9, 'turn.asked', '{\"asks\":\"npub1p\"}', 3), ('work', 'npub1b', 4, 10, 'turn.start', '{}', 4)",
-            )
-            .expect("two members' records");
+            .exec(&format!(
+                "INSERT INTO records (channel, seq, at, principal, kind, body) VALUES
+                 ('work', 3, 9, 'npub1a', 'turn.asked', '{{\"kind\":\"turn.asked\",\"asks\":\"npub1p\"}}'),
+                 ('asks', 5, 11, 'npub1c', 'waiting', '{{\"kind\":\"waiting\",\"ref\":\"7\",\"asks\":\"npub1p\"}}'),
+                 ('asks', 6, 12, 'npub1d', 'waiting', '{{\"kind\":\"waiting\",\"ref\":\"{long}\"}}');
+                 INSERT INTO listed (channel, principal, seq, at, kind, fields, last) VALUES
+                 ('work', 'npub1a', 3, 9, 'turn.asked', '{{\"asks\":\"npub1p\"}}', 3), ('work', 'npub1b', 4, 10, 'turn.start', '{{}}', 4),
+                 ('asks', 'npub1c', 5, 11, 'waiting', '{{}}', 5), ('asks', 'npub1d', 6, 12, 'waiting', '{{}}', 6)"
+            ))
+            .expect("four members' records, one no longer in its channel");
         let to = with(&FRAGMENT.steps[..at]);
         assert_eq!(migrated(&fragment, &to, 2), Ok(Ran::Migrated { from: at as u32 - 1, version: at as u32 }));
-        assert_eq!(fragment.count("SELECT COUNT(*) FROM listed_refs WHERE about = channel"), 2, "each about its channel");
-        assert_eq!(fragment.count("SELECT COUNT(*) FROM listed_refs WHERE principal = 'npub1a' AND asks = 'npub1p' AND seq = 3 AND last = 3"), 1, "whom it asks, from its fields");
+        assert_eq!(fragment.count("SELECT COUNT(*) FROM listed_refs"), 4, "every one kept");
+        assert_eq!(fragment.count("SELECT COUNT(*) FROM listed_refs WHERE about = channel AND principal IN ('npub1a', 'npub1b', 'npub1d')"), 3, "no ref, a record gone, or a long ref: about its channel");
+        assert_eq!(fragment.count("SELECT COUNT(*) FROM listed_refs WHERE principal = 'npub1c' AND about = '7' AND asks = 'npub1p' AND seq = 5 AND last = 5"), 1, "a wait about its ref, asking whom its record asks");
+        assert_eq!(fragment.count("SELECT COUNT(*) FROM listed_refs WHERE principal = 'npub1a' AND asks = 'npub1p' AND seq = 3"), 1, "whom it asks");
         assert_eq!(fragment.count("SELECT COUNT(*) FROM listed_refs WHERE principal = 'npub1b' AND asks IS NULL"), 1, "one that asks no one");
-        assert_eq!(fragment.count("SELECT COUNT(*) FROM listed"), 2, "step 2's table stays for a release before this one");
-        fragment.exec("INSERT INTO listed_refs (channel, principal, about, seq, at, kind, fields, asks, last) VALUES ('asks', 'npub1a', '7', 5, 11, 'waiting', '{}', 'npub1p', 5), ('asks', 'npub1a', '8', 6, 12, 'waiting', '{}', 'npub1p', 6)").expect("two waits about two things, one poster");
+        assert_eq!(fragment.count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'listed'"), 0, "step 2's table is gone");
+        fragment.exec("INSERT INTO listed_refs (channel, principal, about, seq, at, kind, fields, asks, last) VALUES ('asks', 'npub1c', '8', 7, 13, 'waiting', '{}', 'npub1p', 7)").expect("a second wait about another thing, one poster");
         assert_eq!(migrated(&fragment, &to, 3), Ok(Ran::Current { version: at as u32 }), "a restart runs nothing");
-        assert_eq!(fragment.count("SELECT COUNT(*) FROM listed_refs"), 4);
+        assert_eq!(fragment.count("SELECT COUNT(*) FROM listed_refs"), 5);
     }
 
     /// Goal: scheduled records are step 3 of the Fragment's

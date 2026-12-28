@@ -126,9 +126,18 @@
     // `t` done by whom its ask asks: their answer to its wait (Done), as
     // their own post, which the app's `done` takes, by the wait's place the
     // app kept; till it knows it (a moment after the ask), by `toggle`.
+    // Done on what asks you answers its wait, named by its place: the one
+    // the app kept, else (the app not told yet) its newest in the channel.
+    // With neither, it is ticked as anyone ticks it.
     async function finish(t, ask) {
-      if (!Number.isInteger(ask.seq)) return fragment.call("toggle", { id: t.id });
-      await fragment.post("asks", { kind: "done", answers: { channel: "asks", seq: ask.seq }, ref: String(t.id) }, { id: `wait:asks:${ask.seq}` });
+      let seq = ask.seq;
+      if (!Number.isInteger(seq)) {
+        const { records } = await fragment.read("asks", { before: Number.MAX_SAFE_INTEGER, limit: 100 });
+        const wait = records.filter((r) => r.kind === "waiting" && r.principal === ask.by && r.body?.ref === String(t.id) && r.body?.asks === me.principal).pop();
+        seq = wait?.seq;
+      }
+      if (!Number.isInteger(seq)) return fragment.call("toggle", { id: t.id });
+      await fragment.post("asks", { kind: "done", answers: { channel: "asks", seq }, ref: String(t.id) }, { id: `wait:asks:${seq}` });
     }
 
     fragment.live("list", {}, (r) => {

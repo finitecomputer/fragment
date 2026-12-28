@@ -1467,7 +1467,8 @@ what a kind means.
   strings, each cut to `LISTED_VALUE_MAX_CHARS`; its `seq`, which an answer
   to it names; and `read`, the role that reads its channel. Only members'
   records: each member's newest a channel about each thing, a record being
-  about its body's `ref` (a string), else its channel. So a chat's turns,
+  about its body's `ref` (a string; past `LISTED_VALUE_MAX_CHARS`, keyed by
+  its SHA-256), else its channel. So a chat's turns,
   with no `ref`, are each its agent's last word there, and a wait about a
   thing stands beside its poster's others. A channel keeps its
   `LISTED_POSTERS_MAX` latest posters, and `LISTED_REFS_MAX` records a

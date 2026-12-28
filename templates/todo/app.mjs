@@ -149,12 +149,13 @@ export class App extends DurableObject {
   }
 
   // The ask an answer's record names by its `ref`, if it asks the answer's
-  // poster: the one check that matters, since whoever answers could send
-  // any `ref`.
+  // poster and the wait it answers is that ask's (one the app has not
+  // learned the place of yet, any): the one check that matters, since
+  // whoever answers could send any `ref`, or answer a wait taken back.
   #answered(record) {
     const body = record?.body;
-    if (record?.channel !== "asks" || !body?.answers || typeof body.ref !== "string" || !/^\d{1,15}$/.test(body.ref)) return null;
-    return this.ctx.storage.sql.exec("SELECT todo FROM asks WHERE todo = ? AND who = ?", Number(body.ref), record.principal).toArray()[0] ?? null;
+    if (record?.channel !== "asks" || !Number.isInteger(body?.answers?.seq) || typeof body.ref !== "string" || !/^\d{1,15}$/.test(body.ref)) return null;
+    return this.ctx.storage.sql.exec("SELECT todo FROM asks WHERE todo = ? AND who = ? AND (seq IS NULL OR seq = ?)", Number(body.ref), record.principal, body.answers.seq).toArray()[0] ?? null;
   }
 
   #get(id) {

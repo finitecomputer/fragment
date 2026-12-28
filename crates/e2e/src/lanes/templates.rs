@@ -508,7 +508,7 @@ fn todo_asks(s: &mut Suite, api: &Api, owner: &Keys, todo: &str) -> Result<()> {
     let left = s.eventually(std::time::Duration::from_secs(10), || titles() == ["Pack"]);
     s.ok(
         "their Done, their own post naming the place the app kept, marks that todo done through the app's trigger, the app forgets that ask, and its wait alone leaves their row",
-        body["actions"] == json!([{ "label": "Done", "op": "done" }]) && body["ref"] == id.to_string() && done.status == 200 && finished && left,
+        body["actions"] == json!([{ "label": "Done", "op": "done" }]) && body["ref"].as_str() == Some(id.to_string().as_str()) && done.status == 200 && finished && left,
         json!({ "record": body, "answer": done.body, "list": list(), "waits": waits() }),
     );
 

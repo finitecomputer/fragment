@@ -3,9 +3,9 @@
 //! kinds it names on its members' rows in their lists. The fragment keeps
 //! each member's newest about each thing here (`listed_refs`: by its `ref`,
 //! else its channel), and the index outbox carries them with each row
-//! (members.rs `flush_index`), those asking the row's member first. Step 2's
-//! `listed`, one a channel and poster, stays unread for a release before
-//! step 28 (docs/technical-debt-ledger.md, "The old listed table").
+//! (members.rs `flush_index`), those asking the row's member first. Step 28
+//! made it from step 2's `listed`, one a channel and poster, and dropped
+//! that.
 //!
 //! The records are the source of truth and `listed_refs` a copy of those that
 //! came while their kind was listed, written in each record's append's
