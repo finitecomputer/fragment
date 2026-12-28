@@ -1565,7 +1565,7 @@
           "kind": {
             "$ref": "#/components/schemas/FragmentKind",
             "default": "app",
-            "description": "What it is, as its live `fragment.json` last said (an app until it\nhas), and its title, its face's (`PUT /api/f/{name}/face`)."
+            "description": "What it is, as its live `fragment.json` last said (an app until it\nhas)."
           },
           "listed": {
             "default": [],
@@ -1640,6 +1640,7 @@
           },
           "title": {
             "default": null,
+            "description": "Its title, its face's (`PUT /api/f/{name}/face`): the one it was\nmade with (`CreateFragment::title`), else its template's, so two\nmade from one template may share it; `name` tells them apart.",
             "type": [
               "string",
               "null"

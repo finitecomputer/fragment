@@ -725,7 +725,7 @@ export type ListedFragment = {
   dock?: boolean;
   /**
    * What it is, as its live `fragment.json` last said (an app until it
-   * has), and its title, its face's (`PUT /api/f/{name}/face`).
+   * has).
    */
   kind: FragmentKind;
   /**
@@ -786,6 +786,11 @@ export type ListedFragment = {
    * (`None` until it has).
    */
   sharing?: Sharing | null;
+  /**
+   * Its title, its face's (`PUT /api/f/{name}/face`): the one it was
+   * made with (`CreateFragment::title`), else its template's, so two
+   * made from one template may share it; `name` tells them apart.
+   */
   title?: string | null;
   /**
    * A chat's messages the signer's search holds that came after the
