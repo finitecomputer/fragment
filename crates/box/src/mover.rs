@@ -421,7 +421,7 @@ impl SeqClock {
     }
 
     /// The next seq, kept before it is used: now in ms, or one past the last.
-    pub fn next(&mut self) -> io::Result<u64> {
+    pub fn take(&mut self) -> io::Result<u64> {
         if !self.read {
             let last = match std::fs::read_to_string(&self.kept) {
                 Ok(text) => text.trim().parse::<u64>().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("{} holds no seq", self.kept.display())))?,
@@ -557,8 +557,7 @@ impl<'a> BoxMover<'a> {
     pub fn work_mailbox(&self) -> Result<Vec<Worked>, CallError> {
         let mut worked = Vec::new();
         let mut seen = HashSet::new();
-        loop {
-            let Some(command) = self.platform.mailbox()?.into_iter().find(|c| !seen.contains(&c.id)) else { break };
+        while let Some(command) = self.platform.mailbox()?.into_iter().find(|c| !seen.contains(&c.id)) {
             seen.insert(command.id.clone());
             worked.push(self.work(&command)?);
         }
@@ -611,7 +610,7 @@ impl<'a> BoxMover<'a> {
 
     fn report(&self, command: &Command, report: Report) -> Result<Reported, Stop> {
         // the box mover's own disk: tried again, as a call the box didn't answer
-        let seq = self.seq.lock().unwrap().next().map_err(|e| Stop::Down(CallError::Down { call: format!("report {}", command.id), why: format!("its seq ({}): {e}", self.locks.join("seq").display()) }))?;
+        let seq = self.seq.lock().unwrap().take().map_err(|e| Stop::Down(CallError::Down { call: format!("report {}", command.id), why: format!("its seq ({}): {e}", self.locks.join("seq").display()) }))?;
         let reported = self.platform.report(&command.old, &Report { seq, ..report })?;
         if !reported.taken {
             return Err(Stop::Down(CallError::Refused { call: format!("report {}", command.id), status: 200, body: format!("seq {seq} was taken already: is another box mover running with this key?") }));
@@ -969,11 +968,11 @@ mod tests {
         let path = dir.join("seq");
         std::fs::write(&path, (u64::MAX / 2).to_string()).unwrap();
         let mut clock = SeqClock::kept_in(path.clone());
-        let (a, b) = (clock.next().unwrap(), clock.next().unwrap());
+        let (a, b) = (clock.take().unwrap(), clock.take().unwrap());
         assert_eq!((a, b), (u64::MAX / 2 + 1, u64::MAX / 2 + 2), "past the kept one");
-        assert_eq!(SeqClock::kept_in(path.clone()).next().unwrap(), b + 1, "a restart goes on from it");
+        assert_eq!(SeqClock::kept_in(path.clone()).take().unwrap(), b + 1, "a restart goes on from it");
         std::fs::write(&path, "nonsense").unwrap();
-        assert!(SeqClock::kept_in(path).next().is_err(), "a seq it can't read is no seq");
+        assert!(SeqClock::kept_in(path).take().is_err(), "a seq it can't read is no seq");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

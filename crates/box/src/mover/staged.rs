@@ -133,9 +133,9 @@ pub fn survey(zip: &Path) -> Result<Survey, String> {
         brain_folders: brain_folders(names.iter().map(String::as_str)),
         ..Survey::default()
     };
-    for i in 0..archive.len() {
+    for (i, name) in names.iter().enumerate() {
         let entry = archive.by_index_raw(i).map_err(|error| format!("{}: entry {i}: {error}", zip.display()))?;
-        if entry.is_dir() || names[i] == SUMMARY_ENTRY {
+        if entry.is_dir() || name == SUMMARY_ENTRY {
             continue;
         }
         survey.files += 1;
