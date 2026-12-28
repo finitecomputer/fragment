@@ -1384,9 +1384,12 @@ pub struct ListedFragment {
     pub name: String,
     pub role: Role,
     /// What it is, as its live `fragment.json` last said (an app until it
-    /// has), and its title, its face's (`PUT /api/f/{name}/face`).
+    /// has).
     #[serde(default)]
     pub kind: FragmentKind,
+    /// Its title, its face's (`PUT /api/f/{name}/face`): the one it was
+    /// made with (`CreateFragment::title`), else its template's, so two
+    /// made from one template may share it; `name` tells them apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub title: Option<String>,

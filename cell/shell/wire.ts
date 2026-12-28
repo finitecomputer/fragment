@@ -849,11 +849,18 @@ export type LiveIn = {
  * know (the CLI's `channel --follow`, cell/client.mjs, the iOS app).
  */
 export type LiveOut = {
+  /** This socket's own id, random, as `presence` names it. */
   id: string;
   inbox?: string | null;
   limits?: UploadLimits | null;
   platform: string;
   presence: Present[];
+  /**
+   * Whom the socket is to the fragment: the identity holding the key
+   * it was signed with, named by the npub of the key that identity
+   * was made with (so not the signer's own npub when the key was
+   * added later: `cli.begin`), or `anon:` and a hash for a visitor.
+   */
   principal: string;
   role: Role;
   type: "hello";

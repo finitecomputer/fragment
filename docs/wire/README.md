@@ -1234,12 +1234,12 @@ out, open. A frame the fragment sends. Open (`x-fragment-open`, docs/wire): a re
 
 | field | type | | |
 | --- | --- | --- | --- |
-| `id` | `string` | required |  |
+| `id` | `string` | required | This socket's own id, random, as `presence` names it. |
 | `inbox` | `string` or `null` | optional |  |
 | `limits` | [`UploadLimits`](#uploadlimits) or `null` | optional |  |
 | `platform` | `string` | required |  |
 | `presence` | `array` of [`Present`](#present) | required |  |
-| `principal` | `string` | required |  |
+| `principal` | `string` | required | Whom the socket is to the fragment: the identity holding the key it was signed with, named by the npub of the key that identity was made with (so not the signer's own npub when the key was added later: `cli.begin`), or `anon:` and a hash for a visitor. |
 | `role` | [`Role`](#role) | required |  |
 
 `type: "record"`. A record of a channel: one of a page, or a new one while live.

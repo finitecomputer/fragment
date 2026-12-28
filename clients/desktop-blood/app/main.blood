@@ -198,7 +198,8 @@ priv fn call_and_watch(mut s: State, words: str)
         .Ok(live) => {
             let principal = (live.hello.get("principal") ?? std.json.Value.Null).as_str() ?? ""
             let role = (live.hello.get("role") ?? std.json.Value.Null).as_str() ?? ""
-            log.push("hello: you are ${short(principal)}, $role")
+            let key = stranger.nostr.npub(s.client.keys.pubkey)
+            log.push("hello: signed in as ${stranger.flow.signed_as(short(principal), short(key))}, $role")
             let ran = try watched_steps(mut live, s.client, s.selected, op, s.query, stranger.flow.query_input(d, s.query), words, stranger.flow.readable(s.client, d), mut log)
             live.close()
             if ran is .Err(e) { s.status = "$e" }
@@ -366,7 +367,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
         v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             v.text("brand", "Fragment", brand)
-            v.text("who", "key ${short(stranger.nostr.npub(s.client.keys.pubkey))} · ${s.client.base}", muted)
+            v.text("who", "this device's key ${short(stranger.nostr.npub(s.client.keys.pubkey))} · ${s.client.base}", muted)
             v.space()
             ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Ghost }, kit(s), Msg.Refresh)
         }

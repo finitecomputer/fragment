@@ -82,13 +82,17 @@ pub fn discover(c: stranger.api.Client) -> Vec<Row> needs { http.Client, std.sys
     rows
 }
 
-priv fn created(c: stranger.api.Client, key: str, value: str, template: str) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+priv fn created(c: stranger.api.Client, key: str, value: str, template: str, title: Option<str>) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
     let body = "{"
     body.push(quote(key))
     body.push(":")
     body.push(quote(value))
     body.push(",\"template\":")
     body.push(quote(template))
+    if title is .Some(t) {
+        body.push(",\"title\":")
+        body.push(quote(t))
+    }
     body.push("}")
     let made = c.json("fragments.create", [], "", .Some(body))?
     let got = text(made, "name")
@@ -98,12 +102,13 @@ priv fn created(c: stranger.api.Client, key: str, value: str, template: str) -> 
 
 /// Publish: a new fragment named `name` from a template; answers its name.
 pub fn create(c: stranger.api.Client, name: str, template: str) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
-    created(c, "name", name, template)?
+    created(c, "name", name, template, Option<str>.None)?
 }
 
-/// Publish: a new fragment the platform names from `label`; answers the name it gave.
-pub fn make(c: stranger.api.Client, label: str, template: str) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
-    created(c, "label", label, template)?
+/// Publish: a new fragment the platform names from `label`, with a `title`
+/// of its own or its template's; answers the name it gave.
+pub fn make(c: stranger.api.Client, label: str, template: str, title: Option<str>) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    created(c, "label", label, template, title)?
 }
 
 /// Describe: the caller's role, the operations and the channels of `name`.
@@ -297,6 +302,15 @@ pub fn wait_changed(mut l: stranger.live.Live, op: str) -> Watched
     }
 }
 
+/// Who a socket's hello says the client is, beside the key it signs with.
+/// The wire names an identity by the npub of the key it was made with, and
+/// a key added to it later signs as it (the `nip98` scheme, `LiveOut`'s
+/// hello `principal`): so the two differ for any key a person added.
+pub fn signed_as(principal: str, key: str) -> str {
+    if principal == key { return "$principal, the identity this key made" }
+    "$principal, the identity this key was added to"
+}
+
 test "an input fills each required string" {
     let schema = std.json.Value.parse(r#"{"type":"object","properties":{"text":{"type":"string"},"n":{"type":"integer"}},"required":["text","n"]}"#)?
     let op = Op { name: "add", kind: "mutation", role: "public", input: schema.clone() }
@@ -315,6 +329,8 @@ test "an input fills each required string" {
     assert holds(answer, "buy \"milk\"")
     assert !holds(answer, "todos")
     assert !holds(answer, "buy")
+    assert signed_as("npub1a", "npub1a") == "npub1a, the identity this key made"
+    assert signed_as("npub1a", "npub1b") == "npub1a, the identity this key was added to"
     assert op_call_body("a", .None) == "{\"id\":\"a\"}"
     assert op_call_body("a", .Some("{}")) == "{\"id\":\"a\",\"input\":{}}"
 }

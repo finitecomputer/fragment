@@ -1809,6 +1809,7 @@
             "description": "First on every socket: who the page is to the fragment (the role is\nfixed while the socket stays open), the origin of the one page that\nframes it with its person's session, whose messages a framed page\nmay take (`platform`: the platform's, or a private home's for a\nframe session made for that home; docs/api.md, The shell), and\neveryone on the page who shares presence; and what a message of the person's may\ncarry (add-only: absent from an older platform). `inbox`: the origin\noutside senders reach apps' inboxes at, where it is not `platform`\n(a self-hosted box's public inbox, or the platform's own when\n`platform` names a private home; add-only, and absent where senders\nuse `platform`).",
             "properties": {
               "id": {
+                "description": "This socket's own id, random, as `presence` names it.",
                 "type": "string"
               },
               "inbox": {
@@ -1839,6 +1840,7 @@
                 "type": "array"
               },
               "principal": {
+                "description": "Whom the socket is to the fragment: the identity holding the key\nit was signed with, named by the npub of the key that identity\nwas made with (so not the signer's own npub when the key was\nadded later: `cli.begin`), or `anon:` and a hash for a visitor.",
                 "type": "string"
               },
               "role": {
@@ -5023,7 +5025,7 @@
         "type": "apiKey"
       },
       "nip98": {
-        "description": "NIP-98: `Authorization: Nostr <event>`, the event's JSON in standard base64 (padded). The event: `kind` 27235, `content` empty (signed, never read), `created_at` (unix seconds) within 60 s of the platform's clock (`limits::AUTH_WINDOW_S`), and the tags `[\"u\", <the absolute URL called>]`, `[\"method\", <its method, upper case>]` and `[\"payload\", <the lower-case hex SHA-256 of the body's bytes>]`, which a request with a body must carry and one without may leave out. `id` is NIP-01's, the lower-case hex SHA-256 of the compact JSON `[0, pubkey, created_at, kind, tags, content]`, and `sig` its BIP-340 Schnorr signature by `pubkey` (x-only, lower-case hex). The `u` names the origin, the path and the query the request arrives on, the query as sent (a lone `?` is none); a socket names its `http` or `https` URL, never `ws` or `wss`. Each field is required; a request whose signature fails any of this is 401.",
+        "description": "NIP-98: `Authorization: Nostr <event>`, the event's JSON in standard base64 (padded). The event: `kind` 27235, `content` empty (signed, never read), `created_at` (unix seconds) within 60 s of the platform's clock (`limits::AUTH_WINDOW_S`), and the tags `[\"u\", <the absolute URL called>]`, `[\"method\", <its method, upper case>]` and `[\"payload\", <the lower-case hex SHA-256 of the body's bytes>]`, which a request with a body must carry and one without may leave out. `id` is NIP-01's, the lower-case hex SHA-256 of the compact JSON `[0, pubkey, created_at, kind, tags, content]`, and `sig` its BIP-340 Schnorr signature by `pubkey` (x-only, lower-case hex). The `u` names the origin, the path and the query the request arrives on, the query as sent (a lone `?` is none); a socket names its `http` or `https` URL, never `ws` or `wss`. Each field is required; a request whose signature fails any of this is 401. A signed request is answered as the identity that holds its key, a person or an agent, which the platform names (`principal`) by the npub of the key it was made with: a key added to it later (`cli.begin`) signs as an npub that is not its own. A key no identity holds, or a revoked one, is 401, but on a route a new key signs (`cli.begin`).",
         "scheme": "Nostr",
         "type": "http"
       },

@@ -94,7 +94,7 @@ priv fn run(c: stranger.api.Client, args: Vec<str>) -> str
     // a name of its own (the e2e's), or one the platform makes from a label
     let name = match flag(args, "--name") {
         .Some(wanted) => stranger.flow.create(c, wanted, "todo")?,
-        .None => stranger.flow.make(c, need_flag(args, "--label")?, "todo")?,
+        .None => stranger.flow.make(c, need_flag(args, "--label")?, "todo", Option<str>.None)?,
     }
     let rows = stranger.flow.discover(c)?
     if (rows.find_index { r => r.name == name }) is .None { fail failed("discover: $name is not listed after its create") }
@@ -112,7 +112,7 @@ priv fn run(c: stranger.api.Client, args: Vec<str>) -> str
     let id = (std.Uuid.v4() ?? fail failed("no randomness for an id")).text()
     let live = stranger.live.open(c, name)?
     let principal = (live.hello.get("principal") ?? std.json.Value.Null).as_str() ?? ""
-    say("watch: hello as $principal, role ${(live.hello.get("role") ?? std.json.Value.Null).as_str() ?? ""}")
+    say("watch: hello as ${stranger.flow.signed_as(principal, stranger.nostr.npub(c.keys.pubkey))}, role ${(live.hello.get("role") ?? std.json.Value.Null).as_str() ?? ""}")
     let got = try watch_steps(mut live, c, name, add, query, asked.clone(), words, id, readable)
     live.close()
     let watched = match move got {
@@ -158,7 +158,7 @@ priv fn main_with(args: Vec<str>) -> u8
     }
     if verb == "create" {
         let c = client(args)?
-        let made = stranger.flow.make(c, need_flag(args, "--label")?, need_flag(args, "--template")?)?
+        let made = stranger.flow.make(c, need_flag(args, "--label")?, need_flag(args, "--template")?, flag(args, "--title"))?
         out(made)?
         return 0u8
     }
@@ -167,7 +167,7 @@ priv fn main_with(args: Vec<str>) -> u8
         out(summary)?
         return 0u8
     }
-    say("usage: stranger keygen KEY | gaps --wire W | begin --host H --key KEY --wire W | create --host H --key KEY --wire W --label L --template T | run --host H --key KEY --wire W (--name N | --label L) --text T")
+    say("usage: stranger keygen KEY | gaps --wire W | begin --host H --key KEY --wire W | create --host H --key KEY --wire W --label L --template T [--title T] | run --host H --key KEY --wire W (--name N | --label L) --text T")
     2u8
 }
 
