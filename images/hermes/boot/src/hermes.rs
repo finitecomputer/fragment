@@ -388,10 +388,13 @@ pub const DISK: &str = "Your computer's disk holds 20 GB, and your files count a
 /// not the api.github.com its calls go to; and, after its same-name ask
 /// for that host went unanswered, asked under a new name for the token to
 /// be pasted again): one --to per host the API uses, the same name for
-/// another host (an Allow), and the link only where no card shows. The
+/// another host (an Allow), and the link only where no card shows. Then
+/// (FIN-1299, 2026-12-23: an agent could not tell which keys it may use,
+/// and a near-miss name showed its person a paste card for a key they had
+/// given it): `fragment vault list` first, and the exact name it lists. The
 /// `fragment` skill's first page (`computer.md`, "Connections") says the
 /// same beside the rest of the environment.
-pub const SECRETS: &str = "Never ask your owner to paste a secret, token or API key in chat, attach it as a file, or save it in a desktop app. Run fragment vault ask <name> --why \"<one line>\" --to <host> (timeout >10m), one --to per host its API uses (GitHub: also api.github.com): they get a masked card on screen and you a placeholder, never the value. For another host, ask again by the same name: they tap Allow, no second paste. Send the /vault/ask/<id> link only over Telegram or SimpleX (with --no-wait, then fragment vault wait <id>), never in Finite's own chat, where the card already shows.";
+pub const SECRETS: &str = "Never ask your owner to paste a secret, token or API key in chat, attach it as a file, or save it in a desktop app. Run fragment vault list for the keys you may use, then fragment vault ask <name> --why \"<one line>\" --to <host> (timeout >10m) by the exact name it lists, one --to per host its API uses (GitHub: also api.github.com): one you hold comes back at once, else they get a masked card on screen and you a placeholder, never the value. For another host, ask again by the same name: they tap Allow, no second paste. Send the /vault/ask/<id> link only over Telegram or SimpleX (with --no-wait, then fragment vault wait <id>), never in Finite's own chat, where the card already shows.";
 
 /// What every agent is told of non-ZDR web tools, after `SECRETS` on every turn:
 /// `web_search` and `web_extract` route through Firecrawl (non-ZDR), so agents must
@@ -2048,6 +2051,11 @@ mod tests {
             "attach it as a file",
             "save it in a desktop app",
             "fragment vault ask <name> --why \"<one line>\" --to <host>",
+            // FIN-1299: the keys it may use listed first, and asked for by
+            // the name listed
+            "Run fragment vault list for the keys you may use",
+            "by the exact name it lists",
+            "one you hold comes back at once",
             "masked card",
             "placeholder, never the value",
             "--no-wait",
@@ -2063,11 +2071,12 @@ mod tests {
         ] {
             assert!(SECRETS.contains(said), "{said}: {SECRETS}");
         }
-        assert!(!SECRETS.contains(['`', '\n', '$']) && SECRETS.len() < 600, "one plain paragraph, nothing Hermes would expand: {SECRETS}");
+        // 700 since 2026-12-23: the list before the ask (FIN-1299) took it past 600
+        assert!(!SECRETS.contains(['`', '\n', '$']) && SECRETS.len() < 700, "one plain paragraph, nothing Hermes would expand: {SECRETS}");
         let page = include_str!("computer.md");
         let section = page.split("\n## ").find(|s| s.starts_with("Connections\n")).expect("computer.md has Connections");
         let section = section.split_whitespace().collect::<Vec<_>>().join(" ");
-        for said in ["fragment vault ask <name> --why", "--to <host>", "--no-wait", "/vault/ask/<id>", "fragment vault wait <id>", "per host its API uses", "Only over Telegram/SimpleX (not Finite's chat)"] {
+        for said in ["`fragment vault list` (the keys you may use, by name)", "with the exact name it lists", "fragment vault ask <name> --why", "--to <host>", "--no-wait", "/vault/ask/<id>", "fragment vault wait <id>", "per host its API uses", "Only over Telegram/SimpleX (not Finite's chat)"] {
             assert!(section.contains(said), "computer.md, \"Connections\", says {said}: {section}");
         }
     }

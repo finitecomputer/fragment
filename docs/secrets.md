@@ -115,7 +115,10 @@ their Vault and never move, and an app's own stay with the app).
   secret names, toward one of its hosts; the swap plans the request with
   that secret's row beside the catalog (`Catalog::with`). A request to
   those hosts carrying no placeholder goes on as it came, its own
-  `Authorization` (a git remote's basic auth) untouched.
+  `Authorization` (a git remote's basic auth) untouched. The agent sees
+  which it may use with `fragment vault list`, which reads that view (no
+  route of the Vault's): each one's name, its hosts and whose, never a
+  value or its stand-in (FIN-1299).
 - **At most 8 hosts** (`fragment_core::vault::room`): a computer's egress
   takes 128 intercept entries, each host 2 (caught on HTTPS), so the
   platform's own, the catalog's (at most 43) and a Vault within its 8
@@ -289,7 +292,9 @@ they give.
   card is already on the person's screen, and the link would only open
   the page they are on (FIN-1057). An agent asks once for every host the
   secret's API uses, and for another host later asks again by the same
-  name, which is an Allow, never a second paste. A client that draws no
+  name, which is an Allow, never a second paste. One its view lends it
+  already, toward every host it names, is no ask: its CLI prints the
+  stand-in from the view, and no card is drawn. A client that draws no
   field (iOS today) is sent that link (Open) in place of the field and the grant, so
   nothing is granted from a card that may hide what it grants. A chat, an
   app or a fork of either draws no part of the card, so no app code ever

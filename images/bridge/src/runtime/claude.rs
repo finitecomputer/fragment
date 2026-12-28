@@ -498,19 +498,22 @@ async fn sign_in(cfg: &ClaudeConfig, turn: &str, rx: &mut mpsc::Receiver<ToSessi
     SignIn::Ended(Outcome::Error(SIGN_IN_GAVE_UP.into()))
 }
 
-/// The agent's `AGENTS.md`: who it is, and the `fragment` CLI that acts as
-/// it (Paul, FIN-233: one in the Claude agent's folder). The CLI's own
-/// guide is the one source of what it does (`fragment skill`).
+/// The agent's `AGENTS.md`: who it is, the `fragment` CLI that acts as
+/// it (Paul, FIN-233: one in the Claude agent's folder), and how it asks
+/// for a secret (`runtime::SECRETS`). The CLI's own guide is the one
+/// source of what it does (`fragment skill`).
 pub fn agents_md(agent: &Agent) -> String {
     format!(
         "# This computer\n\n\
          You are {name}, an agent fragment (`{fragment}`) on its owner's computer, working for `{owner}`. Each chat you are in is a fragment; what you write in your turn is your reply there.\n\n\
          The `fragment` CLI acts as you here: the computer signs each request as you, so it needs no login or keys, and it acts for your owner where they may. Run `fragment skill` for its guide: making, deploying and sharing apps, reading and writing fragments, routines, and search.\n\n\
+         {secrets}\n\n\
          Who you are and your job, which your owner edits too: @SOUL.md\n\n\
          Your computer writes this file again when it changes. Keep your own notes in `CLAUDE.md` or your memory. Your agent fragment keeps them and `SOUL.md`, so they outlast this computer.\n",
         name = agent.name,
         fragment = agent.fragment,
         owner = agent.owner,
+        secrets = crate::runtime::SECRETS,
     )
 }
 
@@ -748,7 +751,8 @@ mod tests {
     }
 
     /// Goal (FIN-258): the agent's folder is ready for its `claude`: an
-    /// `AGENTS.md` naming it and the `fragment` CLI, and a `CLAUDE.md` that
+    /// `AGENTS.md` naming it, the `fragment` CLI and how it asks for a
+    /// secret (FIN-1299: `fragment vault list` first), and a `CLAUDE.md` that
     /// reads it. Replay: the same agent again writes nothing. Valid: a
     /// renamed agent's `AGENTS.md` is written again. Invalid: an agent's own
     /// `CLAUDE.md` is never written over.
@@ -760,7 +764,7 @@ mod tests {
         let cwd = dir.join("work").join(&a.fragment);
         prepare(&cwd, &a, None).expect("prepared");
         let agents = std::fs::read_to_string(cwd.join("AGENTS.md")).expect("its AGENTS.md");
-        for said in ["You are Rowan", "`rowan--k3x9`", "`npub1paul`", "The `fragment` CLI acts as you", "`fragment skill`"] {
+        for said in ["You are Rowan", "`rowan--k3x9`", "`npub1paul`", "The `fragment` CLI acts as you", "`fragment skill`", crate::runtime::SECRETS, "Run `fragment vault list` for the keys you may use", "by the exact name it lists"] {
             assert!(agents.contains(said), "{said}: {agents}");
         }
         assert_eq!(std::fs::read_to_string(cwd.join("CLAUDE.md")).expect("its CLAUDE.md"), "@AGENTS.md\n");

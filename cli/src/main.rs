@@ -1497,18 +1497,22 @@ enum VaultCmd {
         #[arg(long)]
         keep_value: bool,
     },
-    /// Your secrets, by name: never a value
+    /// Your secrets, by name: never a value. As an agent on a computer: the
+    /// keys you may use now, each by the name to ask for it by, with its
+    /// hosts and whose it is, never a value or a stand-in
     List,
     Rm {
         #[arg(value_parser = vault_name)]
         name: String,
     },
-    /// As an agent on a computer: ask your person for a secret. They get a
-    /// card on their screen (a link only for Telegram, SimpleX) with a
-    /// masked field for a new secret, or for one they already keep Allow,
-    /// Replace (a new value) and Decline (ask by its name to add a host);
-    /// you never see the value. If a provider refused the one they keep,
-    /// ask again with `--replace`
+    /// As an agent on a computer: ask your person for a secret. One `fragment
+    /// vault list` shows you hold, toward every host you name, needs no
+    /// card: its stand-in is printed at once. Otherwise they get a card on
+    /// their screen (a link only for Telegram, SimpleX) with a masked field
+    /// for a new secret, or for one they already keep Allow, Replace (a new
+    /// value) and Decline (ask by its name to add a host); you never see
+    /// the value. If a provider refused the one they keep, ask again with
+    /// `--replace`
     /// Waits for their answer (at most 10 minutes) unless `--no-wait` is
     /// given, then prints the stand-in to send in its place, toward the
     /// hosts it works with
@@ -1553,6 +1557,15 @@ fn vault_ask(c: &api::Client, j: bool, ask: fragment_proto::vault::AskSecret, no
     let Some(me) = c.agent().map(|m| m.agent.clone()) else {
         return Err(usage("an agent on a computer asks its person for a secret: your own you set with `fragment vault set`"));
     };
+    // one it holds already, toward every host it names, is no ask: its
+    // person's card would change nothing. One asked to be replaced is
+    // theirs to answer, and a view not read asks, as before
+    let view = if ask.replace { None } else { GuestView::read(c).ok() };
+    if let Some(held) = view.and_then(|v| v.holds(&me, &ask)) {
+        json_exit(j, &json!({ "held": true, "placeholder": held.placeholder, "hosts": held.hosts }));
+        println!("you hold {} already: send {} in its place, toward {}. You never see the secret itself", held.provider, held.placeholder, held.hosts.join(", "));
+        return Ok(());
+    }
     let at: SecretAsk = c.call_as(c.post_json("/api/vault/asks", &ask)?)?;
     if no_wait {
         json_exit(j, &json!({ "ask": at }));
@@ -1595,30 +1608,8 @@ fn finish_vault_ask(c: &api::Client, me: &str, j: bool, mut at: fragment_proto::
         std::thread::sleep(ASK_POLL);
         at = c.call_as(c.get(&format!("/api/vault/asks/{}", at.id))?)?;
     }
-    #[derive(serde::Deserialize)]
-    struct View {
-        agents: Vec<Agent>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Agent {
-        fragment: String,
-        #[serde(default)]
-        credentials: Vec<Credential>,
-    }
-    #[derive(serde::Deserialize, Serialize, Clone)]
-    struct Credential {
-        provider: String,
-        // a Vault secret's is `own`; a connection of the same name's is not
-        kind: String,
-        placeholder: String,
-        #[serde(default)]
-        hosts: Vec<String>,
-    }
     let given = match at.state {
-        AskState::Saved => {
-            let view: View = c.call_as(c.get("/api/computer")?).context("reading this computer's view for the stand-in")?;
-            view.agents.into_iter().find(|a| a.fragment == me).and_then(|a| a.credentials.into_iter().find(|c| c.provider == name && c.kind == "own"))
-        }
+        AskState::Saved => GuestView::read(c).context("reading this computer's view for the stand-in")?.vault_keys(me).into_iter().find(|k| k.provider == name),
         _ => None,
     };
     json_exit(j, &json!({ "ask": at, "placeholder": given.as_ref().map(|g| &g.placeholder), "hosts": given.as_ref().map(|g| &g.hosts) }));
@@ -1629,6 +1620,124 @@ fn finish_vault_ask(c: &api::Client, me: &str, j: bool, mut at: fragment_proto::
         _ => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Conflict, msg: format!("no answer for {name}: nobody answered its card in 10 minutes, or a newer ask by the same name replaced it. Ask your person in chat before asking again, and ask by the same name") })),
     }
     Ok(())
+}
+
+/// This computer's view, as its guest reads it (`GET /api/computer`), as
+/// much as an agent's Vault commands read of it: its agents' credentials
+/// (`fragment_proto::computer::AgentCredential`).
+#[derive(serde::Deserialize)]
+struct GuestView {
+    agents: Vec<GuestAgent>,
+    /// Its owner's Vault (or their connections) did not answer as it was
+    /// made: its credentials may be short of what its agents hold.
+    #[serde(default)]
+    partial: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct GuestAgent {
+    fragment: String,
+    #[serde(default)]
+    credentials: Vec<GuestCredential>,
+}
+
+#[derive(serde::Deserialize)]
+struct GuestCredential {
+    provider: String,
+    kind: String,
+    #[serde(default)]
+    env: Vec<String>,
+    placeholder: String,
+    #[serde(default)]
+    hosts: Vec<String>,
+    /// The org whose Vault gives it (FIN-1299), by its name; none, its
+    /// person's own.
+    #[serde(default)]
+    org: Option<String>,
+}
+
+impl GuestView {
+    fn read(c: &api::Client) -> Result<GuestView> {
+        c.call_as(c.get("/api/computer")?)
+    }
+
+    /// The Vault secrets `me` may use now, as its view lists them: each an
+    /// own key with no environment variable (a catalog's names at least one:
+    /// `fragment_core::catalog`).
+    fn vault_keys(self, me: &str) -> Vec<GuestCredential> {
+        let mine = self.agents.into_iter().find(|a| a.fragment == me);
+        mine.map(|a| a.credentials.into_iter().filter(|c| c.kind == "own" && c.env.is_empty()).collect()).unwrap_or_default()
+    }
+
+    /// The Vault secret `ask` names, when `me` holds it toward every host
+    /// it names: what a card would only give again. None for one asked to
+    /// be replaced, which is its person's to answer, and from a view made
+    /// while a Vault did not answer, which may lend another of that name
+    /// than the one its egress fills (an org's, which their own shadows).
+    fn holds(self, me: &str, ask: &fragment_proto::vault::AskSecret) -> Option<GuestCredential> {
+        if ask.replace || self.partial {
+            return None;
+        }
+        self.vault_keys(me).into_iter().find(|k| k.provider == ask.name && ask.hosts.iter().all(|h| k.hosts.contains(h)))
+    }
+}
+
+/// One key `fragment vault list` shows an agent: the name it asks for it
+/// by, where it goes, and whose (an org's name, or none: its person's own).
+/// Never a value or a stand-in.
+#[derive(Serialize, Debug, PartialEq)]
+struct UsableKey {
+    name: String,
+    hosts: Vec<String>,
+    org: Option<String>,
+}
+
+/// `fragment vault list`, as an agent on a computer: the Vault secrets it
+/// may use now (`usable_keys`), never a value or a stand-in.
+fn vault_list_usable(c: &api::Client, j: bool) -> Result<()> {
+    let Some(me) = c.agent().map(|m| m.agent.clone()) else {
+        return Err(usage("an agent on a computer lists the keys it may use"));
+    };
+    let view = GuestView::read(c).context("reading this computer's view")?;
+    let partial = view.partial;
+    let keys = usable_keys(view, &me);
+    json_exit(j, &json!({ "secrets": keys, "partial": partial }));
+    println!("{}", usable_said(&keys, partial));
+    Ok(())
+}
+
+/// The Vault secrets `me` may use now, read from its computer's view,
+/// which lists them as it hands them out: each one bound to it with a
+/// host, so one removed, or parked, is gone at the next read.
+fn usable_keys(view: GuestView, me: &str) -> Vec<UsableKey> {
+    view.vault_keys(me).into_iter().map(|k| UsableKey { name: k.provider, hosts: k.hosts, org: k.org }).collect()
+}
+
+/// What `fragment vault list` prints an agent: a line a key, then how to
+/// use one; with none, how to ask for one. A view made while its person's
+/// Vault did not answer (`partial`) may be short, and says so, never
+/// that they gave none.
+fn usable_said(keys: &[UsableKey], partial: bool) -> String {
+    const ASK: &str = "fragment vault ask <name> --why \"…\" --to <host>";
+    const SHORT: &str = "some may be missing: your person's Vault did not answer just now. Run it again in a minute";
+    if keys.is_empty() {
+        return match partial {
+            true => format!("none listed, and {SHORT}"),
+            false => format!("no keys yet: your person has given you none to use. Ask them for one with {ASK}"),
+        };
+    }
+    let mut said: Vec<String> = keys
+        .iter()
+        .map(|k| {
+            let whose = k.org.as_ref().map_or_else(|| "your person's".to_string(), |org| format!("{org}'s, your person's org"));
+            format!("{}  {}  {whose}", k.name, k.hosts.join(" "))
+        })
+        .collect();
+    said.push(format!("use one by its exact name: {ASK} prints its stand-in at once, toward the hosts listed"));
+    if partial {
+        said.push(SHORT.to_string());
+    }
+    said.join("\n")
 }
 
 /// A Vault ask's id: 32 lower-case hex, checked before it goes into a path.
@@ -3504,6 +3613,7 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 }
             }
+            VaultCmd::List if c.agent().is_some() => vault_list_usable(&c, j)?,
             VaultCmd::List => {
                 let v: fragment_proto::vault::SecretList = c.call_as(c.get("/api/vault")?)?;
                 json_exit(j, &v);
@@ -4656,6 +4766,114 @@ mod tests {
         assert!(!parses(&["fragment", "vault", "wait", "not-an-id"]), "vault wait requires 32 lower-case hex");
         assert!(parses(&["fragment", "inbox", "x--k3x9", "--payload", "{}"]));
         assert!(!parses(&["fragment", "inbox", "x--k3x9", "--token", "t0ken", "--payload", "{}"]), "no inbox token on argv");
+    }
+
+    /// One credential of `guest_view`'s: `(agent, provider, kind, env,
+    /// hosts, org)`.
+    type Lent<'a> = (&'a str, &'a str, fragment_proto::computer::ProviderKind, &'a [&'a str], &'a [&'a str], Option<&'a str>);
+
+    /// A computer's view as its guest reads it, its credentials written
+    /// as the cell writes them (through `AgentCredential`); `org` added as
+    /// FIN-1299's org Vault (#1953) names one. `partial`: made while a
+    /// Vault did not answer.
+    fn guest_view(creds: &[Lent], partial: bool) -> GuestView {
+        use fragment_proto::computer::{AgentCredential, ProviderKind};
+        let mut agents: Vec<Value> = vec![];
+        for (agent, provider, kind, env, hosts, org) in creds {
+            let prefix = if *kind == ProviderKind::Connection { "fcx" } else { "fck" };
+            let c: AgentCredential = serde_json::from_value(json!({ "provider": provider, "kind": kind, "env": env, "placeholder": format!("{prefix}_{provider}_0a1b2c"), "hosts": hosts })).expect("a credential");
+            let mut c = serde_json::to_value(c).expect("a credential");
+            if let Some(org) = org {
+                c["org"] = json!(org);
+            }
+            match agents.iter_mut().find(|a| a["fragment"] == *agent) {
+                Some(a) => a["credentials"].as_array_mut().expect("a list").push(c),
+                None => agents.push(json!({ "fragment": agent, "identity": "npub1x", "name": "x", "owner": "id:p", "credentials": [c] })),
+            }
+        }
+        serde_json::from_value(json!({ "computer": "computer:0123456789abcdef01234567", "agents": agents, "partial": partial })).expect("a guest view")
+    }
+
+    /// Goal (FIN-1299): an agent can tell which keys it may use, by the
+    /// exact name it asks for each by. Valid: each Vault secret bound to
+    /// it, with its hosts and whose, its person's own beside its person's
+    /// org's, and never a value or a stand-in; another agent's, a catalog's
+    /// own key (it names a variable) and a connection are not its Vault's.
+    /// Empty: it holds none, and is told how to ask. Revoked: a view read
+    /// after its person removed one no longer lists it.
+    #[test]
+    fn an_agent_lists_the_keys_it_may_use() {
+        use fragment_proto::computer::ProviderKind::{Connection, Own};
+        const ME: &str = "juniper--k3x9";
+        let held = [
+            (ME, "linear", Own, &[][..], &["api.linear.app"][..], None),
+            (ME, "mailchimp", Own, &[][..], &["us1.api.mailchimp.com", "login.mailchimp.com"][..], Some("Acme")),
+            (ME, "openrouter", Own, &["OPENROUTER_API_KEY"][..], &["openrouter.ai"][..], None),
+            (ME, "google", Connection, &["GOOGLE_OAUTH_ACCESS_TOKEN"][..], &["www.googleapis.com"][..], None),
+            ("bea--k3x9", "github", Own, &[][..], &["api.github.com"][..], None),
+        ];
+        let keys = usable_keys(guest_view(&held, false), ME);
+        assert_eq!(
+            keys,
+            [
+                UsableKey { name: "linear".into(), hosts: vec!["api.linear.app".into()], org: None },
+                UsableKey { name: "mailchimp".into(), hosts: vec!["us1.api.mailchimp.com".into(), "login.mailchimp.com".into()], org: Some("Acme".into()) },
+            ]
+        );
+        let said = usable_said(&keys, false);
+        assert!(said.contains("linear  api.linear.app  your person's\n"), "{said}");
+        assert!(said.contains("mailchimp  us1.api.mailchimp.com login.mailchimp.com  Acme's, your person's org\n"), "{said}");
+        assert!(said.contains("use one by its exact name: fragment vault ask <name>"), "{said}");
+        let json = serde_json::to_string(&json!({ "secrets": keys })).expect("json");
+        assert_eq!(json, r#"{"secrets":[{"hosts":["api.linear.app"],"name":"linear","org":null},{"hosts":["us1.api.mailchimp.com","login.mailchimp.com"],"name":"mailchimp","org":"Acme"}]}"#);
+        assert!(!said.contains("fck_") && !json.contains("fck_"), "no stand-in: {said} {json}");
+
+        // empty: none bound to it (another agent's is not its own)
+        let none = usable_keys(guest_view(&held[2..], false), ME);
+        assert!(none.is_empty(), "{none:?}");
+        assert_eq!(usable_said(&none, false), "no keys yet: your person has given you none to use. Ask them for one with fragment vault ask <name> --why \"…\" --to <host>");
+        // a view made while its person's Vault did not answer may be short:
+        // it says so, never that they gave none
+        assert_eq!(usable_said(&none, true), "none listed, and some may be missing: your person's Vault did not answer just now. Run it again in a minute");
+        assert!(usable_said(&keys, true).ends_with("\nsome may be missing: your person's Vault did not answer just now. Run it again in a minute"));
+        // an agent the view does not hold has none
+        assert!(usable_keys(guest_view(&held, false), "rowan--k3x9").is_empty());
+
+        // revoked: its person removed linear, and the next read lists it no more
+        let after = usable_keys(guest_view(&held[1..], false), ME);
+        assert_eq!(after.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["mailchimp"]);
+    }
+
+    /// Goal: asked by the name it holds, toward hosts it holds, an agent's
+    /// ask needs no card, so `fragment vault list` then `ask` never shows
+    /// its person a card that changes nothing. Invalid: a host it doesn't
+    /// hold, a name it doesn't hold (a near miss: `linear-api-key` for
+    /// `linear`), another agent's, a catalog's own key, or an ask to replace
+    /// it goes to its person as before.
+    #[test]
+    fn an_ask_for_a_key_it_holds_needs_no_card() {
+        use fragment_proto::computer::ProviderKind::Own;
+        use fragment_proto::vault::AskSecret;
+        const ME: &str = "juniper--k3x9";
+        let held = [
+            (ME, "linear", Own, &[][..], &["api.linear.app", "uploads.linear.app"][..], None),
+            (ME, "openrouter", Own, &["OPENROUTER_API_KEY"][..], &["openrouter.ai"][..], None),
+            ("bea--k3x9", "github", Own, &[][..], &["api.github.com"][..], None),
+        ];
+        let ask = |name: &str, hosts: &[&str], replace: bool| AskSecret { name: name.into(), why: "Post the update".into(), hosts: hosts.iter().map(|h| h.to_string()).collect(), replace };
+        let holds = |who: &str, a: AskSecret| guest_view(&held, false).holds(who, &a).map(|k| (k.placeholder, k.hosts));
+        let linear = Some(("fck_linear_0a1b2c".to_string(), vec!["api.linear.app".to_string(), "uploads.linear.app".to_string()]));
+        assert_eq!(holds(ME, ask("linear", &["api.linear.app"], false)), linear);
+        assert_eq!(holds(ME, ask("linear", &["uploads.linear.app", "api.linear.app"], false)), linear);
+        assert_eq!(holds(ME, ask("linear", &[], false)), linear, "no host named: every one it holds");
+        assert_eq!(holds(ME, ask("linear", &["api.linear.app", "files.linear.app"], false)), None, "a host it doesn't hold");
+        assert_eq!(holds(ME, ask("linear-api-key", &["api.linear.app"], false)), None, "a near miss");
+        assert_eq!(holds(ME, ask("linear", &["api.linear.app"], true)), None, "asked to be replaced");
+        assert_eq!(holds(ME, ask("github", &["api.github.com"], false)), None, "another agent's");
+        assert_eq!(holds(ME, ask("openrouter", &["openrouter.ai"], false)), None, "a catalog's own key");
+        // a view made while a Vault did not answer may lend an org's key
+        // their own shadows (FIN-1299): it is no proof, and the ask goes on
+        assert!(guest_view(&held, true).holds(ME, &ask("linear", &["api.linear.app"], false)).is_none(), "a partial view");
     }
 
     /// Goal: a connected service is called through the `connection` noun

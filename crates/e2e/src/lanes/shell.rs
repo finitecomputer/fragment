@@ -5934,7 +5934,9 @@ fn vault_dock_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session
         asked.status == 200 && banded && band_shots.iter().all(|x| *x) && gone && now["revision"] != was["revision"] && ["hosts", "place", "agents"].iter().all(|f| now[*f] == was[*f]),
         json!({ "shots": band_shots, "gone": gone, "was": was, "now": now }),
     );
-    let asked = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-band-allow", "body": { "text": format!("vault-ask-nowait {name} api.github.com Read your repos again") } })), &[])?;
+    // toward a host it doesn't go to yet: one it holds there already is
+    // no ask, its stand-in printed with no card (FIN-1299)
+    let asked = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-band-allow", "body": { "text": format!("vault-ask-nowait {name} uploads.github.com Upload your release") } })), &[])?;
     let offered = b.until(page, &answers("Allow,Replace,Decline"), std::time::Duration::from_secs(120));
     b.eval(page, &format!("({row}?.scrollIntoView({{ block: 'center' }}), true)"))?;
     let _ = b.screenshot(page, &shots.join("vault-allow-or-replace-band-1280-light.png"));
