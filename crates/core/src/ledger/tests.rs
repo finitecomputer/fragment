@@ -504,6 +504,42 @@ fn may_this_spend_happen_for_whom_in_which_fragment() {
     assert_eq!(may(&g, Spend::Write, None, true), Err(Refused::GuestPayer));
 }
 
+/// A person's ledger answers an agent's turn and an AI step alike, in
+/// every standing and fragment, so a fragment's own work asked as a step
+/// (`payer::Cause::Work`, its index's embeddings) is answered as when it
+/// was asked as a turn; only an org's ledger tells them apart.
+#[test]
+fn a_persons_ledger_answers_a_turn_and_a_step_alike() {
+    let capped = |mut w: World| {
+        w.ok(cap("c1", "todo.ann", Some(USD)));
+        w.spend_in("b0", USD, Some("todo.ann"));
+        w
+    };
+    let mut worlds = vec![("a guest", World::guest()), ("a seat", capped(World::seat()))];
+    let mut at_zero = capped(World::seat());
+    at_zero.spend("b1", 49 * USD);
+    let mut read_only = capped(World::seat());
+    read_only.spend("b1", 52 * USD);
+    let mut canceled = capped(World::seat());
+    canceled.ok(seat("s1", SeatState::Canceled, 1));
+    worlds.extend([("at zero", at_zero), ("read-only", read_only), ("canceled", canceled)]);
+    let mut answers = vec![];
+    for (what, w) in &worlds {
+        for fragment in [None, Some("todo.ann"), Some("chat.ann")] {
+            for by_owner in [true, false] {
+                let turn = w.ledger.may_spend(&w.store, Spend::AgentTurn, fragment, by_owner, T0);
+                let step = w.ledger.may_spend(&w.store, Spend::AiStep, fragment, by_owner, T0);
+                assert_eq!(turn, step, "{what}, in {fragment:?}, by its owner {by_owner}");
+                answers.push(turn);
+            }
+        }
+    }
+    // the worlds answer each way there is: allowed, capped, stopped, read-only, a guest's
+    for want in [Ok(()), Err(Refused::CapReached { cap: USD, spent: USD }), Err(Refused::AgentsStopped { why: Why::NoCredit }), Err(Refused::ReadOnly { why: Why::Overdrawn }), Err(Refused::GuestPayer)] {
+        assert!(answers.contains(&want), "{want:?} among {answers:?}");
+    }
+}
+
 #[test]
 fn a_cap_is_set_by_the_fragments_owner() {
     let mut w = World::seat();

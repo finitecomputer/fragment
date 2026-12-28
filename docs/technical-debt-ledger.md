@@ -1921,3 +1921,111 @@ we have not scheduled, and a move still under way carry no date.
 - **Delete when:** production has served the page that sends none for a
   week: every page open then has reloaded.
 - **Retire by:** 2027-01-31.
+
+## Preview's private homes run a render no branch builds
+
+- **Shortcut:** preview's private homes (FIN-622) run a cell, an identity
+  door and a config made by `cargo xtask home render` from an open draft
+  (#1835) and commits never pushed, packed into each home's image by hand
+  on its host with home scripts that are not on sandcastle's main. Nothing
+  on `master` builds what they run, and their config is a file edited by
+  hand.
+- **Why:** they were the first proof that a home boots measured, attests,
+  opens its disk and sleeps (FIN-1254, gap 1). A home that is the
+  self-hosted box's release, built by CI, with its box config and a host's
+  binding, is its own work (FIN-1222), and a paying person's home waits
+  for it (decided 2026-12-28).
+- **Risk:** a fix on `master` reaches them only by hand, and no one can
+  rebuild what they run. Preview alone, and they hold nothing that must
+  be kept: they are torn down and made fresh, not moved.
+- **Delete when:** a private home runs a box release CI built, its box
+  config and its host's binding alone; preview's homes are made fresh
+  that way; and the render, its draft and those commits are gone.
+- **Retire by:** 2027-02-28 (FIN-1222).
+
+## A private home keeps its door's accounts, git and certificates on its host's disk
+
+- **Shortcut:** a private home's cells are in its sealed bucket, but its
+  identity door's accounts (each person's passkeys: the door's
+  `passkeys.state_dir`, crates/identity-door), its macrofiche git and its
+  TLS certificates are on a data disk its host attaches, encrypted with
+  the home's key, with no backup.
+- **Why:** the door keeps its accounts in files; putting them in the
+  sealed bucket is FIN-1254's gap 12, and macrofiche's git there is
+  FPAC's.
+- **Risk:** the host cannot read the disk, but can lose or delete it. A
+  lost disk loses the door's records of every account and its passkeys
+  (crates/identity-door/src/passkeys/store.rs), so the passkeys people's
+  devices still hold open nothing: none of them can sign in to what is
+  still in its bucket. It loses its git too; certificates are only issued
+  again.
+- **Delete when:** the door's accounts and macrofiche's git are in the
+  home's sealed bucket (FIN-1254, gap 12; FPAC), and its disk holds
+  nothing a boot does not make again.
+
+## Which private home is whose is a list in the deploy config
+
+- **Shortcut:** a deployment's private homes are a list in its deploy
+  config (`private_homes.homes`, `FRAGMENT_PRIVATE_HOMES`: `[{npub,
+  door}]`, at most 64; `fragment_core::private_home`), read by the cell
+  as it starts. Making, moving or ending a home is an edit to that
+  config and a deploy. The registry learns a home's origin only once the
+  home pairs a key there (docs/api.md, "Places"); whose home it is, and
+  whether it is listed, is the config's.
+- **Why:** the first homes are the deployment's operators' own, a
+  handful, each made by hand (FIN-622). A home made when a person asks
+  needs a row the registry keeps.
+- **Risk:** each change waits on someone editing the config and a
+  deploy. A home ended but still listed keeps its New private agent for
+  its person, and its door in every shell's `frame-src`, until then. A
+  65th home is refused by `cargo xtask deploy` (xtask/src/deploy.rs);
+  a list past 64 that reached the cell another way would panic it.
+- **Delete when:** a home is a registry row, made, moved and ended
+  through the registry's routes (FIN-622), and `FRAGMENT_PRIVATE_HOMES`
+  is gone.
+
+## finite.chat frames a private home's page
+
+- **Shortcut:** a person's private home shows in finite.chat's sidebar as
+  a row that frames the home's own page (cell/shell/shell.js,
+  `openPrivateHome`), which the home allows by `FRAGMENT_EMBEDDED_BY`
+  (docs/api.md, "Embedded") and its door by `passkeys.embedded_by`, two
+  settings that must name the same origin. Places are the other way a
+  home and finite.chat meet (docs/api.md, "Places"), the other way
+  round: the home's own shell shows finite.chat's things through a key
+  it holds there.
+- **Why:** framing was how a person first saw their home from finite.chat
+  (FIN-622). Places came after (FIN-1266), and their redirect, which
+  takes a home's owner from finite.chat's sign-in to their home, is not
+  built yet.
+- **Risk:** two ways to show one home, each with its own rules. A framed
+  page can be laid under the embedder's clicks, so every grant there is
+  pressed in the home's own tab (cell/shell/embedded.js), and its
+  sign-in keeps cookies partitioned under the embedder (`auth::Jar`).
+- **Delete when:** a home's owner who signs in to finite.chat is taken to
+  their home (FIN-1266's redirect), and the framed row,
+  `FRAGMENT_EMBEDDED_BY`, cell/shell/embedded.js and the door's
+  `embedded_by` go together.
+- **Retire by:** 2027-02-28 (FIN-1266).
+
+## A box keeps its cells on its own disk
+
+- **Shortcut:** a self-hosted box runs its cells with `celld dev`
+  (crates/devstack/src/celld.rs), every person's data in its state
+  directory's `node/.celld/dev` on the box's own disk, kept by restic
+  backups (docs/self-host/operate.md, "Backups"). A private home keeps
+  its cells in a sealed bucket instead (celld's sealed bucket: each
+  object sealed, written before it is acknowledged), so the cells have
+  two ways to last.
+- **Why:** every box keeps its cells in a sealed bucket, one way, homes
+  first (decided 2026-12-28). A Mac box whose people's agents are still
+  moving onto it changes no storage until that move has ended; a release
+  after it moves those boxes onto an S3-compatible store, since celld's
+  fleet node cannot use `celld dev`'s local store.
+- **Risk:** a box's cells are as safe as its disk and its last backup, a
+  restore is the box's own procedure, and a change to how cells last is
+  made and proven twice.
+- **Delete when:** every box keeps its cells in a sealed bucket on an
+  S3-compatible store, the boxes running now moved there by a release,
+  and `celld dev` runs in development and the e2e alone.
+- **Retire by:** 2027-03-31 (FIN-1222).

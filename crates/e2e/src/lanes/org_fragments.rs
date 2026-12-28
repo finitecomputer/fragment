@@ -5,8 +5,9 @@
 //! yes. Its org's admins act as its owner, without a row of their own; a
 //! member who is not one does not, and no agent moves anything. What it
 //! used before a move bills whoever owned it then (the outbox's cut), and
-//! after it its new owner: its hosting and its own AI steps, an agent's
-//! start too, bill the org while it is the org's. It is lent nothing of
+//! after it its new owner: its hosting, its own AI steps, an agent's
+//! start too, and its index's embeddings bill the org while it is the
+//! org's. It is lent nothing of
 //! anyone's (its call grants go at the move, and none is granted again),
 //! and it never becomes a person's kind. Requests for access to it go
 //! with it to its new owner. An offer is taken back, declined, answered
@@ -267,6 +268,26 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
         "its own AI steps bill the org, one its admin's agent started too, and never its admin's ledger",
         run["status"] == "succeeded" && agents_run["status"] == "succeeded" && billed && steps(&admin_id).is_empty(),
         json!({ "run": run["status"], "agent's run": agents_run["status"], "org": steps(&ledger), "person": steps(&admin_id) }),
+    );
+
+    // ---- its index's embeddings are its own work too (fragment_core::ledger::payer):
+    // the org pays them, asked as an AI step; as an agent's turn its ledger
+    // refuses them (`persons_only`), and every write after the first was
+    let write = |source: &str, text: &str| {
+        let sections = json!([{ "id": "t0", "text": text, "location": { "from": 0, "to": 1 } }]);
+        api.signed(&admin, "POST", &format!("/api/f/{name}/search/upsert"), Some(&super::search::upsert(source, "r1", sections)))
+    };
+    let first = write("notes/a.json", "Person: the harbour lantern audit moved to the north annex")?;
+    // what the gate heard beside the first: the next is answered from it
+    let heard = super::ledger::gate_hears(s, api, &ledger, "allowed");
+    let next = write("notes/b.json", "Person: the ferry timetable changes in spring")?;
+    let question = api.signed(&admin, "POST", &format!("/api/f/{name}/search"), Some(&json!({ "q": "harbour lantern audit" })))?;
+    let embeds = |who: &str| entries(api, who, "aig:").into_iter().filter(|e| e["entry"]["row"]["fragment"] == name.as_str()).count();
+    let billed = s.eventually(WAIT, || embeds(&ledger) >= 2);
+    s.ok(
+        "its admin's search writes are its own work: each is embedded, the next answered from what the gate heard beside the first, billed to the org and never its admin; a question finds them by meaning",
+        first.status == 200 && (heard || !s.one_isolate()) && next.status == 200 && billed && embeds(&admin_id) == 0 && question.status == 200 && question.body["semantic"] == "on",
+        json!({ "first": first.status, "heard": heard, "next": next.body, "org": embeds(&ledger), "admin": embeds(&admin_id), "question": question.status }),
     );
 
     // ---- its admins act as its owner: one with no row in it lets a member in
