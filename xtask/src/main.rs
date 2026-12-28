@@ -175,6 +175,7 @@ mod html_sinks;
 mod image;
 mod inputs;
 mod js_syntax;
+mod modules;
 mod prepare;
 mod remote_loads;
 mod retire;

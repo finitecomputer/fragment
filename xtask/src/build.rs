@@ -10,6 +10,7 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use fragment_devstack as devstack;
 
+use crate::modules::{self, Module};
 use crate::{run, shown};
 
 pub const WORKER_BUILD_VERSION: &str = "0.8.5";
@@ -350,41 +351,42 @@ pub fn cell_mark(profile: Profile) -> Result<devstack::built::Mark> {
     let inputs = || auxiliary_inputs(&root, &flags, fragment_templates::TOOLS_INDEX.sha256).ok();
     let key = if profile == Profile::Dev { inputs() } else { None };
     let reuse = reuse_modules(&receipt, key.as_deref(), building.previous.as_ref());
-    run(crate::devstack::outside_cargo("worker-build").args(profile.worker_build_args()).env("CARGO_ENCODED_RUSTFLAGS", &flags).current_dir(&dir))?;
-    let size = wasm_built(&out, &local, profile, over, &Wasm::CELL)?;
-    // the admin Worker, SearchIndex's module, the Computer's, the
-    // Registry's, FiniteAgent's and the disks' cleaner Worker: the same
-    // crate and flags, each its own feature alone. Check again after
-    // worker-build wrote the cell in the parent directory, in case it
-    // cleared a child.
-    let other = |out_dir: &str, feature: &str| -> Result<()> {
-        let module = dir.join(out_dir);
-        if reuse && matches!(out_dir, SEARCH_INDEX_BUILD | COMPUTER_BUILD | REGISTRY_BUILD | FINITE_AGENT_BUILD | CLEANER_BUILD)
-            && module.join("index.js").is_file() && module.join(devstack::built::WASM).is_file() {
-            println!("reusing verified {feature} module");
-            return Ok(());
-        }
-        let built = crate::devstack::outside_cargo("worker-build")
-            .args(profile.worker_build_args())
-            .args(["--out-dir", out_dir, "--", "--no-default-features", "--features", feature])
-            .env("CARGO_ENCODED_RUSTFLAGS", &flags)
-            .current_dir(&dir)
-            .status();
-        anyhow::ensure!(built.with_context(|| format!("run worker-build for {out_dir}"))?.success(), "worker-build for {out_dir} (--features {feature}) failed");
-        Ok(())
+    let cell = || -> Result<String> {
+        run(crate::devstack::outside_cargo("worker-build").args(profile.worker_build_args()).env("CARGO_ENCODED_RUSTFLAGS", &flags).current_dir(&dir))?;
+        wasm_built(&out, &local, profile, over, &Wasm::CELL)
     };
-    other(ADMIN_BUILD, "admin")?;
-    let admin_size = wasm_built(&dir.join(ADMIN_BUILD), &local, profile, over, &Wasm::ADMIN)?;
-    other(SEARCH_INDEX_BUILD, "search_index")?;
-    let search_size = wasm_built(&dir.join(SEARCH_INDEX_BUILD), &local, profile, over, &Wasm::SEARCH_INDEX)?;
-    other(COMPUTER_BUILD, "computer")?;
-    let computer_size = wasm_built(&dir.join(COMPUTER_BUILD), &local, profile, over, &Wasm::COMPUTER)?;
-    other(REGISTRY_BUILD, "registry")?;
-    let registry_size = wasm_built(&dir.join(REGISTRY_BUILD), &local, profile, over, &Wasm::REGISTRY)?;
-    other(FINITE_AGENT_BUILD, "finite_agent")?;
-    let finite_size = wasm_built(&dir.join(FINITE_AGENT_BUILD), &local, profile, over, &Wasm::FINITE_AGENT)?;
-    other(CLEANER_BUILD, "cleaner")?;
-    let cleaner_size = wasm_built(&dir.join(CLEANER_BUILD), &local, profile, over, &Wasm::CLEANER)?;
+    // the admin Worker, the cleaner Worker and the objects' own modules
+    // (modules.rs): the same crate and flags, each its own feature alone.
+    // worker-build moves into `build/` only the files it made, so the
+    // cell's never clears a module's directory there
+    let module = |m: &Module, lane: Option<usize>| -> Result<String> {
+        let built = dir.join(m.out_dir);
+        if reuse && m.out_dir != ADMIN_BUILD && built.join("index.js").is_file() && built.join(devstack::built::WASM).is_file() {
+            println!("reusing verified {} module", m.feature);
+        } else {
+            modules::build(&dir, profile.worker_build_args(), &flags, m, lane.map(|l| modules::lane_target(&dir, l)).as_deref(), lane.is_some())?;
+        }
+        Ok(format!("{}: {}", m.named, wasm_built(&built, &local, profile, over, &m.wasm)?))
+    };
+    let (size, beside) = match profile {
+        Profile::Release => std::thread::scope(|s| -> Result<(String, Vec<String>)> {
+            // beside the cell's build, or after it when it has worker-build's
+            // tools to fetch for them all
+            let first = if modules::tools_fetched(&dir)? {
+                None
+            } else {
+                println!("worker-build has tools to fetch: the cell's build goes first, alone");
+                Some(cell()?)
+            };
+            let lanes: Vec<_> = modules::LANES.iter().enumerate()
+                .map(|(n, lane)| s.spawn(move || lane.iter().map(|m| module(m, Some(n))).collect::<Result<Vec<_>>>()))
+                .collect();
+            let size = first.map_or_else(cell, Ok);
+            let beside: Vec<Result<Vec<String>>> = lanes.into_iter().map(|lane| lane.join().expect("a lane's builds do not panic")).collect();
+            Ok((size?, beside.into_iter().collect::<Result<Vec<_>>>()?.concat()))
+        })?,
+        Profile::Dev => (cell()?, modules::LANES.iter().flatten().map(|m| module(m, None)).collect::<Result<Vec<_>>>()?),
+    };
     let (files, bytes) = fragment_templates::write_assets(&out.join("assets")).context("writing the release's files into cell/build/assets")?;
     // a commit's build only if its tree held that commit throughout
     let made_from = made_from.filter(|c| checkout_commit().as_ref() == Some(c));
@@ -396,9 +398,10 @@ pub fn cell_mark(profile: Profile) -> Result<devstack::built::Mark> {
         let _ = std::fs::write(receipt, format!("{key} {}", mark.files_sha256));
     }
     println!(
-        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; SearchIndex's module: {search_size}; the Computer's module: {computer_size}; the Registry's module: {registry_size}; FiniteAgent's module: {finite_size}; the cleaner Worker: {cleaner_size}; and {files} files of the release, {:.2} MB, in its Static Assets; from {}",
+        "built the cell ({}) for wasm32 in {:.1?}: {size}; {}; and {files} files of the release, {:.2} MB, in its Static Assets; from {}",
         profile.name(),
         t0.elapsed(),
+        beside.join("; "),
         bytes as f64 / 1e6,
         made_from.as_deref().unwrap_or("no commit (the tree has changes)")
     );
@@ -424,7 +427,7 @@ pub fn checkout_commit_at(root: &Path) -> Option<String> {
 /// and the most its Wasm may be.
 pub struct Wasm {
     /// Its Wasm, from the repo's root.
-    file: &'static str,
+    pub(crate) file: &'static str,
     max_bytes: u64,
     /// That limit's name, here.
     limit: &'static str,
@@ -439,37 +442,37 @@ impl Wasm {
         limit: "CELL_WASM_MAX_BYTES",
         why: "every isolate copies the Wasm's data into its memory. A file the cell serves belongs in its Static Assets (crates/templates, cell/src/assets.rs), not in an include_bytes!; anything else that grows it this far is a choice to make, and this number with it",
     };
-    const ADMIN: Wasm = Wasm {
+    pub const ADMIN: Wasm = Wasm {
         file: "cell/build/admin/index_bg.wasm",
         max_bytes: ADMIN_WASM_MAX_BYTES,
         limit: "ADMIN_WASM_MAX_BYTES",
         why: "the admin Worker's Wasm is what its routes reach of the crate: one that reaches an object's own code, not only its calls, carries that object into it",
     };
-    const SEARCH_INDEX: Wasm = Wasm {
+    pub const SEARCH_INDEX: Wasm = Wasm {
         file: "cell/build/search-index/index_bg.wasm",
         max_bytes: SEARCH_INDEX_WASM_MAX_BYTES,
         limit: "SEARCH_INDEX_WASM_MAX_BYTES",
         why: "every isolate's start compiles SearchIndex's module, and one that hosts an index instantiates it beside the cell's: it holds the object and what the object reaches, and reads its deployment through `config::Release`, not the cell's `Config`",
     };
-    const COMPUTER: Wasm = Wasm {
+    pub const COMPUTER: Wasm = Wasm {
         file: "cell/build/computer/index_bg.wasm",
         max_bytes: COMPUTER_WASM_MAX_BYTES,
         limit: "COMPUTER_WASM_MAX_BYTES",
         why: "every isolate's start compiles the Computer's module, and one that hosts a computer instantiates it beside the cell's: it holds the object and what the object reaches (not its egress, the cell's), and reads its deployment through `config::Computer`, not the cell's `Config`",
     };
-    const REGISTRY: Wasm = Wasm {
+    pub const REGISTRY: Wasm = Wasm {
         file: "cell/build/registry/index_bg.wasm",
         max_bytes: REGISTRY_WASM_MAX_BYTES,
         limit: "REGISTRY_WASM_MAX_BYTES",
         why: "every isolate's start compiles the Registry's module, and the one that hosts the fleet's Registry instantiates it beside the cell's: it holds the object and what the object reaches, and reads its deployment through `config::Registry`, not the cell's `Config`",
     };
-    const FINITE_AGENT: Wasm = Wasm {
+    pub const FINITE_AGENT: Wasm = Wasm {
         file: "cell/build/finite-agent/index_bg.wasm",
         max_bytes: FINITE_AGENT_WASM_MAX_BYTES,
         limit: "FINITE_AGENT_WASM_MAX_BYTES",
         why: "every isolate's start compiles FiniteAgent's module, and one that hosts an agent on the platform instantiates it beside the cell's: it holds the platform's runtime and what its object reaches (not its egress, the cell's), and reads its deployment through `config::Release`, not the cell's `Config`",
     };
-    const CLEANER: Wasm = Wasm {
+    pub const CLEANER: Wasm = Wasm {
         file: "cell/build/cleaner/index_bg.wasm",
         max_bytes: CLEANER_WASM_MAX_BYTES,
         limit: "CLEANER_WASM_MAX_BYTES",
