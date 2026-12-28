@@ -1648,6 +1648,12 @@ export type RosterRow = {
   kept?: boolean;
   old: string;
   reason?: HeldReason | null;
+  /**
+   * Staff may start its old agent again and offer it again
+   * (`restart-old` takes it). A kept one that may not (an archive's
+   * import, a retirement begun) stays with the person who said Yes.
+   */
+  restartable?: boolean;
   state: MoveState;
 };
 

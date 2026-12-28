@@ -894,7 +894,7 @@ fn box_mover(s: &mut Suite, api: &Api, run: &str) -> Result<()> {
     let (ivy_kept, kim_none) = (offers(&ivy)?, offers(&kim)?);
     s.ok(
         "IT give a row whose files are in its person's agent to another address: the box keeps it with the person who said Yes, and the box mover says so, why, and the one command that offers it to the row's address",
-        said(&kept, 1) == format!("kept: its files are in an agent already. It stays with the person who said Yes to it, who is not the one this row's address signs in as now. If this address is their new one, it is theirs again once they sign in with it. To offer it to this row's address instead: fragment operator restart-old {} (what arrived stays with the person who said Yes).", x(1))
+        said(&kept, 1) == format!("kept: it stays with the person who said Yes to it, who is not the one this row's address signs in as now. If this address is their new one, it is theirs again once they sign in with it. To offer it to this row's address instead: fragment operator restart-old {} (what arrived stays with the person who said Yes).", x(1))
             && ivy_kept.contains(&(x(1), "importing".to_string()))
             && !kim_none.iter().any(|(o, _)| o == &x(1)),
         format!("{} | {ivy_kept:?} {kim_none:?}", said(&kept, 1)),
@@ -931,7 +931,7 @@ fn box_mover(s: &mut Suite, api: &Api, run: &str) -> Result<()> {
     let nias = offers(&nia)?;
     s.ok(
         "a person whose email changes, IT moving their rows to the new address: until they open the move with it, their importing one is said kept (theirs again once they sign in with it) and their unanswered one offered to no one yet; once they do, the same list says both are theirs, moving and offered",
-        said(&unknown, 5).starts_with("kept: its files are in an agent already.")
+        said(&unknown, 5).starts_with("kept: it stays with the person who said Yes to it")
             && said(&unknown, 6).starts_with(nobody_yet)
             && said(&known, 5) == "moving: its agent is bringing its files in."
             && said(&known, 6) == "offered: its person has the offer."
@@ -953,7 +953,7 @@ fn box_mover(s: &mut Suite, api: &Api, run: &str) -> Result<()> {
     let (fays, guss) = (offers(&fay)?, offers(&gus)?);
     s.ok(
         "an email IT give to someone new while its agent imports for the one who held it: the move stays with the person who said Yes, the new holder is offered nothing of it, and the box mover says it is kept and what IT can do",
-        taken.replay && said(&passed, 7).starts_with("kept: its files are in an agent already.") && said(&passed, 7).contains(&format!("restart-old {}", x(7))) && fays.contains(&(x(7), "importing".to_string())) && guss.is_empty(),
+        taken.replay && said(&passed, 7).starts_with("kept: it stays with the person who said Yes to it") && said(&passed, 7).contains(&format!("restart-old {}", x(7))) && fays.contains(&(x(7), "importing".to_string())) && guss.is_empty(),
         format!("{} | {fays:?} {guss:?}", said(&passed, 7)),
     );
 
@@ -987,7 +987,7 @@ fn box_mover(s: &mut Suite, api: &Api, run: &str) -> Result<()> {
     let (lus, ivys) = (offers(&lu)?, offers(&ivy)?);
     s.ok(
         "IT give an archive whose import began to someone else: the box keeps it with the person who said Yes, and the box mover says no command can offer it to the row's address (restart-old refuses an archive's)",
-        said(&after, 4).starts_with("kept: its files are in an agent already.")
+        said(&after, 4).starts_with("kept: it stays with the person who said Yes to it")
             && said(&after, 4).contains("The box can't offer it to this row's address")
             && !said(&after, 4).contains("restart-old")
             && refused.is_err()

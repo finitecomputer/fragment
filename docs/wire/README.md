@@ -1803,6 +1803,7 @@ out. One old agent a roster named, as its move is after the push: its state, why
 | `kept` | `boolean` | optional | Its person said Yes, and the roster's row names someone else now. |
 | `old` | `string` | required |  |
 | `reason` | [`HeldReason`](#heldreason) or `null` | optional |  |
+| `restartable` | `boolean` | optional | Staff may start its old agent again and offer it again (`restart-old` takes it). A kept one that may not (an archive's import, a retirement begun) stays with the person who said Yes. |
 | `state` | [`MoveState`](#movestate) | required |  |
 
 ### `RosterTaken`

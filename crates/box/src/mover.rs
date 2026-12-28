@@ -272,11 +272,11 @@ impl std::fmt::Display for RowStatus {
 pub fn said(r: &RosterRow) -> String {
     let old = &r.old;
     if r.kept {
-        let to_them = "It stays with the person who said Yes to it, who is not the one this row's address signs in as now. If this address is their new one, it is theirs again once they sign in with it.";
+        let to_them = "kept: it stays with the person who said Yes to it, who is not the one this row's address signs in as now. If this address is their new one, it is theirs again once they sign in with it.";
         return match r.state {
             MoveState::Moved => "kept: it moved to the person who said Yes to it, who is not the one this row's address signs in as now. It is theirs: nothing more moves.".into(),
-            _ if r.restartable => format!("kept: its files are in an agent already. {to_them} To offer it to this row's address instead: fragment operator restart-old {old} (what arrived stays with the person who said Yes)."),
-            _ => format!("kept: its files are in an agent already. {to_them} The box can't offer it to this row's address: its old agent is retired, or its retirement began, so there is no copy left to start again. What it holds reaches anyone else only through the person who said Yes."),
+            _ if r.restartable => format!("{to_them} To offer it to this row's address instead: fragment operator restart-old {old} (what arrived stays with the person who said Yes)."),
+            _ => format!("{to_them} The box can't offer it to this row's address: its old agent is retired, or its retirement began, so there is no copy left to start again. What it holds reaches anyone else only through the person who said Yes."),
         };
     }
     match r.state {
@@ -944,7 +944,7 @@ mod tests {
         assert_eq!(statuses[1].status, "waiting: no address yet", "a row not offered is as it was");
         assert!(said(&r(MoveState::Importing, true)).contains("fragment operator restart-old wren"));
         let gone = said(&RosterRow { restartable: false, ..r(MoveState::Importing, true) });
-        assert!(gone.starts_with("kept: its files are in an agent already.") && gone.contains("The box can't offer it to this row's address") && !gone.contains("restart-old"), "an archive's import, or a retirement begun: no command the box would refuse: {gone}");
+        assert!(gone.starts_with("kept: it stays with the person who said Yes to it") && gone.contains("The box can't offer it to this row's address") && !gone.contains("restart-old"), "an archive's import, or a retirement begun: no command the box would refuse: {gone}");
         assert!(said(&r(MoveState::Moved, true)).starts_with("kept: it moved to the person who said Yes"));
         assert_eq!(said(&r(MoveState::Open, false)), "offered: its person has the offer.");
         assert!(said(&RosterRow { reason: Some(HeldReason::StageFailed), ..r(MoveState::Held, false) }).contains("stage_failed. Fix what it says, then fragment operator retry wren"));

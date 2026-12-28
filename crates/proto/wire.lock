@@ -178,6 +178,7 @@ bound RosterAgent.picture_url default null
 bound RosterAgent.sites default []
 bound RosterRow.kept default false
 bound RosterRow.reason default null
+bound RosterRow.restartable default false
 bound RosterTaken.bound range u32
 bound RosterTaken.rows default []
 bound RosterTaken.withdrawn range u32
@@ -653,6 +654,7 @@ field RosterPerson.workos_id required string
 field RosterRow.kept optional boolean
 field RosterRow.old required string
 field RosterRow.reason optional HeldReason|null
+field RosterRow.restartable optional boolean
 field RosterRow.state required MoveState
 field RosterTaken.bound required integer
 field RosterTaken.replay required boolean

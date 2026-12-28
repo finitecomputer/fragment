@@ -3940,6 +3940,11 @@
             ],
             "default": null
           },
+          "restartable": {
+            "default": false,
+            "description": "Staff may start its old agent again and offer it again\n(`restart-old` takes it). A kept one that may not (an archive's\nimport, a retirement begun) stays with the person who said Yes.",
+            "type": "boolean"
+          },
           "state": {
             "$ref": "#/components/schemas/MoveState"
           }

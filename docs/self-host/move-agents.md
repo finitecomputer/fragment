@@ -216,15 +216,20 @@ new agent yet:
 
 Once an agent's files have started arriving in its person's new agent,
 your box keeps it with the person who said Yes, even if you change the
-row: moving it then would leave part of an agent with each person. The
-box mover says so on its row (`kept: …`), and what you can do:
+row, and even if its move is tried again: moving it then would leave
+part of an agent with each person. The box mover says so on its row
+(`kept: …`), and what you can do:
 
 - If the new address is the same person's (their email changed), do
   nothing. Once they sign in with it, the row says `moving` again.
 - If it should go to someone else: `fragment operator restart-old
-  <Agent ID>`. Within a minute the row's address is offered it from the
-  start, from the files Finite delivered. What already arrived stays
-  with the person who said Yes.
+  <Agent ID>`, when its row names that command. Within a minute the
+  row's address is offered it from the start, from the files Finite
+  delivered. What already arrived stays with the person who said Yes.
+- If its row says the box can't offer it to this row's address (an
+  agent the cutoff archived, or one whose retirement began), its old
+  agent is gone: it stays with the person who said Yes, and what it
+  holds reaches anyone else only through them.
 - If it has finished moving (`moved`), it is the person's who said Yes.
   Put their address back on the row, or delete the row.
 
