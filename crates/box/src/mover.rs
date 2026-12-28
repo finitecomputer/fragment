@@ -275,7 +275,8 @@ pub fn said(r: &RosterRow) -> String {
         let to_them = "It stays with the person who said Yes to it, who is not the one this row's address signs in as now. If this address is their new one, it is theirs again once they sign in with it.";
         return match r.state {
             MoveState::Moved => "kept: it moved to the person who said Yes to it, who is not the one this row's address signs in as now. It is theirs: nothing more moves.".into(),
-            _ => format!("kept: its files are in an agent already. {to_them} To offer it to this row's address instead: fragment operator restart-old {old} (what arrived stays with the person who said Yes)."),
+            _ if r.restartable => format!("kept: its files are in an agent already. {to_them} To offer it to this row's address instead: fragment operator restart-old {old} (what arrived stays with the person who said Yes)."),
+            _ => format!("kept: its files are in an agent already. {to_them} The box can't offer it to this row's address: its old agent is retired, or its retirement began, so there is no copy left to start again. What it holds reaches anyone else only through the person who said Yes."),
         };
     }
     match r.state {
@@ -294,12 +295,19 @@ pub fn said(r: &RosterRow) -> String {
     }
 }
 
+/// The staged folders' names, as the disk spells them (`roster_of`).
+pub fn staged_folders(staged: &Path) -> io::Result<HashSet<String>> {
+    std::fs::read_dir(staged)?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect()
+}
+
 /// The roster IT's list says now (`today`, `YYYY-MM-DD`), and each row's
 /// status before the box's answer. A row is offered once it has an
 /// address, IT's word (when the list has `Bring over`), and its staged
 /// zip; one holding Brains also its `brains.json`. Rows of one address
-/// are one person's.
-pub fn roster_of(rows: &[Row], staged: &Path, today: &str, holds_brains: &dyn Fn(&Path) -> Result<bool, String>) -> (Vec<RosterPerson>, Vec<RowStatus>) {
+/// are one person's. A row's folder is the one `folders` spells as its
+/// Agent ID exactly: a Mac's disk finds `wren`'s for `Wren`, another
+/// agent's files.
+pub fn roster_of(rows: &[Row], staged: &Path, folders: &HashSet<String>, today: &str, holds_brains: &dyn Fn(&Path) -> Result<bool, String>) -> (Vec<RosterPerson>, Vec<RowStatus>) {
     let mut seen: HashMap<&str, usize> = HashMap::new();
     for row in rows {
         *seen.entry(row.old.as_str()).or_default() += 1;
@@ -318,6 +326,11 @@ pub fn roster_of(rows: &[Row], staged: &Path, today: &str, holds_brains: &dyn Fn
             match &row.bring_over {
                 BringOver::From(day) => format!("waiting: bring over from {day}"),
                 _ => "waiting: not marked to bring over".into(),
+            }
+        } else if !folders.contains(&row.old) {
+            match folders.iter().find(|f| f.eq_ignore_ascii_case(&row.old)) {
+                Some(f) => format!("refused: its staged folder is {f}, not {}: another agent's, as far as the box can tell", row.old),
+                None => "waiting: its files are not staged yet".into(),
             }
         } else {
             match std::fs::metadata(&zip) {
@@ -528,7 +541,8 @@ impl<'a> BoxMover<'a> {
         let rows = list::read(&self.list)?;
         anyhow::ensure!(self.staged.is_dir(), "{}: the staged files' folder is not there: nothing is pushed while it can't be read", self.staged.display());
         let now = now_ms();
-        let (people, statuses) = roster_of(&rows, &self.staged, &list::today(now), &|zip| self.holds_brains(zip));
+        let folders = staged_folders(&self.staged).with_context(|| format!("{}: the staged files' folder can't be read: nothing is pushed while it can't", self.staged.display()))?;
+        let (people, statuses) = roster_of(&rows, &self.staged, &folders, &list::today(now), &|zip| self.holds_brains(zip));
         Ok((Roster { snapshot: snapshot(&people), observed_ms: now, people }, statuses))
     }
 
@@ -589,7 +603,7 @@ impl<'a> BoxMover<'a> {
                 match self.report(command, report) {
                     Ok(_) | Err(Stop::Stale) => {}
                     Err(Stop::Down(e)) => return Err(e),
-                    Err(Stop::Failed(..)) => unreachable!("a report fails as the box's"),
+                    Err(Stop::Failed(at, why)) => return Err(CallError::Down { call: format!("report {}", command.id), why: format!("{at}: {why}") }),
                 }
                 format!("failed: {step}: {why}")
             }
@@ -598,7 +612,8 @@ impl<'a> BoxMover<'a> {
     }
 
     fn report(&self, command: &Command, report: Report) -> Result<Reported, Stop> {
-        let seq = self.seq.lock().unwrap().next().map_err(|e| Stop::Failed("seq", e.to_string()))?;
+        // the box mover's own disk: tried again, as a call the box didn't answer
+        let seq = self.seq.lock().unwrap().next().map_err(|e| Stop::Down(CallError::Down { call: format!("report {}", command.id), why: format!("its seq ({}): {e}", self.locks.join("seq").display()) }))?;
         let reported = self.platform.report(&command.old, &Report { seq, ..report })?;
         if !reported.taken {
             return Err(Stop::Down(CallError::Refused { call: format!("report {}", command.id), status: 200, body: format!("seq {seq} was taken already: is another box mover running with this key?") }));
@@ -615,6 +630,9 @@ impl<'a> BoxMover<'a> {
         }
         if fragment_proto::migrations::stage_id(phase, &command.old, command.attempt) != stage {
             return Err(Stop::Failed("command", format!("stage {stage} is not this command's")));
+        }
+        if !staged_folders(&self.staged).map_err(|e| Stop::Failed("stage", e.to_string()))?.contains(&command.old) {
+            return Err(Stop::Failed("stage", format!("no staged folder is spelled {}", command.old)));
         }
         let folder = self.staged.join(&command.old);
         let zip = folder.join(ZIP);
@@ -855,12 +873,14 @@ mod tests {
     /// once it has an address, IT's word and its staged files (and, with
     /// Brains, its brains.json), rows of one address one person's, each
     /// status said by its # and Agent ID, never an email. Invalid: a row
-    /// whose Agent ID is on two rows, or that the list refused, is never
-    /// offered, saying why. Replay: the same list, the same snapshot.
+    /// whose Agent ID is on two rows, or that the list refused, or whose
+    /// folder is spelled otherwise (on a Mac's disk, `Crow`'s files are
+    /// found for `crow`), is never offered, saying why. Replay: the same
+    /// list, the same snapshot.
     #[test]
     fn the_list_becomes_a_roster() {
         let dir = std::env::temp_dir().join(format!("box-mover-roster-{}", std::process::id()));
-        for old in ["wren", "kite", "owl"] {
+        for old in ["wren", "kite", "owl", "Crow"] {
             std::fs::create_dir_all(dir.join(old)).unwrap();
             std::fs::write(dir.join(old).join(ZIP), b"zip").unwrap();
         }
@@ -874,9 +894,10 @@ mod tests {
             row("7", "dup", Some("dee@example.org"), BringOver::Yes),
             Row { refused: Some("its address is not an email".into()), ..row("8", "jay", None, BringOver::Yes) },
             row("9", "owl", Some("cy@example.org"), BringOver::NotYet),
+            row("10", "crow", Some("eve@example.org"), BringOver::Yes),
         ];
         let brains = |zip: &Path| Ok(zip.parent().unwrap().ends_with("kite"));
-        let (people, statuses) = roster_of(&rows, &dir, "2027-01-01", &brains);
+        let (people, statuses) = roster_of(&rows, &dir, &staged_folders(&dir).unwrap(), "2027-01-01", &brains);
         let said: Vec<&str> = statuses.iter().map(|s| s.status.as_str()).collect();
         assert_eq!(
             said,
@@ -890,18 +911,19 @@ mod tests {
                 "refused: its Agent ID is on another row too",
                 "refused: its address is not an email",
                 "refused: its Agent ID is on another row too",
+                "refused: its staged folder is Crow, not crow: another agent's, as far as the box can tell",
             ]
         );
         assert_eq!((people.len(), people[0].email.as_str(), people[0].agents.len(), people[0].workos_id.as_str()), (1, "ann@example.org", 1, ""));
         assert!(statuses.iter().all(|s| !s.to_string().contains('@')), "no email is printed");
         std::fs::write(dir.join("kite").join(BRAINS), b"{}").unwrap();
-        let (people, _) = roster_of(&rows, &dir, "2027-01-01", &brains);
+        let (people, _) = roster_of(&rows, &dir, &staged_folders(&dir).unwrap(), "2027-01-01", &brains);
         assert_eq!(people[0].agents.iter().map(|a| a.old.as_str()).collect::<Vec<_>>(), ["wren", "kite"], "one address, one person");
-        let (again, _) = roster_of(&rows, &dir, "2027-01-01", &brains);
+        let (again, _) = roster_of(&rows, &dir, &staged_folders(&dir).unwrap(), "2027-01-01", &brains);
         assert_eq!(snapshot(&people), snapshot(&again), "replay");
         let rows = vec![row("4", "owl", Some("cy@example.org"), BringOver::From("2027-01-02".into()))];
-        assert_eq!(roster_of(&rows, &dir, "2027-01-01", &brains).1[0].status, "waiting: bring over from 2027-01-02");
-        let (later, _) = roster_of(&rows, &dir, "2027-01-02", &brains);
+        assert_eq!(roster_of(&rows, &dir, &staged_folders(&dir).unwrap(), "2027-01-01", &brains).1[0].status, "waiting: bring over from 2027-01-02");
+        let (later, _) = roster_of(&rows, &dir, &staged_folders(&dir).unwrap(), "2027-01-02", &brains);
         assert_ne!(snapshot(&later), snapshot(&people), "another list, another snapshot");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -910,16 +932,19 @@ mod tests {
     /// words: offered, moving, moved, held, archived, withdrawn; and where
     /// the box did not follow the list (a move whose files are in the
     /// agent of someone the row no longer names), that it kept it, why,
-    /// and the one command that offers it to the row's address. No email.
+    /// and the one command that offers it to the row's address, where the
+    /// box would take it (`restartable`), or that none can. No email.
     #[test]
     fn the_box_answer_is_told_in_its_words() {
-        let r = |state, kept| RosterRow { old: "wren".into(), state, reason: None, kept };
+        let r = |state, kept| RosterRow { old: "wren".into(), state, reason: None, kept, restartable: kept };
         let mut statuses = vec![RowStatus { row: "1".into(), agent: "wren".into(), status: "offered".into() }, RowStatus { row: "2".into(), agent: "kite".into(), status: "waiting: no address yet".into() }];
         let taken = |rows| RosterTaken { bound: 0, withdrawn: 0, replay: false, rows };
         told(&mut statuses, &taken(vec![r(MoveState::Listed, false)]));
         assert!(statuses[0].status.starts_with("offered: no one has signed in to the box with this address yet"), "{}", statuses[0]);
         assert_eq!(statuses[1].status, "waiting: no address yet", "a row not offered is as it was");
         assert!(said(&r(MoveState::Importing, true)).contains("fragment operator restart-old wren"));
+        let gone = said(&RosterRow { restartable: false, ..r(MoveState::Importing, true) });
+        assert!(gone.starts_with("kept: its files are in an agent already.") && gone.contains("The box can't offer it to this row's address") && !gone.contains("restart-old"), "an archive's import, or a retirement begun: no command the box would refuse: {gone}");
         assert!(said(&r(MoveState::Moved, true)).starts_with("kept: it moved to the person who said Yes"));
         assert_eq!(said(&r(MoveState::Open, false)), "offered: its person has the offer.");
         assert!(said(&RosterRow { reason: Some(HeldReason::StageFailed), ..r(MoveState::Held, false) }).contains("stage_failed. Fix what it says, then fragment operator retry wren"));
@@ -940,6 +965,25 @@ mod tests {
         assert_eq!(SeqClock::kept_in(path.clone()).next().unwrap(), b + 1, "a restart goes on from it");
         std::fs::write(&path, "nonsense").unwrap();
         assert!(SeqClock::kept_in(path).next().is_err(), "a seq it can't read is no seq");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Goal: a seq the box mover can't keep (its file unreadable, its disk
+    /// full) stops a command as a call the box didn't answer: tried again
+    /// soon, never a panic, even reporting a command that failed.
+    #[test]
+    fn a_seq_it_cant_keep_is_tried_again() {
+        let dir = std::env::temp_dir().join(format!("box-mover-seq-down-{}", std::process::id()));
+        let config = MoverConfig { platform: "https://chat.example.net".into(), key_file: dir.join("mover.key"), locks: dir.join("locks"), list: dir.join("agents.csv"), staged: dir.join("staged") };
+        let platform = Platform::new(&config.platform, Keys::generate()).unwrap();
+        let mover = BoxMover::new(&platform, &config).unwrap();
+        std::fs::write(config.locks.join("seq"), "nonsense").unwrap();
+        let command = |kind| Command { id: format!("wren:1:{kind:?}"), old: "wren".into(), attempt: 1, kind, phase: None, stage: None, mark: None, secrets: vec![] };
+        // a stage with no stage fails, and its failure's report needs a seq
+        for kind in [CommandKind::StopAndStage, CommandKind::Retire, CommandKind::Restart] {
+            let e = mover.work(&command(kind)).expect_err("no seq, no report");
+            assert!(matches!(&e, CallError::Down { why, .. } if why.contains("its seq")), "{kind:?}: {e}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

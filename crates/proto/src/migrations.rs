@@ -395,6 +395,12 @@ pub struct RosterRow {
     #[serde(default, skip_serializing_if = "crate::is_default")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub kept: bool,
+    /// Staff may start its old agent again and offer it again
+    /// (`restart-old` takes it). A kept one that may not (an archive's
+    /// import, a retirement begun) stays with the person who said Yes.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub restartable: bool,
 }
 
 /// `GET /api/migrations/mover/mailbox`: what the mover is told to do,

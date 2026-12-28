@@ -92,12 +92,12 @@ pub(crate) const HEARD: &str = "x-fragment-import-heard";
 /// and binds them, and the queries built of them: whole at compile time.
 macro_rules! columns {
     () => {
-        "old, workos_id, state, reason, held_from, phase, attempt, agent, command, seq, since_ms, progress_ms, staged_ms, routine_ms, routines, opened, expires_ms, by_staff, generation, why, dropped, deadline_ms"
+        "old, workos_id, state, reason, held_from, phase, attempt, agent, command, seq, since_ms, progress_ms, staged_ms, routine_ms, routines, opened, expires_ms, by_staff, generation, why, dropped, arrived, deadline_ms"
     };
 }
 macro_rules! marks {
     () => {
-        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
     };
 }
 /// A move as staff read it: states and sizes, never a stage's bytes; and
@@ -1729,7 +1729,7 @@ impl Parts {
             .filter_map(|(old, key)| {
                 let (m, whose) = moves.get(old)?;
                 let theirs = m.said_yes() && people.get(key).is_some_and(|person| whose.as_deref() == Some(person.as_str()));
-                Some(RosterRow { old: old.clone(), state: m.state, reason: m.reason, kept: machine::kept(m, theirs) })
+                Some(RosterRow { old: old.clone(), state: m.state, reason: m.reason, kept: machine::kept(m, theirs), restartable: machine::restartable(m) })
             })
             .collect())
     }

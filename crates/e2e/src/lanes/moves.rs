@@ -975,6 +975,26 @@ fn box_mover(s: &mut Suite, api: &Api, run: &str) -> Result<()> {
         archived.iter().any(|w| w == &format!("{} (stop_and_stage): staged", x(4))) && archived.iter().any(|w| w == &format!("{} (retire): retired", x(4))) && said(&to_lu, 4).starts_with("archived at the cutoff") && lus.contains(&(x(4), "archived".to_string())),
         format!("{archived:?} {} | {lus:?}", said(&to_lu, 4)),
     );
+
+    // ---- its Yes began the archive's import: kept, and no command told
+    // that the box would refuse (an archive's old agent is retired)
+    let (_, agent) = api.own_agent(&lu)?;
+    let r = api.signed(&lu, "POST", &format!("/api/migrations/offers/{}/yes", x(4)), Some(&json!({ "agent": agent })))?;
+    anyhow::ensure!(r.status == 200 && r.body["state"] == "importing", "lu's Yes to the archive: {r}");
+    write(&edit(&v5, 4, &email(&ivy)))?;
+    let (_, after) = mover.push_roster()?;
+    let refused = op_cli(s, api, &home, &file.to_string_lossy(), &["restart-old", &x(4)]);
+    let (lus, ivys) = (offers(&lu)?, offers(&ivy)?);
+    s.ok(
+        "IT give an archive whose import began to someone else: the box keeps it with the person who said Yes, and the box mover says no command can offer it to the row's address (restart-old refuses an archive's)",
+        said(&after, 4).starts_with("kept: its files are in an agent already.")
+            && said(&after, 4).contains("The box can't offer it to this row's address")
+            && !said(&after, 4).contains("restart-old")
+            && refused.is_err()
+            && lus.contains(&(x(4), "importing".to_string()))
+            && !ivys.iter().any(|(o, _)| o == &x(4)),
+        format!("{} | {:?} | {lus:?} {ivys:?}", said(&after, 4), refused.as_ref().map(ToString::to_string)),
+    );
     Ok(())
 }
 
