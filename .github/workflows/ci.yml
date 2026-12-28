@@ -35,9 +35,9 @@
 # a change touched (.github/actions/e2e-build, saved by `e2e-build` and
 # `e2e-suite`; `prune` keeps the newest of each alone);
 # their tools are rust-cache's, and the stub image's layers BuildKit's,
-# in the same Actions cache. The pinned Node and the JavaScript caches are
-# actions/cache's, each key naming what it holds below, saved right after
-# the step that fills it.
+# in the same Actions cache. The pinned Node, the pinned Blood and the
+# JavaScript caches are actions/cache's, each key naming what it holds
+# below, saved right after the step that fills it.
 #
 # A green push deploys (`deploy`, below): master's to the preview,
 # production's to production. A push of a tree a green run of master's
@@ -388,6 +388,20 @@ jobs:
         with:
           path: target/cache
           key: js-cache-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'crates/devstack/src/pnpm_release.rs', 'pnpm-lock.yaml') }}
+      # the pinned Blood the `stranger` section builds its client with
+      # (docs/pinned-blood.md): the compiler, beside the Node in
+      # target/tools, and Blood's packages, in its cache outside the
+      # checkout (crates/devstack/src/blood.rs, `state_home`). A hit
+      # fetches nothing, neither the compiler nor a package. Every shard
+      # restores it, so none depends on which one runs `stranger`; saved
+      # below, by the shard that fetched it
+      - id: blood
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            target/tools/blood-*
+            ~/.cache/fragment-blood/pkgs
+          key: blood-${{ runner.os }}-${{ hashFiles('crates/devstack/src/blood_release.rs', 'clients/desktop-blood/package.lock') }}
       # the builder the computer images build in, and the Actions runtime
       # its cache needs, handed to the images' step alone, as the build's
       # are (.github/actions/e2e-build says why each)
@@ -428,6 +442,15 @@ jobs:
         env:
           BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
           CHROME_BIN: /usr/bin/google-chrome
+      # the Blood a missed restore left the shard running `stranger` to
+      # fetch, from that shard when green, so its packages are whole
+      - if: success() && (github.event_name == 'push' && github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch') && steps.blood.outputs.cache-hit != 'true' && hashFiles('target/tools/blood-*/README.md') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            target/tools/blood-*
+            ~/.cache/fragment-blood/pkgs
+          key: ${{ steps.blood.outputs.cache-primary-key }}
       # after the run, from any shard that shot a preview card: miniflare
       # fetches its Chrome for the first one during the run (the first
       # shard to save wins; the others find the key taken)

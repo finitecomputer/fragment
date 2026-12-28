@@ -75,7 +75,12 @@ pub fn stranger(s: &mut Suite, api: &Api) -> Result<()> {
     let root = devstack::repo_root();
     let client = root.join("clients/desktop-blood");
     let wire = root.join("docs/wire/openapi.json");
-    let blood = devstack::blood::locate(&root.join(devstack::TOOLS_DIR))?;
+    let tools = root.join(devstack::TOOLS_DIR);
+    let pin = devstack::blood::tarball_for(std::env::consts::OS, std::env::consts::ARCH).map(|t| tools.join(t.dir_name()));
+    if let Some(home) = pin.filter(|h| h.is_dir()) {
+        eprintln!("stranger: Blood {} already in {}: nothing fetched", devstack::blood::BLOOD_VERSION, home.display());
+    }
+    let blood = devstack::blood::locate(&tools)?;
     let state = devstack::blood::state_home(&root)?;
     let dir = s.dir(SECTION);
     let bin = dir.join("stranger");
@@ -85,7 +90,13 @@ pub fn stranger(s: &mut Suite, api: &Api) -> Result<()> {
         c
     };
 
+    // what the fetch added to Blood's package cache, said in the run's log:
+    // none when a cache (CI's) held them all, and nothing was fetched
+    let cached = || fs::read_dir(state.join("pkgs")).map(|d| d.filter_map(|e| e.ok().map(|e| e.file_name())).collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
+    let before = cached();
     let fetched = bounded(blood_in(&["pkg", "fetch"]), &dir, "pkg-fetch", BUILD_LIMIT)?;
+    let added = cached().difference(&before).count();
+    eprintln!("stranger: Blood {}'s packages: {added} entries fetched into {}, {} already there", devstack::blood::BLOOD_VERSION, state.join("pkgs").display(), before.len());
     s.ok("the client's packages are fetched as its lock pins them", fetched.ok(), &fetched);
     let tested = bounded(blood_in(&["--frozen", "test"]), &dir, "test", BUILD_LIMIT)?;
     s.ok("its own tests pass: BIP-340's vectors, a NIP-98 event, the wire's lookups", tested.ok(), &tested);

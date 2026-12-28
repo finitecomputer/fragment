@@ -31,6 +31,10 @@ To move the pin:
    checkout, as above) and commit `package.lock`.
 5. `cargo xtask e2e --only stranger`.
 
-CI's cache of `target/tools` is keyed on the Node and pnpm pins alone,
-so the e2e shard that runs `stranger` fetches Blood (about 140 MB) and
-its packages from GitHub on each run.
+CI keeps Blood in a cache of its own (`.github/workflows/ci.yml`,
+`e2e-shard`), keyed on this pin and `package.lock`: the compiler in
+`target/tools` and its packages in `~/.cache/fragment-blood/pkgs`. Every
+shard restores it, and a hit fetches nothing, neither the compiler nor a
+package; the `stranger` section's log says what it fetched. A new pin or
+lock is a new key, fetched once from GitHub by master's next run and
+saved by its shard that ran `stranger`, when that shard is green.
