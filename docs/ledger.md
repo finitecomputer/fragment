@@ -383,10 +383,12 @@ of credit may overspend by what starts within the minute, and one who
 topped up waits up to a minute.
 
 - An agent's paid call (its chat, vision, decision, transcription and
-  embeddings, a search's embeddings, and an operator key's call through
-  its computer's swap) asks `agent_turn` of its payer, beside it.
-- A job's AI step and an icon's making ask `ai_step` of the fragment's
-  owner, capped unless the owner's own hand starts it (`payer`).
+  embeddings, a person's or an agent's search question, and an operator
+  key's call through its computer's swap) asks `agent_turn` of its payer,
+  beside it.
+- A job's AI step, an icon's making, a search write's embeddings and an
+  app's own search question ask `ai_step` of the fragment's owner, capped
+  unless the owner's own hand starts it (`payer`).
 - A fragment's write asks `write` of its owner (402 past the overdraft).
 
 A paid credit pack becomes `GrantCredit {id: "pack:<Checkout's id>", by:
