@@ -172,13 +172,25 @@ pub fn bech32(hrp: str, data: [u8]) -> str {
     out
 }
 
-/// The npub of an x-only public key.
-pub fn npub(pubkey: [u8]) -> str {
+/// The npub of an x-only public key's 32 bytes. Private: a `str` passed here is read as its
+/// bytes, so a key's hex text would make an npub of 64 bytes, no one's (`Keys.npub`).
+priv fn npub(pubkey: [u8]) -> str {
     bech32("npub", pubkey)
+}
+
+/// This key's npub (NIP-19): the bech32 of its public key's 32 bytes.
+pub fn Keys.npub(k: Keys) -> str {
+    // `pubkey` is always 64 hex (`Keys.from_hex`); none would make no npub
+    let bytes: Vec<u8> = std.enc.hex_decode_vec(k.pubkey) ?? []
+    npub(bytes)
 }
 
 test "an npub is NIP-19's" {
     // NIP-19's own example.
     let key = std.enc.hex_decode_vec("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d")?
     assert npub(key) == "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
+    // a key's own: of its public key's bytes, never of their hex text
+    let c = stranger.schnorr.Curve.new()
+    let k = Keys.from_hex(c, "0000000000000000000000000000000000000000000000000000000000000003")?
+    assert k.npub() == "npub1lycg5qvjtrp3qjf5f7zl382j9x6nrjz9sdhenvyxq8c3808qxmus6gq266"
 }
