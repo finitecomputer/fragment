@@ -1091,6 +1091,12 @@ in. Which secrets it holds (never their values), if its roster knows: kept as it
 | `openrouter` | `boolean` | required |  |
 | `telegram` | `boolean` | required |  |
 
+### `HeldReason`
+
+out, open. Why a move is held for staff. Open (`x-fragment-open`, docs/wire): a reader shows a reason it does not know as it is written.
+
+Values: `mover_down`, `stage_failed`, `not_opened`, `import_failed`, `import_timed_out`, `retire_timed_out`, `archive_failed`.
+
 ### `IdentityKind`
 
 out. What an identity is (docs/cloudflare-v1.md, R15). A fragment's own key stays the fragment's and is not registered. An agent has a designated owner, a person.
@@ -1913,7 +1919,7 @@ in. `PUT /api/migrations/mover/roster`: every live old agent and its owner, whol
 | field | type | | |
 | --- | --- | --- | --- |
 | `observed_ms` | `integer` | required | When the mover read the old platform, ms since the epoch. |
-| `people` | `array` of [`RosterPerson`](#rosterperson) | required | At most `ROSTER_PEOPLE_MAX`, each WorkOS id once. |
+| `people` | `array` of [`RosterPerson`](#rosterperson) | required | At most `ROSTER_PEOPLE_MAX`, each person once (by their WorkOS id, or their email where the deployment binds by email). |
 | `snapshot` | `string` | required | The mover's id for this snapshot (`TEXT_MAX_BYTES`). |
 
 ### `RosterAgent`
@@ -1933,22 +1939,35 @@ in. An old agent as the roster lists it: what the person is asked about.
 
 ### `RosterPerson`
 
-in. A person on the roster: their WorkOS user (the one both platforms sign them in as) and their live old agents.
+in. A person on the roster: their WorkOS user (the one both platforms sign them in as), or on a deployment that binds by email (a self-hosted box), the email they sign in with there; and their live old agents.
 
 | field | type | | |
 | --- | --- | --- | --- |
 | `agents` | `array` of [`RosterAgent`](#rosteragent) | required | At most `ROSTER_AGENTS_MAX`, each old id once in the roster. |
-| `email` | `string` | required | Their email on the old platform: where phase 2's mail goes. |
-| `workos_id` | `string` | required |  |
+| `email` | `string` | required | Their email: where phase 2's mail goes, and on a deployment that binds by email, who they are (the email they sign in with there). |
+| `workos_id` | `string` | required | Their WorkOS user's id; empty, and not read, where the deployment binds by email. |
+
+### `RosterRow`
+
+out. One old agent a roster named, as its move is after the push: its state, why it is held, and whether the person the roster names is not the move's (`kept`): a move stays with the person who said Yes to it, so a roster naming someone else, or an email passed to someone else since, leaves it theirs until staff (on a box, its IT) offer it again (`restart-old`).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `kept` | `boolean` | optional | Its person said Yes, and the roster's row names someone else now. |
+| `old` | `string` | required |  |
+| `reason` | [`HeldReason`](#heldreason) or `null` | optional |  |
+| `restartable` | `boolean` | optional | Staff may start its old agent again and offer it again (`restart-old` takes it). A kept one that may not (an archive's import, a retirement begun) stays with the person who said Yes. |
+| `state` | [`MoveState`](#movestate) | required |  |
 
 ### `RosterTaken`
 
-out. The roster's answer: the rows it offered at once (new rows of a person bound here already: a person is bound when they open the move), the rows it withdrew, and whether it was the last snapshot again (then nothing changed).
+out. The roster's answer: the rows it offered at once (new rows of a person bound here already: a person is bound when they open the move), the rows it withdrew, and whether it was the last snapshot again (then nothing changed); and where each of its rows' moves is now, read at every push, a replay's too, so a mover can tell whoever keeps its list (a box's IT) what their list came to.
 
 | field | type | | |
 | --- | --- | --- | --- |
 | `bound` | `integer` | required |  |
 | `replay` | `boolean` | required |  |
+| `rows` | `array` of [`RosterRow`](#rosterrow) | optional | Each old agent the roster names, in its order. |
 | `withdrawn` | `integer` | required |  |
 
 ### `Schedule`

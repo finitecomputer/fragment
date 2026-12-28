@@ -22,6 +22,8 @@ fragment-core = { path = "../core" }
 fragment-nip98 = { path = "../nip98", features = ["sign"] }
 fragment-devstack = { path = "../devstack" }
 fragment-fakes = { path = "../fakes" }
+# the box mover (`fragment-box mover`), which the move section runs on a box
+fragment-box = { path = "../box" }
 # a self-hosted box's sign-in, which the door section signs people in through
 fragment-identity-door = { path = "../identity-door" }
 # the release's blessed templates, to compare what fragments on them serve

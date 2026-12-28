@@ -134,9 +134,10 @@ pub enum Rung {
     /// Under `wrangler dev`, with the fakes: everything.
     Local,
     /// Under `celld dev`, with the fakes (`FRAGMENT_E2E_RUNTIME=celld`;
-    /// docs/self-host.md, seam 1): everything but the move, and the
-    /// runtime's own containers only when its node runs computers, on this
-    /// machine's krun engine (`CELLD_CONTAINER_ENGINE=krun:<socket>`; seam
+    /// docs/self-host.md, seam 1): everything, the move too (its people
+    /// bound by email, as a box binds them), and the runtime's own
+    /// containers only when its node runs computers, on this machine's krun
+    /// engine (`CELLD_CONTAINER_ENGINE=krun:<socket>`; seam
     /// 2), where the node builds their images too, with BuildKit in a
     /// microVM of that engine: such a run asks Docker nothing.
     Celld { computers: bool },
@@ -162,7 +163,6 @@ pub fn missing(need: Need, rung: Rung) -> Option<&'static str> {
             return match need {
                 Need::RealAgent => Some(NO_REAL_AGENT),
                 Need::LocalDocker | Need::Computers | Need::Doors | Need::Disks if !computers => Some("it needs the runtime's own containers, and this celld node runs none: a computer needs egress intercepts and snapshots, which only the krun engine has (CELLD_CONTAINER_ENGINE=krun:<socket>; docs/self-host.md, seam 2)"),
-                Need::Move => Some("it needs the finite.computer move, which is off on a self-hosted deployment: nothing to move from (docs/self-host.md)"),
                 _ => None,
             };
         }
@@ -221,16 +221,17 @@ mod tests {
     }
 
     /// A celld node without an engine runs no containers of its own: no
-    /// computers there. Everything else a local run has, it has, but the
-    /// move; on the krun engine its computers too.
+    /// computers there. Everything else a local run has, it has (the move
+    /// too, as a box binds it: by email); on the krun engine its computers
+    /// too.
     #[test]
-    fn celld_has_everything_but_the_move_and_computers_on_krun() {
+    fn celld_has_everything_but_computers_on_krun() {
         let bare = Rung::Celld { computers: false };
         let krun = Rung::Celld { computers: true };
         for need in Need::ALL {
-            let without = matches!(need, Need::LocalDocker | Need::Computers | Need::Doors | Need::Disks | Need::RealAgent | Need::Move);
+            let without = matches!(need, Need::LocalDocker | Need::Computers | Need::Doors | Need::Disks | Need::RealAgent);
             assert_eq!(missing(need, bare).is_some(), without, "{need:?}");
-            let without = matches!(need, Need::RealAgent | Need::Move);
+            let without = matches!(need, Need::RealAgent);
             assert_eq!(missing(need, krun).is_some(), without, "{need:?} on krun");
         }
         let (need, why) = unmet(&[Need::Levers, Need::Computers], bare).expect("no computers on a bare celld");

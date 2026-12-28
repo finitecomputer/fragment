@@ -209,7 +209,7 @@ pub const VAULT: Class = Class { name: "Vault", steps: &[step!("baseline", "vaul
 /// Every platform class, as the lock lists them.
 /// The finite.computer move's one object (docs/migrations.md): removable
 /// with the move, by a `deleted_classes` tag (the debt ledger).
-pub const MIGRATIONS: Class = Class { name: "Migrations", steps: &[step!("baseline", "migrations/0001_baseline.sql"), step!("opened_manifest", "migrations/0002_opened_manifest.sql"), step!("routine_generation", "migrations/0003_routine_generation.sql"), step!("people_by_person", "migrations/0004_people_by_person.sql"), step!("people_comped", "migrations/0005_people_comped.sql"), step!("withdrawn_why", "migrations/0006_withdrawn_why.sql"), step!("waiting_forward_only", "migrations/0007_waiting_forward_only.sql")], variants: &[], kept: &[] };
+pub const MIGRATIONS: Class = Class { name: "Migrations", steps: &[step!("baseline", "migrations/0001_baseline.sql"), step!("opened_manifest", "migrations/0002_opened_manifest.sql"), step!("routine_generation", "migrations/0003_routine_generation.sql"), step!("people_by_person", "migrations/0004_people_by_person.sql"), step!("people_comped", "migrations/0005_people_comped.sql"), step!("withdrawn_why", "migrations/0006_withdrawn_why.sql"), step!("waiting_forward_only", "migrations/0007_waiting_forward_only.sql"), step!("import_arrived", "migrations/0008_import_arrived.sql")], variants: &[], kept: &[] };
 
 /// An agent's runtime on the platform (cell/src/finite_agent/object.rs):
 /// its turns and memory, all derived, one object per agent life.
