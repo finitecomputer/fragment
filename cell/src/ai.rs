@@ -180,6 +180,16 @@ impl FragmentCell {
                 None
             }
         };
+        // it moved since the step began (moves.rs): whoever owned it then,
+        // who let the step start, pays for it (read in this turn, so no
+        // move lands between this and the charge)
+        let began_under = (self.meta(MetaKey::Owner).map_err(retry)?.as_deref() != Some(p.owner.as_str())).then(|| p.owner.clone());
+        // another attempt kept its receipt first (read in this turn, as
+        // above): that one's charge is the step's, and this one charges
+        // nothing, so a row its ledger took already is never made again
+        // for another owner's
+        let first = self.rows("SELECT 1 AS n FROM paid WHERE key = ?", vec![p.key.as_str().into()]).map_err(retry)?.is_empty();
+        let charge = charge.filter(|_| first);
         let (sql, key, reference, run, result) = (self.sql(), p.key.clone(), p.reference.clone(), p.run, result.to_string());
         let charged = charge.is_some();
         crate::js::transaction_sync(&self.raw, move || {
@@ -188,7 +198,7 @@ impl FragmentCell {
                 vec![key.as_str().into(), SqlStorageValue::Integer(run), result.into(), text.map_or(SqlStorageValue::Null, SqlStorageValue::from), SqlStorageValue::Integer(now)],
             )?;
             if let Some((row, micros)) = charge {
-                sql.exec(crate::meter::OUTBOX_INSERT, vec![reference.as_str().into(), row.into()])?;
+                crate::meter::insert_charge(&sql, &reference, row, began_under.as_deref())?;
                 sql.exec(
                     "INSERT INTO charges (ref, run, micros, held, at) VALUES (?, ?, ?, 0, ?) ON CONFLICT (ref) DO NOTHING",
                     vec![reference.as_str().into(), SqlStorageValue::Integer(run), SqlStorageValue::Integer(micros), SqlStorageValue::Integer(now)],

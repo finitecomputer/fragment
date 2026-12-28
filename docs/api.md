@@ -1166,6 +1166,42 @@ owns it.
 | `POST /auth/fragment/ask?name=&return=` | that page's form (`form`) | the request kept, then a page: "Request sent", or "Asked already" when one was kept (waiting, or dismissed); refused, a page with its status and words. Another origin, or a missing or stale token, 403 |
 | `POST /api/access-requests/{fragment}/dismiss` | the fragment's owner (their session or a key), or their agent acting `for` them | `{requester}` (the npub that asked; another field, or no identity, 400) → `{ok, dismissed}`; none waiting from them on the caller: 404 (`reason: gone`) |
 
+### An app's owner
+
+An app's owner is a person or an org (FIN-222; docs/cloudflare-v1.md,
+decisions 66 to 71). An org's app bills the org's ledger, and its admins
+act as its owner without a row in it: they invite, remove, deploy, delete
+and move it as an owner does. A move is one owner change, either way: a
+person's app or brain into their own org, or an org's app to a person.
+Its owner offers it, in person, and whoever speaks for the new owner
+says yes (one of the org's admins, or that person); an offerer who speaks
+for both moves it at once. The mover stays in as an editor; whoever owned
+it before stays in as one too. Agents, chats, skills, session archives
+and connectors are a person's own and never move, and an org's app never
+installs as one (`status.code.error` says why). An org with no credit of
+its own takes no app (`budget_used_up`, the offer kept).
+
+A move takes the app's owner's call grants with it (an org's app is lent
+nothing of anyone's), and bills what it used before the move to whoever
+owned it then. Its requests for access go to its new owner, and a request
+from someone who speaks for that owner is dropped. An agent moves nothing
+and answers no move, for anyone.
+
+| method & path | who | body → answer |
+| --- | --- | --- |
+| `GET /api/f/{name}/owner` | its members | → `AppOwner {owner, moving?, yourOrg?}`: `owner` is `{kind: "person", id, email?}` or `{kind: "org", id, name?}`; to its owner, the move waiting (`{to, by, at}`), and the org they could move it into (a person's own app or brain; none while they are alone in it, or it takes no app now) |
+| `POST /api/f/{name}/owner` | its owner, in person | `{kind: "org", id}` (their own org; another's 403) or `{kind: "person", email}` (an org's app; no one signed in as it yet 404) → `AppOwner`. A kind that never moves 400; one waiting already 409; at `MOVES_WAITING_MAX` on its new owner 429 |
+| `DELETE /api/f/{name}/owner/move` | its owner, in person | → `AppOwner`, its offer taken back (none waiting is no fault; one being accepted now 409) |
+| `GET /api/moves` | a person, in person | → `MovesWaiting {moves: [{id, fragment, title, from, to, by, byEmail?, at}]}`: those waiting on them, or on the org whose apps they administer, newest first |
+| `POST /api/moves/{id}/accept` | whoever it waits on | `{}` or none (else 400) → `MoveAnswered {fragment, owner}`: it moved. None waiting on them, or one spent since (the app was deleted, its owner changed, or the offerer lost permission): 404 (`reason: gone`). The new owner's ledger refusing, or an app with no room for its new members, keeps it; another answer of it under way is 409 |
+| `POST /api/moves/{id}/decline` | whoever it waits on | the same → `MoveAnswered {fragment}`, forgotten |
+
+Each move waiting is also a notice of theirs (Notices, `move:<fragment>`),
+with Accept and Decline, and their pages are told when one changes, as
+for an invite. A `for` or a mandate on `/api/moves` is 400. An app’s
+settings let its owner move it. Settings lists an org’s apps for its admins (`GET /api/org/apps`, Seats and orgs); `fragment owner` and
+`fragment moves` are the CLI's.
+
 ### Who has access to what
 
 `GET /api/access` (a person, signed or with the shell's session; an agent
@@ -2291,12 +2327,13 @@ its content: Org content; docs/billing.md, "Seat history").
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `GET /api/seat` | a person | → `SeatStatus {seat: SeatView? {id, org: {id, name}, kind, comped, good, sleeps, admin, trialEnds?}, org?, admin, invoiced, pays, offered: [OfferedSeat {id, org, kind?, admin, comped, from?, email}], guest, offer?: {kind, seatMicros, includedMicros, packMicros}}`: `guest` whether they are one (`fragment_core::permit::guest`); `offer`, what is sold (`fragment_core::stripe::offer`), null where nothing is (no Stripe) |
+| `GET /api/seat` | a person | → `SeatStatus {seat: SeatView? {id, org: {id, name}, kind, comped, good, sleeps, admin, trialEnds?}, org?, admin, invoiced, pays, alone, offered: [OfferedSeat {id, org, kind?, admin, comped, from?, email}], guest, offer?: {kind, seatMicros, includedMicros, packMicros}, cantMove?}`: `guest` whether they are one (`fragment_core::permit::guest`); `offer`, what is sold (`fragment_core::stripe::offer`), null where nothing is (no Stripe); `alone`, no one else in their org and no app waiting to move into it; `cantMove`, why no app of theirs moves into their org now (it takes none: no credit of its own), unset while a move waits into it. A page offers Ownership only into an org neither alone nor `cantMove` |
 | `PUT /api/seat` | a seat's holder | `{sleeps}` → `MySeat`: whether their always-on computer may sleep; no seat 400 |
 | `POST /api/seat/offers/{id}/accept` | whom the offer names (anyone else 404) | `{}` or none → `MySeat`, the offer theirs. From another org, a move: 409 for that org's last admin while others are in it, or its payer while its subscription lives; alone there, it ends. An admin's offer of an org that pays for nothing is 400; of a seat while its org is a trial, 400 `trial_seat_of_one` (it waits until the org pays). Again: the same answer |
 | `POST /api/seat/offers/{id}/decline` | the same | `{}` or none → `MySeat`; answered already 404 |
 | `POST /api/seat/leave` | a holder who is no admin | `{}` or none → `MySeat`: their seat canceled. The payer 409; an admin 400 (step down first); in no org 400 |
 | `GET /api/org` | an org's admin | → `OrgView {id, name, createdAt, members: [OrgMember {id, person?, email, admin, seat?, comped, addedAt}], payer?, invoiced?: {seats?, at}, trialEnd?}`: `invoiced`, its operator's mark that it pays Finite by invoice (docs/billing.md, "An org paid by invoice"), when it has no `payer`; `trialEnd`, when its running trial ends (seconds), while it is in one; anyone else 403 |
+| `GET /api/org/apps` | an org's admin | → `OrgApps {org: {id, name}, apps: [ListedFragment]}`: the apps the org owns, each `role: owner` (An app's owner); anyone else 403 |
 | `POST /api/org/seats` | an org's admin, while it pays (else 400), by card or by invoice | `{email, kind?}` → `{seat: OrgMember, created, mailed}`: a paid seat offered to the email, billed from the offer; while its org is paid by invoice, a comp, past its prepaid seats (held or offered) 400 `prepaid_seats_taken`. A member holding a seat 409; a person being wiped 404; an email `org::OFFERS_PER_EMAIL_MAX` orgs offer to 400; past 50 offers mailed by the org that UTC day 429; a further paid seat while its subscription is a trial (a seat of one) 400 `trial_seat_of_one`. Again: `created: false` |
 | `DELETE /api/org/seats/{id}` | an org's admin | → `OrgMember` as it was: the seat or its offer gone. The payer's own seat 403 to others; the last paid seat 400 (cancel in the portal); a comp 400, but while its org is paid by invoice, when the comp ends |
 | `POST /api/org/admins` | the same, while it pays | `{email}` → `{admin, created, mailed}`: an admin's place offered (theirs only by their yes); at most 10, offers counted |
@@ -2313,7 +2350,7 @@ its content: Org content; docs/billing.md, "Seat history").
 | `PUT /api/admin/orgs/{org}/trial` | the same | `SetTrialEnd {trialEnd}` → `OrgView`: its running trial's end (seconds), earlier or later, at most 90 days from now, set on its Stripe subscription (`proration_behavior=none`), whose webhook writes the registry's copy (the answer's `trialEnd` is Stripe's), logged in the operators' log (`trial-end`) before Stripe is asked; the end it has already asks Stripe nothing. An org in no trial (no subscription, or one that pays or ended), one set to cancel (its payer canceled it in the portal), one whose trial ends within the hour (Stripe may be ending it), an end not in the future or past the cap 400; no such org 404 |
 | `POST /api/admin/orgs/{org}/payer` | the same | `NamePayer {id, person}` → `PayerNamed {org, person, email?, seq}`: whom the org's credit is invoiced to (an email they sign in with, or their npub; else 404), logged in the org's governance log and the operators', once by `id` (another body 409). It gives them no power |
 
-### Org content (decisions 69 to 71)
+### Org content (decision 69)
 
 An org's content is apart from its billing (`fragment_core::governance`):
 a seat or a billing admin's place gives none of it, and a seatless person

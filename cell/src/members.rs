@@ -427,6 +427,9 @@ impl FragmentCell {
     /// whatever its members; the alarm sends the rest, a batch a pass. A
     /// failure stays in the outbox with a backoff; the alarm retries it.
     pub(crate) async fn flush_index(&self) {
+        if self.test_hold_index.get() {
+            return;
+        }
         let (Ok(name), Ok(Some(incarnation)), Ok(owner)) = (self.must(MetaKey::Name), self.meta(MetaKey::CreatedAt), self.must(MetaKey::Owner)) else { return };
         if let Err(e) = self.search_fence() {
             console_error!("{name}: its search was not fenced to the channels searched now ({:?})", e.code);
@@ -602,7 +605,10 @@ impl FragmentCell {
                 self.agents_share()?;
                 let owner = signed.owner.as_deref();
                 let sharer = permit::Sharer::of(owner, signed.acting_for.as_deref(), signed.held);
+                // its owner's role: their membership, or owner where the
+                // app is their org's whose apps they administer (FIN-222)
                 let share = match owner {
+                    Some(_) if permit::administers(&self.owner()?, signed.admin_of.as_deref()) => Some(Role::Owner),
                     Some(owner) => self.member_role(owner)?,
                     None => None,
                 };
@@ -695,7 +701,7 @@ impl FragmentCell {
     /// agent for them, each person by their email too, as the share sheet
     /// shows them (decision 48). A page's (`__members`) and a job's name no
     /// one: they ask `__people` (`job.people`), which decides by who asks.
-    pub(crate) async fn members(&self, caller: &Caller) -> CellResult<Response> {
+    pub(crate) async fn members(&self, caller: &Caller) -> CellResult<MemberList> {
         self.require(caller, false, Role::Viewer)?;
         let mut list = self.member_list()?;
         if self.shares(caller) {
@@ -712,7 +718,7 @@ impl FragmentCell {
                 m.lend = Some(self.lend_of(&m.principal)?);
             }
         }
-        json_response(&list)
+        Ok(list)
     }
 
     /// What `agent`'s owner lends it here for someone else's ask (its row's
@@ -791,7 +797,7 @@ impl FragmentCell {
 
     /// `adding` new members (a person, and the agents in with them) need
     /// room under `MEMBERS_MAX`; a role change needs none.
-    fn room_for(&self, adding: u64) -> CellResult<()> {
+    pub(crate) fn room_for(&self, adding: u64) -> CellResult<()> {
         if adding > 0 && self.count("SELECT COUNT(*) AS n FROM members")? + adding > limits::MEMBERS_MAX as u64 {
             return Err(CellError::invalid(format!("a fragment has at most {} members (a person's agents count, in with them)", limits::MEMBERS_MAX)));
         }
@@ -1158,7 +1164,7 @@ impl FragmentCell {
     /// meanwhile meets it, and taken back when the registry refuses (a
     /// day's mails spent, a mail not sent). No event names the email: a
     /// link's viewers read the events.
-    pub(crate) async fn create_invite(&self, caller: &Caller, body: CreateInvite) -> CellResult<Response> {
+    pub(crate) async fn create_invite(&self, caller: &Caller, body: CreateInvite) -> CellResult<Shared> {
         let actor = self.require_owner(caller)?;
         if !matches!(body.role, Role::Viewer | Role::Editor) {
             return Err(CellError::invalid("an invite grants viewer or editor"));
@@ -1218,7 +1224,7 @@ impl FragmentCell {
                 );
                 self.flush_index().await;
                 let invite = Invite { email, role: body.role, expires_at, created_by: actor.by.clone() };
-                json_response(&Shared::Invited(invite))
+                Ok(Shared::Invited(invite))
             }
             Err(e) => {
                 // what this call wrote, unless a yes met it meanwhile
@@ -1233,11 +1239,11 @@ impl FragmentCell {
         }
     }
 
-    pub(crate) async fn invites(&self, caller: &Caller) -> CellResult<Response> {
+    pub(crate) async fn invites(&self, caller: &Caller) -> CellResult<InviteList> {
         self.require_owner(caller)?;
         self.drop_spent_invites().await?;
         let rows = self.rows("SELECT email, role, expires_at, created_by FROM invites ORDER BY created_at, email", vec![])?;
-        json_response(&InviteList { invites: rows.iter().map(invite_json).collect() })
+        Ok(InviteList { invites: rows.iter().map(invite_json).collect() })
     }
 
     pub(crate) async fn revoke_invite(&self, caller: &Caller, email: &str) -> CellResult<Response> {
@@ -1369,7 +1375,7 @@ impl FragmentCell {
     /// them (the person's says "with their agents"), nor does the sheet
     /// (share.rs `with_their_person`). The caller made the room. Bounded:
     /// a person has at most `AGENTS_PER_OWNER_MAX` agents.
-    fn agents_join(&self, person: &str, agents: &[String], role: Role) -> CellResult<()> {
+    pub(crate) fn agents_join(&self, person: &str, agents: &[String], role: Role) -> CellResult<()> {
         assert!(agents.len() as u64 <= limits::AGENTS_PER_OWNER_MAX, "a person has a bounded number of agents");
         assert!(matches!(role, Role::Viewer | Role::Editor), "an agent is in at its person's role, never owner (R17)");
         let now = js::now_ms();
@@ -1424,7 +1430,7 @@ impl FragmentCell {
     }
 
     /// `person`'s agents in with them.
-    fn entity_agents(&self, person: &str) -> CellResult<Vec<String>> {
+    pub(crate) fn entity_agents(&self, person: &str) -> CellResult<Vec<String>> {
         let rows = self.rows(
             "SELECT principal FROM members WHERE owner = ? AND kind = 'agent' ORDER BY added_at, principal LIMIT ?",
             vec![person.into(), SqlStorageValue::Integer(limits::AGENTS_PER_OWNER_MAX as i64)],
