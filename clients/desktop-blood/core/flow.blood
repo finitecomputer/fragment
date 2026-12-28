@@ -159,6 +159,15 @@ pub fn input_for(op: Op, words: str) -> Option<str> {
     .Some(out)
 }
 
+/// The input a query of `d` is read with: what its schema asks, with nothing to say. None
+/// for an operation `d` doesn't declare.
+pub fn query_input(d: Described, op: str) -> Option<str> {
+    match op_named(d, op) {
+        .Some(o) => input_for(o, ""),
+        .None => Option<str>.None,
+    }
+}
+
 priv fn op_call_body(id: str, input: Option<str>) -> str {
     let body = "{\"id\":"
     body.push(quote(id))
@@ -266,6 +275,11 @@ test "an input fills each required string" {
     assert input_for(op, "milk") == .Some("{\"text\":\"milk\"}")
     let bare = Op { name: "list", kind: "query", role: "public", input: std.json.Value.Null }
     assert input_for(bare, "x") is .None
+    // a query whose schema is an object asks for one, even with nothing to say
+    let list = Op { name: "list", kind: "query", role: "viewer", input: std.json.Value.parse(r#"{"type":"object","properties":{}}"#)? }
+    let d = Described { name: "t", role: "owner", ops: [list], channels: [] }
+    assert query_input(d, "list") == .Some("{}")
+    assert query_input(d, "nope") is .None
     assert op_call_body("a", .None) == "{\"id\":\"a\"}"
     assert op_call_body("a", .Some("{}")) == "{\"id\":\"a\",\"input\":{}}"
 }

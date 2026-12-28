@@ -131,7 +131,7 @@ priv fn loaded(c: stranger.api.Client, name: str) -> (stranger.flow.Described, s
     needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
     let d = stranger.flow.describe(c, name)?
     let q = query_of(d)
-    let items: Vec<Item> = if q.is_empty() { [] } else { items_of(stranger.flow.read(c, name, q, .None)?) }
+    let items: Vec<Item> = if q.is_empty() { [] } else { items_of(stranger.flow.read(c, name, q, stranger.flow.query_input(d, q))?) }
     let records: u64 = 0
     for ch in stranger.flow.readable(c, d) {
         records = records + stranger.flow.records(c, name, ch)?.len()
@@ -163,7 +163,7 @@ priv fn short(npub: str) -> str {
 
 /// Watch around a Call: the channels followed, the mutation called, and what came back on
 /// the socket before the query is asked again on it.
-priv fn watched_steps(mut l: stranger.live.Live, c: stranger.api.Client, name: str, op: stranger.flow.Op, query: str, words: str, chans: Vec<str>, mut log: Vec<str>)
+priv fn watched_steps(mut l: stranger.live.Live, c: stranger.api.Client, name: str, op: stranger.flow.Op, query: str, asked: Option<str>, words: str, chans: Vec<str>, mut log: Vec<str>)
     needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
     for ch in chans {
         let n = stranger.flow.subscribe(mut l, ch)?
@@ -175,7 +175,7 @@ priv fn watched_steps(mut l: stranger.live.Live, c: stranger.api.Client, name: s
     let w = stranger.flow.wait_changed(mut l, op.name)?
     log.push("changed ${w.changed}, ${w.records} new records")
     if !query.is_empty() {
-        let after = items_of(stranger.flow.live_query(mut l, "after", query, .None)?)
+        let after = items_of(stranger.flow.live_query(mut l, "after", query, asked)?)
         log.push("query $query on the socket: ${after.len()} items")
     }
 }
@@ -197,8 +197,8 @@ priv fn call_and_watch(mut s: State, words: str)
         .Ok(live) => {
             let principal = (live.hello.get("principal") ?? std.json.Value.Null).as_str() ?? ""
             let role = (live.hello.get("role") ?? std.json.Value.Null).as_str() ?? ""
-            log.push("hello ${short(principal)}, $role")
-            let ran = try watched_steps(mut live, s.client, s.selected, op, s.query, words, stranger.flow.readable(s.client, d), mut log)
+            log.push("hello: you are ${short(principal)}, $role")
+            let ran = try watched_steps(mut live, s.client, s.selected, op, s.query, stranger.flow.query_input(d, s.query), words, stranger.flow.readable(s.client, d), mut log)
             live.close()
             if ran is .Err(e) { s.status = "$e" }
         },
@@ -218,8 +218,41 @@ priv fn kit(s: State) -> ui.tokens.Theme {
     if s.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
 }
 
+/// The window's one action colour (the kit's accent is a warning red).
+priv fn action(s: State) -> ui.Color {
+    if s.dark { ui.Color.from_rgb(0x3b82f6u32, 1.0) } else { ui.Color.from_rgb(0x2563ebu32, 1.0) }
+}
+
+/// Who may call an operation that needs `role`, in the wire's order of roles.
+priv fn who(c: stranger.api.Client, role: str) -> str {
+    let roles = c.wire.roles()
+    if roles.is_empty() { return role.clone() }
+    if roles[0] == role { return "anyone" }
+    if roles[roles.len() - 1u64] == role { return "$role only" }
+    "$role and up"
+}
+
+/// A button in the action colour: `label` sends `msg`.
+priv fn act(s: State, mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let a = action(s)
+    let st = v.style(ui.Style { bg: .Some(a), hover_bg: .Some(a.with_alpha(0.85)), radius: 8.0, pad: ui.Insets.xy(16.0, 8.0) })
+    let text = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.text("l", label, text)
+        v.on_click(move msg)
+    }
+}
+
+/// `s` with its first letter upper case.
+priv fn capital(s: str) -> str {
+    if s.is_empty() { return s.clone() }
+    let out = std.text.ascii_upper_str(s[0..1].clone())
+    out.push(s[1..s.len()])
+    out
+}
+
 priv fn tone_of(kind: str) -> ui.kit.BadgeTone {
-    if kind == "mutation" { return .Accent }
+    if kind == "mutation" { return .Link }
     if kind == "query" { return .Ok }
     if kind == "job" { return .Warn }
     .Neutral
@@ -230,8 +263,8 @@ priv fn draw_sidebar(s: State, mut v: ui.View<Msg>, narrow: bool) {
     let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
     let head = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
     let name_st = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(14.0, ui.FACE_MEDIUM) })
-    let row_st = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 8.0), hover_bg: .Some(t.border) })
-    let sel_st = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 8.0), bg: .Some(t.border) })
+    let row_st = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 8.0), hover_bg: .Some(t.surface) })
+    let sel_st = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 8.0), bg: .Some(action(s).with_alpha(0.10)) })
     let w: ui.Sizing = if narrow { .Fill } else { .Fixed(280.0) }
     let h: ui.Sizing = if narrow { .Hug } else { .Fill }
     v.col("side", ui.Box { w, h, gap: 4.0 }) { mut v =>
@@ -269,7 +302,7 @@ priv fn draw_main(s: State, mut v: ui.View<Msg>) {
     v.col("main", ui.Box { gap: 14.0 }) { mut v =>
         v.row("title", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             v.text("name", d.name, title)
-            ui.kit.badge(mut v, "role", "you: ${d.role}", .Accent, k)
+            ui.kit.badge(mut v, "role", "You: ${d.role}", .Neutral, k)
         }
         v.col("ops", ui.Box { gap: 8.0, style: card }) { mut v =>
             v.text("h", "OPERATIONS · ${d.ops.len()}", head)
@@ -279,7 +312,7 @@ priv fn draw_main(s: State, mut v: ui.View<Msg>) {
                     v.text("n", op.name, mono)
                     ui.kit.badge(mut v, "k", op.kind, tone_of(op.kind), k)
                     v.space()
-                    v.text("r", "from ${op.role}", muted)
+                    v.text("r", who(s.client, op.role), muted)
                 }
             }
             v.text("ch", "Channels: ${std.text.join(stranger.flow.readable(s.client, d), ", ")} · ${s.records} records", muted)
@@ -289,11 +322,7 @@ priv fn draw_main(s: State, mut v: ui.View<Msg>) {
             if s.items.is_empty() { v.text("empty", "Nothing yet", muted) }
             for i in 0..s.items.len() {
                 let it = s.items[i].clone()
-                let mark = match it.done {
-                    .Some(true) => "done",
-                    .Some(false) => "open",
-                    .None => "",
-                }
+                let mark = if it.done == .Some(true) { "done" } else { "" }
                 v.row("i$i", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                     v.text("t", it.text, body)
                     v.space()
@@ -302,8 +331,13 @@ priv fn draw_main(s: State, mut v: ui.View<Msg>) {
             }
             if mutation_of(d) is .Some(op) {
                 v.row("add", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    v.field("draft", "New item", s.draft, ui.FieldSpec {}, { move t => Msg.Typed(t) })
-                    ui.kit.button(mut v, "go", op.name, ui.kit.ButtonStyle { kind: .Primary }, k, Msg.Add)
+                    let id = v.scope_id().child("draft")
+                    let field = v.style(ui.Style {
+                        pad: ui.Insets.xy(10.0, 6.0), radius: 8.0, focus_for: id, bg: .Some(t.bg), color: .Some(t.text),
+                        border_w: 1.0, border: .Some(t.border),
+                    })
+                    v.field("draft", "New item", s.draft, ui.FieldSpec { style: field }, { move t => Msg.Typed(t) })
+                    act(s, mut v, "go", capital(op.name), Msg.Add)
                 }
             }
         }
@@ -328,7 +362,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
         v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             v.text("brand", "Fragment", brand)
-            v.text("who", "${short(stranger.nostr.npub(s.client.keys.pubkey))} · ${s.client.base}", muted)
+            v.text("who", "key ${short(stranger.nostr.npub(s.client.keys.pubkey))} · ${s.client.base}", muted)
             v.space()
             ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Ghost }, kit(s), Msg.Refresh)
         }

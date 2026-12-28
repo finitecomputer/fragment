@@ -135,7 +135,7 @@ pub fn stranger(s: &mut Suite, api: &Api) -> Result<()> {
     );
 
     // What it did, seen from outside it.
-    let read = api.signed(&keys, "POST", &format!("/api/f/{name}/reads/list"), Some(&json!({ "id": "e2e" })))?;
+    let read = api.signed(&keys, "POST", &format!("/api/f/{name}/reads/list"), Some(&json!({ "id": "e2e", "input": {} })))?;
     s.ok("the item it added is the todo's, as anyone reads it", read.status == 200 && read.body["result"].to_string().contains(&words), &read);
     Ok(())
 }

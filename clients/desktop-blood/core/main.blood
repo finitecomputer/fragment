@@ -67,9 +67,9 @@ priv fn contains(v: std.json.Value, words: str) -> bool {
     v.encode().contains(words)
 }
 
-priv fn watch_steps(mut l: stranger.live.Live, c: stranger.api.Client, name: str, add: stranger.flow.Op, query: str, words: str, id: str, readable: Vec<str>) -> stranger.flow.Watched
+priv fn watch_steps(mut l: stranger.live.Live, c: stranger.api.Client, name: str, add: stranger.flow.Op, query: str, asked: Option<str>, words: str, id: str, readable: Vec<str>) -> stranger.flow.Watched
     needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failed } {
-    let before = stranger.flow.live_query(mut l, "before", query, .None)?
+    let before = stranger.flow.live_query(mut l, "before", query, asked.clone())?
     if contains(before, words) { fail failed("$query already holds \"$words\" before the call") }
     for ch in readable {
         let n = stranger.flow.subscribe(mut l, ch)?
@@ -80,7 +80,7 @@ priv fn watch_steps(mut l: stranger.live.Live, c: stranger.api.Client, name: str
     if called.replayed { fail failed("call: a new id answered replayed") }
     say("call: ${add.name} answered ${called.result}")
     let watched = stranger.flow.wait_changed(mut l, add.name)?
-    let after = stranger.flow.live_query(mut l, "after", query, .None)?
+    let after = stranger.flow.live_query(mut l, "after", query, asked.clone())?
     if !contains(after, words) { fail failed("watch: $query does not hold \"$words\" after the change") }
     say("watch: changed ${watched.changed}, ${watched.records} new records, $query now holds it")
     watched
@@ -104,6 +104,9 @@ priv fn run(c: stranger.api.Client, args: Vec<str>) -> str
     let d = stranger.flow.describe(c, name)?
     let add = stranger.flow.op_named(d, op_name) ?? fail failed("describe: $name declares no $op_name")
     if add.kind != "mutation" { fail failed("describe: $op_name is a ${add.kind}, not a mutation") }
+    let q = stranger.flow.op_named(d, query) ?? fail failed("describe: $name declares no $query")
+    if q.kind != "query" { fail failed("describe: $query is a ${q.kind}, not a query") }
+    let asked = stranger.flow.query_input(d, query)
     let readable = stranger.flow.readable(c, d)
     say("describe: role ${d.role}, ${d.ops.len()} operations, channels ${std.text.join(readable, ", ")}")
     // Watch, around a Call
@@ -111,14 +114,14 @@ priv fn run(c: stranger.api.Client, args: Vec<str>) -> str
     let live = stranger.live.open(c, name)?
     let principal = (live.hello.get("principal") ?? std.json.Value.Null).as_str() ?? ""
     say("watch: hello as $principal, role ${(live.hello.get("role") ?? std.json.Value.Null).as_str() ?? ""}")
-    let got = try watch_steps(mut live, c, name, add, query, words, id, readable)
+    let got = try watch_steps(mut live, c, name, add, query, asked.clone(), words, id, readable)
     live.close()
     let watched = match move got {
         .Ok(w) => w,
         .Err(e) => fail e,
     }
     // Read
-    let listed = stranger.flow.read(c, name, query, .None)?
+    let listed = stranger.flow.read(c, name, query, asked)?
     if !contains(listed, words) { fail failed("read: $query does not hold \"$words\"") }
     let records: u64 = loop (i: u64 = 0, n: u64 = 0) {
         if i == readable.len() { break n }
