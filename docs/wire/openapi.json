@@ -769,7 +769,7 @@
           },
           "label": {
             "default": null,
-            "description": "The label of a fragment the platform names (`todo` makes\n`todo-k3x9`, its suffix random: decision 47). A create names a\nlabel or a name, never both.",
+            "description": "The label of a fragment the platform names (`todo` makes\n`todo--k3x9`, its suffix random: decision 47). A create names a\nlabel or a name, never both.",
             "type": [
               "string",
               "null"
@@ -777,7 +777,7 @@
           },
           "name": {
             "default": "",
-            "description": "The name to make, in full (`todo-k3x9`), for a client that must\nknow it beforehand (an ask's chat, a test); a name taken is 409.\nEmpty: the platform makes one from `label`.",
+            "description": "The name to make, in full (`todo--k3x9`), for a client that must\nknow it beforehand (an ask's chat, a test); a name taken is 409.\nEmpty: the platform makes one from `label`.",
             "type": "string"
           },
           "template": {
@@ -3180,7 +3180,7 @@
         "description": "`POST /api/f/<name>/ops/<op>` (and `reads/<op>`, a query alone): one\ncall of an operation the fragment's status declares.",
         "properties": {
           "id": {
-            "description": "The caller's for this call, `^[A-Za-z0-9._:-]{1,128}$` and not\nstarting `job:`: the same id again answers the first call's result\n(`replayed`) and runs nothing.",
+            "description": "The caller's for this call, `^[A-Za-z0-9._:-]{1,128}$` and not\nstarting `job:`. A mutation or a job called again with the same id\nruns nothing more and answers `replayed`: a mutation its first\nresult, a job its run as it stands. A query runs each time.",
             "type": "string"
           },
           "input": {
@@ -5023,7 +5023,7 @@
         "type": "apiKey"
       },
       "nip98": {
-        "description": "NIP-98: `Authorization: Nostr <event>`, the event's JSON in standard base64 (padded). The event: `kind` 27235, empty `content`, `created_at` (unix seconds) within 60 s of the platform's clock (`limits::AUTH_WINDOW_S`), and the tags `[\"u\", <the absolute URL called>]`, `[\"method\", <its method, upper case>]` and, for a request with a body, `[\"payload\", <the lower-case hex SHA-256 of its bytes>]`; no body, no `payload` tag. `id` is NIP-01's, the lower-case hex SHA-256 of the compact JSON `[0, pubkey, created_at, kind, tags, content]`, and `sig` its BIP-340 Schnorr signature by `pubkey` (x-only, lower-case hex). The `u` names the origin, the path and the query the request arrives on, the query as sent (a lone `?` is none); a socket names its `http` or `https` URL, never `ws` or `wss`. Each field is required; anything else is 401.",
+        "description": "NIP-98: `Authorization: Nostr <event>`, the event's JSON in standard base64 (padded). The event: `kind` 27235, `content` empty (signed, never read), `created_at` (unix seconds) within 60 s of the platform's clock (`limits::AUTH_WINDOW_S`), and the tags `[\"u\", <the absolute URL called>]`, `[\"method\", <its method, upper case>]` and `[\"payload\", <the lower-case hex SHA-256 of the body's bytes>]`, which a request with a body must carry and one without may leave out. `id` is NIP-01's, the lower-case hex SHA-256 of the compact JSON `[0, pubkey, created_at, kind, tags, content]`, and `sig` its BIP-340 Schnorr signature by `pubkey` (x-only, lower-case hex). The `u` names the origin, the path and the query the request arrives on, the query as sent (a lone `?` is none); a socket names its `http` or `https` URL, never `ws` or `wss`. Each field is required; a request whose signature fails any of this is 401.",
         "scheme": "Nostr",
         "type": "http"
       },
@@ -6775,7 +6775,7 @@
             "session": []
           }
         ],
-        "summary": "Call one of a fragment's operations (a query, a mutation or a job) as the signer, once per id.",
+        "summary": "Call one of a fragment's operations (a query, a mutation or a job) as the signer; a mutation or a job runs once per id.",
         "tags": [
           "ops"
         ]
@@ -8221,7 +8221,7 @@
             "session": []
           }
         ],
-        "summary": "Make a fragment, the signer its owner: named, or named by the platform from a label, and started from a template if one is named.",
+        "summary": "Make a fragment, owned by the signer (an agent's by its owner): named, or named by the platform from a label, and started from a template if one is named.",
         "tags": [
           "fragments"
         ]

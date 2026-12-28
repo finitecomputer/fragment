@@ -364,12 +364,12 @@ export type CreateFragment = {
   agent?: string | null;
   /**
    * The label of a fragment the platform names (`todo` makes
-   * `todo-k3x9`, its suffix random: decision 47). A create names a
+   * `todo--k3x9`, its suffix random: decision 47). A create names a
    * label or a name, never both.
    */
   label?: string | null;
   /**
-   * The name to make, in full (`todo-k3x9`), for a client that must
+   * The name to make, in full (`todo--k3x9`), for a client that must
    * know it beforehand (an ask's chat, a test); a name taken is 409.
    * Empty: the platform makes one from `label`.
    */
@@ -1326,8 +1326,9 @@ export type OldSite = {
 export type OpCall = {
   /**
    * The caller's for this call, `^[A-Za-z0-9._:-]{1,128}$` and not
-   * starting `job:`: the same id again answers the first call's result
-   * (`replayed`) and runs nothing.
+   * starting `job:`. A mutation or a job called again with the same id
+   * runs nothing more and answers `replayed`: a mutation its first
+   * result, a job its run as it stands. A query runs each time.
    */
   id: string;
   /** What the operation's `input` schema asks; none when it declares none. */
@@ -2213,7 +2214,7 @@ export interface Routes {
     body: Lend;
     answer: Lend;
   };
-  /** `ops.call`: Call one of a fragment's operations (a query, a mutation or a job) as the signer, once per id. */
+  /** `ops.call`: Call one of a fragment's operations (a query, a mutation or a job) as the signer; a mutation or a job runs once per id. */
   "POST /api/f/{name}/ops/{op}": {
     body: OpCall;
     answer: OpResult;
@@ -2272,7 +2273,7 @@ export interface Routes {
     body: undefined;
     answer: FragmentList;
   };
-  /** `fragments.create`: Make a fragment, the signer its owner: named, or named by the platform from a label, and started from a template if one is named. */
+  /** `fragments.create`: Make a fragment, owned by the signer (an agent's by its owner): named, or named by the platform from a label, and started from a template if one is named. */
   "POST /api/fragments": {
     body: CreateFragment;
     answer: Created;

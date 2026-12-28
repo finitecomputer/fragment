@@ -115,11 +115,12 @@ priv fn query_of(d: stranger.flow.Described) -> str {
     first
 }
 
-/// The mutation the field calls: `add` if it has one, else its first.
+/// The mutation the field calls: `add` if it has one, else its first that takes words. One
+/// that takes none (a `clear`) is never the field's.
 priv fn mutation_of(d: stranger.flow.Described) -> Option<stranger.flow.Op> {
     let found: Option<stranger.flow.Op> = .None
     for op in d.ops {
-        if op.kind == "mutation" {
+        if op.kind == "mutation" && stranger.flow.takes_words(op) {
             if op.name == "add" { return .Some(op.clone()) }
             if found is .None { found = .Some(op.clone()) }
         }
@@ -296,7 +297,10 @@ priv fn draw_main(s: State, mut v: ui.View<Msg>) {
     let mono = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(12.5, ui.FACE_MONO) })
     let card = v.style(ui.Style { radius: 12.0, corners: .Squircle, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.all(16.0) })
     let .Some(d) = s.described.clone() else {
-        v.text("none", "Pick a fragment", muted)
+        v.col("none", ui.Box { gap: 14.0 }) { mut v =>
+            v.text("pick", if s.selected.is_empty() { "Pick a fragment" } else { s.selected.clone() }, muted)
+            if !s.status.is_empty() { ui.kit.callout(mut v, "status", .Danger, "Refused", s.status, k) }
+        }
         return
     }
     v.col("main", ui.Box { gap: 14.0 }) { mut v =>
@@ -406,7 +410,12 @@ priv fn start(args: Vec<str>) -> State
     }
     load(mut s)
     if flag(args, "--add") is .Some(words) {
-        call_and_watch(mut s, words)
+        // the flag names `add` itself: never another mutation in its place
+        let adds = match s.described.clone() {
+            .Some(d) => mutation_of(d).map { move op => op.name == "add" } ?? false,
+            .None => false,
+        }
+        if adds { call_and_watch(mut s, words) } else if s.status.is_empty() { s.status = "${s.selected} has no add that takes words" }
     }
     s
 }
@@ -425,7 +434,12 @@ pub fn main() -> u8 {
                 ui.app.run("Fragment", w, h, move state, draw, { mut s, move msg, mut _cmds => {
                     match move msg {
                         Msg.Select(i) => {
+                            // nothing of the last fragment stays on screen for the next
                             s.selected = s.rows[i].name.clone()
+                            s.described = .None
+                            s.query = ""
+                            s.items = []
+                            s.records = 0u64
                             s.watch = []
                             s.status = ""
                             load(mut s)

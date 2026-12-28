@@ -63,14 +63,10 @@ priv fn begin(c: stranger.api.Client) needs { http.Client, std.sys.Clock, std.sy
     out("{\"code\":${stranger.flow.quote(code)},\"url\":${stranger.flow.quote(url)}}")?
 }
 
-priv fn contains(v: std.json.Value, words: str) -> bool {
-    v.encode().contains(words)
-}
-
 priv fn watch_steps(mut l: stranger.live.Live, c: stranger.api.Client, name: str, add: stranger.flow.Op, query: str, asked: Option<str>, words: str, id: str, readable: Vec<str>) -> stranger.flow.Watched
     needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failed } {
     let before = stranger.flow.live_query(mut l, "before", query, asked.clone())?
-    if contains(before, words) { fail failed("$query already holds \"$words\" before the call") }
+    if stranger.flow.holds(before, words) { fail failed("$query already holds \"$words\" before the call") }
     for ch in readable {
         let n = stranger.flow.subscribe(mut l, ch)?
         say("watch: live on $ch after $n records")
@@ -81,7 +77,7 @@ priv fn watch_steps(mut l: stranger.live.Live, c: stranger.api.Client, name: str
     say("call: ${add.name} answered ${called.result}")
     let watched = stranger.flow.wait_changed(mut l, add.name)?
     let after = stranger.flow.live_query(mut l, "after", query, asked.clone())?
-    if !contains(after, words) { fail failed("watch: $query does not hold \"$words\" after the change") }
+    if !stranger.flow.holds(after, words) { fail failed("watch: $query does not hold \"$words\" after the change") }
     say("watch: changed ${watched.changed}, ${watched.records} new records, $query now holds it")
     watched
 }
@@ -125,7 +121,7 @@ priv fn run(c: stranger.api.Client, args: Vec<str>) -> str
     }
     // Read
     let listed = stranger.flow.read(c, name, query, asked)?
-    if !contains(listed, words) { fail failed("read: $query does not hold \"$words\"") }
+    if !stranger.flow.holds(listed, words) { fail failed("read: $query does not hold \"$words\"") }
     let records: u64 = loop (i: u64 = 0, n: u64 = 0) {
         if i == readable.len() { break n }
         continue(i + 1u64, n + stranger.flow.records(c, name, readable[i])?.len())

@@ -159,6 +159,34 @@ pub fn input_for(op: Op, words: str) -> Option<str> {
     .Some(out)
 }
 
+/// Whether `op`'s input asks for words: a required string property, which `input_for` fills.
+pub fn takes_words(op: Op) -> bool {
+    let props = field(op.input, "properties")
+    if field(op.input, "required") is .List { items } {
+        for i in 0..items.len() {
+            if text(field(props, items[i].as_str() ?? ""), "type") == "string" { return true }
+        }
+    }
+    false
+}
+
+/// Whether `v` holds `words` as a string, anywhere in it (decoded, so a quote in the words
+/// matches, and a field's name never does).
+pub fn holds(v: std.json.Value, words: str) -> bool {
+    if v.as_str() is .Some(t) { return t == words }
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if holds(items[i].clone(), words) { return true }
+        }
+    }
+    if v is .Object { keys: _, values } {
+        for i in 0..values.len() {
+            if holds(values[i].clone(), words) { return true }
+        }
+    }
+    false
+}
+
 /// The input a query of `d` is read with: what its schema asks, with nothing to say. None
 /// for an operation `d` doesn't declare.
 pub fn query_input(d: Described, op: str) -> Option<str> {
@@ -271,15 +299,22 @@ pub fn wait_changed(mut l: stranger.live.Live, op: str) -> Watched
 
 test "an input fills each required string" {
     let schema = std.json.Value.parse(r#"{"type":"object","properties":{"text":{"type":"string"},"n":{"type":"integer"}},"required":["text","n"]}"#)?
-    let op = Op { name: "add", kind: "mutation", role: "public", input: schema }
+    let op = Op { name: "add", kind: "mutation", role: "public", input: schema.clone() }
     assert input_for(op, "milk") == .Some("{\"text\":\"milk\"}")
     let bare = Op { name: "list", kind: "query", role: "public", input: std.json.Value.Null }
     assert input_for(bare, "x") is .None
     // a query whose schema is an object asks for one, even with nothing to say
     let list = Op { name: "list", kind: "query", role: "viewer", input: std.json.Value.parse(r#"{"type":"object","properties":{}}"#)? }
-    let d = Described { name: "t", role: "owner", ops: [list], channels: [] }
+    let d = Described { name: "t", role: "owner", ops: [list.clone()], channels: [] }
     assert query_input(d, "list") == .Some("{}")
     assert query_input(d, "nope") is .None
+    assert !takes_words(list)
+    let add = Op { name: "add", kind: "mutation", role: "viewer", input: schema }
+    assert takes_words(add)
+    let answer = std.json.Value.parse(r#"{"todos":[{"id":1,"text":"buy \"milk\""}]}"#)?
+    assert holds(answer, "buy \"milk\"")
+    assert !holds(answer, "todos")
+    assert !holds(answer, "buy")
     assert op_call_body("a", .None) == "{\"id\":\"a\"}"
     assert op_call_body("a", .Some("{}")) == "{\"id\":\"a\",\"input\":{}}"
 }

@@ -35,7 +35,7 @@ A signer's list of the fragments they hold a role on, and their own view of each
 
 #### `fragments.create`
 
-`POST /api/fragments`: Make a fragment, the signer its owner: named, or named by the platform from a label, and started from a template if one is named.
+`POST /api/fragments`: Make a fragment, owned by the signer (an agent's by its owner): named, or named by the platform from a label, and started from a template if one is named.
 
 - Credentials: NIP-98, the shell's session
 - Body: [`CreateFragment`](#createfragment)
@@ -306,7 +306,7 @@ A fragment's operations, as its status declares them: called once per id, a quer
 
 #### `ops.call`
 
-`POST /api/f/{name}/ops/{op}`: Call one of a fragment's operations (a query, a mutation or a job) as the signer, once per id.
+`POST /api/f/{name}/ops/{op}`: Call one of a fragment's operations (a query, a mutation or a job) as the signer; a mutation or a job runs once per id.
 
 - Credentials: NIP-98, the shell's session
 - Body: [`OpCall`](#opcall)
@@ -942,8 +942,8 @@ in, closed. `POST /api/fragments`. The fragment's own key is made by the node's 
 | field | type | | |
 | --- | --- | --- | --- |
 | `agent` | `string` or `null` | optional | One of its maker's own agents (its identity), an editor from the first moment: in every list row of the fragment, and its computer told it joined once its template is installed, as `PUT /api/f/{name}/members/{agent}` does after. Anyone else's is refused, as it is with a connector's template, and nothing is made. |
-| `label` | `string` or `null` | optional | The label of a fragment the platform names (`todo` makes `todo-k3x9`, its suffix random: decision 47). A create names a label or a name, never both. |
-| `name` | `string` | optional | The name to make, in full (`todo-k3x9`), for a client that must know it beforehand (an ask's chat, a test); a name taken is 409. Empty: the platform makes one from `label`. |
+| `label` | `string` or `null` | optional | The label of a fragment the platform names (`todo` makes `todo--k3x9`, its suffix random: decision 47). A create names a label or a name, never both. |
+| `name` | `string` | optional | The name to make, in full (`todo--k3x9`), for a client that must know it beforehand (an ask's chat, a test); a name taken is 409. Empty: the platform makes one from `label`. |
 | `template` | `string` or `null` | optional | Starts the fragment from one of the platform's templates (`todo`, `blank`, …): its files are the first commit, and live. A blessed template (`chat`, `agent`: decision 40) is named, not copied: the first commit is a `fragment.json` that names it. |
 | `title` | `string` or `null` | optional | With `template`, the fragment's title, over the template's (at most `limits::TITLE_MAX_CHARS`): its face's from its making. |
 | `visibility` | [`Visibility`](#visibility) or `null` | optional |  |
@@ -1583,7 +1583,7 @@ in, closed. `POST /api/f/<name>/ops/<op>` (and `reads/<op>`, a query alone): one
 
 | field | type | | |
 | --- | --- | --- | --- |
-| `id` | `string` | required | The caller's for this call, `^[A-Za-z0-9._:-]{1,128}$` and not starting `job:`: the same id again answers the first call's result (`replayed`) and runs nothing. |
+| `id` | `string` | required | The caller's for this call, `^[A-Za-z0-9._:-]{1,128}$` and not starting `job:`. A mutation or a job called again with the same id runs nothing more and answers `replayed`: a mutation its first result, a job its run as it stands. A query runs each time. |
 | `input` | `any` | optional | What the operation's `input` schema asks; none when it declares none. |
 
 ### `OpDecl`

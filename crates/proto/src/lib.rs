@@ -1154,14 +1154,14 @@ impl Visibility {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct CreateFragment {
-    /// The name to make, in full (`todo-k3x9`), for a client that must
+    /// The name to make, in full (`todo--k3x9`), for a client that must
     /// know it beforehand (an ask's chat, a test); a name taken is 409.
     /// Empty: the platform makes one from `label`.
     #[serde(default, skip_serializing_if = "crate::is_default")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = "")))]
     pub name: String,
     /// The label of a fragment the platform names (`todo` makes
-    /// `todo-k3x9`, its suffix random: decision 47). A create names a
+    /// `todo--k3x9`, its suffix random: decision 47). A create names a
     /// label or a name, never both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
@@ -3296,8 +3296,9 @@ pub struct Replay {
 #[serde(deny_unknown_fields)]
 pub struct OpCall {
     /// The caller's for this call, `^[A-Za-z0-9._:-]{1,128}$` and not
-    /// starting `job:`: the same id again answers the first call's result
-    /// (`replayed`) and runs nothing.
+    /// starting `job:`. A mutation or a job called again with the same id
+    /// runs nothing more and answers `replayed`: a mutation its first
+    /// result, a job its run as it stands. A query runs each time.
     pub id: String,
     /// What the operation's `input` schema asks; none when it declares none.
     #[serde(default)]
