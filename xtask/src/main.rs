@@ -51,9 +51,10 @@
 //!                    --except <section>[,...], or --shard <k>/<n> (the table's, as CI
 //!                    splits it); --rehearse keeps the hosted lane's rules on the
 //!                    local node). The build builds the computer images ahead of
-//!                    the node beside the Rust. CI splits it in two steps, so the
-//!                    cache saves between them: --build-only (builds, runs
-//!                    nothing), then --no-build (runs what the build left)
+//!                    the node beside the Rust. --build-only builds and runs
+//!                    nothing; --no-build runs what a build left. CI builds in two
+//!                    jobs: the cell (`xtask build`) and --suite-only (the CLI, the
+//!                    suite and the images, no cell)
 //!   e2e --hosted --config <file> --branch <name> [--only … | --except …]
 //!       [--dry-run | --sweep] [--max-paid-calls <n>] [--operator-key-file <file>]
 //!       [--upgrade-from <image>]
@@ -175,6 +176,7 @@ mod html_sinks;
 mod image;
 mod inputs;
 mod js_syntax;
+mod modules;
 mod prepare;
 mod remote_loads;
 mod retire;
@@ -865,21 +867,23 @@ fn e2e(args: &[String]) -> Result<()> {
         }
         return run(Command::new(devstack::repo_root().join(E2E_BIN)).args(suite_args));
     }
-    // CI's split (ci.yml): `--build-only` builds once, in a job of its own
-    // (and the cache is saved after it, so a red run still saves); each
-    // shard's runner, given what it built, builds the images its node runs
-    // ahead (`--images-only`, from the Actions cache), then `--no-build`
-    // runs the shard. Given the run's selection (`selection_only`), the
-    // first two build the images that run's node builds; given none, a
-    // whole run's
-    const STEPS: [&str; 3] = ["--build-only", "--images-only", "--no-build"];
+    // CI's split (ci.yml): the cell is built once, in a job of its own
+    // (`cargo xtask build`), and all else, `--suite-only`, in another
+    // beside it (their caches are saved after them, so a red run still
+    // saves); each shard's runner, given what both built, builds the images
+    // its node runs ahead (`--images-only`, from the layers it kept), then
+    // `--no-build` runs the shard. `--build-only` is the two builds at once,
+    // for one machine. Given the run's selection (`selection_only`), the
+    // steps that build images build those that run's node builds; given
+    // none, a whole run's
+    const STEPS: [&str; 4] = ["--build-only", "--suite-only", "--images-only", "--no-build"];
     let steps: Vec<&String> = args.iter().filter(|a| STEPS.contains(&a.as_str())).collect();
     if steps.len() > 1 {
         bail!("{} are steps of one run, one at a time", STEPS.join(", "));
     }
     let step = steps.first().map(|s| s.as_str());
     let suite_args: Vec<&String> = args.iter().filter(|a| !STEPS.contains(&a.as_str())).collect();
-    if matches!(step, Some("--build-only" | "--images-only")) && !selection_only(&suite_args) {
+    if matches!(step, Some("--build-only" | "--suite-only" | "--images-only")) && !selection_only(&suite_args) {
         bail!("{} takes a run's selection alone (--only, --except, --shard and their values), the images its node builds", step.unwrap_or_default());
     }
     if step == Some("--images-only") {
@@ -888,6 +892,9 @@ fn e2e(args: &[String]) -> Result<()> {
     // the pinned Node and node_modules, before the build; the suite finds
     // them in place
     devstack::Tools::locate()?;
+    if step == Some("--suite-only") {
+        return build_beside_cell(&suite_args);
+    }
     if step != Some("--no-build") {
         build_e2e(&suite_args)?;
     }
@@ -916,26 +923,33 @@ fn selection_only(args: &[&String]) -> bool {
     }
 }
 
-/// What the e2e runs: the cell, the CLI (the e2e drives it too) and the
-/// suite beside it, and the images the node's boot builds, built ahead
-/// beside the cell so its build finds every layer cached: those of the
-/// container classes the run's node runs, as the suite plans them for the
-/// run's `selection` (`--containers`: a run whose sections use no computer
-/// builds none).
+/// What the e2e runs: the cell, and beside it all else
+/// (`build_beside_cell`).
 fn build_e2e(selection: &[&String]) -> Result<()> {
     let t0 = std::time::Instant::now();
-    // the suite first, which plans the images, then the CLI beside them
-    // (the two cargo builds share one target, so one at a time)
     let built = std::thread::scope(|s| {
         let cell = s.spawn(build::cell);
-        let rest = build_suite().and_then(|()| {
-            let images = s.spawn(|| build_images(selection));
-            build_cli().and(images.join().expect("the images' build does not panic"))
-        });
+        let rest = build_beside_cell(selection);
         cell.join().expect("the cell's build does not panic").and(rest)
     });
     println!("built the cell, the CLI, the suite and the images in {:.1?}", t0.elapsed());
     built
+}
+
+/// What the e2e runs beside the cell: the CLI (the e2e drives it too), the
+/// suite, and the images the node's boot builds, built ahead so its build
+/// finds every layer cached: those of the container classes the run's node
+/// runs, as the suite plans them for the run's `selection` (`--containers`:
+/// a run whose sections use no computer builds none).
+fn build_beside_cell(selection: &[&String]) -> Result<()> {
+    // the suite first, which plans the images, then the CLI beside them
+    // (the two cargo builds share one target, so one at a time)
+    build_suite()?;
+    std::thread::scope(|s| {
+        let images = s.spawn(|| build_images(selection));
+        let cli = build_cli();
+        cli.and(images.join().expect("the images' build does not panic"))
+    })
 }
 
 /// The images the run's node builds as it boots, built ahead: those of the
@@ -1080,36 +1094,90 @@ fn no_built_paths(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check() -> Result<()> {
+/// One of check's parts: its name, and what runs it from the repo's root.
+type CheckPart = (&'static str, fn(&Path) -> Result<()>);
+
+/// `cargo xtask check`'s parts, in the order it runs them: none needs what
+/// another leaves, so CI gives each its own runner or shares one between
+/// short ones (ci.yml's `check-part`, which a test below holds to this
+/// list), and `--only` runs those named.
+const CHECKS: [CheckPart; 5] = [("source", check_source), ("tests", check_tests), ("clippy", check_clippy), ("engine", check_engine), ("cell", check_cell)];
+
+/// The parts `args` ask for: every one, or `--only <part>[,...]`'s. A part
+/// there is none of, or one named twice, is refused before anything runs.
+fn check_parts(args: &[String]) -> Result<Vec<CheckPart>> {
+    let names = || CHECKS.map(|(name, _)| name).join(", ");
+    let only: Vec<&str> = match args {
+        [] => return Ok(CHECKS.to_vec()),
+        [flag, parts] if flag == "--only" => parts.split(',').collect(),
+        _ => bail!("usage: cargo xtask check [--only <part>[,...]], of {}", names()),
+    };
+    for (at, part) in only.iter().enumerate() {
+        anyhow::ensure!(CHECKS.iter().any(|(name, _)| name == part), "check has no part {part:?}: it has {}", names());
+        anyhow::ensure!(!only[..at].contains(part), "{part} is named twice");
+    }
+    Ok(CHECKS.into_iter().filter(|(name, _)| only.contains(name)).collect())
+}
+
+fn check(args: &[String]) -> Result<()> {
     let root = devstack::repo_root();
-    no_conflict_markers(&root)?;
-    no_html_sinks(&root)?;
-    no_eval_sinks(&root)?;
-    no_remote_loads(&root)?;
-    no_built_paths(&root)?;
-    no_latest_release(&root)?;
-    schema_lock::holds(&root)?;
-    wire::holds(&root)?;
+    for (name, part) in check_parts(args)? {
+        let started = std::time::Instant::now();
+        part(&root).with_context(|| format!("check's {name}"))?;
+        println!("check: {name} passes ({:.1?})", started.elapsed());
+    }
+    // last, so its warnings are the last lines a reader sees; never fails
+    retire::warn(&root);
+    Ok(())
+}
+
+/// What the tree's files say, read and never compiled: the source guards,
+/// the locks, and the JavaScript's syntax, tests and types.
+fn check_source(root: &Path) -> Result<()> {
+    no_conflict_markers(root)?;
+    no_html_sinks(root)?;
+    no_eval_sinks(root)?;
+    no_remote_loads(root)?;
+    no_built_paths(root)?;
+    no_latest_release(root)?;
+    schema_lock::holds(root)?;
+    wire::holds(root)?;
     let read = |path: &str| std::fs::read_to_string(root.join(path)).with_context(|| format!("read {path}"));
     let copies = INSTALL_COPIES.map(|(path, platform)| read(path).map(|text| (path, platform, text)));
     let copies: Vec<(&str, &str, String)> = copies.into_iter().collect::<Result<_>>()?;
     skill_installs_release(&read("cli/SKILL.md")?, &read(".github/workflows/release.yml")?, &copies)?;
-    javascript_parses(&root)?;
-    javascript_tests(&root)?;
-    typescript_checks(&root)?;
-    run(devstack::outside_cargo("cargo").args(["test", "--workspace", "--all-features"]).current_dir(&root))?;
+    javascript_parses(root)?;
+    javascript_tests(root)?;
+    typescript_checks(root)
+}
+
+/// The workspace's host tests.
+fn check_tests(root: &Path) -> Result<()> {
+    run(devstack::outside_cargo("cargo").args(["test", "--workspace", "--all-features"]).current_dir(root))
+}
+
+/// The workspace's clippy, for this machine.
+fn check_clippy(root: &Path) -> Result<()> {
     run(devstack::outside_cargo("cargo")
         .args(["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"])
-        .current_dir(&root))?;
-    // the platform's runtime, a workspace of its own (crates/finite-agent:
-    // oi-kit's serde_json features stay out of the root's)
+        .current_dir(root))
+}
+
+/// The platform's runtime, a workspace of its own (crates/finite-agent:
+/// oi-kit's serde_json features stay out of the root's): its tests and its
+/// clippy.
+fn check_engine(root: &Path) -> Result<()> {
     let engine = root.join("crates/finite-agent");
     run(devstack::outside_cargo("cargo").args(["test"]).current_dir(&engine))?;
-    run(devstack::outside_cargo("cargo").args(["clippy", "--all-targets", "--", "-D", "warnings"]).current_dir(&engine))?;
-    // the cell's build, then the admin Worker's, SearchIndex's module's, the
-    // Computer's, the Registry's, FiniteAgent's and the disks' cleaner Worker's
-    // (cell/src/lib.rs, "Two Workers, one crate"): each its own exports, and
-    // the object's code linted in its own build
+    run(devstack::outside_cargo("cargo").args(["clippy", "--all-targets", "--", "-D", "warnings"]).current_dir(&engine))
+}
+
+/// The cell's clippy for wasm32: the cell's build, then the admin Worker's,
+/// SearchIndex's module's, the Computer's, the Registry's, FiniteAgent's
+/// and the disks' cleaner Worker's (cell/src/lib.rs, "Two Workers, one
+/// crate"): each its own exports, and the object's code linted in its own
+/// build.
+fn check_cell(_root: &Path) -> Result<()> {
     for features in [
         &[][..],
         &["--no-default-features", "--features", "admin"],
@@ -1126,8 +1194,6 @@ fn check() -> Result<()> {
             .env("CARGO_ENCODED_RUSTFLAGS", build::CELL_TARGET_FLAGS.join("\x1f"))
             .current_dir(Path::new(&devstack::cell_dir())))?;
     }
-    // last, so its warnings are the last lines a reader sees; never fails
-    retire::warn(&root);
     Ok(())
 }
 
@@ -1213,7 +1279,7 @@ fn main() -> Result<()> {
         Some("preview") => deploy::preview::run(&args[1..]),
         Some("scenario") => deploy::preview::scenario::run(&args[1..]),
         Some("e2e") => e2e(&args[1..]),
-        Some("check") => check(),
+        Some("check") => check(&args[1..]),
         Some("box") => box_pack::run(&args[1..]),
         Some("audit") => audit::run(&args[1..]),
         Some("schema-lock") => schema_lock::write(&devstack::repo_root()),
@@ -1225,12 +1291,42 @@ fn main() -> Result<()> {
         Some("stripe") => deploy::stripe(&args[1..]),
         Some("image") => image::image(&args[1..]),
         Some("cli-release") => cli_release::run(&args[1..]),
-        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | preview --help | scenario --help | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | box pack --celld <path> --computer-image <ref> --door-image <ref> [--cli <version>] [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
+        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | preview --help | scenario --help | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check [--only <part>[,...]] | audit | box pack --celld <path> --computer-image <ref> --door-image <ref> [--cli <version>] [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// `cargo xtask check` runs every part, `--only` those it names in
+    /// check's own order, and a part there is none of is refused: a CI job
+    /// that names one would otherwise pass having checked nothing.
+    #[test]
+    fn check_runs_the_parts_it_is_asked_for() {
+        let parts = |a: &[&str]| super::check_parts(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(|p| p.into_iter().map(|(name, _)| name).collect::<Vec<_>>());
+        assert_eq!(parts(&[]).unwrap(), super::CHECKS.map(|(name, _)| name));
+        assert_eq!(parts(&["--only", "cell,source"]).unwrap(), ["source", "cell"]);
+        for bad in [&["--only"][..], &["--only", ""], &["--only", "source,"], &["--only", "nothing"], &["--only", "cell,cell"], &["cell"], &["--except", "cell"]] {
+            assert!(parts(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// CI's jobs (ci.yml, `check-part`) run every part of the check, each
+    /// once: one that no job names would never run there, and `check` would
+    /// still be green.
+    #[test]
+    fn cis_jobs_run_every_part_of_the_check_once() {
+        let text = std::fs::read_to_string(super::devstack::repo_root().join(".github/workflows/ci.yml")).unwrap();
+        let job = text.split_once("\n  check-part:\n").expect("ci.yml has `check-part`").1;
+        let job = job.split_once("\n  check:\n").expect("`check` follows it").0;
+        let mut named: Vec<&str> = job.lines().filter_map(|l| l.trim().strip_prefix("- { job: ")?.split_once("parts: ")?.1.strip_suffix(" }"))
+            .flat_map(|parts| parts.trim_matches('"').split(',')).collect();
+        let mut parts = super::CHECKS.map(|(name, _)| name);
+        named.sort_unstable();
+        parts.sort_unstable();
+        assert_eq!(named, parts);
+        assert!(job.contains("run: cargo xtask check --only ${{ matrix.parts }}\n"), "each job runs its own parts");
+    }
+
     /// `cargo xtask dev`'s flags: each alone and together; an unknown one,
     /// `--models` without its config, and `--models` without `--real-agent`
     /// are refused before anything builds.

@@ -318,7 +318,8 @@ jobs:
         working-directory: images
     steps:
       - uses: actions/checkout@v4
-      # its disk freed first (the action says why: PR #890), and sampled
+      # its disk freed first when it is short (the action says why: PR #890),
+      # and sampled
       - uses: ./.github/actions/free-disk
       - uses: dtolnay/rust-toolchain@stable
       # the check job's cache, read only

@@ -696,7 +696,7 @@ pub(super) fn clock_on(api: &Api, id: &str, ms: i64) -> Result<Value> {
 }
 
 /// Computer `id`'s clock as it stands: `{now, offset, alarm}`.
-fn clock_of(api: &Api, id: &str) -> Result<Value> {
+pub(super) fn clock_of(api: &Api, id: &str) -> Result<Value> {
     let r = lever(api, id, "clock")?;
     anyhow::ensure!(r.status == 200 && r.body["now"].is_i64(), "computer {id}'s clock: {r}");
     Ok(r.body)
@@ -840,7 +840,7 @@ fn exit_as_alarm_waits(s: &Suite, api: &Api, id: &str, generation: u64) -> Resul
 /// and its alarm asks for the save. Whether it was due so, and the lever's
 /// read then. The core proves the settle's edge itself (`saving.rs`:
 /// nothing at its last ms, the save at it).
-fn drive_settle(s: &Suite, api: &Api, id: &str, said: i64) -> Result<(bool, Value)> {
+pub(super) fn drive_settle(s: &Suite, api: &Api, id: &str, said: i64) -> Result<(bool, Value)> {
     let settle = fragment_core::computer::SAVE_SETTLE_MS;
     let mut due = Value::Null;
     let heard = s.eventually(Duration::from_secs(30), || {

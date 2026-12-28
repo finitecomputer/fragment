@@ -135,7 +135,9 @@ supports wasm32 (Apple's does not; `brew install llvm`, Nix, or
 - `cargo xtask build`: release Wasm and assets, enforcing the Wasm budget.
   `cargo xtask build --dev`: the faster development build.
 - `cargo xtask check`: source guards, JavaScript syntax, schema lock,
-  host tests and host/wasm clippy with warnings denied.
+  host tests and host/wasm clippy with warnings denied. `--only
+  <part>[,...]` runs some of it (`source`, `tests`, `clippy`, `engine`,
+  `cell`), as CI's jobs do; a proof runs it whole.
 - `cargo xtask schema-lock`: append new schema steps to the lock.
   Never edit or drop a locked migration; add a step instead.
 - `cargo xtask wire`: write the wire's schema (`docs/wire`) and lock
