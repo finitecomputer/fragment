@@ -349,7 +349,7 @@ impl FragmentCell {
         // is refused before anything runs
         kept_raw(&input_text).map_err(|why| CellError::invalid(format!("an operation's input: {why}")))?;
         if let Some(schema) = &inv.decl.input {
-            fragment_core::schema::validate(schema, &inv.input, "the input").map_err(|e| CellError::invalid(format!("input {e}")))?;
+            fragment_core::schema::validate(schema, &inv.input, fragment_core::schema::Checked::Input).map_err(|e| CellError::invalid(format!("input {e}")))?;
         }
         let input_sha = input_sha(inv.op, &input_text);
         if inv.decl.kind == OpKind::Job {
@@ -401,11 +401,13 @@ impl FragmentCell {
     /// the caller `app_failed` with reason `output_mismatch`. The answer is
     /// never passed on. A mutation's change stands: it committed in the
     /// facet before it answered, as a result too large to pass on does
-    /// (`bounded`). An operation that declares none answers as it always did.
+    /// (`bounded`). An answer too deep to read is refused the same way, the
+    /// app's to fix, never retried as the host's. The refusal names only
+    /// what the schema declares (`Checked::Answer`): every viewer reads the
+    /// log. An operation that declares none answers as it always did.
     fn as_declared(&self, inv: &Invocation<'_>, answered: Answered) -> CellResult<Answered> {
         let Some(schema) = &inv.decl.output else { return Ok(answered) };
-        let result: Value = crate::json_text(answered.result.get()).map_err(|e| CellError::host(format!("{}'s result is not JSON: {e}", inv.op)))?;
-        let Err(why) = fragment_core::schema::validate(schema, &result, "the answer") else { return Ok(answered) };
+        let Err(why) = fragment_core::schema::check_answer(schema, answered.result.get()) else { return Ok(answered) };
         let stands = if inv.decl.kind == OpKind::Mutation { " (its change stands: it committed before it answered)" } else { "" };
         let message = format!("{} answered what its declared output does not admit, so the answer was not passed on: {why}{stands}", inv.op);
         self.event("output.refused", &message, json!({ "op": inv.op, "id": inv.id, "principal": npub::display(inv.principal), "why": why }));

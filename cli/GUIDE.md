@@ -491,7 +491,8 @@ verification incomplete.
   agent read the shape before they call. Every answer is checked against
   it, and one that does not fit is never sent: the caller gets
   `app_failed` (reason `output_mismatch`, naming the field) and your
-  fragment's log an `output.refused` event (`fragment events`). A
+  fragment's log an `output.refused` event (`fragment events`). Every
+  viewer reads that log, so a key your schema doesn't name reads `<key>`. A
   mutation's change stands, since it committed before it answered.
   Require only the fields every answer has, and let a value that may be
   missing say `null` too (`"type": ["string", "null"]`).

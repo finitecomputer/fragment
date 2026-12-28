@@ -121,12 +121,44 @@ fn type_matches(want: &str, v: &Value) -> bool {
     want == got || (want == "number" && got == "integer") || (want == "integer" && v.as_f64().is_some_and(|f| f.fract() == 0.0 && f.is_finite()))
 }
 
-/// Validates `v` against a schema that passed [`check`]: an operation's
-/// input before it runs, and its answer against its declared `output`. The
-/// error names the JSON pointer of the first offending value, or `root`
-/// (`"the input"`, `"the answer"`) when that is `v` itself.
-pub fn validate(schema: &Value, v: &Value, root: &str) -> Result<(), String> {
-    validate_at(schema, v, "", root)
+/// What a schema checks, which decides how its refusal reads. An input's
+/// refusal goes back to the caller who sent it. An answer's is also kept in
+/// the app's events, which every viewer reads, so it names only what the
+/// schema declares: a key the schema does not name is the answer's data,
+/// and its place in a path reads `<key>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checked {
+    Input,
+    Answer,
+}
+
+impl Checked {
+    fn root(self) -> &'static str {
+        match self {
+            Checked::Input => "the input",
+            Checked::Answer => "the answer",
+        }
+    }
+}
+
+/// Validates `v` against a schema that passed [`check`]. The error names
+/// the JSON pointer of the first offending value, or "the input" / "the
+/// answer" when that is `v` itself.
+pub fn validate(schema: &Value, v: &Value, checked: Checked) -> Result<(), String> {
+    validate_at(schema, v, "", checked)
+}
+
+/// Checks an operation's answer, as the app wrote its JSON, against its
+/// declared `output`. An app's answer passes through the cell unread, at any
+/// depth, unless its operation declares one; an answer that cannot be read
+/// to check (one nested 128 levels deep or more, past serde_json's recursion
+/// limit) is refused as one that does not match, the app's to fix and never
+/// a retry's.
+pub fn check_answer(schema: &Value, raw: &str) -> Result<(), String> {
+    // Read as bytes, as the cell reads all JSON text (`json_text`): one
+    // decoder for `Value` in its Wasm.
+    let answer: Value = serde_json::from_slice(raw.as_bytes()).map_err(|e| format!("the answer: could not be read to check it ({e})"))?;
+    validate(schema, &answer, Checked::Answer)
 }
 
 fn plural(n: u64, noun: &str) -> String {
@@ -137,22 +169,22 @@ fn plural(n: u64, noun: &str) -> String {
     }
 }
 
-fn at_or_root<'a>(at: &'a str, root: &'a str) -> &'a str {
+fn at_or_root(at: &str, checked: Checked) -> &str {
     if at.is_empty() {
-        root
+        checked.root()
     } else {
         at
     }
 }
 
-fn validate_at(schema: &Value, v: &Value, at: &str, root: &str) -> Result<(), String> {
+fn validate_at(schema: &Value, v: &Value, at: &str, checked: Checked) -> Result<(), String> {
     let s = match schema {
         Value::Bool(true) => return Ok(()),
-        Value::Bool(false) => return Err(format!("{}: no value is allowed here", at_or_root(at, root))),
+        Value::Bool(false) => return Err(format!("{}: no value is allowed here", at_or_root(at, checked))),
         Value::Object(o) => o,
         _ => return Ok(()),
     };
-    let fail = |msg: String| Err(format!("{}: {msg}", at_or_root(at, root)));
+    let fail = |msg: String| Err(format!("{}: {msg}", at_or_root(at, checked)));
     let num = |k: &str| s.get(k).and_then(Value::as_f64);
     let count = |k: &str| s.get(k).and_then(Value::as_u64);
     if let Some(t) = s.get("type") {
@@ -214,11 +246,11 @@ fn validate_at(schema: &Value, v: &Value, at: &str, root: &str) -> Result<(), St
             }
             if let Some(item_schema) = s.get("items") {
                 for (i, item) in items.iter().enumerate() {
-                    validate_at(item_schema, item, &format!("{at}/{i}"), root)?;
+                    validate_at(item_schema, item, &format!("{at}/{i}"), checked)?;
                 }
             }
         }
-        Value::Object(fields) => validate_object(s, fields, at, root)?,
+        Value::Object(fields) => validate_object(s, fields, at, checked)?,
         _ => {}
     }
     Ok(())
@@ -274,14 +306,14 @@ fn unique_key(v: &Value, out: &mut String) {
     }
 }
 
-fn validate_object(s: &Map<String, Value>, fields: &Map<String, Value>, at: &str, root: &str) -> Result<(), String> {
+fn validate_object(s: &Map<String, Value>, fields: &Map<String, Value>, at: &str, checked: Checked) -> Result<(), String> {
     let n = fields.len() as u64;
     let count = |k: &str| s.get(k).and_then(Value::as_u64);
     if count("minProperties").is_some_and(|m| n < m) {
-        return Err(format!("{}: must have at least {} properties", at_or_root(at, root), count("minProperties").unwrap_or(0)));
+        return Err(format!("{}: must have at least {} properties", at_or_root(at, checked), count("minProperties").unwrap_or(0)));
     }
     if count("maxProperties").is_some_and(|m| n > m) {
-        return Err(format!("{}: must have at most {} properties", at_or_root(at, root), count("maxProperties").unwrap_or(0)));
+        return Err(format!("{}: must have at most {} properties", at_or_root(at, checked), count("maxProperties").unwrap_or(0)));
     }
     for name in s.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
         if !fields.contains_key(name) {
@@ -290,12 +322,15 @@ fn validate_object(s: &Map<String, Value>, fields: &Map<String, Value>, at: &str
     }
     let props = s.get("properties").and_then(Value::as_object);
     for (name, value) in fields {
-        let child = format!("{at}/{name}");
         match props.and_then(|p| p.get(name)) {
-            Some(ps) => validate_at(ps, value, &child, root)?,
+            Some(ps) => validate_at(ps, value, &format!("{at}/{name}"), checked)?,
             None => {
                 if let Some(extra) = s.get("additionalProperties") {
-                    validate_at(extra, value, &child, root).map_err(|e| if extra == &Value::Bool(false) { format!("{child}: is not an allowed property") } else { e })?;
+                    let child = match checked {
+                        Checked::Input => format!("{at}/{name}"),
+                        Checked::Answer => format!("{at}/<key>"),
+                    };
+                    validate_at(extra, value, &child, checked).map_err(|e| if extra == &Value::Bool(false) { format!("{child}: is not an allowed property") } else { e })?;
                 }
             }
         }
@@ -348,9 +383,9 @@ mod tests {
     #[test]
     fn validation() {
         let s = todo();
-        validate(&s, &json!({ "text": "milk", "tags": ["a"], "priority": 2, "done": null }), "the input").unwrap();
-        validate(&s, &json!({ "text": "milk", "priority": 2.0 }), "the input").unwrap();
-        let err = |v: Value| validate(&s, &v, "the input").unwrap_err();
+        validate(&s, &json!({ "text": "milk", "tags": ["a"], "priority": 2, "done": null }), Checked::Input).unwrap();
+        validate(&s, &json!({ "text": "milk", "priority": 2.0 }), Checked::Input).unwrap();
+        let err = |v: Value| validate(&s, &v, Checked::Input).unwrap_err();
         assert_eq!(err(json!({})), "/text: is required");
         assert_eq!(err(json!({ "text": "" })), "/text: must be at least 1 character");
         assert_eq!(err(json!({ "text": "toolong" })), "/text: must be at most 5 characters");
@@ -400,10 +435,10 @@ mod tests {
         assert!(input.to_string().len() <= fragment_proto::limits::INPUT_MAX_BYTES);
         let schema = json!({ "type": "array", "uniqueItems": true });
         let t0 = std::time::Instant::now();
-        validate(&schema, &input, "the input").unwrap();
+        validate(&schema, &input, Checked::Input).unwrap();
         let mut repeated = input.as_array().cloned().unwrap_or_default();
         repeated.push(json!(42_999));
-        assert_eq!(validate(&schema, &Value::Array(repeated), "the input").unwrap_err(), "the input: item 43000 repeats an earlier item");
+        assert_eq!(validate(&schema, &Value::Array(repeated), Checked::Input).unwrap_err(), "the input: item 43000 repeats an earlier item");
         assert!(t0.elapsed() < std::time::Duration::from_secs(2), "{:?}", t0.elapsed());
     }
 
@@ -412,10 +447,39 @@ mod tests {
     #[test]
     fn the_root_is_named_as_what_it_is() {
         let s = json!({ "type": "object", "required": ["todos"], "properties": { "todos": { "type": "array" } } });
-        assert_eq!(validate(&s, &json!([]), "the answer").unwrap_err(), "the answer: must be object, not array");
-        assert_eq!(validate(&s, &json!({}), "the answer").unwrap_err(), "/todos: is required");
-        assert_eq!(validate(&s, &json!({ "todos": 3 }), "the answer").unwrap_err().split(':').next(), Some("/todos"));
-        assert!(validate(&s, &json!("x"), "the input").unwrap_err().starts_with("the input: "));
-        validate(&s, &json!({ "todos": [], "more": 1 }), "the answer").unwrap();
+        assert_eq!(validate(&s, &json!([]), Checked::Answer).unwrap_err(), "the answer: must be object, not array");
+        assert_eq!(validate(&s, &json!({}), Checked::Answer).unwrap_err(), "/todos: is required");
+        assert_eq!(validate(&s, &json!({ "todos": 3 }), Checked::Answer).unwrap_err().split(':').next(), Some("/todos"));
+        assert!(validate(&s, &json!("x"), Checked::Input).unwrap_err().starts_with("the input: "));
+        validate(&s, &json!({ "todos": [], "more": 1 }), Checked::Answer).unwrap();
+    }
+
+    #[test]
+    fn an_answers_undeclared_keys_are_never_named() {
+        // A map keyed by its data: the keys are the answer's, not the
+        // schema's, and the refusal is kept where every viewer reads it.
+        let row = json!({ "type": "object", "properties": { "n": { "type": "integer" } }, "additionalProperties": false });
+        let s = json!({ "type": "object", "properties": { "by": { "type": "object", "additionalProperties": row } }, "additionalProperties": false });
+        let wrong = json!({ "by": { "someone@example.test": { "n": "three" } } });
+        assert_eq!(validate(&s, &wrong, Checked::Answer).unwrap_err(), "/by/<key>/n: must be integer, not string");
+        let extra = json!({ "by": { "someone@example.test": { "n": 3, "private-note": 1 } } });
+        assert_eq!(validate(&s, &extra, Checked::Answer).unwrap_err(), "/by/<key>/<key>: is not an allowed property");
+        assert_eq!(validate(&s, &json!({ "private-note": 1 }), Checked::Answer).unwrap_err(), "/<key>: is not an allowed property");
+        // An input's refusal goes back only to the caller who sent it, and
+        // names its keys as it always has.
+        assert_eq!(validate(&s, &wrong, Checked::Input).unwrap_err(), "/by/someone@example.test/n: must be integer, not string");
+        assert_eq!(validate(&s, &extra, Checked::Input).unwrap_err(), "/by/someone@example.test/private-note: is not an allowed property");
+    }
+
+    #[test]
+    fn an_answer_too_deep_to_read_is_refused_as_not_matching() {
+        let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        // The boundary is serde_json's own recursion limit.
+        check_answer(&json!({ "type": "array" }), &nested(127)).unwrap();
+        let err = check_answer(&json!({ "type": "array" }), &nested(128)).unwrap_err();
+        assert!(err.starts_with("the answer: could not be read to check it (recursion limit exceeded"), "{err}");
+        // No schema lets an unreadable answer through, not even `true`.
+        assert!(check_answer(&json!(true), &nested(128)).is_err());
+        assert_eq!(check_answer(&json!({ "type": "object" }), "[]").unwrap_err(), "the answer: must be object, not array");
     }
 }
