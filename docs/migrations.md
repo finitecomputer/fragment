@@ -109,7 +109,10 @@ each row it names (`RosterTaken.rows`, `kept`), and whether `restart-old`
 takes it (`restartable`), and the box mover tells IT: the one command
 that offers it to the row's address, after which the next roster is read
 again even when the list is unchanged (the last snapshot forgotten), or,
-for an archive's import or a retirement begun, that none can.
+for an archive's import or a retirement begun, that none can. Until that
+push, the offer is open under its old address; the box mover reads no
+command before it, so a Yes the address's holder gives meanwhile is
+given back unstaged.
 
 **Told.** Every change to a bound person's move (their answers, a roster,
 the alarm's deadlines, staff's acts) tells their open pages
@@ -248,7 +251,7 @@ operators' log is Migrations', or, none logged, that Migrations added.
 
 | Route | Body → answer | Rules |
 |---|---|---|
-| `PUT /api/migrations/mover/roster` | `Roster` → `RosterTaken` | A snapshot replaces the last. The same `snapshot` id again changes nothing (`replay`). A row in `listed`, `open`, `later` or `never` that is missing from it is `withdrawn`; a row in flight is left as it is, and one staff withdrew stays theirs (the will-not-move list). A person is bound by their first notices read (the WorkOS user they signed in as, or on a box their email, asked of the registry then: "The offer"); a new row of a person bound already is offered at once (`bound`). A row named under another person is theirs until its import began ("Whose it is"). Its answer says where each row it names is now (`rows`: state, reason, `kept` when its person said Yes and the row names someone else, and `restartable` when `restart-old` takes it), a replay's too, so a box's mover can tell IT what their list came to. Staff's `restart-old` forgets the last snapshot, so the next is read again. Pushed every 10 minutes (a box's mover: every minute). |
+| `PUT /api/migrations/mover/roster` | `Roster` → `RosterTaken` | A snapshot replaces the last. The same `snapshot` id again changes nothing (`replay`). A row in `listed`, `open`, `later` or `never` that is missing from it is `withdrawn`; a row in flight is left as it is, and one staff withdrew stays theirs (the will-not-move list). A person is bound by their first notices read (the WorkOS user they signed in as, or on a box their email, asked of the registry then: "The offer"); a new row of a person bound already is offered at once (`bound`). A row named under another person is theirs until its import began ("Whose it is"). Its answer says where each row it names is now (`rows`: state, reason, `kept` when its person said Yes and the row names someone else, and `restartable` when `restart-old` takes it), a replay's too, so a box's mover can tell IT what their list came to. Staff's `restart-old` forgets the last snapshot, so the next is read again. Pushed every 10 minutes (a box's mover: every 10 seconds, and it reads its mailbox only after the box took that push, so a Yes given under an address IT changed is given back before anything is staged). |
 | `GET /api/migrations/mover/mailbox` | → `Mailbox` | Each command stays until a report on it is taken, so reading again is the retry. Polled every 10 seconds. |
 | `POST /api/migrations/mover/agents/{old}/report` | `Report` → `Reported` | Taken only for the old agent's current command. Any other command id is 409 `conflict`, changing nothing. `seq` grows per command: a `seq` taken already is a 200 with `taken: false`. |
 | `POST /api/migrations/mover/agents/{old}/secrets` | `Handoff` → `HandedOff` | The old agent's secrets, once it is stopped, each into its person's Vault within the call: "The secrets hand-off". |

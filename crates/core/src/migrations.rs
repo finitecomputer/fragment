@@ -1953,6 +1953,41 @@ mod tests {
         assert!(kept(&late, false));
     }
 
+    /// Goal: step 8 marks each move whose files reached its Yes's agent
+    /// before it (`arrived`): an import begun, ended or held, and one tried
+    /// again from a new stage (an agent, and an import so far). Not one
+    /// whose Yes is not importing yet, nor one staff restarted (no agent),
+    /// nor an unasked one. Read back as the cell reads it: `imported`.
+    #[test]
+    fn step_8_marks_what_arrived_before_it() {
+        use crate::migrate::{self, host::Lite, Db, MIGRATIONS};
+        let db = Lite::new();
+        let seven = migrate::Class { steps: &MIGRATIONS.steps[..7], ..MIGRATIONS };
+        assert!(db.transaction(|db| migrate::migrate(db, &seven, 0)).is_ok());
+        let rows = [
+            ("importing", "importing", "NULL", "'a'", 1, true),
+            ("held_import", "held", "'importing'", "'a'", 1, true),
+            ("retiring", "retiring", "NULL", "'a'", 1, true),
+            ("moved", "moved", "NULL", "'a'", 1, true),
+            ("retried", "asked", "NULL", "'a'", 1, true),
+            ("retried_staging", "staging", "NULL", "'a'", 1, true),
+            ("retried_held", "held", "'staging'", "'a'", 1, true),
+            ("asked", "asked", "NULL", "'a'", 0, false),
+            ("held_stage", "held", "'staging'", "'a'", 0, false),
+            ("restarted", "open", "NULL", "NULL", 1, false),
+            ("listed", "listed", "NULL", "NULL", 0, false),
+        ];
+        for (old, state, held_from, agent, generation, _) in rows {
+            db.harness(&format!("INSERT INTO moves (old, workos_id, state, held_from, phase, attempt, agent, seq, since_ms, routines, opened, by_staff, offer, generation) VALUES ('{old}', 'mail_x', '{state}', {held_from}, 'p1', 1, {agent}, 0, 0, 0, 0, 0, '{{}}', {generation})"));
+        }
+        assert!(db.transaction(|db| migrate::migrate(db, &MIGRATIONS, 0)).is_ok());
+        for (old, .., arrived) in rows {
+            let m = Move::read(&db.rows(&format!("SELECT * FROM moves WHERE old = '{old}'")).expect("moves read")[0]).expect("a move");
+            assert_eq!(m.imported(), arrived, "{old}");
+        }
+        assert!(matches!(db.transaction(|db| migrate::migrate(db, &MIGRATIONS, 0)), Ok(migrate::Ran::Current { .. })), "replay: nothing runs again");
+    }
+
     /// Goal: an email's new holder is asked afresh: its last holder's Not
     /// now or Never opens, nothing else moves. Replay: open, nothing.
     #[test]

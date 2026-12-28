@@ -46,10 +46,8 @@ use sha2::{Digest as _, Sha256};
 use list::{BringOver, Row};
 use staged::{Survey, BRAINS, ZIP};
 
-/// How often `run` reads IT's list again and pushes its roster.
-pub const ROSTER_EVERY: Duration = Duration::from_secs(60);
-/// How often `run` reads its mailbox.
-pub const MAILBOX_EVERY: Duration = Duration::from_secs(10);
+/// How often `run` pushes IT's list and then reads its mailbox (`tick`).
+pub const EVERY: Duration = Duration::from_secs(10);
 /// How often a stage in flight says how far it is (the box holds one that
 /// says nothing for an hour).
 pub const PROGRESS_EVERY: Duration = Duration::from_secs(60);
@@ -819,43 +817,54 @@ pub fn check(config: &MoverConfig) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-/// `fragment-box mover run`: the roster pushed every `ROSTER_EVERY`, each
-/// row's status printed when any changes, and the mailbox worked every
-/// `MAILBOX_EVERY`, each command on a thread of its own: an upload of
-/// hours holds back neither IT's next list nor another person's Yes.
+impl BoxMover<'_> {
+    /// One turn of `run`: IT's list pushed, each row's status printed when
+    /// any changed since `said`, and then, only if the box took the list,
+    /// the mailbox taken. A command is worked only under the list as IT
+    /// left it: after `restart-old` offers a move under its old address,
+    /// a Yes its holder gives is given back by this push, unstaged
+    /// (`reowned`), before the mailbox is read.
+    pub fn tick<'s>(&'s self, scope: &'s std::thread::Scope<'s, '_>, in_hand: &'s Mutex<HashSet<String>>, done: &'s (dyn Fn(Result<Worked, CallError>) + Sync), said: &mut Option<Vec<RowStatus>>) {
+        match self.push_roster() {
+            Ok((taken, statuses)) => {
+                if said.as_ref() != Some(&statuses) {
+                    for s in &statuses {
+                        println!("{s}");
+                    }
+                    let offered = statuses.iter().filter(|s| !s.status.starts_with("waiting") && !s.status.starts_with("refused")).count();
+                    println!("{offered} of {} rows offered; {} newly open, {} withdrawn{}", statuses.len(), taken.bound, taken.withdrawn, if taken.replay { "" } else { " (the box read the list again)" });
+                    *said = Some(statuses);
+                }
+            }
+            Err(e) => {
+                eprintln!("box mover: {e:#}: nothing changed on the box, and no command is taken until it is");
+                return;
+            }
+        }
+        if let Err(e) = self.take_mailbox(scope, in_hand, done) {
+            eprintln!("box mover: {e} (tried again soon)");
+        }
+    }
+}
+
+/// `fragment-box mover run`: a `tick` every `EVERY`, each command on a
+/// thread of its own: an upload of hours holds back neither IT's next list
+/// nor another person's Yes.
 pub fn run(config: &MoverConfig) -> Result<()> {
     let keys = key(&config.key_file, false)?;
     let platform = Platform::new(&config.platform, keys)?;
     let mover = BoxMover::new(&platform, config)?;
-    println!("box mover {} for {}: reading {} every {} s", platform.npub(), config.platform, config.list.display(), ROSTER_EVERY.as_secs());
+    println!("box mover {} for {}: reading {} every {} s", platform.npub(), config.platform, config.list.display(), EVERY.as_secs());
     let in_hand = Mutex::new(HashSet::new());
     let done = |worked: Result<Worked, CallError>| match worked {
         Ok(w) => println!("{w}"),
         Err(e) => eprintln!("box mover: {e} (tried again soon)"),
     };
     std::thread::scope(|scope| {
-        let mut said: Option<Vec<RowStatus>> = None;
-        let mut pushed: Option<Instant> = None;
+        let mut said = None;
         loop {
-            if pushed.is_none_or(|at| at.elapsed() >= ROSTER_EVERY) {
-                pushed = Some(Instant::now());
-                match mover.push_roster() {
-                    Ok((taken, statuses)) if said.as_ref() != Some(&statuses) => {
-                        for s in &statuses {
-                            println!("{s}");
-                        }
-                        let offered = statuses.iter().filter(|s| !s.status.starts_with("waiting") && !s.status.starts_with("refused")).count();
-                        println!("{offered} of {} rows offered; {} newly open, {} withdrawn{}", statuses.len(), taken.bound, taken.withdrawn, if taken.replay { "" } else { " (the box read the list again)" });
-                        said = Some(statuses);
-                    }
-                    Ok(_) => {}
-                    Err(e) => eprintln!("box mover: {e:#}: nothing changed on the box"),
-                }
-            }
-            if let Err(e) = mover.take_mailbox(scope, &in_hand, &done) {
-                eprintln!("box mover: {e} (tried again soon)");
-            }
-            std::thread::sleep(MAILBOX_EVERY);
+            mover.tick(scope, &in_hand, &done, &mut said);
+            std::thread::sleep(EVERY);
         }
     })
 }
@@ -984,6 +993,33 @@ mod tests {
             let e = mover.work(&command(kind)).expect_err("no seq, no report");
             assert!(matches!(&e, CallError::Down { why, .. } if why.contains("its seq")), "{kind:?}: {e}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Goal: no command is taken under a list the box didn't take: a list
+    /// that can't be read (or a push refused) leaves the mailbox unread,
+    /// so a Yes given under an address IT changed is never staged before
+    /// the box follows the change.
+    #[test]
+    fn no_command_without_its_list() {
+        let dir = std::env::temp_dir().join(format!("box-mover-tick-{}", std::process::id()));
+        let box_ = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let listener = box_.try_clone().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+                let _ = tx.send(());
+            }
+        });
+        let config = MoverConfig { platform: format!("http://{}", box_.local_addr().unwrap()), key_file: dir.join("mover.key"), locks: dir.join("locks"), list: dir.join("agents.csv"), staged: dir.join("staged") };
+        let platform = Platform::new(&config.platform, Keys::generate()).unwrap();
+        let mover = BoxMover::new(&platform, &config).unwrap();
+        let (in_hand, mut said) = (Mutex::new(HashSet::new()), None);
+        let done = |_: Result<Worked, CallError>| {};
+        std::thread::scope(|scope| mover.tick(scope, &in_hand, &done, &mut said));
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "the box was called with no list pushed");
+        assert_eq!(said, None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

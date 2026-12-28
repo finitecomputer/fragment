@@ -25,7 +25,7 @@ list. The examples use `chat.example.net` for your box and
 
 The list is a CSV file, one row per agent. Finite sends you one with a
 row for each of your organisation's agents. You fill in the rest. The
-box mover reads it again every minute, so a change you save takes
+box mover reads it again every 10 seconds, so a change you save takes
 effect within a minute. Keep its header row as it is. Other columns,
 such as sizes and notes, are yours, and the box mover ignores them.
 Every row needs as many fields as the header, even blank ones. If a row
