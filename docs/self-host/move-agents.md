@@ -54,25 +54,14 @@ garble names.
 
 ### 2. The box mover
 
-The box mover is a program Finite gives you: `finite-mover`. Run it on
+The box mover is part of your box's release: `fragment-box`, built for
+the Mac, which Finite gives you with each release of your box. Run it on
 the Mac where Finite delivers the agents' files. That Mac only needs to
 reach `https://chat.example.net` over your tailnet. Nothing connects to
 it.
 
-Make a folder for it, and its key:
-
-```sh
-mkdir -p /Users/Shared/box-mover/locks
-cd /Users/Shared/box-mover
-openssl rand -hex 32 > mover.key
-chmod 600 mover.key
-```
-
-The key lets the box mover offer agents and deliver their files to your
-box, and nothing else. Keep it on that Mac. If you think someone copied
-it, make a new one and replace the npub on your box (step 3).
-
-Write its settings to `/Users/Shared/box-mover/box-mover.json`:
+Make a folder for it, and write its settings to
+`/Users/Shared/box-mover/box-mover.json`:
 
 ```json
 {
@@ -89,11 +78,17 @@ Write its settings to `/Users/Shared/box-mover/box-mover.json`:
   as `<staged>/<Agent ID>/home.zip`. The scan's report, `scan-list.md`,
   sits beside it.
 
-Print its npub, which your box needs in the next step:
+Make its key. It prints the key's npub, which your box needs in the next
+step:
 
 ```sh
-finite-mover box --config /Users/Shared/box-mover/box-mover.json npub
+fragment-box mover key --config /Users/Shared/box-mover/box-mover.json
 ```
+
+The key lets the box mover offer agents and deliver their files to your
+box, and nothing else. Only its owner can read its file. Keep it on that
+Mac. If you think someone copied it, delete it, make a new one the same
+way, and replace the npub on your box (step 3).
 
 ### 3. Turn moves on in your box
 
@@ -117,19 +112,28 @@ days in case its person says Yes late.
 
 ### 4. Start the box mover
 
+Check it first. It reads its settings, the list and the delivered files,
+and asks your box whether it knows the key. It changes nothing:
+
 ```sh
-finite-mover box --config /Users/Shared/box-mover/box-mover.json run
+fragment-box mover check --config /Users/Shared/box-mover/box-mover.json
+```
+
+Then run it:
+
+```sh
+fragment-box mover run --config /Users/Shared/box-mover/box-mover.json
 ```
 
 Keep it running while agents move: in a terminal window that stays
-open, or as a LaunchAgent. When it starts, and each time the list
+open, or as a LaunchAgent. When it starts, and each time a row's status
 changes, it prints a line for each row, with its `#`, its Agent ID and
 its status. It never prints an email. Then a summary:
 
 ```
-{"row":"1","agent":"wren","status":"offered"}
-{"row":"2","agent":"kite","status":"waiting: no address yet"}
-{"offered":1,"rows":2,"bound":0,"withdrawn":0,"replay":false}
+row 1 (wren): offered: its person has the offer.
+row 2 (kite): waiting: no address yet
+1 of 2 rows offered; 0 newly open, 0 withdrawn
 ```
 
 It then prints a line for each agent it delivers to your box. It
@@ -191,25 +195,61 @@ It lists each agent's move by its Agent ID:
 
 ## Changing your mind
 
-- **A wrong address:** fix the row. Until its person says Yes, the offer
-  moves to the new address within a minute.
+The list decides whom each agent goes to. Change a row, and within a
+minute your box follows it, as long as none of that agent is in anyone's
+new agent yet:
+
+- **A wrong address, or a new one:** fix the row. The offer moves to the
+  new address. That goes for an offer not answered yet, and for a Yes
+  whose files haven't started arriving in its person's new agent: the
+  person who said Yes no longer sees it, and the new address's person is
+  asked.
 - **Not yet:** clear its `Bring over`, or delete its row. The offer is
   withdrawn within a minute, unless its person already said Yes. Put the
   row back and it is offered again.
 - **Not at all:** delete its row, then
   `fragment operator withdraw <Agent ID> --why "<why>"`. Its person is
   never asked again.
+- **After the cutoff:** an agent no one said Yes to is kept on your box
+  for 90 days. Change its row's address and it goes to that person, who
+  can still say Yes.
+
+Once an agent's files have started arriving in its person's new agent,
+your box keeps it with the person who said Yes, even if you change the
+row: moving it then would leave part of an agent with each person. The
+box mover says so on its row (`kept: …`), and what you can do:
+
+- If the new address is the same person's (their email changed), do
+  nothing. Once they sign in with it, the row says `moving` again.
+- If it should go to someone else: `fragment operator restart-old
+  <Agent ID>`. Within a minute the row's address is offered it from the
+  start, from the files Finite delivered. What already arrived stays
+  with the person who said Yes.
+- If it has finished moving (`moved`), it is the person's who said Yes.
+  Put their address back on the row, or delete the row.
+
+Your identity provider decides who holds an email. If you give an
+address to someone new while an agent is moving under it, the agent
+stays with the person who said Yes, and its row says `kept`. Every other
+offer under that address goes to its new holder, who is asked afresh.
 
 ## What the box mover says
 
 | Status | What to do |
 |---|---|
-| `offered` | Nothing: its person sees the offer when they sign in. |
+| `offered: its person has the offer.` | Nothing. `Not now` and `Never` are said too. |
+| `offered: no one has signed in to the box with this address yet. …` | Nothing, if its person hasn't signed in yet. If they have, your sign-in knows them by another email: put that one in `New address`. |
+| `moving: …` | Nothing. Its person said Yes, and it is on its way. |
+| `moved: once its person is happy with it, …` | When they are, `fragment operator retire <Agent ID>`, then tell Finite. |
+| `kept: …` | The row names someone other than the person who said Yes. See "Changing your mind". |
+| `held: <reason>. …` | Fix what it says (often a file missing beside its zip), then `fragment operator retry <Agent ID>`. |
+| `archived at the cutoff: …` | Nothing, unless its person can't see it. Then check its row's address. |
+| `withdrawn by an operator: …` | `fragment operator include <Agent ID>` offers it again. |
 | `waiting: no address yet` | Fill in `New address`. |
 | `waiting: not marked to bring over` | Put `yes` in `Bring over` when it should be offered. |
 | `waiting: bring over from <date>` | Nothing: it's offered on that day. |
 | `waiting: its files are not staged yet` | Finite hasn't delivered them yet, or the folder isn't named by its Agent ID. |
-| `waiting: its zip holds Brains, and no brains.json beside it yet` | Ask Finite for its `brains.json`. It says which Brain folders were open to only some of a team. Finite writes it for that agent's files: one written for another agent's is refused. |
+| `waiting: its zip holds Brains, and no brains.json beside it yet` | Ask Finite for its `brains.json`. It says which Brain folders were open to only some of a team. Finite writes it for that agent's files, and one written for another agent's is refused. |
 | `refused: …` | The row can't be used as it is. The line says why: an Agent ID on two rows, say, or an address that isn't an email. |
 
 If the list can't be read, or the staged folder isn't there (a drive

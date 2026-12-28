@@ -44,27 +44,38 @@ we have not scheduled, and a move still under way carry no date.
 
 ## A move's chat is a meta row
 
-- **Shortcut:** two per-move hints are kept in the Migrations object's
+- **Shortcut:** three per-move facts are kept in the Migrations object's
   `meta` rather than columns of `moves`: the chat a move's Yes named for
-  its import (FIN-702, `chat:<old>`, cell/src/migrations.rs `chat_key`)
-  and whether staff's retry began from a finished upgrade waiting for
-  `retire` (FIN-1136, `repair:<old>`, `repair_key`). A Yes writes
-  `chat:<old>` and clears `repair:<old>`; staff's `retry` on a waiting
+  its import (FIN-702, `chat:<old>`, cell/src/migrations.rs `chat_key`),
+  whether staff's retry began from a finished upgrade waiting for
+  `retire` (FIN-1136, `repair:<old>`, `repair_key`), and the person who
+  said Yes to it (FIN-957, `yes:<old>`, `yes_key`), so a box's move stays
+  theirs whoever its email's row names later. A Yes writes `chat:<old>`
+  and `yes:<old>` and clears `repair:<old>`; staff's `retry` on a waiting
   `retiring` move sets `repair:<old>`; leaving the import/held cycle or
-  forgetting the move clears it; `routine` reads both.
+  forgetting the move clears it, and a move whose agent is let go (a
+  restart) clears `chat:<old>` and `yes:<old>`; `routine` reads the first
+  two, and whose a move is (`Parts::whose`) the third.
 - **Why:** a Migrations step would have the object refuse the release
   before, and production keeps its rollback (docs/MODEL.md, "Schemas").
   A release before `chat:<old>` ignores it (its routines name no chat and
   its `/move` opens the agent's own chat); the release before `repair:<old>`
   already reads `chat:<old>` and ignores `repair:<old>` (its routines send
-  the plain import sentence while preserving chat routing).
+  the plain import sentence while preserving chat routing). The release
+  before `yes:<old>` ignores it, and reads whose a move is from its key's
+  person, as it did; a Yes it took has no `yes:<old>`, so a box refuses
+  to pass its email to someone new (`bind`) until it ends.
 - **Risk:** a move forgotten under the release before (a rollback) leaves
-  its row behind: `chat:<old>` clears on the next Yes, and `repair:<old>`
-  clears on Yes or any exit out of `asked`/`staging`/`importing`/`held`.
+  its row behind: `chat:<old>` and `yes:<old>` are written again on the
+  next Yes, and `repair:<old>` clears on Yes or any exit out of
+  `asked`/`staging`/`importing`/`held`. A restart under the release
+  before leaves `yes:<old>`, which is read only while a Yes binds an
+  agent, and is written again by the next.
 - **Delete when:** the next Migrations step that makes its release
   forward only lands, and by 2027-03-31 with a step of its own if none
-  has. That step adds `moves.chat` and `moves.repair`, copies each meta
-  row into them and deletes them, and `chat_key` / `repair_key` go.
+  has. That step adds `moves.chat`, `moves.repair` and `moves.yes_by`,
+  copies each meta row into them and deletes them, and `chat_key`,
+  `repair_key` and `yes_key` go.
 - **Retire by:** 2027-03-31.
 
 ## Two install lines name a CLI release by hand

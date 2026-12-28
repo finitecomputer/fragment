@@ -17,7 +17,7 @@ admin route is.
 | Actor | Owns | Does |
 |---|---|---|
 | `Migrations` (one object, `migrations`) | The roster's rows, each old agent's state, its attempts and deadlines, the mover's mailbox | Decides every transition. Its alarm is the only clock. |
-| The mover (finite-mono's `finite-mover`; on a self-hosted box, `finite-mover box`, from its IT's list and the files Finite staged for it: docs/self-host/move-agents.md) | Nothing here | Pushes the roster, pulls its mailbox, does what a command says (a stage it uploads through the platform), reports. Never acts unasked. Holds no bucket credential, and reads no stage. |
+| The mover (finite-mono's `finite-mover`; on a self-hosted box, `fragment-box mover` (crates/box/src/mover.rs), from its IT's list and the files Finite staged for it: docs/self-host/move-agents.md) | Nothing here | Pushes the roster, pulls its mailbox, does what a command says (a stage it uploads through the platform), reports. Never acts unasked. Holds no bucket credential, and reads no stage. |
 | The new agent | Its own fragment | Opens its stage, reads the zip by ranges, imports with the `import-agent-home` skill, says it is done. |
 | Operators | Nothing | List moves; retry, restart the old agent, retire, withdraw (the will-not-move list), include. |
 
@@ -83,21 +83,31 @@ staff's list names no email). finite.chat binds by WorkOS id, as above.
 
 An email can pass to another person, as when IT give a leaver's address
 to someone new. So on a box every read and answer is asked with the
-email the person holds now. A person sees and answers only the rows of
-that email, and under an email they held before only moves they already
-said Yes to, without their pictures. When the email's new holder signs
-in, its rows become theirs, asked afresh (the last holder's Not now or
-Never was theirs, `passed`), unless a move under it has begun. A begun
-move stays with the person who said Yes, and an archive under an email
-no one holds now waits for staff; staff sort those cases out.
+email the person holds now. A person sees and answers the rows of that
+email, and any move they said Yes to (the Yes keeps who said it,
+`yes:<old>`), under an email they held before without its picture. When
+the email's new holder signs in, its rows become theirs, asked afresh
+(the last holder's Not now or Never was theirs, `passed`), but a move
+someone else said Yes to stays theirs.
 
-**Whose it is.** Until its person says Yes, an old agent is whoever the
-latest roster names. A row named under another person moves to them
-(`reowned`): open if they are bound here, listed if not, and the first
-person's Not now or Never goes with it. On a box, IT correcting an
-address in their list is enough. A row staff withdrew moves too, still
-withdrawn, so `include` offers it to the person the roster names last.
-Once its move has begun (a Yes, or the cutoff), it stays whose it was.
+**Whose it is.** On a box IT decide whom each old agent goes to, and the
+box follows their list wherever nothing of the agent is in anyone's
+agent yet (Paul, 2026-12-28: "IT is in full control of how they want to
+map agents to addresses"). Until its files reach an agent, an old agent
+is whoever the latest roster names. A row named under another person
+moves to them (`reowned`): open if they are bound here, listed if not,
+and the first person's Not now or Never goes with it. A Yes not yet
+importing moves too, given back as staff's `restart-old` would (the old
+agent's stage swept, the mover told to restart it), and the row's person
+is asked. An archive the cutoff made, no Yes yet, moves, archived still.
+A row staff withdrew moves, still withdrawn, so `include` offers it to
+the person the roster names last. Once its import began it stays with
+the person who said Yes (their agent holds part of it), unless the row
+names them by a new address of theirs, which it then takes. The
+roster's answer says so of each row it names (`RosterTaken.rows`,
+`kept`), and the box mover tells IT, with the one command that offers it
+to the row's address: `restart-old`, after which the next roster is read
+again even when the list is unchanged (the last snapshot forgotten).
 
 **Told.** Every change to a bound person's move (their answers, a roster,
 the alarm's deadlines, staff's acts) tells their open pages
@@ -236,7 +246,7 @@ operators' log is Migrations', or, none logged, that Migrations added.
 
 | Route | Body → answer | Rules |
 |---|---|---|
-| `PUT /api/migrations/mover/roster` | `Roster` → `RosterTaken` | A snapshot replaces the last. The same `snapshot` id again changes nothing (`replay`). A row in `listed`, `open`, `later` or `never` that is missing from it is `withdrawn`; a row in flight is left as it is, and one staff withdrew stays theirs (the will-not-move list). A person is bound by their first notices read (the WorkOS user they signed in as, or on a box their email, asked of the registry then: "The offer"); a new row of a person bound already is offered at once (`bound`). An unasked row named under another person is theirs ("Whose it is"). Pushed every 10 minutes. |
+| `PUT /api/migrations/mover/roster` | `Roster` → `RosterTaken` | A snapshot replaces the last. The same `snapshot` id again changes nothing (`replay`). A row in `listed`, `open`, `later` or `never` that is missing from it is `withdrawn`; a row in flight is left as it is, and one staff withdrew stays theirs (the will-not-move list). A person is bound by their first notices read (the WorkOS user they signed in as, or on a box their email, asked of the registry then: "The offer"); a new row of a person bound already is offered at once (`bound`). A row named under another person is theirs until its import began ("Whose it is"). Its answer says where each row it names is now (`rows`: state, reason, and `kept` when its person said Yes and the row names someone else), a replay's too, so a box's mover can tell IT what their list came to. Staff's `restart-old` forgets the last snapshot, so the next is read again. Pushed every 10 minutes (a box's mover: every minute). |
 | `GET /api/migrations/mover/mailbox` | → `Mailbox` | Each command stays until a report on it is taken, so reading again is the retry. Polled every 10 seconds. |
 | `POST /api/migrations/mover/agents/{old}/report` | `Report` → `Reported` | Taken only for the old agent's current command. Any other command id is 409 `conflict`, changing nothing. `seq` grows per command: a `seq` taken already is a 200 with `taken: false`. |
 | `POST /api/migrations/mover/agents/{old}/secrets` | `Handoff` → `HandedOff` | The old agent's secrets, once it is stopped, each into its person's Vault within the call: "The secrets hand-off". |
@@ -501,6 +511,8 @@ waits for it and fewer than 8 archive.
 |---|---|---|---|
 | listed → open | the bind: the person's first notices read, or their visit to `/move`, signed in as the WorkOS user the roster names, or on a box with its email (or a roster names a new row of a person bound already) | none | none |
 | listed, open, later, never → listed or open | a roster naming it under another person (`reowned`): theirs, open if they are bound | none | none |
+| asked, staging, or held from them → listed or open | a roster naming it under another person before its import began (`reowned`): its Yes given back as `restart-old` would, theirs, open if they are bound | none | none |
+| archiving, archived (no Yes) → the same | a roster naming it under another person (`reowned`): theirs, archived still | none | none |
 | later, never → open | on a box, the email's new holder signing in (`passed`): asked afresh | none | none |
 | withdrawn (by staff, not begun) → withdrawn | a roster naming it under another person (`reowned`, or `relisted` once a roster dropped it): theirs, still withdrawn | none | none |
 | open → later, never, asked | the person's routes (F4: `/api/migrations/offers/{old}/…`; Yes from F6's page) | none | none |
