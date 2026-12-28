@@ -26,6 +26,7 @@
     li:has(.asked, .picker) > .x { margin-top: -.3rem; }
     .picker { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin-top: .3rem; }
     .picker select { min-width: 0; max-width: 100%; }
+    .picker .go { display: flex; align-items: center; gap: .4rem; }
     .picker small { flex-basis: 100%; color: var(--faint); }
     .x { min-height: 0; width: 2rem; height: 2rem; padding: 0; background: none; color: var(--faint); font-size: 1.15rem; font-weight: 400; }
     .x:hover { background: var(--soft); color: var(--fg); }
@@ -96,7 +97,10 @@
       who.append(...others.map((o) => make("option", { value: o.id, textContent: o.name })));
       const cancel = make("button", { type: "button", className: "ask", textContent: "Cancel" });
       cancel.onclick = () => { picking = null; draw(); };
-      form.append(who, make("button", { textContent: "Ask" }), cancel);
+      // Ask and Cancel wrap together, under the select on a narrow screen
+      const go = make("span", { className: "go" });
+      go.append(make("button", { textContent: "Ask" }), cancel);
+      form.append(who, go);
       const before = asks.find((a) => a.by === me?.principal && a.todo !== t.id);
       const was = before && todos.find((x) => x.id === before.todo);
       if (was) form.append(make("small", { textContent: `This takes back your ask about “${was.text}”.` }));
