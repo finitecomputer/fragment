@@ -2543,7 +2543,7 @@ impl FragmentCell {
         }
         self.admitted(given, body).await?;
         let run = self.rows("SELECT op, status FROM runs WHERE via = 'channel' AND status IN ('queued', 'running', 'held', 'blocked') ORDER BY id LIMIT 1", vec![])?;
-        let at_work = "SELECT 1 FROM listed WHERE channel = 'work' AND at > ? AND (kind IN ('turn.start', 'turn.step') OR (kind = 'turn.prompt.closed' AND json_extract(fields, '$.outcome') = 'answered')) LIMIT 1";
+        let at_work = "SELECT 1 FROM listed_refs WHERE channel = 'work' AND at > ? AND (kind IN ('turn.start', 'turn.step') OR (kind = 'turn.prompt.closed' AND json_extract(fields, '$.outcome') = 'answered')) LIMIT 1";
         let busy = match run.first() {
             Some(r) => Some(format!("has a {} run {}", r["op"].as_str().unwrap_or(""), r["status"].as_str().unwrap_or(""))),
             None => (!self.rows(at_work, vec![SqlStorageValue::Integer(js::now_ms() - TURN_IDLE_MS_MAX)])?.is_empty()).then(|| "has its agent at work in it".to_string()),

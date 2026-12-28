@@ -2,11 +2,14 @@
 //! `listed` puts each member's newest record of the kinds it names on its
 //! members' rows in their lists, so a list says what the people and agents
 //! in each fragment are doing (a chat's agents: working, waiting) without
-//! anyone reading the channel. The fragment keeps each member's newest; the
-//! index outbox that carries a row's face carries them, each row only the
-//! records of the channels its role may read. An answer to one (docs/api.md,
-//! "Questions and answers") takes it off every row at once: a question
-//! answered waits on no one.
+//! anyone reading the channel. The fragment keeps each member's newest
+//! about each thing (`about`: its `ref`, else its channel), so a wait about
+//! one thing stands beside a poster's others, and a chat's turns, about
+//! their channel, are each its poster's last word there. The index outbox
+//! that carries a row's face carries them, each row only the records of the
+//! channels its role may read, those asking its member first (`for_row`).
+//! An answer to one (docs/api.md, "Questions and answers") takes it off
+//! every row at once: a question answered waits on no one.
 //!
 //! The platform never reads what a kind means. As search reads a message
 //! (`search::record_text`), it reads a record's body by the chat's
@@ -42,6 +45,22 @@ pub fn shown(decl: &ListedDecl, body: &Value) -> Option<Shown> {
     }
     assert!(fields.values().all(|v| v.chars().count() <= limits::LISTED_VALUE_MAX_CHARS), "a listed value is cut to its bound");
     Some(Shown { kind: kind.to_string(), fields })
+}
+
+/// What a record is about, the key its poster's records on `channel` are
+/// kept by, one each: its body's `ref` (a string, cut as a listed value
+/// is), else its channel.
+pub fn about(channel: &str, body: &Value) -> String {
+    match body.get("ref").and_then(Value::as_str) {
+        Some(r) if !r.is_empty() => cut(r),
+        _ => channel.to_string(),
+    }
+}
+
+/// Whom a record asks (its body's `asks`, cut as a listed value is), as
+/// the platform reads a question (`permit::may_answer`).
+pub fn asks(body: &Value) -> Option<String> {
+    body.get("asks").and_then(Value::as_str).map(cut)
 }
 
 /// At most `LISTED_VALUE_MAX_CHARS` characters of `text`.
@@ -88,10 +107,46 @@ pub fn still(decl: &ListedDecl, kept: Shown) -> Option<Shown> {
     Some(Shown { kind, fields })
 }
 
-/// The listed records a row at `role` carries: of `all` (each with the
-/// role that may read its channel, as the channel's one read check
-/// answered, and the newest first), those its role may read, at most
-/// `LISTED_POSTERS_MAX`.
+/// A kept record as rows are made of it: the role that may read its
+/// channel (as the channel's one read check answered), whom it asks, if
+/// anyone, and the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub read: Role,
+    pub asks: Option<String>,
+    pub record: ListedRecord,
+}
+
+/// The listed records the row of `member` at `role` carries: of `all` (the
+/// newest first), those its role may read, at most `LISTED_POSTERS_MAX`,
+/// those asking `member` taken first, so no number of others crowds out
+/// what waits on them, then the newest; the newest first.
+pub fn for_row(all: &[Listing], role: Role, member: &str) -> Vec<ListedRecord> {
+    let me = crate::npub::display(member);
+    let readable: Vec<&Listing> = all.iter().filter(|l| role >= l.read).collect();
+    let theirs: Vec<bool> = readable.iter().map(|l| l.asks.as_deref().is_some_and(|a| crate::npub::display(a) == me)).collect();
+    let asking = theirs.iter().filter(|t| **t).count().min(limits::LISTED_POSTERS_MAX);
+    let (mut taken_asking, mut taken_others) = (0, 0);
+    let mut rows = Vec::with_capacity(limits::LISTED_POSTERS_MAX);
+    for (l, theirs) in readable.iter().zip(&theirs) {
+        let take = if *theirs { taken_asking < asking } else { taken_others < limits::LISTED_POSTERS_MAX - asking };
+        if !take {
+            continue;
+        }
+        if *theirs {
+            taken_asking += 1;
+        } else {
+            taken_others += 1;
+        }
+        rows.push(l.record.clone());
+    }
+    assert!(rows.len() <= limits::LISTED_POSTERS_MAX, "a row carries a bounded number of listed records");
+    rows
+}
+
+/// Of a row's listed records (each with the role that may read its
+/// channel, the newest first), those `role` may read: an agent's list
+/// read for its owner, from their row (cell/src/lib.rs `reachable`).
 pub fn for_role(all: &[(Role, ListedRecord)], role: Role) -> Vec<ListedRecord> {
     let rows: Vec<ListedRecord> = all.iter().filter(|(read, _)| role >= *read).take(limits::LISTED_POSTERS_MAX).map(|(_, r)| r.clone()).collect();
     assert!(rows.len() <= limits::LISTED_POSTERS_MAX, "a row carries a bounded number of listed records");
@@ -187,6 +242,47 @@ mod tests {
         let rows = for_role(&many, Role::Viewer);
         assert_eq!(rows.len(), limits::LISTED_POSTERS_MAX, "at most the bound");
         assert_eq!(rows[0].at, 100, "the newest first, as given");
+    }
+
+    /// Goal: a record is kept by what it is about: its `ref`, else its
+    /// channel. Method: bodies with and without one.
+    #[test]
+    fn a_record_is_about_its_ref_else_its_channel() {
+        assert_eq!(about("asks", &json!({ "kind": "waiting", "ref": "7" })), "7");
+        for none in [json!({ "kind": "turn.asked" }), json!({ "ref": "" }), json!({ "ref": 7 }), json!({ "ref": null }), json!("x")] {
+            assert_eq!(about("work", &none), "work", "{none} is about its channel");
+        }
+        let long = "r".repeat(limits::LISTED_VALUE_MAX_CHARS + 9);
+        assert_eq!(about("asks", &json!({ "ref": long })).chars().count(), limits::LISTED_VALUE_MAX_CHARS, "cut as a listed value is");
+        assert_eq!(asks(&json!({ "asks": "npub1bob" })).as_deref(), Some("npub1bob"));
+        assert_eq!(asks(&json!({ "asks": 3 })), None);
+    }
+
+    /// Goal: a row carries what waits on its member however many newer
+    /// records are others', still the newest first and bounded. Method:
+    /// more waits on someone else than a row carries, all newer than one on
+    /// its member, and more on its member than a row carries.
+    #[test]
+    fn a_row_keeps_what_asks_its_member() {
+        let (bob, carol) = (crate::npub::encode(&"b0".repeat(32)), crate::npub::encode(&"c0".repeat(32)));
+        let listing = |asks: Option<&str>, at: i64| Listing {
+            read: Role::Viewer,
+            asks: asks.map(str::to_string),
+            record: ListedRecord { channel: "asks".into(), principal: carol.clone(), kind: "waiting".into(), fields: BTreeMap::new(), at, seq: Some(at), read: Some(Role::Viewer) },
+        };
+        let mut all: Vec<Listing> = (0..limits::LISTED_POSTERS_MAX as i64 + 4).map(|i| listing(Some(&carol), 1000 - i)).collect();
+        all.insert(0, listing(None, 2000));
+        all.push(listing(Some(&bob), 10));
+        let row = for_row(&all, Role::Viewer, &bob);
+        assert_eq!(row.len(), limits::LISTED_POSTERS_MAX, "at most the bound");
+        assert_eq!(row.last().map(|r| r.at), Some(10), "bob's wait rides his row, the oldest of all, last as the newest come first");
+        assert!(row.windows(2).all(|w| w[0].at >= w[1].at), "the newest first");
+        assert_eq!(for_row(&all, Role::Viewer, &carol).len(), limits::LISTED_POSTERS_MAX, "carol's row: what asks her fills it");
+        assert!(for_row(&all, Role::Viewer, &carol).iter().all(|r| r.at != 10 && r.at != 2000), "and nothing else then");
+        assert!(for_row(&all, Role::Public, &bob).is_empty(), "never what its role may not read");
+        assert_eq!(crate::npub::display(&"b0".repeat(32)), bob, "whom it asks is matched as an identity, however written");
+        let few = vec![listing(Some(&carol), 5), listing(None, 4), listing(Some(&bob), 3)];
+        assert_eq!(for_row(&few, Role::Viewer, &bob).iter().map(|r| r.at).collect::<Vec<_>>(), [5, 4, 3], "under the bound, a row carries all it reads, as it did");
     }
 
     /// Goal: a list takes only what a fragment sends. Method: one valid

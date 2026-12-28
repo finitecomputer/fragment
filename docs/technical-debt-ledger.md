@@ -42,6 +42,25 @@ we have not scheduled, and a move still under way carry no date.
   the view is read only when told, and `NOTICES_REFUSED_SWEEP_MS` goes.
 - **Retire by:** 2027-01-31.
 
+## The old listed table
+
+- **Shortcut:** a fragment's step 2 table `listed` (one listed record a
+  channel and poster) stays beside step 28's `listed_refs`, which keeps
+  each one about each `ref` and is the only one read or written since
+  (crates/core/migrations/fragment/0028_listed_refs.sql,
+  cell/src/listed.rs).
+- **Why:** a release before step 28 reads and writes `listed`; dropped,
+  a rollback past it would fail every listed record's append. Kept, a
+  rollback lists what was listed when step 28 ran, and what it lists
+  then is not in `listed_refs` when it rolls forward: a question answered
+  meanwhile lists again, and its answer again is a replay, which lists
+  nothing, so it stays until its poster takes it back or its `until`
+  passes.
+- **Risk:** none while unread: its rows are a few a member, never sent.
+- **Delete when:** production has run step 28 for a week with no rollback
+  target before it: a step drops `listed`.
+- **Retire by:** 2027-01-31.
+
 ## A move's chat is a meta row
 
 - **Shortcut:** three per-move facts are kept in the Migrations object's

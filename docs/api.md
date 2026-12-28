@@ -1466,12 +1466,20 @@ what a kind means.
   principal, kind, fields?, at, seq?, read?}`: its listed fields that are
   strings, each cut to `LISTED_VALUE_MAX_CHARS`; its `seq`, which an answer
   to it names; and `read`, the role that reads its channel. Only members'
-  records, each member's newest a channel, its `LISTED_POSTERS_MAX` latest
-  posters. A question answered (Questions and answers) is listed no more,
-  in its answer's own append, while it is its poster's newest there.
+  records: each member's newest a channel about each thing, a record being
+  about its body's `ref` (a string), else its channel. So a chat's turns,
+  with no `ref`, are each its agent's last word there, and a wait about a
+  thing stands beside its poster's others. A channel keeps its
+  `LISTED_POSTERS_MAX` latest posters, and `LISTED_REFS_MAX` records a
+  poster (past it, one that asks no one goes first, then the oldest). A
+  question answered (Questions and answers) is listed no more, in its
+  answer's own append, while it is its poster's newest about its thing.
 - **When rows go.** When a record shows something the last sent did not,
   or the same `LISTED_FRESH_MS` later; at most once in `LISTED_MIN_GAP_MS`
   a fragment. The person's pages are told (`watch`'s `changed`).
+- **A row** carries at most `LISTED_POSTERS_MAX`, the newest first: those
+  asking its member (`asks`) taken first, so no number of others crowds
+  out what waits on them (`fragment_core::listed::for_row`).
 - **The fence.** Rows are made as sent, from what is installed then, only
   for channels the row's role may read; a role change, a removal, or a
   deploy changing `read` or `listed` sends them again. An agent's list
@@ -1497,11 +1505,14 @@ as a listed record, not a mechanism of its own.
   (`/trip`; anything else is no place, and the page is); `actions`, at most
   `waiting::ACTIONS_MAX` `{label, op}` (a label cut to `LABEL_MAX_CHARS`),
   each the answer's kind and the operation the channel's trigger for that
-  kind runs; `ref`, the app's own name for what it asks about.
+  kind runs; `ref`, the app's own name for what it asks about, which keys
+  it (Listed records): a poster's next record about the same `ref` replaces
+  it, and one about another stands beside it. A wait with no `ref` is about
+  its channel, so give each wait about a thing its own.
 - **Who asks whom.** Whoever may append to the channel (its `post` role,
   or the app's code in an operation) may ask anyone; it reaches only the
-  members whose role reads it (the fence above). One wait a poster and
-  channel, as every listed record.
+  members whose role reads it (the fence above). A poster has
+  `LISTED_REFS_MAX` open waits a channel.
 - **Its answer** is a post by whom it asks, on its channel: `{kind: <an
   action's op> | "dismissed", answers: {channel, seq}, ref?}`, its `ref`
   carried back, its post id the wait's (`waiting::answer_id`:
@@ -1514,8 +1525,8 @@ as a listed record, not a mechanism of its own.
   one: the rows name its own seq.
 - **Its ways out.** Answered, it is listed no more (an action, or Dismiss,
   which every client offers); its poster takes it back with their next
-  listed record there (`{kind: "waiting.done"}`); its `until` passes. The
-  record and its answer stay in the channel.
+  listed record about it (`{kind: "waiting.done", ref}`); its `until`
+  passes. The record and its answer stay in the channel.
 - **A client** draws a list's wait on its person (`asks` them, `until` to
   come) from the row alone, and reads the record itself
   (`…/channels/{channel}?after={seq − 1}&limit=1`, with the list's `for`)

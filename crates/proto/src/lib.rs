@@ -237,10 +237,16 @@ pub mod limits {
     /// A listed field's value: a longer string is cut to this many
     /// characters (an npub is 63).
     pub const LISTED_VALUE_MAX_CHARS: usize = 128;
-    /// The posters a listed channel keeps the newest record of, at most
-    /// (the one who posted longest ago goes first), and the listed records
-    /// a row in a person's list carries, at most (the newest first).
+    /// The posters a listed channel keeps records of, at most (the one who
+    /// posted longest ago goes first), and the listed records a row in a
+    /// person's list carries, at most: those asking its member first, so
+    /// nothing else crowds out what waits on them, then the newest.
     pub const LISTED_POSTERS_MAX: usize = 16;
+    /// The records a listed channel keeps of one poster, at most: their
+    /// newest about each `ref` (a record with none is about its channel).
+    /// Past it, one that asks no one goes first, then the one posted
+    /// longest ago: so a poster has this many open questions there.
+    pub const LISTED_REFS_MAX: usize = 16;
     /// How far a listed record's time may fall behind while its poster
     /// posts the same again: the newest is sent once it is this much newer
     /// than the one sent, so a list tells a poster still at it from one
@@ -1468,9 +1474,10 @@ pub struct ListedFragment {
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub owned: bool,
     /// What its members are doing, as its channels that declare `listed`
-    /// last said (each member's newest such record, the newest first, at
-    /// most `limits::LISTED_POSTERS_MAX`): only those of channels this
-    /// row's role may read; none when there are none.
+    /// last said (each member's newest such record about each `ref`, the
+    /// newest first, at most `limits::LISTED_POSTERS_MAX`, those asking
+    /// this row's member taken first): only those of channels this row's
+    /// role may read; none when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub listed: Vec<ListedRecord>,
@@ -2465,6 +2472,7 @@ pub struct ChannelDecl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<IdentityKind>,
     /// Its members' lists show each member's newest record of these kinds
+    /// about each `ref`, a record with none being about its channel
     /// (`"listed": {"kinds": [...], "fields": [...]}`): what a chat's agents
     /// are doing, on their people's rows. The platform never reads what a
     /// kind means: it is the template's. `None`: nothing is listed.
@@ -2479,8 +2487,9 @@ pub struct ChannelDecl {
     pub newest: Vec<String>,
 }
 
-/// A channel's `listed`: the kinds of record whose newest, each member's,
-/// its members' lists show, and the fields of its body they carry. A
+/// A channel's `listed`: the kinds of record whose newest, each member's
+/// about each `ref` (a record with none is about its channel), its
+/// members' lists show, and the fields of its body they carry. A
 /// record's kind here is its body's `kind` (a string), as a template
 /// writes it (a post's record kind is always `message`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

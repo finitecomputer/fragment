@@ -62,27 +62,32 @@
       $("todos").replaceChildren(...todos.map((t) => {
         const li = make("li", { className: t.done ? "done" : "" });
         li.dataset.id = t.id;
-        const ofMe = asks.filter((a) => a.todo === t.id && me && a.who === me.principal);
+        // a todo's one ask, if it has one: the caller's, of the caller, or another's
+        const ask = asks.find((a) => a.todo === t.id);
+        const mine = ask && me && ask.by === me.principal;
+        const ofMe = ask && me && ask.who === me.principal;
         const box = make("input", { type: "checkbox", checked: t.done });
-        box.onchange = () => (box.checked && ofMe.length ? finish(t, ofMe) : fragment.call("toggle", { id: t.id })).then(() => show(), show);
+        box.onchange = () => (box.checked && ofMe ? finish(t, ask) : fragment.call("toggle", { id: t.id })).then(() => show(), show);
         const what = make("div", { className: "what" });
         what.append(make("span", { textContent: t.text }));
-        const mine = asks.find((a) => a.todo === t.id && me && a.by === me.principal);
         if (mine) {
-          const line = make("small", { className: "asked", textContent: `Waiting on ${nameOf(mine.who)} · ` });
+          const line = make("small", { className: "asked", textContent: `Waiting on ${nameOf(ask.who)} · ` });
           const back = make("button", { textContent: "Take back" });
-          back.onclick = () => fragment.call("take_back", {}).then(() => show(), show);
+          back.onclick = () => fragment.call("take_back", { id: t.id }).then(() => show(), show);
           line.append(back);
           what.append(line);
+        } else if (ofMe) {
+          what.append(make("small", { className: "asked", textContent: `${nameOf(ask.by)} asked you` }));
+        } else if (ask) {
+          what.append(make("small", { className: "asked", textContent: `${nameOf(ask.by)} asked ${nameOf(ask.who)}` }));
         }
-        for (const a of ofMe) what.append(make("small", { className: "asked", textContent: `${nameOf(a.by)} asked you` }));
         if (picking === t.id) what.append(picker(t));
         const tail = [];
-        // asked already: Take back, not another ask
-        if (!t.done && !mine && others.length && picking !== t.id) {
-          const ask = make("button", { className: "ask", textContent: "Ask…", title: "Ask someone on this list to do it" });
-          ask.onclick = () => { picking = t.id; chosen = null; draw(); };
-          tail.push(ask);
+        // asked already: its asker takes it back, and no one asks again
+        if (!t.done && !ask && others.length && picking !== t.id) {
+          const open = make("button", { className: "ask", textContent: "Ask…", title: "Ask someone on this list to do it" });
+          open.onclick = () => { picking = t.id; chosen = null; draw(); };
+          tail.push(open);
         }
         const x = make("button", { className: "x", textContent: "×", title: "Remove" });
         x.onclick = () => fragment.call("remove", { id: t.id }).then(() => show(), show);
@@ -104,9 +109,6 @@
       const go = make("span", { className: "go" });
       go.append(make("button", { textContent: "Ask" }), cancel);
       form.append(who, go);
-      const before = asks.find((a) => a.by === me?.principal && a.todo !== t.id);
-      const was = before && todos.find((x) => x.id === before.todo);
-      if (was) form.append(make("small", { textContent: `One ask at a time: this takes back what you asked ${nameOf(before.who)}, “${was.text}”.` }));
       form.onsubmit = async (e) => {
         e.preventDefault();
         try {
@@ -121,19 +123,12 @@
       return form;
     }
 
-    // `t` done by whom asks ask of: their answer to each wait (Done), as
-    // their own post, which the app's `done` takes; a wait the channel no
-    // longer keeps is done by `toggle`.
-    async function finish(t, ofMe) {
-      const { records = [] } = await fragment.newest("asks");
-      let answered = false;
-      for (const a of ofMe) {
-        const wait = records.find((r) => r.body?.kind === "waiting" && r.body.asks === me.principal && r.body.ref === String(a.id));
-        if (!wait) continue;
-        await fragment.post("asks", { kind: "done", answers: { channel: "asks", seq: wait.seq }, ref: String(a.id) }, { id: `wait:asks:${wait.seq}` });
-        answered = true;
-      }
-      if (!answered) await fragment.call("toggle", { id: t.id });
+    // `t` done by whom its ask asks: their answer to its wait (Done), as
+    // their own post, which the app's `done` takes, by the wait's place the
+    // app kept; till it knows it (a moment after the ask), by `toggle`.
+    async function finish(t, ask) {
+      if (!Number.isInteger(ask.seq)) return fragment.call("toggle", { id: t.id });
+      await fragment.post("asks", { kind: "done", answers: { channel: "asks", seq: ask.seq }, ref: String(t.id) }, { id: `wait:asks:${ask.seq}` });
     }
 
     fragment.live("list", {}, (r) => {

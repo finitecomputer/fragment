@@ -1,10 +1,13 @@
 //! Listed records (docs/api.md, "Listed records"; `fragment_core::listed`):
 //! a channel that declares `listed` puts each member's newest record of the
 //! kinds it names on its members' rows in their lists. The fragment keeps
-//! each member's newest here, and the index outbox carries them with each
-//! row (members.rs `flush_index`).
+//! each member's newest about each thing here (`listed_refs`: by its `ref`,
+//! else its channel), and the index outbox carries them with each row
+//! (members.rs `flush_index`), those asking the row's member first. Step 2's
+//! `listed`, one a channel and poster, stays unread for a release before
+//! step 28 (docs/technical-debt-ledger.md, "The old listed table").
 //!
-//! The records are the source of truth and `listed` a copy of those that
+//! The records are the source of truth and `listed_refs` a copy of those that
 //! came while their kind was listed, written in each record's append's
 //! turn (`list_record`). What a row carries is decided as it is sent, from
 //! what is installed then (`listed_records`): only the channels that list
@@ -25,7 +28,7 @@
 //! (`listed_left`), and a question answered is listed no more
 //! (`listed_answered`).
 
-use fragment_core::listed::{self, Kept, Shown};
+use fragment_core::listed::{self, Kept, Listing, Shown};
 use fragment_core::npub;
 use fragment_proto::{limits, ChannelDecl, ListedDecl, ListedRecord, Role};
 use serde::Deserialize;
@@ -36,11 +39,11 @@ use crate::error::{CellError, CellResult};
 use crate::fragment::{FragmentCell, MetaKey};
 use crate::js;
 
-/// The records `listed` holds at most: each channel's posters, for every
-/// channel a fragment may declare.
-const KEPT_MAX: usize = limits::CHANNELS_MAX * limits::LISTED_POSTERS_MAX;
+/// The records `listed_refs` holds at most: each channel's posters' records
+/// about each thing, for every channel a fragment may declare.
+const KEPT_MAX: usize = limits::CHANNELS_MAX * limits::LISTED_POSTERS_MAX * limits::LISTED_REFS_MAX;
 
-/// A `listed` row.
+/// A `listed_refs` row.
 #[derive(Deserialize)]
 struct Row {
     channel: String,
@@ -49,6 +52,7 @@ struct Row {
     at: i64,
     kind: String,
     fields: String,
+    asks: Option<String>,
 }
 
 impl Row {
@@ -60,9 +64,10 @@ impl Row {
 
 impl FragmentCell {
     /// A record just appended to `channel`, declared `decl` (as its append
-    /// holds it), which lists the kinds its `listed` names, in
-    /// its append's turn: kept as its poster's newest when it shows
-    /// something the lists do not (`fragment_core::listed::moves`), and then
+    /// holds it), which lists the kinds its `listed` names, in its append's
+    /// turn: kept as its poster's newest about what it is about
+    /// (`fragment_core::listed::about`) when it shows something the lists
+    /// do not (`fragment_core::listed::moves`), and then
     /// the rows of the members who read the channel go (`listed_send`). One
     /// that shows nothing new is still seen: its poster is not the first to
     /// go from a full channel. Only a member's records count: a list shows
@@ -74,20 +79,27 @@ impl FragmentCell {
         if self.member_role(principal)?.is_none() {
             return Ok(());
         }
-        let kept = self.listed_kept(channel, principal)?;
+        let about = listed::about(channel, body);
+        let kept = self.listed_kept(channel, principal, &about)?;
         // a question, as the platform reads one (`asks`: channels.rs `asks`)
-        let question = body.get("asks").is_some_and(Value::is_string);
-        if !listed::moves(kept.as_ref(), &shown, seq, at, question) {
-            self.exec("UPDATE listed SET last = MAX(last, ?) WHERE channel = ? AND principal = ?", vec![SqlStorageValue::Integer(seq), channel.into(), principal.into()])?;
+        let asks = listed::asks(body);
+        if !listed::moves(kept.as_ref(), &shown, seq, at, asks.is_some()) {
+            self.exec(
+                "UPDATE listed_refs SET last = MAX(last, ?) WHERE channel = ? AND principal = ? AND about = ?",
+                vec![SqlStorageValue::Integer(seq), channel.into(), principal.into(), about.as_str().into()],
+            )?;
             return Ok(());
         }
-        keep(&self.sql(), channel, principal, &shown, seq, at)?;
+        keep(&self.sql(), Place { channel, principal, about: &about, asks: asks.as_deref() }, &shown, seq, at)?;
         self.listed_send(decl.read)
     }
 
-    /// A member's newest listed record of `channel`, as kept.
-    fn listed_kept(&self, channel: &str, principal: &str) -> CellResult<Option<Kept>> {
-        let rows: Vec<Row> = self.typed("SELECT channel, principal, seq, at, kind, fields FROM listed WHERE channel = ? AND principal = ?", vec![channel.into(), principal.into()])?;
+    /// A member's newest listed record of `channel` about `about`, as kept.
+    fn listed_kept(&self, channel: &str, principal: &str, about: &str) -> CellResult<Option<Kept>> {
+        let rows: Vec<Row> = self.typed(
+            "SELECT channel, principal, seq, at, kind, fields, asks FROM listed_refs WHERE channel = ? AND principal = ? AND about = ?",
+            vec![channel.into(), principal.into(), about.into()],
+        )?;
         let Some(row) = rows.into_iter().next() else { return Ok(None) };
         Ok(Some(Kept { shown: row.shown()?, seq: row.seq, at: row.at }))
     }
@@ -143,11 +155,11 @@ impl FragmentCell {
 
     /// Every listed record a row may carry, the newest first, each with the
     /// role that may read its channel as `channel_read_role` answers it now
-    /// (asked once a channel): of the copy, only the channels that list now,
-    /// the kinds they list now, and the fields they list now
-    /// (`fragment_core::listed::still`). What each row's role takes from it
-    /// is `fragment_core::listed::for_role`.
-    pub(crate) fn listed_records(&self) -> CellResult<Vec<(Role, ListedRecord)>> {
+    /// (asked once a channel) and whom it asks: of the copy, only the
+    /// channels that list now, the kinds they list now, and the fields they
+    /// list now (`fragment_core::listed::still`). What each row takes from
+    /// it is `fragment_core::listed::for_row`.
+    pub(crate) fn listed_records(&self) -> CellResult<Vec<Listing>> {
         let mut installed: Vec<(String, Role, ListedDecl)> = vec![];
         // bounded by the manifest's channels
         for (channel, decl) in self.declared_channels()? {
@@ -159,13 +171,16 @@ impl FragmentCell {
         if installed.is_empty() {
             return Ok(vec![]);
         }
-        let rows: Vec<Row> =
-            self.typed("SELECT channel, principal, seq, at, kind, fields FROM listed ORDER BY at DESC, seq DESC LIMIT ?", vec![SqlStorageValue::Integer(KEPT_MAX as i64)])?;
+        let rows: Vec<Row> = self.typed(
+            "SELECT channel, principal, seq, at, kind, fields, asks FROM listed_refs ORDER BY at DESC, seq DESC LIMIT ?",
+            vec![SqlStorageValue::Integer(KEPT_MAX as i64)],
+        )?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let Some((_, read, decl)) = installed.iter().find(|(c, _, _)| *c == row.channel) else { continue };
             let Some(shown) = listed::still(decl, row.shown()?) else { continue };
-            out.push((*read, ListedRecord { channel: row.channel, principal: npub::display(&row.principal), kind: shown.kind, fields: shown.fields, at: row.at, seq: Some(row.seq), read: Some(*read) }));
+            let record = ListedRecord { channel: row.channel, principal: npub::display(&row.principal), kind: shown.kind, fields: shown.fields, at: row.at, seq: Some(row.seq), read: Some(*read) };
+            out.push(Listing { read: *read, asks: row.asks, record });
         }
         assert!(out.len() <= KEPT_MAX, "the records kept are bounded");
         Ok(out)
@@ -198,10 +213,10 @@ impl FragmentCell {
         }
         let names: Vec<&str> = channels.iter().map(|(c, _)| c.as_str()).collect();
         let names = serde_json::to_string(&names).expect("names serialize");
-        self.exec("DELETE FROM listed WHERE channel NOT IN (SELECT value FROM json_each(?))", vec![names.into()])?;
+        self.exec("DELETE FROM listed_refs WHERE channel NOT IN (SELECT value FROM json_each(?))", vec![names.into()])?;
         for (channel, kinds) in &channels {
             let kinds = serde_json::to_string(kinds).expect("kinds serialize");
-            self.exec("DELETE FROM listed WHERE channel = ? AND kind NOT IN (SELECT value FROM json_each(?))", vec![channel.as_str().into(), kinds.into()])?;
+            self.exec("DELETE FROM listed_refs WHERE channel = ? AND kind NOT IN (SELECT value FROM json_each(?))", vec![channel.as_str().into(), kinds.into()])?;
         }
         self.reindex()?;
         self.set_meta(MetaKey::Listed, &now)
@@ -216,7 +231,7 @@ impl FragmentCell {
     /// to say. The channel's readers' rows go again without it.
     pub(crate) fn listed_answered(&self, body: &Value) -> CellResult<()> {
         let Some(Ok(question)) = fragment_core::permit::answers(body) else { return Ok(()) };
-        let gone = self.rows("DELETE FROM listed WHERE channel = ? AND seq = ? RETURNING principal", vec![question.channel.as_str().into(), SqlStorageValue::Integer(question.seq)])?;
+        let gone = self.rows("DELETE FROM listed_refs WHERE channel = ? AND seq = ? RETURNING principal", vec![question.channel.as_str().into(), SqlStorageValue::Integer(question.seq)])?;
         assert!(gone.len() <= 1, "a record is one poster's");
         if gone.is_empty() {
             return Ok(());
@@ -228,8 +243,8 @@ impl FragmentCell {
     /// A member who left takes their listed records with them: when they
     /// had any, every row goes again without them.
     pub(crate) fn listed_left(&self, principal: &str) -> CellResult<()> {
-        let gone = self.rows("DELETE FROM listed WHERE principal = ? RETURNING channel", vec![principal.into()])?;
-        assert!(gone.len() <= limits::CHANNELS_MAX, "a member has a record a listing channel at most");
+        let gone = self.rows("DELETE FROM listed_refs WHERE principal = ? RETURNING channel", vec![principal.into()])?;
+        assert!(gone.len() <= limits::CHANNELS_MAX * limits::LISTED_REFS_MAX, "a member has a bounded number of records a listing channel");
         if gone.is_empty() {
             return Ok(());
         }
@@ -242,20 +257,48 @@ fn due(at: i64, read: Role) -> String {
     format!("{at} {}", read.as_str())
 }
 
-/// Keeps a member's newest listed record of `channel`; the channel keeps
-/// its `LISTED_POSTERS_MAX` posters seen latest (a record that moved nothing
+/// Where a listed record is kept: its channel, poster, what it is about
+/// (`fragment_core::listed::about`), and whom it asks.
+struct Place<'a> {
+    channel: &'a str,
+    principal: &'a str,
+    about: &'a str,
+    asks: Option<&'a str>,
+}
+
+/// Keeps a member's newest listed record of `channel` about `about`. A
+/// poster keeps `LISTED_REFS_MAX` there, one that asks no one going first,
+/// then the one seen longest ago; the channel keeps its
+/// `LISTED_POSTERS_MAX` posters seen latest (a record that moved nothing
 /// still counts as seen), the one seen longest ago going first.
-fn keep(sql: &SqlStorage, channel: &str, principal: &str, shown: &Shown, seq: i64, at: i64) -> CellResult<()> {
+fn keep(sql: &SqlStorage, k: Place, shown: &Shown, seq: i64, at: i64) -> CellResult<()> {
     let fields = serde_json::to_string(&shown.fields).expect("fields serialize");
+    let asks = k.asks.map_or(SqlStorageValue::Null, SqlStorageValue::from);
     sql.exec(
-        "INSERT INTO listed (channel, principal, seq, at, kind, fields, last) VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (channel, principal) DO UPDATE SET seq = excluded.seq, at = excluded.at, kind = excluded.kind, fields = excluded.fields,
-           last = MAX(listed.last, excluded.last)",
-        vec![channel.into(), principal.into(), SqlStorageValue::Integer(seq), SqlStorageValue::Integer(at), shown.kind.as_str().into(), fields.into(), SqlStorageValue::Integer(seq)],
+        "INSERT INTO listed_refs (channel, principal, about, seq, at, kind, fields, asks, last) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (channel, principal, about) DO UPDATE SET seq = excluded.seq, at = excluded.at, kind = excluded.kind, fields = excluded.fields,
+           asks = excluded.asks, last = MAX(listed_refs.last, excluded.last)",
+        vec![
+            k.channel.into(),
+            k.principal.into(),
+            k.about.into(),
+            SqlStorageValue::Integer(seq),
+            SqlStorageValue::Integer(at),
+            shown.kind.as_str().into(),
+            fields.into(),
+            asks,
+            SqlStorageValue::Integer(seq),
+        ],
     )?;
     sql.exec(
-        "DELETE FROM listed WHERE channel = ? AND principal NOT IN (SELECT principal FROM listed WHERE channel = ? ORDER BY last DESC LIMIT ?)",
-        vec![channel.into(), channel.into(), SqlStorageValue::Integer(limits::LISTED_POSTERS_MAX as i64)],
+        "DELETE FROM listed_refs WHERE channel = ? AND principal = ? AND about NOT IN
+           (SELECT about FROM listed_refs WHERE channel = ? AND principal = ? ORDER BY asks IS NOT NULL DESC, last DESC LIMIT ?)",
+        vec![k.channel.into(), k.principal.into(), k.channel.into(), k.principal.into(), SqlStorageValue::Integer(limits::LISTED_REFS_MAX as i64)],
+    )?;
+    sql.exec(
+        "DELETE FROM listed_refs WHERE channel = ? AND principal NOT IN
+           (SELECT principal FROM listed_refs WHERE channel = ? GROUP BY principal ORDER BY MAX(last) DESC LIMIT ?)",
+        vec![k.channel.into(), k.channel.into(), SqlStorageValue::Integer(limits::LISTED_POSTERS_MAX as i64)],
     )?;
     Ok(())
 }

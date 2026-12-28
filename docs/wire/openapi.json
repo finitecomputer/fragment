@@ -1293,7 +1293,7 @@
           },
           "listed": {
             "default": [],
-            "description": "What its members are doing, as its channels that declare `listed`\nlast said (each member's newest such record, the newest first, at\nmost `limits::LISTED_POSTERS_MAX`): only those of channels this\nrow's role may read; none when there are none.",
+            "description": "What its members are doing, as its channels that declare `listed`\nlast said (each member's newest such record about each `ref`, the\nnewest first, at most `limits::LISTED_POSTERS_MAX`, those asking\nthis row's member taken first): only those of channels this row's\nrole may read; none when there are none.",
             "items": {
               "$ref": "#/components/schemas/ListedRecord"
             },

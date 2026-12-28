@@ -543,6 +543,14 @@ fn listed(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
         ended && frames >= 1 && frames <= allowed,
         json!({ "frames": frames, "allowed": allowed, "burstMs": burst.as_millis() as u64, "newest": last, "lastAt": final_at }),
     );
+    // a chat's turns carry no `ref`: each is about its channel, so the
+    // agent's next one replaced its question, as its last word there
+    let agents = listed_of(api, &viewer, &name).into_iter().filter(|r| r.0 == "work" && r.1 == agent_id).collect::<Vec<_>>();
+    s.ok(
+        "an agent's next chat turn replaces its question: the row carries one record of its on work, the newest, and no turn.asked",
+        asked.status == 200 && agents.len() == 1 && agents[0].2 == "turn.end",
+        json!({ "agent's": agents }),
+    );
 
     // the desk is the editors': the viewer's row never carries it
     let note = post(api, &editor, &name, "desk", "d1", json!({ "kind": "note", "text": "the budget is 4k" }))?;
@@ -753,10 +761,10 @@ fn waiting(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
         json!({ "late": late.status, "carol": waits_of(&carol) }),
     );
 
-    // its poster takes it back with their next listed record
-    let back = post(api, owner, &name, "asks", "w4", json!({ "kind": "waiting.done" }))?;
+    // its poster takes it back with their next listed record about it
+    let back = post(api, owner, &name, "asks", "w4", json!({ "kind": "waiting.done", "ref": "r1" }))?;
     let taken = s.eventually(Duration::from_secs(10), || waits_of(&carol).is_empty());
-    s.ok("its poster takes it back with `waiting.done`, and it leaves the rows", back.status == 200 && taken, json!(listed_of(api, &carol, &name)));
+    s.ok("its poster takes it back with `waiting.done` about it (its `ref`), and it leaves the rows", back.status == 200 && taken, json!(listed_of(api, &carol, &name)));
 
     // the same question asked again at once is a new one: the rows name
     // the newest, and its answer takes it off them
@@ -770,6 +778,74 @@ fn waiting(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
         "the same question asked again at once is a new one: the rows name the newest's seq, and its answer takes it off them",
         q1.status == 200 && q2.status == 200 && newest && milk.status == 200 && cleared,
         json!({ "first": seq(&q1), "second": seq(&q2), "bob": named(&bob) }),
+    );
+    waits_apart(s, api, &name, (owner, &bob, &carol), (&bob_id, &carol_id, &owner_id))
+}
+
+/// Each wait about one thing stands alone (docs/api.md, "Listed records":
+/// a poster's newest record about each `ref`). Goal: a poster's second wait
+/// about another thing leaves the first in place (the fail-first: kept one
+/// a poster and channel, the second replaced the first), its answer and
+/// its take-back touch only it; a wait on someone rides their row however
+/// many newer records are others'; and past a poster's bound what asks no
+/// one goes first. Method: `waiting`'s app, its owner asking bob and carol,
+/// carol asking the owner.
+fn waits_apart(s: &mut Suite, api: &Api, name: &str, (owner, bob, carol): (&Keys, &Keys, &Keys), (bob_id, carol_id, owner_id): (&str, &str, &str)) -> Result<()> {
+    let seq = |r: &Reply| r.body["record"]["seq"].as_i64().unwrap_or(0);
+    let about = |asks: &str, title: &str, r: &str| json!({ "kind": "waiting", "asks": asks, "title": title, "actions": [{ "label": "Done", "op": "done" }], "ref": r });
+    // the seqs of the waits on `asks` that `keys`' row carries, in order
+    let on = |keys: &Keys, asks: &str| -> Vec<i64> {
+        let row = row_of(api, keys, name);
+        let mut seqs: Vec<i64> = row["listed"].as_array().map(|l| l.iter().filter(|r| r["kind"] == "waiting" && r["fields"]["asks"] == asks).filter_map(|r| r["seq"].as_i64()).collect()).unwrap_or_default();
+        seqs.sort_unstable();
+        seqs
+    };
+    let plants = post(api, owner, name, "asks", "x1", about(bob_id, "Water the plants", "plants"))?;
+    let cat = post(api, owner, name, "asks", "x2", about(bob_id, "Feed the cat", "cat"))?;
+    let both = s.eventually(Duration::from_secs(10), || on(bob, bob_id) == [seq(&plants), seq(&cat)]);
+    let fed = post(api, bob, name, "asks", "y1", json!({ "kind": "done", "answers": { "channel": "asks", "seq": seq(&cat) }, "ref": "cat" }))?;
+    let one = s.eventually(Duration::from_secs(10), || on(bob, bob_id) == [seq(&plants)]);
+    s.ok(
+        "a second wait about another thing leaves the first in place: both ride bob's row, and his answer to one takes it alone off",
+        plants.status == 200 && cat.status == 200 && both && fed.status == 200 && one,
+        json!({ "plants": seq(&plants), "cat": seq(&cat), "bob": on(bob, bob_id) }),
+    );
+
+    let mail = post(api, owner, name, "asks", "x3", about(bob_id, "Post the letter", "mail"))?;
+    let three = s.eventually(Duration::from_secs(10), || on(bob, bob_id) == [seq(&plants), seq(&mail)]);
+    let back = post(api, owner, name, "asks", "x4", json!({ "kind": "waiting.done", "ref": "plants" }))?;
+    let mail_only = s.eventually(Duration::from_secs(10), || on(bob, bob_id) == [seq(&mail)]);
+    s.ok(
+        "its poster takes one back by its `ref`, and the other stays",
+        mail.status == 200 && three && back.status == 200 && mail_only,
+        json!({ "mail": seq(&mail), "bob": on(bob, bob_id) }),
+    );
+
+    // more newer waits on someone else than a row carries
+    for i in 0..limits::LISTED_POSTERS_MAX {
+        let r = post(api, carol, name, "asks", &format!("c{i}"), about(owner_id, &format!("Chore {i}"), &format!("chore{i}")))?;
+        anyhow::ensure!(r.status == 200, "carol's wait {i}: {r}");
+    }
+    let owners = s.eventually(Duration::from_secs(20), || on(owner, owner_id).len() == limits::LISTED_POSTERS_MAX);
+    let bobs = row_of(api, bob, name)["listed"].as_array().map(Vec::len).unwrap_or(0);
+    s.ok(
+        &format!("a wait on bob rides his row though {} newer ones on someone else fill a row: his row carries it, at its bound", limits::LISTED_POSTERS_MAX),
+        owners && on(bob, bob_id) == [seq(&mail)] && bobs == limits::LISTED_POSTERS_MAX,
+        json!({ "bob": on(bob, bob_id), "bobsRow": bobs, "owner": on(owner, owner_id).len() }),
+    );
+
+    // a poster's bound: what asks no one goes before an open wait
+    for i in 0..limits::LISTED_REFS_MAX {
+        let r = post(api, owner, name, "asks", &format!("o{i}"), about(carol_id, &format!("Errand {i}"), &format!("errand{i}")))?;
+        let b = post(api, owner, name, "asks", &format!("ob{i}"), json!({ "kind": "waiting.done", "ref": format!("errand{i}") }))?;
+        anyhow::ensure!(r.status == 200 && b.status == 200, "the owner's errand {i}: {r} {b}");
+    }
+    std::thread::sleep(Duration::from_millis(limits::LISTED_MIN_GAP_MS as u64 + 1000));
+    let kept = s.eventually(Duration::from_secs(20), || on(carol, carol_id).is_empty() && on(bob, bob_id) == [seq(&mail)]);
+    s.ok(
+        &format!("past a poster's {} records on a channel, one that asks no one goes first: {} errands asked and taken back leave the owner's open wait on bob", limits::LISTED_REFS_MAX, limits::LISTED_REFS_MAX),
+        kept,
+        json!({ "bob": on(bob, bob_id), "carol": on(carol, carol_id) }),
     );
     Ok(())
 }

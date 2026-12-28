@@ -1312,12 +1312,15 @@ publish a record of kind `waiting`:
 - `actions`: at most three, each an answer kind: the answer is a record
   of that kind on the channel, and a trigger on it runs the op of the
   same name. Every wait has Dismiss too (`dismissed`).
-- `ref`: carried back on the answer, so the op knows which ask it was.
+- `ref`: what it is about, carried back on the answer, so the op knows
+  which ask it was. A poster's next wait with the same `ref` replaces it,
+  and `{"kind": "waiting.done", "ref": "42"}` takes it back; one with
+  another `ref` stands beside it. Give each wait about a thing its own:
+  with none, a wait is about its channel, and the next replaces it.
 - `until` (optional): when it stops by the clock alone, in ms since 1970
   as digits (a list carries strings). Past it, no one sees it.
-- A newer `waiting` from the same poster on that channel replaces the
-  last; a `waiting.done` takes it back. The todo template's Ask… is one
-  (templates/todo).
+- A poster has at most 16 open waits a channel. The todo template's Ask…
+  is one, a wait each todo (templates/todo).
 
 ## Scheduled records
 

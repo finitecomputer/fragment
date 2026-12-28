@@ -438,12 +438,15 @@ fn skills(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
 }
 
 /// The todo template's Ask (docs/api.md, "Waiting on you"): one template
-/// that uses a wait for real. Goal: asking a member puts the todo on their
-/// list as a wait; their Done, their own post, runs the app's `done`
-/// through the channel's trigger and marks it done, and the wait leaves
-/// their row; the asker takes an ask back with `take_back`. Method: the
-/// template's list, a viewer added, every step through its operations and
-/// a post, as the shell's inbox and the page make them.
+/// that uses a wait for real. Goal: asking a member about a todo puts it on
+/// their list as a wait, one a todo, so two todos asked of them are two
+/// waits; the app learns each wait's place through its channel's trigger;
+/// their Done, their own post naming that place, runs the app's `done`
+/// through the channel's trigger and marks it done, and that wait alone
+/// leaves their row; no one else asks about a todo already asked; the asker
+/// takes an ask back with `take_back`. Method: the template's list, a
+/// viewer added, every step through its operations and a post, as the
+/// shell's inbox and the page make them.
 fn todo_asks(s: &mut Suite, api: &Api, owner: &Keys, todo: &str) -> Result<()> {
     let bob = api.person()?;
     let bob_id = api.identity(&bob)?;
@@ -452,13 +455,17 @@ fn todo_asks(s: &mut Suite, api: &Api, owner: &Keys, todo: &str) -> Result<()> {
     let added = api.op(owner, todo, "add", "t-add", json!({ "text": "Buy tickets" }))?;
     let id = added.body["result"]["id"].as_i64().unwrap_or(0);
     let asked = api.op(owner, todo, "ask", "t-ask", json!({ "id": id, "who": bob_id, "from": "the owner" }))?;
-    let wait = || -> Value {
+    // the waits bob's row carries, the oldest first
+    let waits = || -> Vec<Value> {
         let r = api.signed(&bob, "GET", "/api/fragments", None).ok();
         let row = r.and_then(|r| r.body["fragments"].as_array().and_then(|l| l.iter().find(|f| f["name"] == todo).cloned())).unwrap_or_default();
-        row["listed"].as_array().and_then(|l| l.iter().find(|w| w["kind"] == "waiting").cloned()).unwrap_or(Value::Null)
+        let mut w: Vec<Value> = row["listed"].as_array().map(|l| l.iter().filter(|w| w["kind"] == "waiting").cloned().collect()).unwrap_or_default();
+        w.sort_by_key(|w| w["seq"].as_i64());
+        w
     };
-    let reached = s.eventually(std::time::Duration::from_secs(10), || !wait().is_null());
-    let w = wait();
+    let titles = || waits().iter().map(|w| w["fields"]["title"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+    let reached = s.eventually(std::time::Duration::from_secs(10), || titles() == ["Buy tickets"]);
+    let w = waits().first().cloned().unwrap_or_default();
     s.ok(
         "a todo asked of a member waits on them: their row carries it, its title the todo's",
         asked.status == 200 && reached && w["fields"]["asks"] == bob_id.as_str() && w["fields"]["title"] == "Buy tickets" && w["fields"]["text"] == "the owner asked you to do this.",
@@ -472,32 +479,52 @@ fn todo_asks(s: &mut Suite, api: &Api, owner: &Keys, todo: &str) -> Result<()> {
         activity.status == 200 && line["body"]["text"] == "Buy tickets" && line["body"]["by"].is_string() && line["body"].get("who").is_none(),
         json!({ "status": activity.status, "line": line }),
     );
-    let seq = w["seq"].as_i64().unwrap_or(0);
+
+    let again = api.op(owner, todo, "add", "t-add2", json!({ "text": "Pack" }))?;
+    let id2 = again.body["result"]["id"].as_i64().unwrap_or(0);
+    let asked2 = api.op(owner, todo, "ask", "t-ask2", json!({ "id": id2, "who": bob_id, "from": "the owner" }))?;
+    let two = s.eventually(std::time::Duration::from_secs(10), || titles() == ["Buy tickets", "Pack"]);
+    let list = || api.op(owner, todo, "list", "q", json!({})).map(|r| r.body["result"].clone()).unwrap_or_default();
+    let seq_of = |todo_id: i64| list()["asks"].as_array().and_then(|l| l.iter().find(|a| a["todo"] == todo_id).and_then(|a| a["seq"].as_i64()));
+    let placed = s.eventually(std::time::Duration::from_secs(20), || {
+        let w = waits();
+        w.len() == 2 && seq_of(id) == w[0]["seq"].as_i64() && seq_of(id2) == w[1]["seq"].as_i64()
+    });
+    s.ok(
+        "a second todo asked of him is a second wait on his row, beside the first, and the app learns each one's place through the channel's trigger",
+        asked2.status == 200 && two && placed,
+        json!({ "waits": waits(), "asks": list()["asks"] }),
+    );
+
+    let seq = seq_of(id).unwrap_or(0);
     let page = api.signed(&bob, "GET", &format!("/api/f/{todo}/channels/asks?after={}&limit=1", seq - 1), None)?;
     let body = page.body["records"][0]["body"].clone();
     let answer = json!({ "id": fragment_proto::waiting::answer_id("asks", seq), "body": { "kind": "done", "answers": { "channel": "asks", "seq": seq }, "ref": body["ref"] } });
     let done = api.signed(&bob, "POST", &format!("/api/f/{todo}/channels/asks"), Some(&answer))?;
-    let list = || api.op(owner, todo, "list", "q", json!({})).map(|r| r.body["result"].clone()).unwrap_or_default();
     let finished = s.eventually(std::time::Duration::from_secs(20), || {
         let l = list();
-        l["todos"].as_array().is_some_and(|t| t.iter().any(|t| t["id"] == id && t["done"] == true)) && l["asks"].as_array().is_some_and(Vec::is_empty)
+        l["todos"].as_array().is_some_and(|t| t.iter().any(|t| t["id"] == id && t["done"] == true)) && l["asks"].as_array().is_some_and(|a| a.len() == 1 && a[0]["todo"] == id2)
     });
-    let left = s.eventually(std::time::Duration::from_secs(10), || wait().is_null());
+    let left = s.eventually(std::time::Duration::from_secs(10), || titles() == ["Pack"]);
     s.ok(
-        "their Done, their own post, marks the todo done through the app's trigger, the app forgets the ask, and the wait leaves their row",
-        body["actions"] == json!([{ "label": "Done", "op": "done" }]) && done.status == 200 && finished && left,
-        json!({ "record": body, "answer": done.body, "list": list(), "wait": wait() }),
+        "their Done, their own post naming the place the app kept, marks that todo done through the app's trigger, the app forgets that ask, and its wait alone leaves their row",
+        body["actions"] == json!([{ "label": "Done", "op": "done" }]) && body["ref"] == id.to_string() && done.status == 200 && finished && left,
+        json!({ "record": body, "answer": done.body, "list": list(), "waits": waits() }),
     );
-    let again = api.op(owner, todo, "add", "t-add2", json!({ "text": "Pack" }))?;
-    let id2 = again.body["result"]["id"].as_i64().unwrap_or(0);
-    let asked = api.op(owner, todo, "ask", "t-ask2", json!({ "id": id2, "who": bob_id, "from": "the owner" }))?;
-    let back_on = s.eventually(std::time::Duration::from_secs(10), || wait()["fields"]["title"] == "Pack");
-    let back = api.op(owner, todo, "take_back", "t-back", json!({}))?;
-    let gone = s.eventually(std::time::Duration::from_secs(10), || wait().is_null());
+
+    let theirs = api.op(&bob, todo, "ask", "t-ask3", json!({ "id": id2, "who": api.identity(owner)?, "from": "bob" }))?;
     s.ok(
-        "the asker takes an ask back, and it leaves the row of whom it asked",
-        asked.status == 200 && back_on && back.body["result"] == json!({ "taken": true }) && gone && list()["asks"].as_array().is_some_and(Vec::is_empty),
-        json!({ "back": back.body, "wait": wait() }),
+        "no one else asks about a todo already asked: refused, saying so, and the ask stands",
+        theirs.status != 200 && theirs.body.to_string().contains("someone on this list asked about it already") && titles() == ["Pack"],
+        json!({ "status": theirs.status, "body": theirs.body }),
+    );
+
+    let back = api.op(owner, todo, "take_back", "t-back", json!({ "id": id2 }))?;
+    let gone = s.eventually(std::time::Duration::from_secs(10), || waits().is_empty());
+    s.ok(
+        "the asker takes an ask back by its todo, and it leaves the row of whom it asked",
+        back.body["result"] == json!({ "taken": true }) && gone && list()["asks"].as_array().is_some_and(Vec::is_empty),
+        json!({ "back": back.body, "waits": waits() }),
     );
     Ok(())
 }

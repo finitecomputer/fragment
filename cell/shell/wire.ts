@@ -594,9 +594,10 @@ export type ListedFragment = {
   kind: FragmentKind;
   /**
    * What its members are doing, as its channels that declare `listed`
-   * last said (each member's newest such record, the newest first, at
-   * most `limits::LISTED_POSTERS_MAX`): only those of channels this
-   * row's role may read; none when there are none.
+   * last said (each member's newest such record about each `ref`, the
+   * newest first, at most `limits::LISTED_POSTERS_MAX`, those asking
+   * this row's member taken first): only those of channels this row's
+   * role may read; none when there are none.
    */
   listed?: ListedRecord[];
   /**
