@@ -362,13 +362,39 @@ pub struct Has {
 /// The roster's answer: the rows it offered at once (new rows of a person
 /// bound here already: a person is bound when they open the move), the
 /// rows it withdrew, and whether it was the last snapshot again (then
-/// nothing changed).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// nothing changed); and where each of its rows' moves is now, read at
+/// every push, a replay's too, so a mover can tell whoever keeps its list
+/// (a box's IT) what their list came to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RosterTaken {
     pub bound: u32,
     pub withdrawn: u32,
     pub replay: bool,
+    /// Each old agent the roster names, in its order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
+    pub rows: Vec<RosterRow>,
+}
+
+/// One old agent a roster named, as its move is after the push: its state,
+/// why it is held, and whether the person the roster names is not the
+/// move's (`kept`): a move stays with the person who said Yes to it, so a
+/// roster naming someone else, or an email passed to someone else since,
+/// leaves it theirs until staff (on a box, its IT) offer it again
+/// (`restart-old`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RosterRow {
+    pub old: String,
+    pub state: MoveState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub reason: Option<HeldReason>,
+    /// Its person said Yes, and the roster's row names someone else now.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub kept: bool,
 }
 
 /// `GET /api/migrations/mover/mailbox`: what the mover is told to do,

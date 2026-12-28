@@ -24,8 +24,15 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 fragment-core = { path = "../core" }
 fragment-devstack = { path = "../devstack" }
 fragment-identity-door = { path = "../identity-door" }
-# the box's own operator key, made at its first start
+# the box's own operator key, made at its first start; the box mover's
 fragment-nip98 = { path = "../nip98", features = ["sign"] }
+# the box mover (src/mover.rs): the box's mover routes' wire, the CSV's
+# errors, a part's hash in its URL, and a staged zip's central directory
+# (the CLI's zip)
+fragment-proto = { path = "../proto" }
+thiserror = "2"
+hex = "0.4"
+zip = { version = "=9.0.5", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 # a P-256 org key made for a test (stack.rs), never one a box runs with:

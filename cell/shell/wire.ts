@@ -462,6 +462,14 @@ export type Has = {
 };
 
 /**
+ * Why a move is held for staff.
+ *
+ * Open (`x-fragment-open`, docs/wire): a reader shows a reason it does
+ * not know as it is written.
+ */
+export type HeldReason = "mover_down" | "stage_failed" | "not_opened" | "import_failed" | "import_timed_out" | "retire_timed_out" | "archive_failed" | (string & {});
+
+/**
  * What an identity is (docs/cloudflare-v1.md, R15). A fragment's own key
  * stays the fragment's and is not registered. An agent has a designated
  * owner, a person.
@@ -1505,14 +1513,34 @@ export type RosterPerson = {
 };
 
 /**
+ * One old agent a roster named, as its move is after the push: its state,
+ * why it is held, and whether the person the roster names is not the
+ * move's (`kept`): a move stays with the person who said Yes to it, so a
+ * roster naming someone else, or an email passed to someone else since,
+ * leaves it theirs until staff (on a box, its IT) offer it again
+ * (`restart-old`).
+ */
+export type RosterRow = {
+  /** Its person said Yes, and the roster's row names someone else now. */
+  kept?: boolean;
+  old: string;
+  reason?: HeldReason | null;
+  state: MoveState;
+};
+
+/**
  * The roster's answer: the rows it offered at once (new rows of a person
  * bound here already: a person is bound when they open the move), the
  * rows it withdrew, and whether it was the last snapshot again (then
- * nothing changed).
+ * nothing changed); and where each of its rows' moves is now, read at
+ * every push, a replay's too, so a mover can tell whoever keeps its list
+ * (a box's IT) what their list came to.
  */
 export type RosterTaken = {
   bound: number;
   replay: boolean;
+  /** Each old agent the roster names, in its order. */
+  rows?: RosterRow[];
   withdrawn: number;
 };
 

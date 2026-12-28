@@ -281,7 +281,7 @@ fn loopback(host: &str) -> bool {
 
 /// An origin people reach: https on a name, or http on this machine's own
 /// (a box tried on one machine), no path, query or credentials. Its host.
-fn origin(field: &str, raw: &str) -> Result<String> {
+pub(crate) fn origin(field: &str, raw: &str) -> Result<String> {
     let u = url_parts(raw).with_context(|| format!("{field}: {raw:?} is an https:// origin (no path)"))?;
     let (scheme, host) = u;
     match scheme {

@@ -707,6 +707,267 @@ fn renamed_after_yes(s: &mut Suite, api: &Api, mover: &Mover, run: &str) -> Resu
         offer["state"] == "asked" && offer["agent"] == agent_id.as_str() && pictured && again == (offer.clone(), picture),
         json!([s.on_celld(), offer, picture]),
     );
+    box_mover(s, api, run)
+}
+
+/// The header of IT's list, as Finite sends it (`fragment_box::mover::list`).
+const LIST_HEADER: &str = "#,Agent,Agent ID,Current sign-in email,Needs a new @e2e.test address,New address,Bring over";
+
+/// The box mover itself (`fragment-box mover`, docs/self-host/move-agents.md)
+/// on a box, which binds people by email: IT's list read, its rows offered,
+/// a Yes staged from the folder Finite delivered it to, and each row's
+/// status told in IT's words, never an email. IT are in control of whom
+/// each agent goes to (Paul, 2026-12-28): where they change a row, the box
+/// follows it until the move's files reach someone's agent (an unanswered
+/// offer, a Yes not yet importing, an archive the cutoff made); after,
+/// it keeps the move with the person who said Yes and tells IT so, and the
+/// operator's restart-old offers it to the row's address, the list
+/// unchanged. Valid, invalid (rows it can't use), replay (the same list,
+/// the same statuses, read again).
+fn box_mover(s: &mut Suite, api: &Api, run: &str) -> Result<()> {
+    use fragment_box::mover::{self as bm, BoxMover, MoverConfig, Platform, RowStatus};
+    use std::os::unix::fs::PermissionsExt as _;
+    if !s.on_celld() {
+        return Ok(());
+    }
+    let dir = s.dir("box-mover");
+    let staged = dir.join("staged");
+    std::fs::create_dir_all(&staged)?;
+    let key_file = dir.join("mover.key");
+    std::fs::write(&key_file, format!("{}\n", s.mover.secret_hex()))?;
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600))?;
+    let config = MoverConfig { platform: api.base.clone(), key_file: key_file.clone(), locks: dir.join("locks"), list: dir.join("agents.csv"), staged: staged.clone() };
+    let platform = Platform::new(&config.platform, bm::key(&key_file, false)?)?;
+    let mover = BoxMover::new(&platform, &config)?;
+    let x = |n: u32| format!("{run}-x{n}");
+    // what Finite delivers: each agent's files, scanned, as one zip
+    let notes = b"what the old agent knew".to_vec();
+    let summary = json!({ "left": [{ "path": "agent/hermes-home/.env", "class": "secret", "files": 1, "bytes": 120 }], "left_more": { "files": 0, "bytes": 0 } });
+    for n in [1, 2, 4, 5, 6, 7] {
+        let folder = staged.join(x(n));
+        std::fs::create_dir_all(&folder)?;
+        fragment_fakes::old_home::zip(&folder.join("home.zip"), &[("workspace/notes.md".to_string(), notes.clone()), (".finite-stage/summary.json".to_string(), summary.to_string().into_bytes())])?;
+    }
+    // the people: each signed in, and the move opened (bound) once a row names them
+    let (ivy, jo, kim, nia, fay, lu) = (api.person()?, api.person()?, api.person()?, api.person()?, api.person()?, api.person()?);
+    let email = |k: &crate::Keys| Api::email_of(k);
+    let nobody = format!("{run}-nobody.box@e2e.test");
+    // IT's list: (row, agent, Agent ID, current email, needs a new one, new address, bring over)
+    type Line<'a> = (u32, &'a str, String, String, &'a str, String, &'a str);
+    let write = |lines: &[Line]| -> Result<()> {
+        let body: Vec<String> = lines.iter().map(|(n, name, old, current, needs, new, bring)| format!("{n},{name},{old},{current},{needs},{new},{bring}")).collect();
+        std::fs::write(&config.list, format!("{LIST_HEADER}\n{}\n", body.join("\n")))?;
+        Ok(())
+    };
+    let v1: Vec<Line> = vec![
+        (1, "Ivy's", x(1), email(&ivy), "no", String::new(), "yes"),
+        (2, "Jo's", x(2), email(&jo), "no", String::new(), "yes"),
+        (3, "Nameless", x(3), format!("{run}-x3@gmail.test"), "yes", String::new(), "yes"),
+        (4, "Nobody's", x(4), nobody.clone(), "no", String::new(), "yes"),
+        (5, "Nia's", x(5), email(&nia), "no", String::new(), "yes"),
+        (6, "Nia's other", x(6), email(&nia), "no", String::new(), "yes"),
+        (7, "Fay's", x(7), email(&fay), "no", String::new(), "yes"),
+        (8, "Misspelt", x(8), String::new(), "no", "nope".into(), "yes"),
+        (9, "Later", x(9), email(&lu), "no", String::new(), "no"),
+    ];
+    let edit = |lines: &[Line], row: u32, to: &str| -> Vec<Line<'static>> {
+        lines.iter().map(|l| (l.0, leak(l.1), l.2.clone(), l.3.clone(), leak(l.4), if l.0 == row { to.to_string() } else { l.5.clone() }, leak(l.6))).collect()
+    };
+    fn leak(s: &str) -> &'static str {
+        Box::leak(s.to_string().into_boxed_str())
+    }
+    let said = |statuses: &[RowStatus], row: u32| statuses.iter().find(|s| s.row == row.to_string()).map(|s| s.status.clone()).unwrap_or_default();
+    let offers = |who: &crate::Keys| -> Result<Vec<(String, String)>> {
+        let o = api.signed(who, "GET", "/api/migrations/offers", None)?;
+        anyhow::ensure!(o.status == 200, "offers: {o}");
+        Ok(o.body["offers"].as_array().cloned().unwrap_or_default().iter().filter(|o| o["old"].as_str().is_some_and(|old| old.starts_with(&format!("{run}-x")))).map(|o| (o["old"].as_str().unwrap_or("").to_string(), o["state"].as_str().unwrap_or("").to_string())).collect())
+    };
+    let open = |who: &crate::Keys| -> Result<()> {
+        let r = api.signed(who, "GET", "/api/notices", None)?;
+        anyhow::ensure!(r.status == 200, "notices: {r}");
+        Ok(())
+    };
+    let yes = |who: &crate::Keys, old: &str| -> Result<(crate::Keys, Value)> {
+        let (keys, agent) = api.own_agent(who)?;
+        let r = api.signed(who, "POST", &format!("/api/migrations/offers/{old}/yes"), Some(&json!({ "agent": agent })))?;
+        anyhow::ensure!(r.status == 200 && r.body["state"] == "asked", "{old}: yes: {r}");
+        Ok((keys, r.body))
+    };
+    // the box mover's commands for this run's agents, each done in turn
+    let work = || -> Result<Vec<String>> {
+        let mut done = vec![];
+        for c in platform.mailbox()?.into_iter().filter(|c| c.old.starts_with(&format!("{run}-x"))) {
+            done.push(mover.work(&c)?.to_string());
+        }
+        Ok(done)
+    };
+    let lever = |body: Value| -> Result<Value> {
+        let r = api.unsigned("POST", "/api/test/migrations", Some(&body))?;
+        anyhow::ensure!(r.status == 200, "the migrations lever {body}: {r}");
+        Ok(r.body)
+    };
+
+    // ---- the list becomes the box's offers, each row said by its # and id
+    write(&v1)?;
+    let (taken, before) = mover.push_roster()?;
+    let (again, replayed) = mover.push_roster()?;
+    let nobody_yet = "offered: no one has signed in to the box with this address yet.";
+    s.ok(
+        "the box mover reads IT's list: a row with an address and its files is offered (listed until its person opens the move, which it says, and how to fix an address the box knows them by another way); one with no address, not marked to bring over, or with an address that is no email waits or is refused, saying why; no email is printed; the same list again changes nothing",
+        [1, 2, 4, 5, 6, 7].iter().all(|n| said(&before, *n).starts_with(nobody_yet))
+            && said(&before, 3) == "waiting: no address yet"
+            && said(&before, 8) == "refused: its address is not an email"
+            && said(&before, 9) == "waiting: not marked to bring over"
+            && before.iter().all(|s| !s.to_string().contains('@'))
+            && !taken.replay
+            && again.replay
+            && replayed == before,
+        before.iter().map(ToString::to_string).collect::<Vec<_>>().join(" | "),
+    );
+    for who in [&ivy, &jo, &kim, &nia, &fay] {
+        open(who)?;
+    }
+    let (_, bound) = mover.push_roster()?;
+    s.ok(
+        "each row's status is read again at every push, a replay's too: a person who opened the move has the offer; an address no one signed in with is still said to be no one's",
+        [1, 2, 5, 6, 7].iter().all(|n| said(&bound, *n) == "offered: its person has the offer.") && said(&bound, 4).starts_with(nobody_yet),
+        bound.iter().map(ToString::to_string).collect::<Vec<_>>().join(" | "),
+    );
+
+    // ---- a Yes: the box mover stages it from what Finite delivered
+    let (ivy_agent, _) = yes(&ivy, &x(1))?;
+    yes(&nia, &x(5))?;
+    yes(&fay, &x(7))?;
+    let staged_three = work()?;
+    let (_, moving) = mover.push_roster()?;
+    let zip = std::fs::read(staged.join(x(1)).join("home.zip"))?;
+    let opened = api.signed(&ivy_agent, "POST", &format!("/api/migrations/stages/{}.p1.1/open", x(1)), None)?;
+    let m = &opened.body["manifest"];
+    use sha2::Digest as _;
+    s.ok(
+        "each Yes is staged by the box mover from its folder (stopped, sent, completed): its agent opens a manifest of the zip as it is (its bytes and hash, its one file, what the scan left behind), and the row says it is moving",
+        staged_three.len() == 3
+            && staged_three.iter().all(|w| w.ends_with("(stop_and_stage): staged"))
+            && [1, 5, 7].iter().all(|n| said(&moving, *n) == "moving: its agent is bringing its files in.")
+            && opened.status == 200
+            && m["zip_bytes"] == zip.len()
+            && m["zip_sha256"] == hex::encode(sha2::Sha256::digest(&zip))
+            && m["files"] == 1
+            && m["bytes"] == notes.len()
+            && m["left"][0]["why"] == "secret"
+            && m["layout"] == "finite-computer",
+        format!("{staged_three:?} {}", opened.body),
+    );
+
+    // ---- IT give a row whose Yes reached no agent yet to someone else: followed
+    yes(&jo, &x(2))?;
+    let v2 = edit(&v1, 2, &email(&kim));
+    write(&v2)?;
+    let (taken, to_kim) = mover.push_roster()?;
+    let (jo_now, kim_now) = (offers(&jo)?, offers(&kim)?);
+    let restarted = work()?;
+    let (_, again) = mover.push_roster()?;
+    let (kim_agent, kim_yes) = yes(&kim, &x(2))?;
+    let kims = work()?;
+    s.ok(
+        "IT give a row whose Yes is not importing yet to another address: the box follows the list, offering it to that address's person (the Yes given back, the box mover told the old agent is Finite's to start), the Yes-sayer no longer offered it; the same list again changes nothing; the new person's Yes is staged",
+        !taken.replay
+            && said(&to_kim, 2) == "offered: its person has the offer."
+            && !jo_now.iter().any(|(o, _)| o == &x(2))
+            && kim_now.contains(&(x(2), "open".to_string()))
+            && restarted.iter().any(|w| w.starts_with(&format!("{} (restart): offered again", x(2))))
+            && again == to_kim
+            && kims.iter().any(|w| w == &format!("{} (stop_and_stage): staged", x(2)))
+            && api.signed(&kim_agent, "POST", &format!("/api/migrations/stages/{}.p1.{}/open", x(2), kim_yes["attempt"]), None)?.status == 200,
+        format!("{} | {jo_now:?} {kim_now:?} {restarted:?} {kims:?}", said(&to_kim, 2)),
+    );
+
+    // ---- one whose files are in an agent already: kept, and IT are told
+    let v3 = edit(&v2, 1, &email(&kim));
+    write(&v3)?;
+    let (_, kept) = mover.push_roster()?;
+    let (ivy_kept, kim_none) = (offers(&ivy)?, offers(&kim)?);
+    s.ok(
+        "IT give a row whose files are in its person's agent to another address: the box keeps it with the person who said Yes, and the box mover says so, why, and the one command that offers it to the row's address",
+        said(&kept, 1) == format!("kept: its files are in an agent already. It stays with the person who said Yes to it, who is not the one this row's address signs in as now. If this address is their new one, it is theirs again once they sign in with it. To offer it to this row's address instead: fragment operator restart-old {} (what arrived stays with the person who said Yes).", x(1))
+            && ivy_kept.contains(&(x(1), "importing".to_string()))
+            && !kim_none.iter().any(|(o, _)| o == &x(1)),
+        format!("{} | {ivy_kept:?} {kim_none:?}", said(&kept, 1)),
+    );
+    let file = s.dir("box-mover-operator").join("operator.key");
+    std::fs::write(&file, format!("{}\n", s.operator.secret_hex()))?;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+    let home = s.dir("box-mover-cli");
+    let r = op_cli(s, api, &home, &file.to_string_lossy(), &["restart-old", &x(1)]);
+    let (taken, followed) = mover.push_roster()?;
+    let (ivy_after, kim_after) = (offers(&ivy)?, offers(&kim)?);
+    let restarted = work()?;
+    s.ok(
+        "then the operator's restart-old offers it again, and the box follows the same list at its next push (not a replay): the row's person has the offer, the Yes-sayer not",
+        r.as_ref().is_ok_and(|v| v["state"] == "open")
+            && !taken.replay
+            && said(&followed, 1) == "offered: its person has the offer."
+            && kim_after.contains(&(x(1), "open".to_string()))
+            && !ivy_after.iter().any(|(o, _)| o == &x(1))
+            && restarted.iter().any(|w| w.starts_with(&format!("{} (restart): offered again", x(1)))),
+        format!("{r:?} {} | {ivy_after:?} {kim_after:?} {restarted:?}", said(&followed, 1)),
+    );
+
+    // ---- a person whose email changes, their rows moved to it: theirs still
+    let nia_was = email(&nia);
+    let nia_now = format!("{run}-nia.renamed@e2e.test");
+    s.workos.set_email(&s.workos.user(&nia_was).id, &nia_now);
+    api.sign_in(&nia_now)?;
+    let v4 = edit(&edit(&v3, 5, &nia_now), 6, &nia_now);
+    write(&v4)?;
+    let (_, unknown) = mover.push_roster()?;
+    open(&nia)?;
+    let (_, known) = mover.push_roster()?;
+    let nias = offers(&nia)?;
+    s.ok(
+        "a person whose email changes, IT moving their rows to the new address: until they open the move with it, their importing one is said kept (theirs again once they sign in with it) and their unanswered one offered to no one yet; once they do, the same list says both are theirs, moving and offered",
+        said(&unknown, 5).starts_with("kept: its files are in an agent already.")
+            && said(&unknown, 6).starts_with(nobody_yet)
+            && said(&known, 5) == "moving: its agent is bringing its files in."
+            && said(&known, 6) == "offered: its person has the offer."
+            && nias.contains(&(x(5), "importing".to_string()))
+            && nias.contains(&(x(6), "open".to_string())),
+        format!("{} | {} | {} | {} | {nias:?}", said(&unknown, 5), said(&unknown, 6), said(&known, 5), said(&known, 6)),
+    );
+
+    // ---- an email passed to someone else: a Yes stays its person's, told
+    let fay_was = email(&fay);
+    s.workos.set_email(&s.workos.user(&fay_was).id, &format!("{run}-fay.box.renamed@e2e.test"));
+    let gus = crate::Keys::generate();
+    let session = api.sign_in(&fay_was)?;
+    anyhow::ensure!(api.approve(&session, &gus)?.status == 200, "gus signs in with fay's old address");
+    open(&gus)?;
+    let (taken, passed) = mover.push_roster()?;
+    let (fays, guss) = (offers(&fay)?, offers(&gus)?);
+    s.ok(
+        "an email IT give to someone new while its agent imports for the one who held it: the move stays with the person who said Yes, the new holder is offered nothing of it, and the box mover says it is kept and what IT can do",
+        taken.replay && said(&passed, 7).starts_with("kept: its files are in an agent already.") && said(&passed, 7).contains(&format!("restart-old {}", x(7))) && fays.contains(&(x(7), "importing".to_string())) && guss.is_empty(),
+        format!("{} | {fays:?} {guss:?}", said(&passed, 7)),
+    );
+
+    // ---- an archive the cutoff made under an address no one holds: followed
+    let now = lever(json!({ "op": "clock", "offsetMs": 0 }))?["now"].as_i64().context("the object's now")?;
+    lever(json!({ "op": "clock", "offsetMs": crate::MIGRATIONS_CUTOFF_MS - now + 1 }))?;
+    let mut archived = vec![];
+    for _ in 0..3 {
+        archived.extend(work()?);
+    }
+    let v5 = edit(&v4, 4, &email(&lu));
+    write(&v5)?;
+    let (_, to_lu) = mover.push_roster()?;
+    open(&lu)?;
+    let lus = offers(&lu)?;
+    lever(json!({ "op": "clock", "offsetMs": 0 }))?;
+    s.ok(
+        "past the cutoff the box mover stages and retires each unanswered agent (archived); IT give one under an address no one signed in with to someone who has: the box follows the list, and its person can still say Yes to it",
+        archived.iter().any(|w| w == &format!("{} (stop_and_stage): staged", x(4))) && archived.iter().any(|w| w == &format!("{} (retire): retired", x(4))) && said(&to_lu, 4).starts_with("archived at the cutoff") && lus.contains(&(x(4), "archived".to_string())),
+        format!("{archived:?} {} | {lus:?}", said(&to_lu, 4)),
+    );
     Ok(())
 }
 
