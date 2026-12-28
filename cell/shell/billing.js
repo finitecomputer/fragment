@@ -512,7 +512,11 @@ export async function billingSections(helpers, ledger, mine, back) {
   }
   // a trial is for a seat of one (docs/billing.md, "Trials"): no seat is added while it runs
   const trial = !!seat?.trialEnds;
-  if (!alone) return org ? [billing, orgSection(org, offer, mine.pays, trial)] : [billing];
+  // an org's keys are for its people: drawn in its section once someone
+  // else is in it, or while it keeps one (an admin left alone still
+  // changes or removes it); an admin alone, as every seat bought makes
+  // one, keeps their own under Secrets
+  if (!alone || (org && h.orgKeysKept?.())) return org ? [billing, withKeys(orgSection(org, offer, mine.pays, trial), org)] : [billing];
   // an admin alone adds seats for others: where something is sold, or by invoice
   const invoiced = !!org?.invoiced || mine.invoiced;
   if (!offer && !invoiced) return [billing];
@@ -550,6 +554,14 @@ function portal() {
  * paid by invoice (`org.invoiced`) adds and removes its seats with no price
  * and no portal, within the seats it prepaid for when they are named.
  */
+// An admin's org section with its keys under its seats (secrets.js
+// `orgKeys`, FIN-1299), where its keys were read.
+function withKeys(box, org) {
+  const keys = org.error ? null : h.orgKeys?.(org);
+  if (keys) box.append(...keys);
+  return box;
+}
+
 function orgSection(org, offer, pays, trial) {
   const { el, section, line, actionLine } = h;
   const invoiced = org.invoiced ?? null;
@@ -674,20 +686,21 @@ function orgSection(org, offer, pays, trial) {
       note(box, offerFailed(err, adminEmail.value.trim(), "admin's place"));
     }
   };
-  const byMail = "A seat or an admin's place is offered by mail, and is theirs once they accept it (someone in the org is given a seat at once).";
+  const byMail = "We send invitations by email. People get their seat or become an admin when they accept. Anyone already in your org gets a seat right away, without an invitation.";
   if (invoiced) {
     // paid to Finite directly: no price, no card, no portal
     const taken = org.members.filter((m) => m.seat).length;
     box.append(line("Payment", BY_INVOICE));
     if (invoiced.seats != null) box.append(line("Prepaid seats", `${taken} of ${invoiced.seats} taken`));
-    box.append(actionLine("Add a seat", add), actionLine("Add an admin", admin), el("p", "muted", `Your org pays Finite by invoice. ${byMail}`));
+    box.append(actionLine("Add a seat", add), actionLine("Add an admin", admin), el("p", "muted", `Finite bills your org directly by invoice. ${byMail}`));
     return box;
   }
   // while a trial runs, no seat is added: said instead of a form that would be refused
   box.append(
     trial ? line("Add a seat", "A trial is for one seat. Add seats once it's paid: add a card in Payment and invoices before the trial ends.") : actionLine("Add a seat", add),
     actionLine("Add an admin", admin),
-    el("p", "muted", `${byMail} A seat, ${price(offer.seatMicros)} a month and always on, bills from its offer, prorated; one removed is credited on the next invoice. ${pays ? "Cancel in Payment and invoices." : "Its billing is who pays's."}`),
+    el("p", "muted", byMail),
+    el("p", "muted", `Each seat includes an always-on computer and costs ${price(offer.seatMicros)} a month, prorated from the moment you offer it. If you remove a seat, you'll get a credit on your next invoice. ${pays ? "You can cancel your subscription under Payment and invoices." : "Only the person who pays for your org can view or change billing details."}`),
   );
   if (pays) {
     const pay = el("div", "settings-actions");
