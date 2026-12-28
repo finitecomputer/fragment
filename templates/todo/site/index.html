@@ -19,6 +19,11 @@
     .asked { color: var(--muted); font-size: var(--text-sm); }
     .asked button, .ask { min-height: 0; padding: 0 .35rem; background: none; color: var(--muted); font-size: var(--text-sm); font-weight: 500; }
     .asked button:hover, .ask:hover { background: var(--soft); color: var(--fg); }
+    /* a todo with a line under it (an ask, the picker): its box and buttons stay on its title's line */
+    li:has(.asked, .picker) { align-items: flex-start; }
+    li:has(.asked, .picker) > input { margin-top: .18rem; }
+    li:has(.asked, .picker) > .ask { margin-top: .1rem; }
+    li:has(.asked, .picker) > .x { margin-top: -.3rem; }
     .picker { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin-top: .3rem; }
     .picker select { min-width: 0; max-width: 100%; }
     .picker small { flex-basis: 100%; color: var(--faint); }
