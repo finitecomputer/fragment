@@ -418,7 +418,7 @@ impl Config {
         };
         let messengers = fragment_devstack::celld::messengers(raw.messengers.as_deref(), public_inbox.is_some())?;
         if let Some(m) = &raw.migrations {
-            anyhow::ensure!(fragment_core::npub::parse(&m.mover).is_some(), "migrations.mover: the box mover's key, an npub (`finite-mover box npub`), not {:?}", m.mover);
+            anyhow::ensure!(fragment_core::npub::parse(&m.mover).is_some(), "migrations.mover: the box mover's key, an npub (`fragment-box mover key`), not {:?}", m.mover);
             anyhow::ensure!(m.cutoff_ms.is_none_or(|c| c > 0), "migrations.cutoff_ms: ms since the epoch, not {:?}", m.cutoff_ms);
         }
         Ok(Config {
@@ -693,7 +693,7 @@ pub(crate) mod tests {
             let e = format!("{:#}", Config::parse(&text).err().unwrap_or_else(|| panic!("taken: {text}")));
             assert!(e.contains(says), "{says}: {e}");
         };
-        refused(moving(r#"{ "mover": "alice" }"#), "migrations.mover: the box mover's key, an npub");
+        refused(moving(r#"{ "mover": "alice" }"#), "migrations.mover: the box mover's key, an npub (`fragment-box mover key`)");
         refused(moving(&format!(r#"{{ "mover": "{npub}", "cutoff_ms": 0 }}"#)), "migrations.cutoff_ms: ms since the epoch");
         refused(moving(&format!(r#"{{ "mover": "{npub}", "binds_by": "workos" }}"#)), "JSON");
         refused(moving("{}"), "JSON");

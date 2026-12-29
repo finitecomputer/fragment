@@ -15,8 +15,8 @@
 //! | `restart` | nothing: the old agent is Finite's to start, and its files stay staged here | `failed`, which ends the command; its move is offered again |
 //!
 //! It scans nothing (Finite scanned the files as it staged them) and hands
-//! off no secret: it holds none. A zip holding Brains is sent only with
-//! the `brains.json` Finite wrote beside it (staged.rs).
+//! off no secret: it holds none. A zip holding Brains is sent as any
+//! other: its Brains arrive as its person's, shared with no one.
 //!
 //! Each roster's answer says where each row's move is (`RosterTaken`'s
 //! `rows`), and the box mover tells IT each row's status in plain words,
@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use list::{BringOver, Row};
-use staged::{Survey, BRAINS, ZIP};
+use staged::{Survey, ZIP};
 
 /// How often `run` pushes IT's list and then reads its mailbox (`tick`).
 pub const EVERY: Duration = Duration::from_secs(10);
@@ -301,11 +301,11 @@ pub fn staged_folders(staged: &Path) -> io::Result<HashSet<String>> {
 /// The roster IT's list says now (`today`, `YYYY-MM-DD`), and each row's
 /// status before the box's answer. A row is offered once it has an
 /// address, IT's word (when the list has `Bring over`), and its staged
-/// zip; one holding Brains also its `brains.json`. Rows of one address
-/// are one person's. A row's folder is the one `folders` spells as its
+/// zip, one the box mover can read. Rows of one address are one
+/// person's. A row's folder is the one `folders` spells as its
 /// Agent ID exactly: a Mac's disk finds `wren`'s for `Wren`, another
 /// agent's files.
-pub fn roster_of(rows: &[Row], staged: &Path, folders: &HashSet<String>, today: &str, holds_brains: &dyn Fn(&Path) -> Result<bool, String>) -> (Vec<RosterPerson>, Vec<RowStatus>) {
+pub fn roster_of(rows: &[Row], staged: &Path, folders: &HashSet<String>, today: &str, readable: &dyn Fn(&Path) -> Result<(), String>) -> (Vec<RosterPerson>, Vec<RowStatus>) {
     let mut seen: HashMap<&str, usize> = HashMap::new();
     for row in rows {
         *seen.entry(row.old.as_str()).or_default() += 1;
@@ -333,10 +333,9 @@ pub fn roster_of(rows: &[Row], staged: &Path, folders: &HashSet<String>, today: 
         } else {
             match std::fs::metadata(&zip) {
                 Err(_) => "waiting: its files are not staged yet".into(),
-                Ok(meta) => match holds_brains(&zip) {
+                Ok(meta) => match readable(&zip) {
                     Err(why) => format!("refused: {why}"),
-                    Ok(true) if !zip.with_file_name(BRAINS).is_file() => format!("waiting: its zip holds Brains, and no {BRAINS} beside it yet"),
-                    Ok(_) => offer(&mut people, row, meta.len()),
+                    Ok(()) => offer(&mut people, row, meta.len()),
                 },
             }
         };
@@ -489,17 +488,16 @@ pub struct BoxMover<'a> {
     uploads: (Mutex<usize>, Condvar),
     /// One clock for every thread's reports, kept in `locks`.
     seq: Mutex<SeqClock>,
-    /// Whether each zip holds Brains, by its path, size and time: a zip is
-    /// staged once, so the list's next roster reads no zip again.
-    brains: Mutex<HashMap<PathBuf, Seen>>,
+    /// Each zip read, by its path, size and time: a zip is staged once,
+    /// so the list's next roster reads no zip again.
+    read: Mutex<HashMap<PathBuf, Seen>>,
 }
 
-/// A zip as last seen: its size and time, and whether it holds Brains.
-#[derive(Clone, Copy)]
+/// A zip as last read: its size and time.
+#[derive(Clone, Copy, PartialEq)]
 struct Seen {
     len: u64,
     modified: Option<SystemTime>,
-    brains: bool,
 }
 
 impl<'a> BoxMover<'a> {
@@ -515,21 +513,21 @@ impl<'a> BoxMover<'a> {
             uploads_max: UPLOADS_MAX,
             uploads: (Mutex::new(0), Condvar::new()),
             seq: Mutex::new(SeqClock::kept_in(config.locks.join("seq"))),
-            brains: Mutex::default(),
+            read: Mutex::default(),
         })
     }
 
-    fn holds_brains(&self, zip: &Path) -> Result<bool, String> {
+    /// Whether `zip` can be read, once for each size and time it has: one
+    /// that can't is read again, in case it was still being written.
+    fn readable(&self, zip: &Path) -> Result<(), String> {
         let meta = std::fs::metadata(zip).map_err(|e| e.to_string())?;
-        let (len, modified) = (meta.len(), meta.modified().ok());
-        if let Some(seen) = self.brains.lock().unwrap().get(zip) {
-            if (seen.len, seen.modified) == (len, modified) {
-                return Ok(seen.brains);
-            }
+        let seen = Seen { len: meta.len(), modified: meta.modified().ok() };
+        if self.read.lock().unwrap().get(zip) == Some(&seen) {
+            return Ok(());
         }
-        let brains = staged::holds_brains(zip)?;
-        self.brains.lock().unwrap().insert(zip.to_path_buf(), Seen { len, modified, brains });
-        Ok(brains)
+        staged::readable(zip)?;
+        self.read.lock().unwrap().insert(zip.to_path_buf(), seen);
+        Ok(())
     }
 
     /// The roster IT's list says now, and each row's status. A list or a
@@ -540,7 +538,7 @@ impl<'a> BoxMover<'a> {
         anyhow::ensure!(self.staged.is_dir(), "{}: the staged files' folder is not there: nothing is pushed while it can't be read", self.staged.display());
         let now = now_ms();
         let folders = staged_folders(&self.staged).with_context(|| format!("{}: the staged files' folder can't be read: nothing is pushed while it can't", self.staged.display()))?;
-        let (people, statuses) = roster_of(&rows, &self.staged, &folders, &list::today(now), &|zip| self.holds_brains(zip));
+        let (people, statuses) = roster_of(&rows, &self.staged, &folders, &list::today(now), &|zip| self.readable(zip));
         Ok((Roster { snapshot: snapshot(&people), observed_ms: now, people }, statuses))
     }
 
@@ -637,7 +635,6 @@ impl<'a> BoxMover<'a> {
             return Err(Stop::Failed("stage", format!("no files are staged for it here ({})", zip.display())));
         }
         let survey = staged::survey(&zip).map_err(|why| Stop::Failed("stage", why))?;
-        let restricted_folders = staged::restricted(&folder, &survey).map_err(|why| Stop::Failed("brains", why))?;
         let _held = lock(&self.locks, stage).map_err(|why| Stop::Failed("lock", why))?;
         // Finite stopped the old agent when it staged its files
         self.report(command, Report::of(&command.id, 0, "stopped"))?;
@@ -652,7 +649,7 @@ impl<'a> BoxMover<'a> {
             let _ = self.report(command, Report { bytes: Some(bytes), files: Some(survey.files_in(bytes)), ..Report::of(&command.id, 0, "progress") });
         };
         let sha256 = upload(self.platform, stage, &zip, survey.zip_bytes, self.part_bytes, &mut progress)?;
-        let mut manifest = manifest_of(command, phase, &survey, sha256, restricted_folders);
+        let mut manifest = manifest_of(command, phase, &survey, sha256);
         staged::fit_manifest(&mut manifest, survey.left_files.clone());
         let completed = self.platform.complete(stage, &manifest)?;
         if completed.zip_bytes != manifest.zip_bytes {
@@ -713,7 +710,7 @@ impl<'a> BoxMover<'a> {
 }
 
 /// The manifest of `survey`'s zip, sent whole (`sha256`), for `command`.
-fn manifest_of(command: &Command, phase: fragment_proto::migrations::Phase, survey: &Survey, sha256: String, restricted_folders: Vec<fragment_proto::migrations::RestrictedBrain>) -> Manifest {
+fn manifest_of(command: &Command, phase: fragment_proto::migrations::Phase, survey: &Survey, sha256: String) -> Manifest {
     Manifest {
         format: STAGE_FORMAT.to_string(),
         old: command.old.clone(),
@@ -727,7 +724,8 @@ fn manifest_of(command: &Command, phase: fragment_proto::migrations::Phase, surv
         left: survey.left.clone(),
         left_more: (survey.left_more > 0).then_some(survey.left_more),
         simplex: survey.simplex,
-        restricted_folders,
+        // no box stage carries them: a Brain arrives shared with no one
+        restricted_folders: Vec::new(),
     }
 }
 
@@ -878,13 +876,12 @@ mod tests {
     }
 
     /// Goal: IT's list becomes the roster the box takes: each row offered
-    /// once it has an address, IT's word and its staged files (and, with
-    /// Brains, its brains.json), rows of one address one person's, each
-    /// status said by its # and Agent ID, never an email. Invalid: a row
-    /// whose Agent ID is on two rows, or that the list refused, or whose
-    /// folder is spelled otherwise (on a Mac's disk, `Crow`'s files are
-    /// found for `crow`), is never offered, saying why. Replay: the same
-    /// list, the same snapshot.
+    /// once it has an address, IT's word and its staged files, rows of one
+    /// address one person's, each status said by its # and Agent ID, never
+    /// an email. Invalid: a row whose Agent ID is on two rows, or that the
+    /// list refused, or whose folder is spelled otherwise (on a Mac's disk,
+    /// `Crow`'s files are found for `crow`), or whose zip can't be read, is
+    /// never offered, saying why. Replay: the same list, the same snapshot.
     #[test]
     fn the_list_becomes_a_roster() {
         let dir = std::env::temp_dir().join(format!("box-mover-roster-{}", std::process::id()));
@@ -904,14 +901,15 @@ mod tests {
             row("9", "owl", Some("cy@example.org"), BringOver::NotYet),
             row("10", "crow", Some("eve@example.org"), BringOver::Yes),
         ];
-        let brains = |zip: &Path| Ok(zip.parent().unwrap().ends_with("kite"));
-        let (people, statuses) = roster_of(&rows, &dir, &staged_folders(&dir).unwrap(), "2027-01-01", &brains);
+        let unreadable_kite = |zip: &Path| if zip.parent().unwrap().ends_with("kite") { Err("kite.zip is not a zip it can read".to_string()) } else { Ok(()) };
+        let readable = |_: &Path| Ok(());
+        let (people, statuses) = roster_of(&rows, &dir, &staged_folders(&dir).unwrap(), "2027-01-01", &unreadable_kite);
         let said: Vec<&str> = statuses.iter().map(|s| s.status.as_str()).collect();
         assert_eq!(
             said,
             [
                 "offered",
-                "waiting: its zip holds Brains, and no brains.json beside it yet",
+                "refused: kite.zip is not a zip it can read",
                 "waiting: its files are not staged yet",
                 "refused: its Agent ID is on another row too",
                 "waiting: no address yet",
@@ -924,14 +922,13 @@ mod tests {
         );
         assert_eq!((people.len(), people[0].email.as_str(), people[0].agents.len(), people[0].workos_id.as_str()), (1, "ann@example.org", 1, ""));
         assert!(statuses.iter().all(|s| !s.to_string().contains('@')), "no email is printed");
-        std::fs::write(dir.join("kite").join(BRAINS), b"{}").unwrap();
-        let (people, _) = roster_of(&rows, &dir, &staged_folders(&dir).unwrap(), "2027-01-01", &brains);
+        let (people, _) = roster_of(&rows, &dir, &staged_folders(&dir).unwrap(), "2027-01-01", &readable);
         assert_eq!(people[0].agents.iter().map(|a| a.old.as_str()).collect::<Vec<_>>(), ["wren", "kite"], "one address, one person");
-        let (again, _) = roster_of(&rows, &dir, &staged_folders(&dir).unwrap(), "2027-01-01", &brains);
+        let (again, _) = roster_of(&rows, &dir, &staged_folders(&dir).unwrap(), "2027-01-01", &readable);
         assert_eq!(snapshot(&people), snapshot(&again), "replay");
         let rows = vec![row("4", "owl", Some("cy@example.org"), BringOver::From("2027-01-02".into()))];
-        assert_eq!(roster_of(&rows, &dir, &staged_folders(&dir).unwrap(), "2027-01-01", &brains).1[0].status, "waiting: bring over from 2027-01-02");
-        let (later, _) = roster_of(&rows, &dir, &staged_folders(&dir).unwrap(), "2027-01-02", &brains);
+        assert_eq!(roster_of(&rows, &dir, &staged_folders(&dir).unwrap(), "2027-01-01", &readable).1[0].status, "waiting: bring over from 2027-01-02");
+        let (later, _) = roster_of(&rows, &dir, &staged_folders(&dir).unwrap(), "2027-01-02", &readable);
         assert_ne!(snapshot(&later), snapshot(&people), "another list, another snapshot");
         std::fs::remove_dir_all(&dir).unwrap();
     }
