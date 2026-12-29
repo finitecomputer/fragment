@@ -19,10 +19,11 @@ choice.
   (`personal`, or `organization` for a team's). A move's stage adds its
   `versions` there too: the old brain's own record of which version of
   each page the copy holds, and which folders the old agent could read.
-  A move's stage manifest (and `survey.json`) may also carry
+  A hosted move's stage manifest (and `survey.json`) may also carry
   `restricted_folders`: organization Brain folders whose audience on the
   old Finite was narrower than the full team, with their access mode and
-  readers. `finite-computer.brains.py`, beside this profile, reads both
+  readers. A box's move never does: nothing says which folders were kept
+  to some. `finite-computer.brains.py`, beside this profile, reads both
   ("Brains, as brains"); you never need to.
 - `sites/<site>.json`: a site's old address (`url`), whether it was
   public (`visibility`), the folder it served (`path`), and whether it was
@@ -57,28 +58,36 @@ For each brain folder `<id>`: its name is in
 `index.md`, or else its id. That file also says whose it is.
 
 **Whose it is.** The old agent kept a working copy of every brain it
-could read, not only its own. Make only its own and your owner's here.
-A team's brain has one home: two would split what the team writes.
-- **The old agent's own, or your owner's** (`owner` is `agent` or
-  `person`): make it, as below.
-- **A team's, or someone else's** (`other`): don't make it. Someone on
-  the team brings it over and invites your owner, and you come in with
-  them. Until then, keep a reference copy ("A brain you don't make",
-  below). Keep one even if it is here already, in `fragment list`, until
-  you have checked it ("Once you are in the real one").
+could read, not only its own. One rule holds for each, whoever's it was
+(`owner`, `kind`), and in whatever order your owner's teammates move. A
+team's brain has one home, since two would split what the team writes, so
+first look for it here. A teammate who moved before may have brought it
+over and shared it with your owner. Each brain in `fragment list` that
+you didn't make in this import names the old brain it came from in its
+`imported-from-finite.json` (`old`). Sync each once and read it:
+
+```sh
+L="$HOME/home-import/work/look/<its name>" && mkdir -p "$L" && fragment sync <its name> --dir "$L" && \
+python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("old", "none"))' "$L/imported-from-finite.json" 2>/dev/null || echo none
+```
+
+- **Found** (one names `<id>`): don't make another. Keep a reference
+  copy ("A brain you don't make", below), and bring the real one up to
+  date from it ("Once you are in the real one").
 - **Made by an earlier import** (`SKILL.md`, "You may be someone
-  already"): don't make it again, and never copy into it by hand: what
-  it holds now may be newer than the old copy. Take a fresh reference
-  copy and version record from this source ("A brain you don't make",
-  replacing any older copy), and bring the brain up to date from it
-  ("Once you are in the real one"), which takes only what the old brain
-  changed since.
-- **No one can say** (`unknown`, or no `owner`): keep a reference copy
-  too, and ask your owner in the report whether it is theirs or a
-  team's. Say if it was a team's (`kind`): a team's brain holds what
-  teammates wrote too, and no one is added to a new one by itself. If
-  their team is bringing it over, you wait for that one. Don't recommend
-  either way, and don't decide from its size.
+  already"): the same. Don't make it again, and never copy into it by
+  hand: what it holds now may be newer than the old copy. Take a fresh
+  reference copy and version record from this source (replacing any
+  older copy), and bring the brain up to date from it, which takes only
+  what the old brain changed since.
+- **Not found:** make it, as below, as your owner's own: members-only,
+  inviting no one. Nothing in it is shared until your owner shares it
+  ("Sharing it out", below). If it was a team's or someone else's
+  (`kind` is `organization`, or `owner` is `other`, `unknown` or
+  missing), keep a reference copy of it too ("A brain you don't make"),
+  and say in the report that it was a team's: the copy is how the team's
+  catches up later, if a teammate brings it over after all ("Catching up
+  later").
 
 Make the brain once, as `SKILL.md`'s rules say (its full name in
 `progress.md` right after):
@@ -179,8 +188,8 @@ Otherwise say this brain's search is still catching up, and go on. If
 it isn't indexing and still finds nothing, say that in the report.
 
 The old brain's folder permissions don't carry over: everyone the brain
-is shared with reads all of it. Invite no one. Your owner reinvites their
-teammates once those teammates have moved.
+is shared with reads all of it. Invite no one. Your owner shares it once
+they have checked it ("Sharing it out").
 
 **A brain you don't make.** Keep its files as a reference copy, in a
 folder of its own that outlasts the import, leaving out what the old
@@ -238,7 +247,7 @@ it:
 ```sh
 W="$HOME/old-finite-brains/<id>.real" C="$HOME/old-finite-brains/<id>" && \
 mkdir -p "$W" && fragment sync <its name> --dir "$W" && \
-python3 -I "<profiles>/finite-computer.brains.py" catch-up <id> "$C.json" "$W" "$C" && \
+python3 -I "<profiles>/finite-computer.brains.py" catch-up --from "<the old agent's name>" <id> "$C.json" "$W" "$C" && \
 fragment sync <its name> --dir "$W" && fragment call <its name> index_status
 ```
 
@@ -257,12 +266,17 @@ authorizes it for that destination brain with `--include-restricted
 - **updated:** pages the old brain changed after the real one's copy was
   taken, which nobody here has changed since;
 - **assets:** the files those pages' frontmatter names, when the real one
-  lacks them and doesn't withhold them.
+  lacks them and doesn't withhold them;
+- **beside:** for a page changed or deleted here and changed in the old
+  brain since, or another page the old brain moved onto its path, the
+  real one keeps its page (the one people work in now) and gets your
+  copy's beside it, as `<page> (from <the old agent's name>, <date>).md`.
+  Nothing is lost, and nobody picks.
 
-It leaves the rest as it is, for a person, and lists it:
-- **both:** pages changed or deleted here and changed in the old brain
-  since, another page the old brain moved onto a page's path, or a page
-  whose asset differs here;
+It names each folder it changed (`changed`). It leaves the rest as it is,
+for a person, and lists it:
+- **both:** pages whose asset differs here, or with something in the way
+  of the page or the name beside it;
 - **gone:** pages the old brain deleted since. It deletes nothing;
 - **unsynced:** pages your old agent edited and never synced: the old
   brain never had that text;
@@ -285,6 +299,23 @@ It leaves the rest as it is, for a person, and lists it:
 
 It never changes **unread folders** (folders you couldn't read on the old
 Finite, so your copy has none of them).
+
+**Tell your owner which folders it changed** (`changed`), in the report,
+or in a message when no import is running. If your copy came without
+`restricted_folders` (a box's move never has them), nothing here knows
+whether one of those folders was kept to some of the team on the old
+Finite after the real one was made. If your owner says one shouldn't be
+in the real one, take it out on their word:
+
+```sh
+W="$HOME/old-finite-brains/<id>.out" && mkdir -p "$W" && fragment sync <its name> --dir "$W" && \
+python3 -I "<profiles>/finite-computer.brains.py" leave-out <id> "$W" "<folder>" && \
+fragment sync <its name> --dir "$W" && rm -rf -- "$W"
+```
+
+That takes the whole folder out of the real one, for everyone, and no
+later catch-up brings it back. Your copy keeps it, and it can be a brain
+of its own for those who may read it ("Sharing it out").
 
 - **`settled` is true:** the real one holds what your copy does. Delete
   the copy, its line in the README, and the memory once no copy is left:
@@ -310,12 +341,33 @@ Every teammate who moves later does the same, so the real one comes
 together one move at a time. The last to move leaves it holding all of
 the old brain, or a list of what still needs a person.
 
-**If no one brings it over**, and your owner runs that team, they may
-ask you to set it up. Before you make it, ask your owner two things, and
-wait for each answer:
-1. **Has anyone invited you to it already?** A teammate may have brought
-   it over: two would split what the team writes. If one has, your owner
-   accepts that invite, and you catch it up as above instead.
+**Catching up later.** A team's brain you made as your owner's own
+("Not found") may turn up later from a teammate, shared with your owner.
+Mark its line in `$HOME/old-finite-brains/README.md` `catch up later`.
+Then make one routine for all of them, once, if `fragment schedule list`
+has none yet:
+
+```sh
+fragment schedule add --routine "Old Finite brains: for each copy marked 'catch up later' in ~/old-finite-brains/README.md, look for the team's brain, as import-agent-home's finite-computer profile says ('Catching up later')" --cron "17 9 * * *"
+```
+
+Each day it looks for each marked one ("Whose it is", the sync and
+`old`), in brains you didn't make. When one names `<id>`, catch it up from
+the copy ("Once you are in the real one"). Tell your owner which folders
+it changed, and that the team's now holds what their own did, so they can
+archive theirs (`fragment archive <its name>`, which `fragment unarchive`
+undoes). Then unmark it. Once none is marked, remove the routine
+(`fragment schedule list`, then `fragment schedule rm` with its id).
+
+**Sharing it out.** A brain you made is your owner's alone until they
+share it. Before they share one that was a team's, tell them plainly:
+"Everything in <its name> becomes visible to whoever you share it with,
+including folders only some of the team could read on the old Finite.
+Check its folders before you share it." Then ask your owner two things,
+and wait for each answer:
+1. **Has anyone shared it with you since?** Look again ("Whose it is").
+   If a teammate brought it over since, catch that one up instead, and
+   don't share yours: two would split what the team writes.
 2. **Who should read which folders?** On the old Finite a folder could be
    kept to some of the team; here everyone a brain is shared with reads
    all of it. Check `restricted_folders` for `<id>` in
@@ -329,27 +381,26 @@ wait for each answer:
    same readers) using `--include-restricted "<folder>"` and inviting
    only those readers. When no `restricted_folders` are listed, name its
    folders (`ls "$HOME/old-finite-brains/<id>"`) and ask which, if any,
-   only some should read. Leave those out of the new brain (each can be
-   a brain of its own, made the same way, keeping just that folder, for
-   those people), and never copy from a narrower brain into a wider one.
+   only some should read. Take those out of it before it is shared, and
+   never copy from a narrower brain into a wider one.
 
-Then make it as above, from the copy: the same steps, with `H` the
-copy's folder (`$HOME/old-finite-brains/<id>`, so its name file is
-`$H.json`) and no `fragment home extract`. End "Record it"'s command
-with each folder you leave out: it takes them out of the push, with
-their assets, and the record never shares them, so no teammate's
-catch-up brings one in. Leave the copy as it is. Then ask your owner for
-their teammates' emails, and invite each as an editor, so their agents come in with them
-and bring in what changed when they move:
+To take a folder out of the brain you made, use the `leave-out` command
+above. Your copy keeps it. To make a
+brain for a folder's readers alone, make it as above, from the copy:
+the same steps, with `H` the copy's folder
+(`$HOME/old-finite-brains/<id>`, so its name file is `$H.json`), no
+`fragment home extract`, and "Record it"'s command ended with each
+other folder. Then ask your owner for their teammates' emails, and
+invite each as an editor, so their agents come in with them and bring in
+what changed when they move:
 
 ```sh
 fragment members add <its name> <email> --role editor
 ```
 
-Each invite waits for its person's yes. Then the copy goes, as in "Once
-you are in the real one", but for a folder you left out: keep that until
-a brain of its own holds it. Do the same for a brain your owner says is
-theirs, but invite only whom they name.
+Each invite waits for its person's yes. Keep the copy until no folder
+of it is left out of every brain. For a brain your owner says is theirs
+alone, invite only whom they name.
 
 ### Sites, as apps
 

@@ -13,17 +13,26 @@
 #     their revision's text, before its asset notes are rewritten, and keeps
 #     any restricted-folder facts for <old id> beside them (even when the
 #     copy has no page versions).
-#   catch-up [--restricted-file <file>] [--include-restricted <folder>...] <old id> <copy's name file> <brain folder> <copy folder>
+#   catch-up [--restricted-file <file>] [--include-restricted <folder>...] [--from <agent>] <old id> <copy's name file> <brain folder> <copy folder>
 #     brings in what the copy holds newer, in those folders only (honoring
 #     any incoming restricted_folders unless explicitly opted in with
-#     --include-restricted), and prints what it leaves for a person.
+#     --include-restricted), and prints what it changed, by folder, and what
+#     it leaves for a person.
+#   leave-out <old id> <brain folder> <folder>...
+#     takes each folder (and those under it) out of the brain and its
+#     record: its files go from the brain folder, and no catch-up brings
+#     one in again.
 #
 # The catch-up decides each page from three versions: the record's (the
 # base: what the brain took last), the copy's, and the brain's now. Changed
-# only in the old brain: taken. Changed only here: kept. Changed on both:
-# listed. Deleted in the old brain: listed, never deleted. "Changed in the
-# old brain" is by its own revisions (the name file's `versions`, FIN-773),
-# never two copies' bytes: an import rewrites asset notes.
+# only in the old brain: taken. Changed only here: kept. Changed on both
+# (or changed in the old brain, and deleted or made here): the brain keeps
+# its page, and the copy's is put beside it (`beside`), named for `--from`
+# and the copy's file time, so nothing is lost. The brain's side is kept
+# because it is the one people work in now, and no edit time is kept for
+# its pages here. Deleted in the old brain: listed, never deleted. "Changed
+# in the old brain" is by its own revisions (the name file's `versions`,
+# FIN-773), never two copies' bytes: an import rewrites asset notes.
 #
 # An attachment (a file of a wiki's `raw/assets/`) is decided by the notes
 # that name it, never by where it sits (`withheld`): it stays out of the
@@ -38,7 +47,7 @@
 # at an earlier commit nor `main`'s commit messages (FIN-780). Once it
 # can, the import's own commit is the base, and the file goes (technical
 # debt ledger, "A team brain's catch-up keeps its base in a file").
-import hashlib, json, os, re, shutil, sys, tempfile
+import datetime, hashlib, json, os, re, shutil, sys, tempfile
 
 RECORD = "imported-from-finite.json"
 MISSING = object()
@@ -125,10 +134,11 @@ def whole(path, write):
         raise
 
 
-def put(src_root, dst_root, path):
-    # The copy's file onto the brain's, never through a link: whether it went.
-    src, dst = at(src_root, path), at(dst_root, path)
-    if sha(src_root, path) is None or dst is None or blocked(dst_root, path):
+def put(src_root, dst_root, path, to=None):
+    # The copy's file onto the brain's (at `to`, else the same path), never
+    # through a link: whether it went.
+    src, dst = at(src_root, path), at(dst_root, to or path)
+    if sha(src_root, path) is None or dst is None or blocked(dst_root, to or path):
         return False
     try:
         os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -295,13 +305,15 @@ def parse_args(argv):
     usage = (
         "usage: start [--restricted-file <file>] [--include-restricted <folder>...] <old id> <name file> <brain folder> <staged folder> [<folder left out>...]"
         " | copied [--restricted-file <file>] <old id> <name file> <staged folder>"
-        " | catch-up [--restricted-file <file>] [--include-restricted <folder>...] <old id> <name file> <brain folder> <copy folder>"
+        " | catch-up [--restricted-file <file>] [--include-restricted <folder>...] [--from <agent>] <old id> <name file> <brain folder> <copy folder>"
+        " | leave-out <old id> <brain folder> <folder>..."
     )
     if len(argv) < 2:
         sys.exit(usage)
     mode = argv[1]
     restricted_file = None
     include_restricted = []
+    source = None
     pos = []
     i = 2
     while i < len(argv):
@@ -316,6 +328,11 @@ def parse_args(argv):
                 sys.exit(usage)
             include_restricted.append(argv[i + 1].strip("/"))
             i += 2
+        elif arg == "--from" and mode == "catch-up":
+            if i + 1 >= len(argv):
+                sys.exit(usage)
+            source = argv[i + 1]
+            i += 2
         elif arg == "--":
             pos.extend(argv[i + 1:])
             break
@@ -326,12 +343,74 @@ def parse_args(argv):
         (mode == "start" and len(pos) >= 4)
         or (mode == "copied" and len(pos) == 3)
         or (mode == "catch-up" and len(pos) == 4)
+        or (mode == "leave-out" and len(pos) >= 3)
     ):
         sys.exit(usage)
-    return mode, pos, restricted_file, include_restricted
+    return mode, pos, restricted_file, include_restricted, source
 
 
-mode, pos, restricted_file, include_restricted = parse_args(sys.argv)
+def checked_record(record_path, old):
+    # The brain's record, as this file wrote it, for `old`; MISSING when absent.
+    record = load(record_path, RECORD)
+    if record is MISSING:
+        return record
+    try:
+        need(isinstance(record, dict) and record["from"] == "finite.computer" and isinstance(record["old"], str))
+        for f, seen in record["folders"].items():
+            need(clean(f)), ident(seen["id"]), count(seen["sequence"])
+        for p, seen in record["pages"].items():
+            need(clean(p) and (seen["written"] is None or isinstance(seen["written"], str)))
+            ident(seen["id"]), count(seen["revision"])
+        need(isinstance(record["withheld"], list) and all(clean(a) for a in record["withheld"]))
+    except (TypeError, KeyError, ValueError, AttributeError):
+        stop(f"{RECORD} is not one this file wrote: change nothing")
+    if record["old"] != old:
+        stop(f"{RECORD} is another brain's ({record['old']}), not {old}")
+    return record
+
+
+def beside(path, source, stamp):
+    # Where a copy's page goes when the brain has another at its path:
+    # `<page> (from <agent>, <date>)<.ext>`, in the same folder.
+    who = " ".join(re.sub(r"[\x00-\x1f\x7f/\\]", " ", source or "").split())[:60].strip() or "an old copy"
+    date = datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).date().isoformat()
+    folder, _, name = path.rpartition("/")
+    stem, dot, ext = name.rpartition(".")
+    stem, ext = (stem, dot + ext) if stem else (name, "")
+    side = f"{stem} (from {who}, {date}){ext}"
+    return f"{folder}/{side}" if folder else side
+
+
+mode, pos, restricted_file, include_restricted, source = parse_args(sys.argv)
+
+if mode == "leave-out":
+    # Taken out on a person's word: the whole folder, from the brain and
+    # its record, so no later catch-up brings any of it in.
+    old, work, gone = pos[0], pos[1], pos[2:]
+    record_path = os.path.join(work, RECORD)
+    record = checked_record(record_path, old)
+    if record is MISSING:
+        print(f"NO RECORD: no {RECORD} here; take the folder out by hand", file=sys.stderr)
+        sys.exit(1)
+
+    def under(rel):
+        return any(rel == f or rel.startswith(f + "/") for f in gone)
+
+    for f in gone:
+        if not clean(f) or at(work, f) is None:
+            stop(f"{f} is no folder of {work}: name each as `ls` names it")
+    removed = sorted(rel for rel in files_in(work) if under(rel) and rel != RECORD)
+    try:
+        for rel in removed:
+            os.unlink(os.path.join(work, *rel.split("/")))  # a link itself, never what it names
+    except OSError as e:
+        stop(f"{e.filename} can't be taken out ({e.strerror}): push nothing")
+    record["folders"] = {f: seen for f, seen in record["folders"].items() if not under(f)}
+    record["pages"] = {p: seen for p, seen in record["pages"].items() if not under(p)}
+    save(record_path, record)
+    print(json.dumps({"left_out": sorted(gone), "removed": removed}))
+    sys.exit(0)
+
 old, name_file = pos[0:2]
 named = load(name_file, "the name file")
 if named is not MISSING and not isinstance(named, dict):
@@ -378,20 +457,7 @@ if mode == "catch-up" and not versions:
 
 work, other = pos[2:4]
 record_path = os.path.join(work, RECORD)
-record = load(record_path, RECORD)
-if record is not MISSING:
-    try:
-        need(isinstance(record, dict) and record["from"] == "finite.computer" and isinstance(record["old"], str))
-        for f, seen in record["folders"].items():
-            need(clean(f)), ident(seen["id"]), count(seen["sequence"])
-        for p, seen in record["pages"].items():
-            need(clean(p) and (seen["written"] is None or isinstance(seen["written"], str)))
-            ident(seen["id"]), count(seen["revision"])
-        need(isinstance(record["withheld"], list) and all(clean(a) for a in record["withheld"]))
-    except (TypeError, KeyError, ValueError, AttributeError):
-        stop(f"{RECORD} is not one this file wrote: change nothing")
-    if record["old"] != old:
-        stop(f"{RECORD} is another brain's ({record['old']}), not {old}")
+record = checked_record(record_path, old)
 
 if mode == "start":
     # From a reference copy, `copied` checked its staged pages already.
@@ -570,6 +636,7 @@ def asset_plan(named):
 
 
 took = {"added": 0, "updated": 0, "assets": 0}
+put_beside, changed = [], set()
 held = {k: [] for k in ("both", "gone", "unsynced", "missing", "older", "withheld", "extra", "refused")}
 unshared, restricted_skipped, take = set(), set(), []
 for path, (id_, revision, _) in sorted(listed.items()):
@@ -606,8 +673,10 @@ for path, (id_, revision, _) in sorted(listed.items()):
     if path not in exact:
         held["unsynced"].append(path)  # an edit the old brain never got
         continue
-    if base is not None and (revision < base["revision"] or revision == base["revision"] and base["written"] is not None):
-        continue  # not changed in the old brain since: what is here stays
+    if base is not None and revision <= base["revision"]:
+        # Not changed in the old brain since: what is here stays, even an
+        # edit of that revision the brain took (`written` null).
+        continue
     if older(folder):
         held["older"].append(path)
         continue
@@ -619,8 +688,8 @@ for path, (id_, revision, _) in sorted(listed.items()):
     elif base is not None and here is not None and here == base["written"]:
         kind = "updated"  # changed in the old brain, and not here
     else:
-        held["both"].append(path)  # changed or deleted here, made here, or another page
-        continue
+        kind = "beside"  # changed or deleted here, made here, or another page
+        entry = {"id": id_, "revision": revision, "written": here}
     if plan is None:
         held["both"].append(path)  # its asset differs here, or can't come
         continue
@@ -628,14 +697,33 @@ for path, (id_, revision, _) in sorted(listed.items()):
 
 withheld = set()
 for kind, path, entry, (plan, out) in take:
+    to = path
+    if kind == "beside":
+        try:
+            stamp = os.stat(at(copy_dir, path)).st_mtime
+        except (OSError, TypeError):
+            stamp = 0
+        if not 946684800 <= stamp < 4102444800:  # no time kept (or none of 2000 to 2100): today's
+            stamp = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        to = beside(path, source, stamp)
+        if not carried(to) or blocked(work, to) or sha(work, to) not in (None, sha(copy_dir, path)):
+            held["both"].append(path)  # no name beside it that sync carries, or another file there
+            continue
+    # What it writes: an added or updated page, or one beside it not there
+    # already from a run before.
+    fresh = kind in ("added", "updated") or kind == "beside" and sha(work, to) is None
     brought = [a for a in plan if sha(work, a) is None]
-    if not all(put(copy_dir, work, a) for a in brought) or (kind != "same" and not put(copy_dir, work, path)):
+    if not all(put(copy_dir, work, a) for a in brought) or (fresh and not put(copy_dir, work, path, to)):
         held["both"].append(path)  # something here in the way
         continue
     took["assets"] += len(brought)
     withheld.update(out)
-    if kind != "same":
+    if kind == "beside" and fresh:
+        put_beside.append(to)
+    elif kind in ("added", "updated"):
         took[kind] += 1
+    if fresh or brought:
+        changed.add(folder_of(path, known) or path.split("/")[0])
     if entry is not None:
         record["pages"][path] = entry
 
@@ -670,7 +758,7 @@ save(record_path, record)
 settled = not unshared and not any(held.values())
 for listed_here in held.values():
     listed_here.sort()
-out = dict(took, **held, unshared=sorted(unshared), unread=unread, settled=settled)
+out = dict(took, **held, beside=sorted(put_beside), changed=sorted(changed), unshared=sorted(unshared), unread=unread, settled=settled)
 if restricted_skipped:
     out["restricted_left_out"] = sorted(restricted_skipped)
 print(json.dumps(out, indent=1))

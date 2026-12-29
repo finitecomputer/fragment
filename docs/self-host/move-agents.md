@@ -162,12 +162,17 @@ Tell each person:
   key. They connect those again.
 - Files the scan held back aren't in it. `scan-list.md` beside its files
   lists them.
-- Their agent's Brains come with it, shared with no one. A team's Brain
-  comes as a copy their agent keeps for them, and catches the team's up
-  from once someone shares that with them.
+- Their agent's Brains come with it as their own, shared with no one,
+  and they share them out. If a teammate who moved first has shared a
+  team's Brain with them, their agent brings its copy into that one
+  instead, keeps both sides of any page changed on both, and tells them
+  which folders it changed.
 - Whoever they share a Brain with sees all of its folders, including
   ones only some of the team could read on the old service. They check
-  its folders before they share it.
+  its folders before they share it. The box can't tell whether a folder
+  was narrowed on the old service since a team's Brain came over: if
+  one their agent changed shouldn't be there, they tell their agent,
+  and it takes that folder out.
 - **Not now** asks them again the next day. **Never** stops asking, and
   they can change their mind on the move page, `https://chat.example.net/move`.
 

@@ -10,6 +10,11 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+/// When a move staged each page (2026-03-03 12:00 UTC): a page put beside
+/// another is named for it.
+const STAGED_AT: u64 = 1_772_539_200;
 
 /// The helper, from this package's folder, where cargo runs its tests.
 const HELPER: &str = "../../templates/skills/skills/productivity/import-agent-home/profiles/finite-computer.brains.py";
@@ -112,6 +117,8 @@ impl Dir {
     fn stage(&self, at: &str, old: &Old, edited: &[(&str, &str)]) {
         for (path, _, _, text) in &old.pages {
             self.put(&format!("{at}/{path}"), edited.iter().find(|(p, _)| p == path).map_or(text, |(_, t)| t));
+            let staged = std::fs::File::options().write(true).open(self.0.join(format!("{at}/{path}"))).unwrap();
+            staged.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(STAGED_AT)).unwrap();
         }
         let folders: Vec<Value> = old.folders.iter().map(|(path, id, read)| json!({"path": path, "brain": null, "id": id, "read": read})).collect();
         let pages: Vec<Value> = old.pages.iter().map(|(path, id, rev, text)| json!({"path": path, "brain": null, "object": id, "revision": rev, "sha256": hex(text)})).collect();
@@ -161,7 +168,7 @@ impl Dir {
 
 /// A catch-up's answer: nothing taken and nothing listed, but `said`.
 fn answer(said: Value) -> Value {
-    let mut all = json!({"added": 0, "updated": 0, "assets": 0, "both": [], "gone": [], "unsynced": [], "missing": [], "older": [], "withheld": [], "extra": [], "refused": [], "unshared": [], "unread": [], "settled": false});
+    let mut all = json!({"added": 0, "updated": 0, "assets": 0, "both": [], "beside": [], "changed": [], "gone": [], "unsynced": [], "missing": [], "older": [], "withheld": [], "extra": [], "refused": [], "unshared": [], "unread": [], "settled": false});
     for (k, v) in said.as_object().unwrap() {
         assert!(all.get(k).is_some(), "{k}");
         all[k] = v.clone();
@@ -170,7 +177,8 @@ fn answer(said: Value) -> Value {
 }
 
 /// Goal (FIN-774): each teammate's catch-up takes what changed only in the
-/// old brain, keeps what changed only here, lists what changed on both or
+/// old brain, keeps what changed only here, puts the copy's page beside
+/// one changed on both, lists what was deleted there or
 /// was deleted there, and the last to move leaves the brain whole. Two
 /// copies at different sequences: the older takes nothing a newer one
 /// took, but may catch up a folder only it could read. Replay: the same
@@ -199,13 +207,20 @@ fn a_team_brain_comes_together_one_move_at_a_time() {
     d.copy("t30", &at30, &[]);
     d.put("t30/Notes/c.md", rewritten);
     d.put("t30/Notes/raw/assets/c.png", "c-png");
-    let listed = json!({"both": ["Notes/b.md"], "gone": ["Notes/g.md"], "unshared": ["Leadership"], "unread": ["Board"]});
+    let listed = json!({"gone": ["Notes/g.md"], "unshared": ["Leadership"], "unread": ["Board"]});
     let mut first = listed.clone();
-    first.as_object_mut().unwrap().extend([("updated".into(), json!(1)), ("added".into(), json!(1)), ("assets".into(), json!(1))]);
+    first.as_object_mut().unwrap().extend([
+        ("updated".into(), json!(1)),
+        ("added".into(), json!(1)),
+        ("assets".into(), json!(1)),
+        ("beside".into(), json!(["Notes/b (from an old copy, 2026-03-03).md"])),
+        ("changed".into(), json!(["Notes"])),
+    ]);
     assert_eq!(d.catch_up("t30"), answer(first));
     let brain = d.files("brain");
     assert_eq!(brain["Notes/a.md"], "a2", "changed only there: taken");
-    assert_eq!(brain["Notes/b.md"], "b1, edited here", "changed on both: kept, and listed");
+    assert_eq!(brain["Notes/b.md"], "b1, edited here", "changed on both: kept");
+    assert_eq!(brain["Notes/b (from an old copy, 2026-03-03).md"], "b2", "and the copy's beside it");
     assert_eq!((brain["Notes/c.md"].as_str(), brain["Notes/raw/assets/c.png"].as_str()), (rewritten, "c-png"), "new there: added, with its asset");
     assert_eq!(brain["Notes/g.md"], "g1", "deleted there: listed, never deleted");
     assert_eq!(brain["Board/m.md"], "m1", "a folder this copy couldn't read: untouched");
@@ -222,7 +237,7 @@ fn a_team_brain_comes_together_one_move_at_a_time() {
         pages: vec![("Notes/a.md", "a", 1, "a1"), ("Notes/b.md", "b", 1, "b1"), ("Notes/g.md", "g", 1, "g1"), ("Notes/o.md", "o", 1, "o1"), ("Board/m.md", "m", 2, "m2")],
     };
     d.copy("t20", &at20, &[]);
-    assert_eq!(d.catch_up("t20"), answer(json!({"updated": 1, "older": ["Notes/o.md"], "unread": ["Leadership"]})));
+    assert_eq!(d.catch_up("t20"), answer(json!({"updated": 1, "changed": ["Board"], "older": ["Notes/o.md"], "unread": ["Leadership"]})));
     assert_eq!((d.read("brain/Board/m.md").as_deref(), d.read("brain/Notes/a.md").as_deref()), (Some("m2"), Some("a2")));
     assert!(d.read("brain/Notes/o.md").is_none());
 
@@ -312,7 +327,7 @@ fn what_the_brain_doesnt_share_never_comes_in() {
     let before = d.files("brain");
     assert_eq!(
         d.catch_up("t20"),
-        answer(json!({"updated": 1, "added": 1, "withheld": ["Team/raw/assets/v.png"], "unshared": ["Board", "Finance", "Notes/Private"], "unread": ["Team"]}))
+        answer(json!({"updated": 1, "added": 1, "changed": ["Notes", "Team/Public"], "withheld": ["Team/raw/assets/v.png"], "unshared": ["Board", "Finance", "Notes/Private"], "unread": ["Team"]}))
     );
     let after = d.files("brain");
     let changed: Vec<_> = after.keys().filter(|p| before.get(*p) != after.get(*p)).collect();
@@ -368,10 +383,19 @@ fn versions_decide_never_bytes() {
     };
     // this teammate's old agent edited a, and never synced it
     d.copy("t20", &at20, &[("Notes/a.md", "a, never synced")]);
-    // v: the brain took the founder's edit, never revision 1's text, which only this copy holds
-    assert_eq!(d.catch_up("t20"), answer(json!({"both": ["Notes/e.md", "Notes/p.md", "Notes/u.md", "Notes/v.md", "Notes/w.md"], "unsynced": ["Notes/a.md"]})));
+    // u, w and e changed there since, and were edited or deleted here;
+    // another page took p's path there: each kept, the copy's beside it.
+    // v: the brain took the founder's edit of revision 1, which this copy
+    // holds unedited: nothing newer, so nothing beside it
+    let side = |x: &str| format!("Notes/{x} (from an old copy, 2026-03-03).md");
+    assert_eq!(
+        d.catch_up("t20"),
+        answer(json!({"beside": (["e", "p", "u", "w"].map(side)), "changed": ["Notes"], "unsynced": ["Notes/a.md"]}))
+    );
     let brain = d.files("brain");
     assert_eq!((brain["Notes/a.md"].as_str(), brain["Notes/u.md"].as_str(), brain["Notes/p.md"].as_str()), ("a1", "u, never synced", "p1"));
+    assert_eq!((brain[&side("u")].as_str(), brain[&side("e")].as_str(), brain[&side("p")].as_str()), ("u2", "e2", "q1"));
+    assert!(!brain.contains_key(&side("v")));
     assert!(["w", "d", "e"].iter().all(|x| !brain.contains_key(&format!("Notes/{x}.md"))), "deleted here: never back");
     assert_eq!(d.record()["pages"]["Notes/h.md"], json!({"id": [null, "h"], "revision": 1, "written": hex("h1")}), "healed");
     assert_eq!(d.record()["pages"]["Notes/r.md"], json!({"id": [null, "r"], "revision": 3, "written": null}), "never healed to an older revision");
@@ -428,7 +452,7 @@ fn paths_and_assets_stay_in_the_brain() {
     assert_eq!(
         d.catch_up("t20"),
         answer(json!({
-            "added": 2, "updated": 1, "assets": 1,
+            "added": 2, "updated": 1, "assets": 1, "changed": ["Notes"],
             "both": ["Notes/diff.md", "Notes/dir.md", "Notes/file/x.md", "Notes/link.md", "Notes/scan.md"],
             "refused": ["Notes/../../escape.md", long, "Notes/sym.md", "Notes/x.conflict-1.md"],
             "extra": ["Notes/raw/assets/diff.png", "Notes/raw/assets/link.png", "Notes/raw/assets/scan.conflict-1.png"],
@@ -460,11 +484,11 @@ fn a_write_that_fails_leaves_the_page_as_it_was() {
     let big = "b".repeat(8192);
     d.copy("t20", &Old { sequence: 20, folders: vec![("Notes", "n", true)], pages: vec![("Notes/big.md", "big", 2, &big), (long.as_str(), "long", 2, "l2")] }, &[]);
     let args = ["catch-up", OLD, "t20.json", "brain", "t20"];
-    assert_eq!(d.run_capped("4", &args).unwrap(), answer(json!({"updated": 1, "both": ["Notes/big.md"]})));
+    assert_eq!(d.run_capped("4", &args).unwrap(), answer(json!({"updated": 1, "changed": ["Notes"], "both": ["Notes/big.md"]})));
     let brain = d.files("brain");
     assert!(!brain.keys().any(|p| p.contains("fragment-partial")), "nothing partial left beside it: {brain:?}");
     assert_eq!((brain["Notes/big.md"].as_str(), brain[&long].as_str()), ("small", "l2"));
-    assert_eq!(d.run(&args).unwrap(), answer(json!({"updated": 1, "settled": true})));
+    assert_eq!(d.run(&args).unwrap(), answer(json!({"updated": 1, "changed": ["Notes"], "settled": true})));
     assert_eq!(d.read("brain/Notes/big.md"), Some(big));
     assert_eq!(d.read("brain/Notes/.big.md.partial").as_deref(), Some("someone else's, never synced"), "another file is never touched");
 }
@@ -618,6 +642,7 @@ fn a_withheld_attachment_stays_out() {
     });
     let mut first = listed.clone();
     first["added"] = json!(2);
+    first["changed"] = json!(["Notes"]);
     assert_eq!(d.catch_up("t20"), answer(first), "the notes come, their attachments don't");
     let brain = d.files("brain");
     assert!(brain.contains_key("Notes/new.md") && brain.contains_key("Notes/c.md") && !brain.keys().any(|p| p.contains("raw/assets")), "{brain:?}");
@@ -924,4 +949,83 @@ fn restricted_folders_survive_versionless_copy_and_block_newly_restricted_catch_
     assert_eq!(authorized["updated"], json!(1), "authorized catch-up updates Leadership/m.md: {authorized}");
     assert!(authorized.get("restricted_left_out").is_none());
     assert_eq!(c.read("brain/Leadership/m.md").as_deref(), Some(private_rev));
+}
+
+/// Goal (Paul, 2026-12-28: "newer file wins, the clashing older copy kept
+/// beside it"): a page changed on both sides loses nothing. The team's
+/// Brain keeps its page, the one people work in now (no edit time is kept
+/// for it here), and the copy's goes beside it, named for the agent it
+/// came with and when it was staged. Replay: nothing more is put beside.
+/// Invalid: another file at that name stays, and the page is listed.
+#[test]
+fn a_page_changed_on_both_sides_keeps_both() {
+    let d = Dir::new("beside");
+    let at10 = Old { sequence: 10, folders: vec![("Notes", "n", true)], pages: vec![("Notes/a.md", "a", 1, "a1"), ("Notes/b.md", "b", 1, "b1")] };
+    d.found(&at10, &[], &[]);
+    d.put("brain/Notes/a.md", "a1, edited by the team");
+    d.put("brain/Notes/b.md", "b1, edited by the team");
+    let at20 = Old { sequence: 20, folders: vec![("Notes", "n", true)], pages: vec![("Notes/a.md", "a", 2, "a2"), ("Notes/b.md", "b", 2, "b2")] };
+    d.copy("t20", &at20, &[]);
+    // the name an agent goes by may hold a slash: never a folder of its own
+    let side = "Notes/a (from Kite Ops, 2026-03-03).md";
+    d.put("brain/Notes/b (from Kite Ops, 2026-03-03).md", "someone else's");
+    let args = ["catch-up", "--from", "Kite/ Ops", OLD, "t20.json", "brain", "t20"];
+    let first = d.run(&args).unwrap();
+    assert_eq!(first, answer(json!({"beside": [side], "changed": ["Notes"], "both": ["Notes/b.md"]})), "{first}");
+    let brain = d.files("brain");
+    assert_eq!((brain["Notes/a.md"].as_str(), brain[side].as_str()), ("a1, edited by the team", "a2"));
+    assert_eq!(brain["Notes/b (from Kite Ops, 2026-03-03).md"], "someone else's", "never written over");
+    assert_eq!(d.record()["pages"]["Notes/a.md"], json!({"id": [null, "a"], "revision": 2, "written": hex("a1, edited by the team")}));
+    assert_eq!(d.run(&args).unwrap(), answer(json!({"both": ["Notes/b.md"]})), "replay: nothing more beside it");
+    assert_eq!(d.files("brain"), brain, "replay: nothing moves");
+    // without --from: named for no one in particular
+    d.put("brain/Notes/a.md", "a1, edited again");
+    let at30 = Old { sequence: 30, folders: vec![("Notes", "n", true)], pages: vec![("Notes/a.md", "a", 3, "a3"), ("Notes/b.md", "b", 2, "b2")] };
+    d.copy("t30", &at30, &[]);
+    d.rm("brain/Notes/b (from Kite Ops, 2026-03-03).md");
+    let third = d.catch_up("t30");
+    assert_eq!(third["beside"], json!(["Notes/a (from an old copy, 2026-03-03).md", "Notes/b (from an old copy, 2026-03-03).md"]), "{third}");
+    assert_eq!(d.read("brain/Notes/a (from an old copy, 2026-03-03).md").as_deref(), Some("a3"));
+}
+
+/// Goal: the box path carries no restriction facts (Paul, 2026-12-28: no
+/// brains.json), so a folder narrowed on the old service after the team's
+/// Brain came over isn't known here: a later copy's newer pages in it come
+/// in. The catch-up names each folder it changed, for the person, and on
+/// their word `leave-out` takes one back out, files and record, so no later
+/// catch-up brings it in again. Invalid: a folder that isn't the brain's, or
+/// a brain with no record, changes nothing.
+#[test]
+fn a_folder_can_be_taken_back_out() {
+    let d = Dir::new("leave-out");
+    let at10 = Old {
+        sequence: 10,
+        folders: vec![("General", "g", true), ("Leadership", "l", true)],
+        pages: vec![("General/a.md", "a", 1, "a1"), ("Leadership/m.md", "m", 1, "team-wide then")],
+    };
+    d.found(&at10, &[], &[]);
+    let at20 = Old {
+        sequence: 20,
+        folders: vec![("General", "g", true), ("Leadership", "l", true)],
+        pages: vec![("General/a.md", "a", 2, "a2"), ("Leadership/m.md", "m", 2, "only some may read this now")],
+    };
+    d.copy("t20", &at20, &[]);
+    let caught = d.catch_up("t20");
+    assert_eq!(caught, answer(json!({"updated": 2, "changed": ["General", "Leadership"], "settled": true})), "{caught}");
+
+    assert!(d.run(&["leave-out", OLD, "brain", "Nope/../x"]).unwrap_err().starts_with("STOP:"));
+    let none = Dir::new("leave-out-no-record");
+    none.put("brain/Leadership/m.md", "m");
+    assert!(none.run(&["leave-out", OLD, "brain", "Leadership"]).unwrap_err().starts_with("NO RECORD:"));
+    assert_eq!(none.read("brain/Leadership/m.md").as_deref(), Some("m"), "nothing taken out by hand's work");
+
+    let out = d.run(&["leave-out", OLD, "brain", "Leadership"]).unwrap();
+    assert_eq!(out, json!({"left_out": ["Leadership"], "removed": ["Leadership/m.md"]}));
+    assert!(d.read("brain/Leadership/m.md").is_none());
+    assert_eq!(d.read("brain/General/a.md").as_deref(), Some("a2"), "the rest stays");
+    let record = d.record();
+    assert!(record["folders"].get("Leadership").is_none() && record["pages"].get("Leadership/m.md").is_none(), "{record}");
+    let again = d.catch_up("t20");
+    assert_eq!(again, answer(json!({"unshared": ["Leadership"]})), "never brought in again: {again}");
+    assert!(d.read("brain/Leadership/m.md").is_none());
 }
