@@ -123,7 +123,7 @@ impl HmacDecl {
                 "inbox.hmac.signed is <text>{{body}}, or with fresh <text>{{{time}}}<text>{{body}}, its text after the time starting with no digit, so what is signed has one reading (not {signed:?})"
             ));
         }
-        Ok(HmacDecl { secret: secret.into(), header: header.into(), prefix: prefix.into(), signed: signed.into(), fresh })
+        Ok(HmacDecl { secret, header, prefix, signed, fresh })
     }
 
     /// As `fragment.json` declares it (`declared` reads it back the same).
