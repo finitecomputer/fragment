@@ -1,0 +1,7037 @@
+{
+  "case access keys ignored": {
+    "channels": {},
+    "files": null,
+    "ignored": [
+      "visibility",
+      "editors",
+      "viewers"
+    ],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case array": {
+    "refused": "fragment.json must be an object"
+  },
+  "case channel array": {
+    "refused": "channels.c must be an object"
+  },
+  "case channel defaults": {
+    "channels": {
+      "c": {
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case channel from agent": {
+    "channels": {
+      "c": {
+        "from": "agent",
+        "post": "viewer",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case channel from null": {
+    "refused": "channels.c.from must be a string"
+  },
+  "case channel from number": {
+    "refused": "channels.c.from must be a string"
+  },
+  "case channel from person": {
+    "channels": {
+      "c": {
+        "from": "person",
+        "post": "viewer",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case channel from unknown": {
+    "refused": "channels.c.from is person or agent, not \"bot\""
+  },
+  "case channel from without post": {
+    "refused": "channels.c.from is about who may post: give it a post role"
+  },
+  "case channel listed": {
+    "channels": {
+      "c": {
+        "listed": {
+          "fields": [
+            "text",
+            "by"
+          ],
+          "kinds": [
+            "ask",
+            "done"
+          ]
+        },
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case channel listed array": {
+    "refused": "channels.c.listed must be an object: {\"kinds\": [...], \"fields\": [...]}"
+  },
+  "case channel listed empty": {
+    "refused": "channels.c.listed.kinds names the kinds of record its members' lists show: at least one"
+  },
+  "case channel listed field kind": {
+    "refused": "channels.c.listed.fields has \"kind\", which is no field (^[A-Za-z][A-Za-z0-9_]{0,31}$, not kind)"
+  },
+  "case channel listed fields null": {
+    "refused": "channels.c.listed.fields must be an array of names"
+  },
+  "case channel listed kind invalid": {
+    "refused": "channels.c.listed.kinds has \"a b\", which is no kind (^[A-Za-z0-9._-]{1,64}$)"
+  },
+  "case channel listed kinds number": {
+    "refused": "channels.c.listed.kinds must be an array of names"
+  },
+  "case channel listed kinds only": {
+    "channels": {
+      "c": {
+        "listed": {
+          "kinds": [
+            "ask"
+          ]
+        },
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case channel listed kinds string": {
+    "refused": "channels.c.listed.kinds must be an array of names"
+  },
+  "case channel listed kinds twice": {
+    "refused": "channels.c.listed.kinds names \"ask\" twice"
+  },
+  "case channel listed no kinds": {
+    "refused": "channels.c.listed.kinds names the kinds of record its members' lists show: at least one"
+  },
+  "case channel listed null": {
+    "refused": "channels.c.listed must be an object: {\"kinds\": [...], \"fields\": [...]}"
+  },
+  "case channel listed too many kinds": {
+    "refused": "channels.c.listed.kinds names 17: at most 8"
+  },
+  "case channel listed unknown key": {
+    "refused": "channels.c.listed has an unknown key \"order\" (kinds, fields)"
+  },
+  "case channel name capitalised": {
+    "refused": "channel name \"Chat\" must match ^[a-z][a-z0-9_-]{0,63}$ and not be events or ops"
+  },
+  "case channel name events": {
+    "refused": "channel name \"events\" must match ^[a-z][a-z0-9_-]{0,63}$ and not be events or ops"
+  },
+  "case channel name inbox": {
+    "refused": "channel name \"inbox\" must match ^[a-z][a-z0-9_-]{0,63}$ and not be events or ops"
+  },
+  "case channel name ops": {
+    "refused": "channel name \"ops\" must match ^[a-z][a-z0-9_-]{0,63}$ and not be events or ops"
+  },
+  "case channel name with a dash": {
+    "channels": {
+      "a-b": {
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case channel newest": {
+    "channels": {
+      "c": {
+        "newest": [
+          "status"
+        ],
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case channel newest empty": {
+    "refused": "channels.c.newest names the kinds of record it keeps each poster's newest of: at least one"
+  },
+  "case channel newest null": {
+    "refused": "channels.c.newest must be an array of names"
+  },
+  "case channel newest twice": {
+    "refused": "channels.c.newest names \"a\" twice"
+  },
+  "case channel null": {
+    "refused": "channels.c must be an object"
+  },
+  "case channel post equal read": {
+    "channels": {
+      "c": {
+        "post": "editor",
+        "read": "editor"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case channel post looser than read": {
+    "refused": "channels.c.post (viewer) is looser than its read (editor): whoever may post to a channel may read it"
+  },
+  "case channel post null": {
+    "refused": "channels.c.post must be public, viewer, editor, or owner"
+  },
+  "case channel post number": {
+    "refused": "channels.c.post must be public, viewer, editor, or owner"
+  },
+  "case channel read null": {
+    "refused": "channels.c.read must be public, viewer, editor, or owner"
+  },
+  "case channel read public post viewer": {
+    "channels": {
+      "c": {
+        "post": "viewer",
+        "read": "public"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case channel read unknown": {
+    "refused": "channels.c.read must be public, viewer, editor, or owner"
+  },
+  "case channel signedIn false": {
+    "channels": {
+      "c": {
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case channel signedIn null": {
+    "refused": "channels.c.signedIn must be true or false"
+  },
+  "case channel signedIn string": {
+    "refused": "channels.c.signedIn must be true or false"
+  },
+  "case channel signedIn with post": {
+    "channels": {
+      "c": {
+        "post": "public",
+        "read": "public",
+        "signedIn": true
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case channel signedIn without post": {
+    "refused": "channels.c.signedIn is about who may post: give it a post role"
+  },
+  "case channel unknown key": {
+    "refused": "channels.c has an unknown key \"write\" (read, post, signedIn, from, listed, newest)"
+  },
+  "case channels array": {
+    "refused": "channels must be an object"
+  },
+  "case channels null": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case description": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "description": "Lists the todos,\nnewest first.\tTabbed.",
+        "kind": "query",
+        "role": "viewer"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case description at its limit": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "description": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "kind": "query",
+        "role": "viewer"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case description blank": {
+    "refused": "operations.a.description is empty: say what the operation does, or leave it out"
+  },
+  "case description control character": {
+    "refused": "operations.a.description is plain text: it holds the control character '\\u{7}'"
+  },
+  "case description empty": {
+    "refused": "operations.a.description is empty: say what the operation does, or leave it out"
+  },
+  "case description null": {
+    "refused": "operations.a.description must be a string"
+  },
+  "case description number": {
+    "refused": "operations.a.description must be a string"
+  },
+  "case description past its limit": {
+    "refused": "operations.a.description is 1025 characters, over 1024"
+  },
+  "case duplicate key inside an operation, last wins": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "kind": "query",
+        "role": "viewer"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case duplicate operation, last wins": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "kind": "query",
+        "role": "viewer"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case duplicate top-level key, last wins": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": "brain",
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case empty object": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case ephemeral false": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "kind": "query",
+        "role": "viewer"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case ephemeral job": {
+    "refused": "operations.a.ephemeral is for a mutation: it keeps no ledger row"
+  },
+  "case ephemeral mutation": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "ephemeral": true,
+        "kind": "mutation",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case ephemeral null": {
+    "refused": "operations.a.ephemeral must be true or false"
+  },
+  "case ephemeral number": {
+    "refused": "operations.a.ephemeral must be true or false"
+  },
+  "case ephemeral query": {
+    "refused": "operations.a.ephemeral is for a mutation: it keeps no ledger row"
+  },
+  "case ephemeral string": {
+    "refused": "operations.a.ephemeral must be true or false"
+  },
+  "case files all": {
+    "channels": {},
+    "files": {
+      "graph": true,
+      "home": "README.md",
+      "page": true,
+      "status": "list"
+    },
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case files array": {
+    "refused": "files must be an object: {\"page\": true, \"home\": …, \"status\": …, \"graph\": true}"
+  },
+  "case files empty": {
+    "channels": {},
+    "files": {
+      "page": false
+    },
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case files graph null": {
+    "refused": "files.graph must be true or false"
+  },
+  "case files home absolute": {
+    "refused": "files.home must be a content path: not fragment.json, app.mjs, applib/ or site/"
+  },
+  "case files home machinery": {
+    "refused": "files.home must be a content path: not fragment.json, app.mjs, applib/ or site/"
+  },
+  "case files home null": {
+    "refused": "files.home must be a content path: not fragment.json, app.mjs, applib/ or site/"
+  },
+  "case files home number": {
+    "refused": "files.home must be a content path: not fragment.json, app.mjs, applib/ or site/"
+  },
+  "case files home site": {
+    "refused": "files.home must be a content path: not fragment.json, app.mjs, applib/ or site/"
+  },
+  "case files null": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case files page": {
+    "channels": {},
+    "files": {
+      "page": true
+    },
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case files page false": {
+    "channels": {},
+    "files": {
+      "page": false
+    },
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case files page null": {
+    "refused": "files.page must be true or false"
+  },
+  "case files page string": {
+    "refused": "files.page must be true or false"
+  },
+  "case files status a mutation": {
+    "refused": "files.status: add is not a query; the view asks it on every visit, so it must change nothing"
+  },
+  "case files status null": {
+    "refused": "files.status must name a query"
+  },
+  "case files status number": {
+    "refused": "files.status must name a query"
+  },
+  "case files status undeclared": {
+    "refused": "files.status names no declared operation: \"nope\""
+  },
+  "case files string": {
+    "refused": "files must be an object: {\"page\": true, \"home\": …, \"status\": …, \"graph\": true}"
+  },
+  "case files unknown key": {
+    "refused": "files has an unknown key \"view\" (page, home, status, graph)"
+  },
+  "case immutable assets": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [
+      "assets/**",
+      "fonts/inter.woff2"
+    ],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case immutable dotdot": {
+    "refused": "immutable paths are under site/, each naming its first folder or file (\"assets/**\"), not \"assets/../x\""
+  },
+  "case immutable empty": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case immutable everything": {
+    "refused": "immutable paths are under site/, each naming its first folder or file (\"assets/**\"), not \"**\""
+  },
+  "case immutable glob first": {
+    "refused": "immutable paths are under site/, each naming its first folder or file (\"assets/**\"), not \"*.js\""
+  },
+  "case immutable null": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case immutable number": {
+    "refused": "immutable lists paths under site/, as strings"
+  },
+  "case immutable string": {
+    "refused": "immutable must be an array of paths under site/ (\"assets/**\")"
+  },
+  "case immutable too many": {
+    "refused": "immutable names at most 16 paths"
+  },
+  "case immutable under site": {
+    "refused": "immutable paths are under site/, each naming its first folder or file (\"assets/**\"), not \"site/assets/**\""
+  },
+  "case inbox answer a mutation": {
+    "refused": "inbox.answer: add is not a query an editor may ask; the inbox asks it as the fragment, an editor"
+  },
+  "case inbox answer an owners query": {
+    "refused": "inbox.answer: q is not a query an editor may ask; the inbox asks it as the fragment, an editor"
+  },
+  "case inbox answer null": {
+    "refused": "inbox.answer names a query of its own"
+  },
+  "case inbox answer number": {
+    "refused": "inbox.answer names a query of its own"
+  },
+  "case inbox answer undeclared": {
+    "refused": "inbox.answer names no declared operation: \"nope\""
+  },
+  "case inbox array": {
+    "refused": "inbox must be an object: {header, secret} or {hmac}, and answer?"
+  },
+  "case inbox empty": {
+    "refused": "inbox.header is a lower-case header name, not the platform's or a browser's (\"\")"
+  },
+  "case inbox header": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": "x-telegram-bot-api-secret-token TELEGRAM_SECRET",
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case inbox header and answer": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": "{\"answer\":\"list\",\"header\":\"x-token\",\"secret\":\"S\"}",
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case inbox header capitalised": {
+    "refused": "inbox.header is a lower-case header name, not the platform's or a browser's (\"X-Token\")"
+  },
+  "case inbox header missing": {
+    "refused": "inbox.header is a lower-case header name, not the platform's or a browser's (\"\")"
+  },
+  "case inbox header null": {
+    "refused": "inbox.header is a lower-case header name, not the platform's or a browser's (\"\")"
+  },
+  "case inbox header reserved": {
+    "refused": "inbox.header is a lower-case header name, not the platform's or a browser's (\"cookie\")"
+  },
+  "case inbox header the platforms": {
+    "refused": "inbox.header is a lower-case header name, not the platform's or a browser's (\"x-fragment-caller\")"
+  },
+  "case inbox hmac": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": "{\"answer\":\"list\",\"hmac\":{\"fresh\":\"x-slack-request-timestamp\",\"header\":\"x-slack-signature\",\"prefix\":\"v0=\",\"secret\":\"SLACK_SIGNING_SECRET\",\"signed\":\"v0:{x-slack-request-timestamp}:{body}\",\"within_s\":300}}",
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case inbox hmac and header": {
+    "refused": "inbox is {header, secret} or {hmac}, not both"
+  },
+  "case inbox hmac array": {
+    "refused": "inbox.hmac must be an object: {secret, header, prefix?, signed, fresh?, within_s?}"
+  },
+  "case inbox hmac fresh without within": {
+    "refused": "inbox.hmac.fresh and within_s come together: the header holding its time, and how far from now it may be"
+  },
+  "case inbox hmac no signed": {
+    "refused": "inbox.hmac needs signed: what is signed, naming {body}"
+  },
+  "case inbox hmac null": {
+    "refused": "inbox.hmac must be an object: {secret, header, prefix?, signed, fresh?, within_s?}"
+  },
+  "case inbox hmac plain": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": "{\"hmac\":{\"header\":\"x-hub-signature-256\",\"prefix\":\"sha256=\",\"secret\":\"GITHUB_WEBHOOK_SECRET\",\"signed\":\"{body}\"}}",
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case inbox hmac prefix null": {
+    "refused": "inbox.hmac.prefix must be a string"
+  },
+  "case inbox hmac prefix with a space": {
+    "refused": "inbox.hmac.prefix is at most 32 printable characters, no spaces (\"a b\")"
+  },
+  "case inbox hmac signed null": {
+    "refused": "inbox.hmac.signed must be a string"
+  },
+  "case inbox hmac two readings": {
+    "refused": "inbox.hmac.signed is <text>{body}, or with fresh <text>{x-time}<text>{body}, its text after the time starting with no digit, so what is signed has one reading (not \"{x-time}{body}\")"
+  },
+  "case inbox hmac unknown key": {
+    "refused": "inbox.hmac.algo means nothing: inbox.hmac is {secret, header, prefix?, signed, fresh?, within_s?}"
+  },
+  "case inbox hmac within alone null": {
+    "refused": "inbox.hmac.fresh and within_s come together: the header holding its time, and how far from now it may be"
+  },
+  "case inbox hmac within float": {
+    "refused": "inbox.hmac.within_s is whole seconds, 1 to 3600"
+  },
+  "case inbox hmac within negative": {
+    "refused": "inbox.hmac.within_s is whole seconds, 1 to 3600"
+  },
+  "case inbox hmac within null": {
+    "refused": "inbox.hmac.within_s is whole seconds, 1 to 3600"
+  },
+  "case inbox hmac within string": {
+    "refused": "inbox.hmac.within_s is whole seconds, 1 to 3600"
+  },
+  "case inbox hmac within zero": {
+    "refused": "inbox.hmac.within_s is whole seconds, 1 to 3600"
+  },
+  "case inbox null": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case inbox secret lower case": {
+    "refused": "inbox.secret names one of its secrets (^[A-Z][A-Z0-9_]*$), not \"s\""
+  },
+  "case inbox secret missing": {
+    "refused": "inbox.secret names one of its secrets (^[A-Z][A-Z0-9_]*$), not \"\""
+  },
+  "case inbox secret number": {
+    "refused": "inbox.secret names one of its secrets (^[A-Z][A-Z0-9_]*$), not \"\""
+  },
+  "case inbox string": {
+    "refused": "inbox must be an object: {header, secret} or {hmac}, and answer?"
+  },
+  "case inbox unknown key": {
+    "refused": "inbox.path means nothing: inbox is {header, secret} or {hmac}, and answer?"
+  },
+  "case input array": {
+    "refused": "operations.a.input must be a JSON Schema object"
+  },
+  "case input null": {
+    "refused": "operations.a.input must be a JSON Schema object"
+  },
+  "case input outside the subset": {
+    "refused": "operations.a.input: `patternProperties` is not in the supported schema subset"
+  },
+  "case input schema": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "input": {
+          "properties": {
+            "text": {
+              "maxLength": 10,
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case input string": {
+    "refused": "operations.a.input must be a JSON Schema object"
+  },
+  "case job role defaults to editor": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case kind agent": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": "agent",
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case kind capitalised": {
+    "refused": "kind is app, chat, agent, brain or skills, not \"App\""
+  },
+  "case kind chat": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": "chat",
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case kind missing": {
+    "refused": "operations.a.kind must be \"query\", \"mutation\", or \"job\""
+  },
+  "case kind null": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case kind number": {
+    "refused": "kind must be a string"
+  },
+  "case kind other": {
+    "refused": "kind is app, chat, agent, brain or skills, not \"other\""
+  },
+  "case kind sessions": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": "sessions",
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case kind skills": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": "skills",
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case kind unknown": {
+    "refused": "kind is app, chat, agent, brain or skills, not \"site\""
+  },
+  "case meta array": {
+    "refused": "meta must be an object"
+  },
+  "case meta array of strings": {
+    "refused": "meta must be an object"
+  },
+  "case meta description": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": "What it is",
+      "image": null,
+      "title": null
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case meta description at its limit": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "image": null,
+      "title": null
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case meta description null": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": null,
+      "image": null,
+      "title": null
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case meta description number": {
+    "refused": "meta.description must be a string"
+  },
+  "case meta description past its limit": {
+    "refused": "meta.description is longer than 400 characters"
+  },
+  "case meta empty": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": null,
+      "image": null,
+      "title": null
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case meta image": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": null,
+      "image": "https://example.test/i.png",
+      "title": null
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case meta image number": {
+    "refused": "meta.image must be a string"
+  },
+  "case meta image past its limit": {
+    "refused": "meta.image is longer than 500 characters"
+  },
+  "case meta null": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case meta other keys": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": null,
+      "image": null,
+      "title": "Rowan"
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case meta string": {
+    "refused": "meta must be an object"
+  },
+  "case meta title": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": null,
+      "image": null,
+      "title": "Garden"
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case meta title at its limit": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": null,
+      "image": null,
+      "title": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt"
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case meta title null": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": null,
+      "image": null,
+      "title": null
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case meta title number": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": null,
+      "image": null,
+      "title": null
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case meta title object": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": null,
+      "image": null,
+      "title": null
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case meta title past its limit": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": "d",
+      "image": null,
+      "title": null
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case mutation role defaults to editor": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "kind": "mutation",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case not json": {
+    "refused": "fragment.json is not JSON: EOF while parsing a value at line 1 column 14"
+  },
+  "case null": {
+    "refused": "fragment.json must be an object"
+  },
+  "case number": {
+    "refused": "fragment.json must be an object"
+  },
+  "case op array": {
+    "refused": "operations.a must be an object"
+  },
+  "case op kind capitalised": {
+    "refused": "operations.a.kind must be \"query\", \"mutation\", or \"job\""
+  },
+  "case op kind null": {
+    "refused": "operations.a.kind must be \"query\", \"mutation\", or \"job\""
+  },
+  "case op kind unknown": {
+    "refused": "operations.a.kind must be \"query\", \"mutation\", or \"job\""
+  },
+  "case op name at its limit": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+        "kind": "query",
+        "role": "viewer"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case op name capitalised": {
+    "refused": "operation name \"Add\" must match ^[a-z][a-z0-9_]{0,63}$"
+  },
+  "case op name reserved": {
+    "refused": "operation name \"constructor\" is reserved (the App class's own handlers)"
+  },
+  "case op name too long": {
+    "refused": "operation name \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" must match ^[a-z][a-z0-9_]{0,63}$"
+  },
+  "case op name with a dash": {
+    "refused": "operation name \"a-b\" must match ^[a-z][a-z0-9_]{0,63}$"
+  },
+  "case op null": {
+    "refused": "operations.a must be an object"
+  },
+  "case op string": {
+    "refused": "operations.a must be an object"
+  },
+  "case op unknown key": {
+    "refused": "operations.a has an unknown key \"cache\" (kind, role, input, output, ephemeral, description)"
+  },
+  "case operations array": {
+    "refused": "operations must be an object"
+  },
+  "case operations null": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case operations string": {
+    "refused": "operations must be an object"
+  },
+  "case output null": {
+    "refused": "operations.a.output must be a JSON Schema object"
+  },
+  "case output on a job": {
+    "refused": "operations.a.output is a query's or a mutation's: a job's call answers its run, not what its code returns"
+  },
+  "case output on a mutation": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "kind": "mutation",
+        "output": {
+          "type": "array"
+        },
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case output on a query": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "kind": "query",
+        "output": {
+          "properties": {
+            "n": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "n"
+          ],
+          "type": "object"
+        },
+        "role": "viewer"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case output string": {
+    "refused": "operations.a.output must be a JSON Schema object"
+  },
+  "case query role defaults to viewer": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "kind": "query",
+        "role": "viewer"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case role capitalised": {
+    "refused": "operations.a.role must be public, viewer, editor, or owner"
+  },
+  "case role editor": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "kind": "query",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case role null": {
+    "refused": "operations.a.role must be public, viewer, editor, or owner"
+  },
+  "case role number": {
+    "refused": "operations.a.role must be public, viewer, editor, or owner"
+  },
+  "case role owner": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "kind": "job",
+        "role": "owner"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case role public": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "kind": "query",
+        "role": "public"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case role unknown": {
+    "refused": "operations.a.role must be public, viewer, editor, or owner"
+  },
+  "case role viewer": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "kind": "mutation",
+        "role": "viewer"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "case string": {
+    "refused": "fragment.json must be an object"
+  },
+  "case template capitalised": {
+    "refused": "template names a blessed template (^[a-z][a-z0-9-]{0,31}$)"
+  },
+  "case template chat": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": null,
+      "image": null,
+      "title": "Garden"
+    },
+    "operations": {},
+    "template": "chat",
+    "triggers": []
+  },
+  "case template null": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case template number": {
+    "refused": "template names a blessed template (^[a-z][a-z0-9-]{0,31}$)"
+  },
+  "case template too long": {
+    "refused": "template names a blessed template (^[a-z][a-z0-9-]{0,31}$)"
+  },
+  "case trailing garbage": {
+    "refused": "fragment.json is not JSON: trailing characters at line 1 column 4"
+  },
+  "case trigger array": {
+    "refused": "triggers[0] must be an object"
+  },
+  "case trigger before its operations": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "cron": "0 * * * *",
+        "run": "add"
+      }
+    ]
+  },
+  "case trigger channel": {
+    "channels": {
+      "chat": {
+        "post": "viewer",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "channel": "chat",
+        "run": "add"
+      }
+    ]
+  },
+  "case trigger channel inbox": {
+    "channels": {
+      "chat": {
+        "post": "viewer",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "channel": "inbox",
+        "run": "add"
+      }
+    ]
+  },
+  "case trigger channel null": {
+    "refused": "triggers[0].channel must be a string"
+  },
+  "case trigger channel undeclared": {
+    "refused": "triggers[0].channel must be inbox or a channel this fragment.json declares, not \"other\""
+  },
+  "case trigger cron": {
+    "channels": {
+      "chat": {
+        "post": "viewer",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "cron": "0 * * * *",
+        "run": "add"
+      }
+    ]
+  },
+  "case trigger cron bad": {
+    "refused": "triggers[0].cron: a cron schedule has 5 fields (minute hour day month weekday), not 1"
+  },
+  "case trigger cron names": {
+    "channels": {
+      "chat": {
+        "post": "viewer",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "cron": "0 9 * JUL MON-FRI",
+        "run": "tick"
+      }
+    ]
+  },
+  "case trigger cron null": {
+    "refused": "triggers[0].cron must be a string"
+  },
+  "case trigger cron number": {
+    "refused": "triggers[0].cron must be a string"
+  },
+  "case trigger files": {
+    "channels": {
+      "chat": {
+        "post": "viewer",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "files": "notes/**/*.md",
+        "run": "tick"
+      }
+    ]
+  },
+  "case trigger files bad": {
+    "channels": {
+      "chat": {
+        "post": "viewer",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "files": "../x",
+        "run": "tick"
+      }
+    ]
+  },
+  "case trigger from null": {
+    "refused": "triggers[0].from must be a string"
+  },
+  "case trigger from on cron": {
+    "refused": "triggers[0].from is a channel trigger's: who posted the record"
+  },
+  "case trigger from person": {
+    "channels": {
+      "chat": {
+        "post": "viewer",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "channel": "chat",
+        "from": "person",
+        "run": "add"
+      }
+    ]
+  },
+  "case trigger from unknown": {
+    "refused": "triggers[0].from is person or agent, not \"bot\""
+  },
+  "case trigger installed": {
+    "channels": {
+      "chat": {
+        "post": "viewer",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "installed": true,
+        "run": "add"
+      }
+    ]
+  },
+  "case trigger installed and woke": {
+    "refused": "triggers[0] needs exactly one of cron, channel, files, installed, woke"
+  },
+  "case trigger installed false": {
+    "refused": "triggers[0].installed must be true"
+  },
+  "case trigger installed null": {
+    "refused": "triggers[0].installed must be true"
+  },
+  "case trigger installed string": {
+    "refused": "triggers[0].installed must be true"
+  },
+  "case trigger kinds": {
+    "channels": {
+      "chat": {
+        "post": "viewer",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "channel": "chat",
+        "kinds": [
+          "ask",
+          "done"
+        ],
+        "run": "add"
+      }
+    ]
+  },
+  "case trigger kinds empty": {
+    "refused": "triggers[0].kinds names the kinds of record it starts runs for: at least one"
+  },
+  "case trigger kinds null": {
+    "refused": "triggers[0].kinds must be an array of names"
+  },
+  "case trigger kinds on cron": {
+    "refused": "triggers[0].kinds is a channel trigger's: the kinds of record it starts runs for"
+  },
+  "case trigger kinds twice": {
+    "refused": "triggers[0].kinds names \"a\" twice"
+  },
+  "case trigger no on": {
+    "refused": "triggers[0] needs exactly one of cron, channel, files, installed, woke"
+  },
+  "case trigger run a query": {
+    "refused": "triggers[0].run: list is a query; a trigger runs a mutation or a job"
+  },
+  "case trigger run an owners": {
+    "refused": "triggers[0].run: own needs the owner role; a trigger acts as an editor"
+  },
+  "case trigger run missing": {
+    "refused": "triggers[0] needs run: the operation it starts"
+  },
+  "case trigger run null": {
+    "refused": "triggers[0].run must be a string"
+  },
+  "case trigger run number": {
+    "refused": "triggers[0].run must be a string"
+  },
+  "case trigger run undeclared": {
+    "refused": "triggers[0].run names no declared operation: \"nope\""
+  },
+  "case trigger string": {
+    "refused": "triggers[0] must be an object"
+  },
+  "case trigger two ons": {
+    "refused": "triggers[0] needs exactly one of cron, channel, files, installed, woke"
+  },
+  "case trigger unknown key": {
+    "refused": "triggers[0] has an unknown key \"every\" (cron, channel, files, installed, woke, run, from, kinds)"
+  },
+  "case trigger woke": {
+    "channels": {
+      "chat": {
+        "post": "viewer",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "run": "tick",
+        "woke": true
+      }
+    ]
+  },
+  "case trigger woke false": {
+    "refused": "triggers[0].woke must be true"
+  },
+  "case triggers empty": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case triggers null": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "case triggers object": {
+    "refused": "triggers must be an array"
+  },
+  "case two refusals": {
+    "refused": "operation name \"Bad\" must match ^[a-z][a-z0-9_]{0,63}$"
+  },
+  "case two triggers": {
+    "channels": {
+      "chat": {
+        "post": "viewer",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "add": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "own": {
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "tick": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "cron": "0 * * * *",
+        "run": "add"
+      },
+      {
+        "installed": true,
+        "run": "tick"
+      }
+    ]
+  },
+  "case unknown top-level key": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "channels at their most": {
+    "channels": {
+      "c0": {
+        "read": "viewer"
+      },
+      "c1": {
+        "read": "viewer"
+      },
+      "c10": {
+        "read": "viewer"
+      },
+      "c11": {
+        "read": "viewer"
+      },
+      "c12": {
+        "read": "viewer"
+      },
+      "c13": {
+        "read": "viewer"
+      },
+      "c14": {
+        "read": "viewer"
+      },
+      "c15": {
+        "read": "viewer"
+      },
+      "c16": {
+        "read": "viewer"
+      },
+      "c17": {
+        "read": "viewer"
+      },
+      "c18": {
+        "read": "viewer"
+      },
+      "c19": {
+        "read": "viewer"
+      },
+      "c2": {
+        "read": "viewer"
+      },
+      "c20": {
+        "read": "viewer"
+      },
+      "c21": {
+        "read": "viewer"
+      },
+      "c22": {
+        "read": "viewer"
+      },
+      "c23": {
+        "read": "viewer"
+      },
+      "c24": {
+        "read": "viewer"
+      },
+      "c25": {
+        "read": "viewer"
+      },
+      "c26": {
+        "read": "viewer"
+      },
+      "c27": {
+        "read": "viewer"
+      },
+      "c28": {
+        "read": "viewer"
+      },
+      "c29": {
+        "read": "viewer"
+      },
+      "c3": {
+        "read": "viewer"
+      },
+      "c30": {
+        "read": "viewer"
+      },
+      "c31": {
+        "read": "viewer"
+      },
+      "c4": {
+        "read": "viewer"
+      },
+      "c5": {
+        "read": "viewer"
+      },
+      "c6": {
+        "read": "viewer"
+      },
+      "c7": {
+        "read": "viewer"
+      },
+      "c8": {
+        "read": "viewer"
+      },
+      "c9": {
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "channels past their most": {
+    "refused": "at most 32 channels"
+  },
+  "operations at their most": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "op0": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op1": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op10": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op100": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op101": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op102": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op103": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op104": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op105": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op106": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op107": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op108": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op109": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op11": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op110": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op111": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op112": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op113": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op114": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op115": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op116": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op117": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op118": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op119": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op12": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op120": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op121": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op122": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op123": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op124": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op125": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op126": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op127": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op128": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op129": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op13": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op130": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op131": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op132": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op133": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op134": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op135": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op136": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op137": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op138": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op139": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op14": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op140": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op141": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op142": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op143": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op144": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op145": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op146": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op147": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op148": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op149": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op15": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op150": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op151": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op152": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op153": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op154": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op155": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op156": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op157": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op158": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op159": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op16": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op160": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op161": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op162": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op163": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op164": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op165": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op166": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op167": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op168": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op169": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op17": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op170": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op171": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op172": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op173": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op174": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op175": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op176": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op177": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op178": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op179": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op18": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op180": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op181": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op182": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op183": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op184": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op185": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op186": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op187": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op188": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op189": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op19": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op190": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op191": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op192": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op193": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op194": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op195": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op196": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op197": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op198": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op199": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op2": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op20": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op200": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op201": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op202": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op203": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op204": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op205": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op206": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op207": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op208": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op209": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op21": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op210": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op211": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op212": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op213": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op214": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op215": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op216": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op217": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op218": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op219": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op22": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op220": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op221": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op222": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op223": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op224": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op225": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op226": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op227": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op228": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op229": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op23": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op230": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op231": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op232": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op233": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op234": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op235": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op236": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op237": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op238": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op239": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op24": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op240": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op241": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op242": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op243": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op244": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op245": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op246": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op247": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op248": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op249": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op25": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op250": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op251": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op252": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op253": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op254": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op255": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op26": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op27": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op28": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op29": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op3": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op30": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op31": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op32": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op33": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op34": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op35": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op36": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op37": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op38": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op39": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op4": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op40": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op41": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op42": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op43": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op44": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op45": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op46": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op47": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op48": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op49": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op5": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op50": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op51": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op52": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op53": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op54": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op55": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op56": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op57": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op58": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op59": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op6": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op60": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op61": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op62": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op63": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op64": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op65": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op66": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op67": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op68": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op69": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op7": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op70": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op71": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op72": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op73": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op74": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op75": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op76": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op77": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op78": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op79": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op8": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op80": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op81": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op82": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op83": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op84": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op85": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op86": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op87": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op88": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op89": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op9": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op90": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op91": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op92": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op93": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op94": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op95": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op96": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op97": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op98": {
+        "kind": "query",
+        "role": "viewer"
+      },
+      "op99": {
+        "kind": "query",
+        "role": "viewer"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "operations past their most": {
+    "refused": "at most 256 operations"
+  },
+  "past its most bytes": {
+    "refused": "fragment.json is over 262144 bytes"
+  },
+  "stored inbox no-space": {
+    "refused": "its stored inbox \"no-space\" is not `<header> <SECRET>`"
+  },
+  "stored inbox x-telegram-bot-api-secret-token TELEGRAM_SECRET": "x-telegram-bot-api-secret-token TELEGRAM_SECRET",
+  "stored inbox {": {
+    "refused": "its stored inbox is not JSON: EOF while parsing an object at line 1 column 1"
+  },
+  "stored inbox {\"header\":\"x-token\",\"secret\":\"S\",\"answer\":\"list\"}": "{\"answer\":\"list\",\"header\":\"x-token\",\"secret\":\"S\"}",
+  "stored inbox {\"header\":\"x-token\",\"secret\":\"S\",\"answer\":null}": {
+    "refused": "inbox.answer names a query of its own"
+  },
+  "stored inbox {\"header\":\"x-token\"}": {
+    "refused": "inbox.secret names one of its secrets (^[A-Z][A-Z0-9_]*$), not \"\""
+  },
+  "stored inbox {\"hmac\":{\"secret\":\"SLACK_SIGNING_SECRET\",\"header\":\"x-slack-signature\",\"prefix\":\"v0=\",\"signed\":\"v0:{x-slack-request-timestamp}:{body}\",\"fresh\":\"x-slack-request-timestamp\",\"within_s\":300},\"answer\":\"list\"}": "{\"answer\":\"list\",\"hmac\":{\"fresh\":\"x-slack-request-timestamp\",\"header\":\"x-slack-signature\",\"prefix\":\"v0=\",\"secret\":\"SLACK_SIGNING_SECRET\",\"signed\":\"v0:{x-slack-request-timestamp}:{body}\",\"within_s\":300}}",
+  "stored inbox {\"hmac\":{\"secret\":\"SLACK_SIGNING_SECRET\",\"header\":\"x-slack-signature\",\"prefix\":\"v0=\",\"signed\":\"v0:{x-slack-request-timestamp}:{body}\",\"fresh\":\"x-slack-request-timestamp\",\"within_s\":300}}": "{\"hmac\":{\"fresh\":\"x-slack-request-timestamp\",\"header\":\"x-slack-signature\",\"prefix\":\"v0=\",\"secret\":\"SLACK_SIGNING_SECRET\",\"signed\":\"v0:{x-slack-request-timestamp}:{body}\",\"within_s\":300}}",
+  "template templates/agent": {
+    "channels": {
+      "tasks": {
+        "post": "editor",
+        "read": "editor"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": "agent",
+    "meta": {
+      "description": "An agent of yours: its job, its memory and skills, the chats it is in.",
+      "image": null,
+      "title": null
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "template templates/blank": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": "One page to start from: no data, no operations yet.",
+      "image": null,
+      "title": "Blank"
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "template templates/board": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": "An agent's designs side by side on one canvas: pages at desktop, tablet and phone widths, and screenshots, live.",
+      "image": null,
+      "title": "Board"
+    },
+    "operations": {
+      "frames": {
+        "description": "Every frame on the board, in the order each was first put: {frames: [{id, kind, label, file, size, width, height, x, y, rev, at, by, agent}], max, file_max_bytes}. `kind` is `html` (one page, everything inline, at `width` × `height`) or `image` (`width` null shows it at its own size); either is the one file frames/<id>/<file> at main. `x`/`y` null: the board lays it out. `rev` is the board's count at the frame's last put_frame, never repeated: a new one redraws it. `max` is how many frames a board holds, `file_max_bytes` how large a frame's file may be.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {},
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "file_max_bytes": {
+              "type": "integer"
+            },
+            "frames": {
+              "items": {
+                "properties": {
+                  "agent": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "at": {
+                    "type": "integer"
+                  },
+                  "by": {
+                    "type": "string"
+                  },
+                  "file": {
+                    "type": "string"
+                  },
+                  "height": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "rev": {
+                    "type": "integer"
+                  },
+                  "size": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "width": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "x": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "y": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind",
+                  "label",
+                  "file",
+                  "rev",
+                  "at",
+                  "by"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "max": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "frames",
+            "max",
+            "file_max_bytes"
+          ],
+          "type": "object"
+        },
+        "role": "public"
+      },
+      "put_frame": {
+        "description": "Add a frame, or set one again whole; every open board redraws it, and only it. A frame is one file: write it first (frames/<id>/<file> at main, at most 16 MiB: `fragment write`, or `fragment sync` past 1 MiB and for pictures), then call this. `id` (a-z, 0-9, -; at most 48) names its folder. `kind` `html`: `file` its page, with its CSS, scripts and pictures inside it (default index.html), `size` desktop (1440 × 900), tablet (768 × 1024), mobile (390 × 844), or custom with `width`; `height` for a taller page. `kind` `image`: `file` a .png, .jpg, .webp, .gif, .avif or .svg, `width` to scale it. `x` and `y` (both, board pixels) place it; without them the board lays it out. Answers {id, rev, created}.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "file": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "height": {
+              "maximum": 16000,
+              "minimum": 240,
+              "type": "integer"
+            },
+            "id": {
+              "maxLength": 48,
+              "minLength": 1,
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "html",
+                "image"
+              ]
+            },
+            "label": {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": "string"
+            },
+            "size": {
+              "enum": [
+                "desktop",
+                "tablet",
+                "mobile",
+                "custom"
+              ]
+            },
+            "width": {
+              "maximum": 3840,
+              "minimum": 240,
+              "type": "integer"
+            },
+            "x": {
+              "maximum": 100000,
+              "minimum": -100000,
+              "type": "integer"
+            },
+            "y": {
+              "maximum": 100000,
+              "minimum": -100000,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "label"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "remove_frame": {
+        "description": "Take a frame off the board; its file stays at main. Answers {removed}: 1, or 0 when it was gone already.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "maxLength": 48,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "template templates/brain": {
+    "channels": {},
+    "files": {
+      "graph": true,
+      "page": true,
+      "status": "index_status"
+    },
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": "brain",
+    "meta": {
+      "description": "A knowledge base your agents keep: wikis of sources and pages, searched by words and meaning, shared with whoever you add.",
+      "image": null,
+      "title": "Brain"
+    },
+    "operations": {
+      "ack_captures": {
+        "description": "Mark ingested captures as synthesized (or reset synthesized=false) after the Gardener updates wiki/, index.md, and log.md; optional summary records the Gardener's latest run.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "ids": {
+              "items": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "maxItems": 200,
+              "type": "array"
+            },
+            "paths": {
+              "items": {
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 200,
+              "type": "array"
+            },
+            "source": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "summary": {
+              "maxLength": 500,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "synthesized": {
+              "type": "boolean"
+            },
+            "upToId": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "wiki": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "changed": {
+        "input": {
+          "properties": {
+            "full": {
+              "type": "boolean"
+            },
+            "hop": {
+              "maximum": 16,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "more": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "paths": {
+              "items": {
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 200,
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "kind": "job",
+        "role": "viewer"
+      },
+      "gardener_check": {
+        "description": "Pre-fire guard query for the Gardener schedule: requires editor role and returns due=true only when gardening is enabled, the requesting agent is the designated Gardener, and pending > 0.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "agent": {
+              "maxLength": 128,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "revision": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "active": {
+              "type": "boolean"
+            },
+            "designated": {
+              "type": "boolean"
+            },
+            "due": {
+              "type": "boolean"
+            },
+            "pending": {
+              "type": "integer"
+            },
+            "revision": {
+              "type": "integer"
+            },
+            "revisionMatches": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "due",
+            "pending",
+            "active",
+            "designated",
+            "revision",
+            "revisionMatches"
+          ],
+          "type": "object"
+        },
+        "role": "editor"
+      },
+      "gardener_configure": {
+        "description": "Configure or reassign this brain's designated Gardener (cadence: off|hourly|daily|weekly, agent fragment, optional digestChat). Pass auto=true to enable the default daily Gardener once on first chute without overwriting explicit settings.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "agent": {
+              "maxLength": 128,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "agentIdentity": {
+              "maxLength": 128,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "agentOwner": {
+              "maxLength": 128,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "auto": {
+              "type": "boolean"
+            },
+            "brain": {
+              "maxLength": 128,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cadence": {
+              "enum": [
+                "off",
+                "hourly",
+                "daily",
+                "weekly"
+              ],
+              "type": "string"
+            },
+            "digestChat": {
+              "maxLength": 128,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "expectedRevision": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "resetAuto": {
+              "type": "boolean"
+            },
+            "scheduleId": {
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "gardener_status": {
+        "description": "Read this brain's designated Gardener config, cadence, digest chat, last gardened timestamp/summary, live pending capture count, and schedule specification.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "brain": {
+              "maxLength": 128,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "pending": {
+              "type": "integer"
+            },
+            "totalCaptures": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "revision",
+            "pending",
+            "totalCaptures"
+          ],
+          "type": "object"
+        },
+        "role": "viewer"
+      },
+      "guide": {
+        "input": {
+          "additionalProperties": false,
+          "properties": {},
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
+        "role": "viewer"
+      },
+      "index_status": {
+        "input": {
+          "additionalProperties": false,
+          "properties": {},
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "busy": {
+              "type": "boolean"
+            },
+            "index": {
+              "type": "object"
+            },
+            "indexing": {
+              "type": "boolean"
+            },
+            "line": {
+              "type": "string"
+            },
+            "pages": {
+              "type": "integer"
+            },
+            "pending": {
+              "type": "integer"
+            },
+            "running": {
+              "type": "boolean"
+            },
+            "sections": {
+              "type": "integer"
+            },
+            "skipped": {
+              "items": {
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "waiting_ms": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "line",
+            "busy",
+            "pages",
+            "sections",
+            "pending",
+            "indexing",
+            "running",
+            "waiting_ms",
+            "skipped",
+            "index"
+          ],
+          "type": "object"
+        },
+        "role": "viewer"
+      },
+      "ingest": {
+        "description": "Batch-capture up to 16 normalized source items into <wiki>/raw/<source>/ in one git commit, deduplicating identical captures and preserving raw/ immutability.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "items": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "externalId": {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "markdown": {
+                    "maxLength": 196608,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "occurredAt": {
+                    "maxLength": 64,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "origin": {
+                    "maxLength": 128,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "source": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "title": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "url": {
+                    "maxLength": 2048,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "wiki": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "source",
+                  "externalId",
+                  "wiki",
+                  "title",
+                  "markdown"
+                ],
+                "type": "object"
+              },
+              "maxItems": 16,
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "items"
+          ],
+          "type": "object"
+        },
+        "kind": "job",
+        "role": "editor"
+      },
+      "ingest_plan": {
+        "ephemeral": true,
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "items": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "contentHash": {
+                    "maxLength": 64,
+                    "minLength": 64,
+                    "type": "string"
+                  },
+                  "externalId": {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "index": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "source": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "wiki": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "index",
+                  "wiki",
+                  "source",
+                  "externalId",
+                  "contentHash"
+                ],
+                "type": "object"
+              },
+              "maxItems": 16,
+              "type": "array"
+            },
+            "run": {
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "items"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "ingest_record": {
+        "ephemeral": true,
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "capturedAt": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "items": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "commit": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "contentHash": {
+                    "maxLength": 64,
+                    "minLength": 64,
+                    "type": "string"
+                  },
+                  "externalId": {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "occurredAt": {
+                    "maxLength": 64,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "origin": {
+                    "maxLength": 128,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "path": {
+                    "maxLength": 300,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "source": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "title": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "url": {
+                    "maxLength": 2048,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "wiki": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "wiki",
+                  "source",
+                  "externalId",
+                  "contentHash",
+                  "path",
+                  "title",
+                  "commit"
+                ],
+                "type": "object"
+              },
+              "maxItems": 16,
+              "type": "array"
+            }
+          },
+          "required": [
+            "capturedAt",
+            "items"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "mark": {
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "full": {
+              "type": "boolean"
+            },
+            "paths": {
+              "items": {
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 200,
+              "type": "array"
+            }
+          },
+          "required": [
+            "paths",
+            "full"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "viewer"
+      },
+      "pending_captures": {
+        "description": "List unsynthesized raw captures ingested into this brain for a Gardener routine to sweep into wiki/, index.md, and log.md.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "after": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "includeSynthesized": {
+              "type": "boolean"
+            },
+            "limit": {
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "source": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "wiki": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "captures": {
+              "items": {
+                "properties": {
+                  "id": {
+                    "type": "integer"
+                  },
+                  "latest": {
+                    "type": "boolean"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "path"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "more": {
+              "type": "boolean"
+            },
+            "pending": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "captures",
+            "pending",
+            "more"
+          ],
+          "type": "object"
+        },
+        "role": "viewer"
+      },
+      "reindex": {
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "full": {
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "claimed": {
+              "type": "integer"
+            },
+            "pending": {
+              "type": "integer"
+            },
+            "wait": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "claimed",
+            "pending",
+            "wait"
+          ],
+          "type": "object"
+        },
+        "role": "viewer"
+      },
+      "search": {
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "limit": {
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "q": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "wiki": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "hint": {
+              "type": "string"
+            },
+            "indexing": {
+              "type": "boolean"
+            },
+            "pending": {
+              "type": "integer"
+            },
+            "q": {
+              "type": "string"
+            },
+            "results": {
+              "items": {
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "rank": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "rank",
+                  "path"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "waiting_ms": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "q",
+            "results",
+            "pending",
+            "indexing",
+            "waiting_ms"
+          ],
+          "type": "object"
+        },
+        "role": "viewer"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "files": "**",
+        "run": "changed"
+      },
+      {
+        "installed": true,
+        "run": "changed"
+      },
+      {
+        "run": "changed",
+        "woke": true
+      }
+    ]
+  },
+  "template templates/calories": {
+    "channels": {
+      "ask": {
+        "post": "viewer",
+        "read": "viewer",
+        "signedIn": true
+      },
+      "replies": {
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": "Say what you ate in plain words: a model reads it, logs each item, and your day adds up live.",
+      "image": null,
+      "title": "Calories"
+    },
+    "operations": {
+      "forget": {
+        "description": "Delete one of the caller's own entries, by its id. Answers its {id}.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "viewer"
+      },
+      "heard": {
+        "description": "The ask channel's trigger: a model reads what someone said they ate, each item is logged as theirs, and they are answered on replies.",
+        "kind": "job",
+        "role": "editor"
+      },
+      "log_food": {
+        "description": "Log a food and its calories for a person (who). Answers {id, food, calories}.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "calories": {
+              "maximum": 10000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "food": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "who": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "who",
+            "food",
+            "calories"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "summarize": {
+        "description": "The caller's day of eating in one sentence, also posted on replies: {text}.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {},
+          "type": "object"
+        },
+        "kind": "job",
+        "role": "viewer"
+      },
+      "today": {
+        "description": "The caller's own entries since a time (ms; by default the last day), and their total: {entries, total}.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "since": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "entries": {
+              "items": {
+                "properties": {
+                  "at": {
+                    "type": "integer"
+                  },
+                  "calories": {
+                    "type": "number"
+                  },
+                  "food": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "id",
+                  "food",
+                  "calories",
+                  "at"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "total": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "entries",
+            "total"
+          ],
+          "type": "object"
+        },
+        "role": "viewer"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "channel": "ask",
+        "run": "heard"
+      }
+    ]
+  },
+  "template templates/chat": {
+    "channels": {
+      "chat": {
+        "post": "viewer",
+        "read": "public"
+      },
+      "work": {
+        "from": "agent",
+        "listed": {
+          "fields": [
+            "asks",
+            "outcome"
+          ],
+          "kinds": [
+            "turn.start",
+            "turn.step",
+            "turn.prompt",
+            "turn.prompt.closed",
+            "turn.asked",
+            "turn.end"
+          ]
+        },
+        "newest": [
+          "turn.helpers"
+        ],
+        "post": "editor",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": "chat",
+    "meta": {
+      "description": "A chat with your agents: replies stream in, their steps and approvals show as cards, files and voice memos go both ways, and a reply reaches you while you're away.",
+      "image": null,
+      "title": "Chat"
+    },
+    "operations": {
+      "notify_reply": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "channel": "chat",
+        "from": "agent",
+        "run": "notify_reply"
+      }
+    ]
+  },
+  "template templates/doc": {
+    "channels": {
+      "notes": {
+        "read": "public"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": "A page of writing its readers leave notes on, paragraph by paragraph: in the margin, live.",
+      "image": null,
+      "title": "Doc"
+    },
+    "operations": {
+      "annotate": {
+        "description": "Leave a note on the paragraph whose data-a id is `anchor`, optionally quoting the words it is about (`quote`), or reply to a thread with `reply_to` (any of its notes' ids; a reply to a resolved thread reopens it). Signed-in people and agents only: an anonymous visitor is refused. Answers {id, thread}.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "anchor": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "quote": {
+              "maxLength": 280,
+              "type": "string"
+            },
+            "reply_to": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "text": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "public"
+      },
+      "notes": {
+        "description": "Every note on the page, oldest first: {notes: [{id, anchor, quote, text, author, agent, role, reply_to, at, resolved}]}. `anchor` is the paragraph's data-a id; a reply has `reply_to`, its thread's first note, which alone says whether the thread is `resolved`. `author` is who wrote it (an agent acting for someone: them, with the agent in `agent`); `role` theirs on the page then; `at` epoch ms.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {},
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "notes": {
+              "items": {
+                "properties": {
+                  "agent": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "anchor": {
+                    "type": "string"
+                  },
+                  "at": {
+                    "type": "integer"
+                  },
+                  "author": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "integer"
+                  },
+                  "quote": {
+                    "type": "string"
+                  },
+                  "reply_to": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "resolved": {
+                    "type": "boolean"
+                  },
+                  "role": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "anchor",
+                  "quote",
+                  "text",
+                  "author",
+                  "role",
+                  "at",
+                  "resolved"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "notes"
+          ],
+          "type": "object"
+        },
+        "role": "public"
+      },
+      "remove_note": {
+        "description": "Delete a note for good; a thread's first note takes its replies with it. Only the note's author or the page's owner. Answers {removed}, how many notes went (0: it was gone already).",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "public"
+      },
+      "resolve": {
+        "description": "Resolve the thread a note is in (`resolved: true`), or reopen it (`false`). Only the thread's author or the page's owner. Answers {id, resolved}, `id` the thread's first note.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "resolved": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id",
+            "resolved"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "public"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "template templates/inbox": {
+    "channels": {
+      "feed": {
+        "read": "public"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": "Webhook deliveries, live: each one is handled by a durable job.",
+      "image": null,
+      "title": "Inbox"
+    },
+    "operations": {
+      "add": {
+        "description": "Add an item: its text and where it came from (source). Answers its {id}.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "source": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "text": {
+              "maxLength": 2000,
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "source"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "ingest": {
+        "description": "The inbox's trigger: turns one webhook delivery into an item (a payload's url becomes its page's title) and adds it.",
+        "kind": "job",
+        "role": "editor"
+      },
+      "list": {
+        "description": "The newest 100 items, newest first: {items: [{id, text, source, at}]}.",
+        "input": {
+          "additionalProperties": false,
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "items": {
+              "items": {
+                "properties": {
+                  "at": {
+                    "type": "integer"
+                  },
+                  "id": {
+                    "type": "integer"
+                  },
+                  "source": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "text",
+                  "source",
+                  "at"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "items"
+          ],
+          "type": "object"
+        },
+        "role": "public"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "channel": "inbox",
+        "run": "ingest"
+      }
+    ]
+  },
+  "template templates/notes": {
+    "channels": {},
+    "files": {
+      "page": true
+    },
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": "A folder of markdown, live: edit it, sync it, and open pages follow.",
+      "image": null,
+      "title": "Notes"
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "template templates/sessions": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": "sessions",
+    "meta": {
+      "description": "The conversations you had with an agent elsewhere, brought in with fragment session import: a file a conversation, an index a kind.",
+      "image": null,
+      "title": "Session Archive"
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "template templates/simplex": {
+    "channels": {
+      "chat": {
+        "post": "viewer",
+        "read": "viewer"
+      },
+      "work": {
+        "from": "agent",
+        "listed": {
+          "fields": [
+            "asks",
+            "outcome"
+          ],
+          "kinds": [
+            "turn.start",
+            "turn.step",
+            "turn.prompt",
+            "turn.prompt.closed",
+            "turn.asked",
+            "turn.end"
+          ]
+        },
+        "newest": [
+          "turn.helpers"
+        ],
+        "post": "viewer",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": "{\"hmac\":{\"header\":\"x-simplex-door-signature\",\"prefix\":\"sha256=\",\"secret\":\"SIMPLEX_DOOR_SECRET\",\"signed\":\"{body}\"}}",
+    "kind": "chat",
+    "meta": {
+      "description": "A chat with your agent that you also reach from your SimpleX app: your messages there come here as yours, and its replies go back, end to end encrypted between your app and the platform's door.",
+      "image": null,
+      "title": "SimpleX"
+    },
+    "operations": {
+      "asking": {
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "unlink": {
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "check": {
+        "description": "Looks once at whom the door is linked to: an invitation answered after `link` stopped watching.",
+        "kind": "job",
+        "role": "owner"
+      },
+      "connect": {
+        "description": "Starts this chat's SimpleX door (a small container of its own) as `name` and gives it the secret its deliveries to this chat's inbox are signed with (SIMPLEX_DOOR_SECRET, set toward door.fragment.internal). A door given its owner's SimpleX chat with their old agent starts only with `keep`: true keeps that chat, false starts a new one.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "keep": {
+              "type": "boolean"
+            },
+            "name": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "kind": "job",
+        "role": "owner"
+      },
+      "connected": {
+        "input": {
+          "properties": {
+            "door": {
+              "maxLength": 128,
+              "type": "string"
+            }
+          },
+          "required": [
+            "door"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "current": {
+        "kind": "query",
+        "output": {
+          "properties": {
+            "n": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "n"
+          ],
+          "type": "object"
+        },
+        "role": "owner"
+      },
+      "failed": {
+        "input": {
+          "properties": {
+            "code": {
+              "maxLength": 40,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "n": {
+              "type": "integer"
+            },
+            "step": {
+              "enum": [
+                "connect",
+                "link",
+                "unlink"
+              ]
+            },
+            "why": {
+              "maxLength": 300,
+              "type": "string"
+            }
+          },
+          "required": [
+            "why"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "intake": {
+        "kind": "job",
+        "role": "editor"
+      },
+      "invited": {
+        "input": {
+          "properties": {
+            "link": {
+              "maxLength": 2000,
+              "type": "string"
+            },
+            "n": {
+              "type": "integer"
+            },
+            "qr": {
+              "properties": {
+                "dark": {
+                  "maxLength": 31329,
+                  "type": "string"
+                },
+                "size": {
+                  "type": "integer"
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "short": {
+              "maxLength": 2000,
+              "type": "string"
+            }
+          },
+          "required": [
+            "n",
+            "link"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "link": {
+        "description": "Asks the door for a one-time SimpleX invitation for its owner's app, which `state` then shows its owner alone, and watches for their app to answer it, for about 8 minutes.",
+        "kind": "job",
+        "role": "owner"
+      },
+      "linked": {
+        "input": {
+          "properties": {
+            "n": {
+              "type": "integer"
+            },
+            "name": {
+              "maxLength": 200,
+              "type": "string"
+            }
+          },
+          "required": [
+            "n",
+            "name"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "mirror": {
+        "kind": "job",
+        "role": "editor"
+      },
+      "seen": {
+        "input": {
+          "properties": {
+            "door": {
+              "maxLength": 128,
+              "type": "string"
+            },
+            "id": {
+              "maxLength": 64,
+              "type": "string"
+            },
+            "own": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id",
+            "door"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "state": {
+        "description": "Its owner's alone: {connected, invitation: {link, short, qr, at} or null, linked: {name, at} or null, why: {text, code, at, step} or null}: whether its door was started, the invitation waiting for their SimpleX app (with its QR code), whom it linked, and why its last step failed.",
+        "kind": "query",
+        "output": {
+          "properties": {
+            "connected": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "connected"
+          ],
+          "type": "object"
+        },
+        "role": "owner"
+      },
+      "unlink": {
+        "description": "Ends the door's SimpleX link to its owner's app.",
+        "kind": "job",
+        "role": "owner"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "channel": "inbox",
+        "run": "intake"
+      },
+      {
+        "channel": "chat",
+        "from": "agent",
+        "run": "mirror"
+      },
+      {
+        "channel": "work",
+        "kinds": [
+          "turn.prompt",
+          "turn.end",
+          "ask"
+        ],
+        "run": "mirror"
+      }
+    ]
+  },
+  "template templates/skills": {
+    "channels": {},
+    "files": {
+      "page": true
+    },
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": "skills",
+    "meta": {
+      "description": "What your agents know how to do: the platform's managed skills, by category, which every computer of yours installs for its agents.",
+      "image": null,
+      "title": "Skills"
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
+  "template templates/skills/skills/image-editing/image-generation-finite/images-app": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": "Images drawn for you: each one a JPEG under images/.",
+      "image": null,
+      "title": "Images"
+    },
+    "operations": {
+      "draw": {
+        "description": "Draw a JPEG from a prompt and return its path, size and SHA-256.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "description": "Use images/<name>.jpg or images/<name>.jpeg with a lowercase filename.",
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "steps": {
+              "maximum": 8,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "prompt",
+            "path"
+          ],
+          "type": "object"
+        },
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "template templates/slack": {
+    "channels": {
+      "chat": {
+        "post": "viewer",
+        "read": "viewer"
+      },
+      "work": {
+        "from": "agent",
+        "listed": {
+          "fields": [
+            "asks",
+            "outcome"
+          ],
+          "kinds": [
+            "turn.start",
+            "turn.step",
+            "turn.prompt",
+            "turn.prompt.closed",
+            "turn.asked",
+            "turn.end"
+          ]
+        },
+        "newest": [
+          "turn.helpers"
+        ],
+        "post": "viewer",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": "{\"answer\":\"handshake\",\"hmac\":{\"fresh\":\"x-slack-request-timestamp\",\"header\":\"x-slack-signature\",\"prefix\":\"v0=\",\"secret\":\"SLACK_SIGNING_SECRET\",\"signed\":\"v0:{x-slack-request-timestamp}:{body}\",\"within_s\":300}}",
+    "kind": "chat",
+    "meta": {
+      "description": "Your agent in your team's Slack: anyone in a channel it's in, or in a DM with it, may ask it, and it answers there; your own words there come here as yours. Slack carries them as plain text, and everyone in a room reads what it says there.",
+      "image": null,
+      "title": "Slack"
+    },
+    "operations": {
+      "confirm": {
+        "description": "Its owner, in person, says the Slack account that sent the pairing code is theirs.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "user": {
+              "maxLength": 128,
+              "type": "string"
+            }
+          },
+          "required": [
+            "user"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "connect": {
+        "description": "Checks the app's bot token (SLACK_BOT_TOKEN) and keeps its workspace and bot.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "api": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "attempt": {
+              "maxLength": 64,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "kind": "job",
+        "role": "owner"
+      },
+      "handshake": {
+        "kind": "query",
+        "output": {
+          "properties": {
+            "body": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "body"
+          ],
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "role": "editor"
+      },
+      "intake": {
+        "kind": "job",
+        "role": "editor"
+      },
+      "known": {
+        "input": {
+          "properties": {
+            "api": {
+              "type": "string"
+            },
+            "attempt": {
+              "maxLength": 64,
+              "type": "string"
+            },
+            "bot": {
+              "type": "object"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "mirror": {
+        "kind": "job",
+        "role": "editor"
+      },
+      "named": {
+        "input": {
+          "properties": {
+            "ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "ids"
+          ],
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "names": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "names"
+          ],
+          "type": "object"
+        },
+        "role": "editor"
+      },
+      "pair": {
+        "description": "Starts pairing: a code to send the app's bot in a Slack DM, good for ten minutes.",
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "propose": {
+        "input": {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "dm": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "user": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "user",
+            "dm",
+            "name"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "refused": {
+        "description": "Its door's trouble, kept from its own runs (applib/refusals.mjs): a refusal of its platform's no retry mends, in its owner's words, and the chat or room that refused it (none for its token).",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "maxLength": 64,
+              "type": "string"
+            },
+            "error": {
+              "maxLength": 300,
+              "type": "string"
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "remember": {
+        "input": {
+          "properties": {
+            "names": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "names"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "room": {
+        "input": {
+          "properties": {
+            "room": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "room"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "route": {
+        "kind": "query",
+        "output": {
+          "properties": {
+            "api": {
+              "type": "string"
+            },
+            "bot": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "paired": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "verified": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "api",
+            "paired",
+            "verified"
+          ],
+          "type": "object"
+        },
+        "role": "editor"
+      },
+      "seen": {
+        "input": {
+          "properties": {
+            "channel": {
+              "maxLength": 64,
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "key"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "state": {
+        "description": "The app (its bot's name and workspace), whether Slack has checked this chat's address, the Slack account paired, a pairing waiting, and the connect attempts answered lately: {bot, error, verified, paired, pairing, answered, refused}, `refused` its door's trouble: the refusal its platform gave it last that no retry mends, in its owner's words, or null.",
+        "kind": "query",
+        "output": {
+          "properties": {
+            "bot": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "paired": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "pairing": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "verified": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "bot",
+            "verified",
+            "paired",
+            "pairing"
+          ],
+          "type": "object"
+        },
+        "role": "owner"
+      },
+      "thread": {
+        "input": {
+          "properties": {
+            "turn": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "turn"
+          ],
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "to": {
+              "properties": {
+                "channel": {
+                  "type": "string"
+                },
+                "ts": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "channel",
+                "ts"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "to"
+          ],
+          "type": "object"
+        },
+        "role": "editor"
+      },
+      "took": {
+        "input": {
+          "properties": {
+            "channel": {
+              "type": "string"
+            },
+            "thread": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ts": {
+              "type": "string"
+            },
+            "turn": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "turn",
+            "channel",
+            "ts"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "unpair": {
+        "description": "Forgets the Slack account paired.",
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "verified": {
+        "kind": "mutation",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "channel": "inbox",
+        "run": "intake"
+      },
+      {
+        "channel": "chat",
+        "from": "agent",
+        "run": "mirror"
+      },
+      {
+        "channel": "work",
+        "kinds": [
+          "turn.prompt",
+          "turn.end",
+          "ask"
+        ],
+        "run": "mirror"
+      }
+    ]
+  },
+  "template templates/slides": {
+    "channels": {
+      "notes": {
+        "read": "public"
+      },
+      "present": {
+        "post": "editor",
+        "read": "public"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [
+      "assets/**"
+    ],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": "A deck of slides: present it live, and everyone watching follows; notes on each page.",
+      "image": null,
+      "title": "Slides"
+    },
+    "operations": {
+      "annotate": {
+        "description": "Leave a note on a page of the deck, `anchor` `p1` for the first, optionally quoting the words it is about (`quote`), or reply to a thread with `reply_to` (any of its notes' ids; a reply to a resolved thread reopens it). Signed-in people and agents only: an anonymous visitor is refused. Answers {id, thread}.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "anchor": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "quote": {
+              "maxLength": 280,
+              "type": "string"
+            },
+            "reply_to": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "text": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "public"
+      },
+      "notes": {
+        "description": "Every note on the deck, oldest first: {notes: [{id, anchor, quote, text, author, agent, role, reply_to, at, resolved}]}. `anchor` is the page it is on, `p1` for the first (the deck's `export default` order); a reply has `reply_to`, its thread's first note, which alone says whether the thread is `resolved`. `author` is who wrote it (an agent acting for someone: them, with the agent in `agent`); `role` theirs on the deck then; `at` epoch ms.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {},
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "notes": {
+              "items": {
+                "properties": {
+                  "agent": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "anchor": {
+                    "type": "string"
+                  },
+                  "at": {
+                    "type": "integer"
+                  },
+                  "author": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "integer"
+                  },
+                  "quote": {
+                    "type": "string"
+                  },
+                  "reply_to": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "resolved": {
+                    "type": "boolean"
+                  },
+                  "role": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "anchor",
+                  "quote",
+                  "text",
+                  "author",
+                  "role",
+                  "at",
+                  "resolved"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "notes"
+          ],
+          "type": "object"
+        },
+        "role": "public"
+      },
+      "remove_note": {
+        "description": "Delete a note for good; a thread's first note takes its replies with it. Only the note's author or the deck's owner. Answers {removed}, how many notes went (0: it was gone already).",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "public"
+      },
+      "resolve": {
+        "description": "Resolve the thread a note is in (`resolved: true`), or reopen it (`false`). Only the thread's author or the deck's owner. Answers {id, resolved}, `id` the thread's first note.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "resolved": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id",
+            "resolved"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "public"
+      }
+    },
+    "template": null,
+    "triggers": []
+  },
+  "template templates/telegram": {
+    "channels": {
+      "chat": {
+        "post": "viewer",
+        "read": "viewer"
+      },
+      "work": {
+        "from": "agent",
+        "listed": {
+          "fields": [
+            "asks",
+            "outcome"
+          ],
+          "kinds": [
+            "turn.start",
+            "turn.step",
+            "turn.prompt",
+            "turn.prompt.closed",
+            "turn.asked",
+            "turn.end"
+          ]
+        },
+        "newest": [
+          "turn.helpers"
+        ],
+        "post": "viewer",
+        "read": "viewer"
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": "x-telegram-bot-api-secret-token TELEGRAM_WEBHOOK_SECRET",
+    "kind": "chat",
+    "meta": {
+      "description": "A chat with your agent that you also reach from Telegram: your direct messages to your own bot come here as yours, and its replies go back. Telegram carries them as plain text, not end-to-end encrypted.",
+      "image": null,
+      "title": "Telegram"
+    },
+    "operations": {
+      "answered": {
+        "input": {
+          "properties": {
+            "turn": {
+              "maxLength": 64,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "answers": {
+        "input": {
+          "properties": {
+            "turn": {
+              "maxLength": 64,
+              "type": "string"
+            }
+          },
+          "required": [
+            "turn"
+          ],
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "required": [
+            "chat",
+            "message"
+          ],
+          "type": "object"
+        },
+        "role": "editor"
+      },
+      "card": {
+        "input": {
+          "properties": {
+            "agent": {
+              "maxLength": 128,
+              "type": "string"
+            },
+            "options": {
+              "maxItems": 8,
+              "type": "array"
+            },
+            "prompt": {
+              "maxLength": 64,
+              "type": "string"
+            },
+            "turn": {
+              "maxLength": 128,
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "turn",
+            "prompt",
+            "options"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "close": {
+        "input": {
+          "properties": {
+            "agent": {
+              "maxLength": 128,
+              "type": "string"
+            },
+            "outcome": {
+              "maxLength": 32,
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 64,
+              "type": "string"
+            },
+            "turn": {
+              "maxLength": 128,
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "turn",
+            "prompt"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "confirm": {
+        "description": "Its owner, in person, says the Telegram account that answered the pairing (its link or its code) is theirs.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "user": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "user"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "connect": {
+        "description": "Checks the bot token (TELEGRAM_BOT_TOKEN) and points the bot's webhook at this chat's inbox.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "api": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "attempt": {
+              "maxLength": 64,
+              "type": "string"
+            },
+            "platform": {
+              "maxLength": 200,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "kind": "job",
+        "role": "owner"
+      },
+      "ended": {
+        "input": {
+          "properties": {
+            "seq": {
+              "type": "integer"
+            },
+            "turn": {
+              "maxLength": 64,
+              "type": "string"
+            }
+          },
+          "required": [
+            "turn"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "gather": {
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "bytes": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "chars": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "chat": {
+              "type": "integer"
+            },
+            "edit": {
+              "type": "boolean"
+            },
+            "files": {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "maxLength": 80,
+              "type": "string"
+            },
+            "part": {
+              "type": "object"
+            },
+            "update": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "update",
+            "chat",
+            "part",
+            "bytes",
+            "files"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "hold": {
+        "description": "Its owner takes the bot their Vault holds for this chat: until it connects, its setup page offers that bot again.",
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "intake": {
+        "kind": "job",
+        "role": "editor"
+      },
+      "kept": {
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "attachment": {
+              "type": "object"
+            },
+            "update": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "update"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "known": {
+        "input": {
+          "properties": {
+            "api": {
+              "type": "string"
+            },
+            "attempt": {
+              "maxLength": 64,
+              "type": "string"
+            },
+            "bot": {
+              "type": "object"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "menu": {
+        "input": {
+          "properties": {
+            "agent": {
+              "maxLength": 128,
+              "type": "string"
+            },
+            "commands": {
+              "maxItems": 100,
+              "type": "array"
+            },
+            "relays": {
+              "maxItems": 16,
+              "type": "array"
+            }
+          },
+          "required": [
+            "agent",
+            "commands"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "mirror": {
+        "kind": "job",
+        "role": "editor"
+      },
+      "owe": {
+        "input": {
+          "properties": {
+            "chat": {
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "owed": {
+        "input": {
+          "properties": {
+            "chat": {
+              "type": "integer"
+            },
+            "id": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "typing": {
+              "type": "boolean"
+            },
+            "waiting": {
+              "type": "boolean"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "typing",
+            "waiting"
+          ],
+          "type": "object"
+        },
+        "role": "editor"
+      },
+      "pair": {
+        "description": "Starts pairing, good for ten minutes: a link that opens the bot in Telegram, and a six-digit code to send the bot instead.",
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "propose": {
+        "input": {
+          "properties": {
+            "chat": {
+              "type": "integer"
+            },
+            "code": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "nonce": {
+              "type": "string"
+            },
+            "user": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "user",
+            "chat",
+            "name"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "quoted": {
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "chat": {
+              "type": "integer"
+            },
+            "message": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "chat",
+            "message"
+          ],
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "seq": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "seq",
+            "words"
+          ],
+          "type": "object"
+        },
+        "role": "editor"
+      },
+      "refused": {
+        "description": "Its door's trouble, kept from its own runs (applib/refusals.mjs): a refusal of its platform's no retry mends, in its owner's words, and the chat or room that refused it (none for its token).",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "maxLength": 64,
+              "type": "string"
+            },
+            "error": {
+              "maxLength": 300,
+              "type": "string"
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "route": {
+        "kind": "query",
+        "output": {
+          "properties": {
+            "api": {
+              "type": "string"
+            },
+            "bot": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "buttons": {
+              "type": "boolean"
+            },
+            "paired": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "resubscribe": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "api",
+            "paired",
+            "bot",
+            "buttons",
+            "resubscribe"
+          ],
+          "type": "object"
+        },
+        "role": "editor"
+      },
+      "said": {
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "chat": {
+              "type": "integer"
+            },
+            "messages": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "integer"
+                  },
+                  "words": {
+                    "maxLength": 64,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id"
+                ],
+                "type": "object"
+              },
+              "maxItems": 16,
+              "type": "array"
+            },
+            "seq": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "chat",
+            "messages",
+            "seq"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "seen": {
+        "input": {
+          "properties": {
+            "chat": {
+              "type": "integer"
+            },
+            "update": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "update"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "started": {
+        "input": {
+          "properties": {
+            "seq": {
+              "type": "integer"
+            },
+            "turn": {
+              "maxLength": 64,
+              "type": "string"
+            }
+          },
+          "required": [
+            "turn"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "state": {
+        "description": "The bot, the Telegram account paired, a pairing waiting, the connect attempts answered lately, and whether its owner took their Vault's bot: {bot, error, paired, pairing, answered, held, refused}, `refused` its door's trouble: the refusal its platform gave it last that no retry mends, in its owner's words, or null.",
+        "kind": "query",
+        "output": {
+          "properties": {
+            "bot": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "held": {
+              "type": "boolean"
+            },
+            "paired": {
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "pairing": {
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "bot",
+            "paired",
+            "pairing",
+            "held"
+          ],
+          "type": "object"
+        },
+        "role": "owner"
+      },
+      "subscribed": {
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "outcome": {
+              "enum": [
+                "taken",
+                "elsewhere",
+                "unanswered"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "outcome"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "subscribing": {
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "take": {
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "batch": {
+              "type": "integer"
+            },
+            "last": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "batch"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "tap": {
+        "input": {
+          "properties": {
+            "agent": {
+              "maxLength": 128,
+              "type": "string"
+            },
+            "i": {
+              "type": "integer"
+            },
+            "n": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "n",
+            "i",
+            "agent"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "took": {
+        "input": {
+          "properties": {
+            "bot": {
+              "type": "integer"
+            },
+            "chat": {
+              "type": "integer"
+            },
+            "message": {
+              "type": "integer"
+            },
+            "turn": {
+              "maxLength": 64,
+              "type": "string"
+            }
+          },
+          "required": [
+            "turn",
+            "chat",
+            "message",
+            "bot"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "typing": {
+        "kind": "job",
+        "role": "editor"
+      },
+      "unpair": {
+        "description": "Forgets the Telegram account paired.",
+        "kind": "mutation",
+        "role": "owner"
+      },
+      "went": {
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "batch": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "batch"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "channel": "inbox",
+        "run": "intake"
+      },
+      {
+        "channel": "chat",
+        "from": "agent",
+        "run": "mirror"
+      },
+      {
+        "channel": "work",
+        "kinds": [
+          "turn.start",
+          "turn.prompt",
+          "turn.prompt.closed",
+          "turn.end",
+          "ask",
+          "commands"
+        ],
+        "run": "mirror"
+      }
+    ]
+  },
+  "template templates/todo": {
+    "channels": {
+      "activity": {
+        "read": "public"
+      },
+      "asks": {
+        "listed": {
+          "fields": [
+            "asks",
+            "title",
+            "text",
+            "until"
+          ],
+          "kinds": [
+            "waiting",
+            "waiting.done"
+          ]
+        },
+        "post": "viewer",
+        "read": "viewer",
+        "signedIn": true
+      }
+    },
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": "A shared todo list, live for everyone who has it open.",
+      "image": null,
+      "title": "Todo"
+    },
+    "operations": {
+      "add": {
+        "description": "Add a todo with this text. Answers its {id}.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "text": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "public"
+      },
+      "ask": {
+        "description": "Ask a member of this list to do the todo with this id (`who`: their identity; `from`: how you are named to them). It waits on them, in their notifications, with Done and Dismiss. A todo has one ask: asking again about it replaces yours, and one someone else asked is refused. Answers {id, who}.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": "string"
+            },
+            "id": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "who": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "who",
+            "from"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "viewer"
+      },
+      "asked": {
+        "description": "Run by the asks channel as an ask's wait is appended: keeps its place, which the page's tick answers. Its input is the wait's record.",
+        "input": {
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "dismissed": {
+        "description": "Run by the asks channel when whom an ask asks dismisses it: the ask is forgotten. Its input is the answer's record.",
+        "input": {
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "done": {
+        "description": "Run by the asks channel when whom an ask asks answers it with Done: marks its todo done. Its input is the answer's record.",
+        "input": {
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "editor"
+      },
+      "list": {
+        "description": "The newest 500 todos, oldest first, and the asks open on them, to members: {todos: [{id, text, done}], asks: [{todo, by, who, seq}]} (seq: the wait's place in asks, once known).",
+        "input": {
+          "additionalProperties": false,
+          "type": "object"
+        },
+        "kind": "query",
+        "output": {
+          "properties": {
+            "asks": {
+              "items": {
+                "properties": {
+                  "by": {
+                    "type": "string"
+                  },
+                  "seq": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "todo": {
+                    "type": "integer"
+                  },
+                  "who": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "todo",
+                  "by",
+                  "who"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "todos": {
+              "items": {
+                "properties": {
+                  "done": {
+                    "type": "boolean"
+                  },
+                  "id": {
+                    "type": "integer"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "text",
+                  "done"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "todos"
+          ],
+          "type": "object"
+        },
+        "role": "public"
+      },
+      "remove": {
+        "description": "Delete the todo with this id. Answers its {id}.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "public"
+      },
+      "take_back": {
+        "description": "Take back your ask about the todo with this id, if you asked: it waits on no one. Answers {taken}.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "viewer"
+      },
+      "toggle": {
+        "description": "Mark the todo with this id done, or not done again if it was. Answers {id, done}.",
+        "input": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "kind": "mutation",
+        "role": "public"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "channel": "asks",
+        "kinds": [
+          "waiting"
+        ],
+        "run": "asked"
+      },
+      {
+        "channel": "asks",
+        "kinds": [
+          "done"
+        ],
+        "run": "done"
+      },
+      {
+        "channel": "asks",
+        "kinds": [
+          "dismissed"
+        ],
+        "run": "dismissed"
+      }
+    ]
+  },
+  "triggers at their most": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": null,
+    "operations": {
+      "a": {
+        "kind": "job",
+        "role": "editor"
+      }
+    },
+    "template": null,
+    "triggers": [
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      },
+      {
+        "installed": true,
+        "run": "a"
+      }
+    ]
+  },
+  "triggers past their most": {
+    "refused": "at most 32 triggers"
+  }
+}

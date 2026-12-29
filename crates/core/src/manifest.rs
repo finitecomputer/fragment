@@ -1221,3 +1221,104 @@ mod tests {
         assert!(on_template(&own, &blessed).unwrap_err().contains("immutable"));
     }
 }
+
+/// Goal: `fragment.json` read through `fragment_proto::manifest`'s types
+/// (FIN-1306) takes what it took and refuses what it refused, each taken
+/// one resolved to the very operations, channels, triggers, face, inbox
+/// and files a deploy installs. Method: master's answers at 982477011
+/// (tests/fixtures/manifest-golden.json), recorded there from
+/// tests/fixtures/manifest-golden-cases.json: every template's
+/// `fragment.json` as it was, and a table of each key's edge (null, a
+/// wrong type, a default, a duplicate key, an unknown one, a bound), with
+/// a few too big to list and the inbox as the cell stores it; refusals
+/// compared as refusals (their words may name a path now).
+#[cfg(test)]
+mod golden {
+    use super::*;
+    use serde_json::{json, Map};
+
+    fn resolved(m: &Manifest) -> Value {
+        json!({
+            "operations": m.operations,
+            "channels": m.channels,
+            "meta": m.meta,
+            "triggers": m.triggers,
+            "kind": m.kind.map(FragmentKind::as_str),
+            "template": m.template,
+            "inbox": m.inbox.as_ref().map(InboxDecl::stored),
+            "files": m.files,
+            "immutable": m.immutable,
+            "ignored": m.ignored,
+        })
+    }
+
+    fn answer(r: Result<Value, String>) -> Value {
+        r.unwrap_or_else(|why| json!({ "refused": why }))
+    }
+
+    /// The cases too big to list, and the inbox as the cell stores it.
+    fn made() -> Vec<(String, Result<Value, String>)> {
+        let many = |key: &str, n: usize, one: &dyn Fn(usize) -> String| -> String { format!("{{\"{key}\":{{{}}}}}", (0..n).map(one).collect::<Vec<_>>().join(",")) };
+        let at_most = [
+            ("operations at their most", many("operations", limits::OPERATIONS_MAX, &|i| format!("\"op{i}\":{{\"kind\":\"query\"}}"))),
+            ("operations past their most", many("operations", limits::OPERATIONS_MAX + 1, &|i| format!("\"op{i}\":{{\"kind\":\"query\"}}"))),
+            ("channels at their most", many("channels", limits::CHANNELS_MAX, &|i| format!("\"c{i}\":{{}}"))),
+            ("channels past their most", many("channels", limits::CHANNELS_MAX + 1, &|i| format!("\"c{i}\":{{}}"))),
+        ];
+        let triggers = |n: usize| format!("{{\"operations\":{{\"a\":{{\"kind\":\"job\"}}}},\"triggers\":[{}]}}", vec![r#"{"installed":true,"run":"a"}"#; n].join(","));
+        let mut out: Vec<(String, Result<Value, String>)> = at_most.into_iter().map(|(k, text)| (k.to_string(), parse(text.as_bytes()).map(|m| resolved(&m)))).collect();
+        out.push(("triggers at their most".into(), parse(triggers(limits::TRIGGERS_MAX).as_bytes()).map(|m| resolved(&m))));
+        out.push(("triggers past their most".into(), parse(triggers(limits::TRIGGERS_MAX + 1).as_bytes()).map(|m| resolved(&m))));
+        let big = format!("{{\"meta\":{{\"description\":\"d\"}},\"x\":\"{}\"}}", "x".repeat(limits::MANIFEST_MAX_BYTES));
+        out.push(("past its most bytes".into(), parse(big.as_bytes()).map(|m| resolved(&m))));
+        let hmac = r#"{"secret":"SLACK_SIGNING_SECRET","header":"x-slack-signature","prefix":"v0=","signed":"v0:{x-slack-request-timestamp}:{body}","fresh":"x-slack-request-timestamp","within_s":300}"#;
+        let stored = [
+            "x-telegram-bot-api-secret-token TELEGRAM_SECRET".to_string(),
+            r#"{"header":"x-token","secret":"S","answer":"list"}"#.to_string(),
+            format!(r#"{{"hmac":{hmac}}}"#),
+            format!(r#"{{"hmac":{hmac},"answer":"list"}}"#),
+            r#"{"header":"x-token","secret":"S","answer":null}"#.to_string(),
+            r#"{"header":"x-token"}"#.to_string(),
+            "{".to_string(),
+            "no-space".to_string(),
+        ];
+        for s in stored {
+            out.push((format!("stored inbox {s}"), InboxDecl::from_stored(&s).map(|i| Value::String(i.stored()))));
+        }
+        out
+    }
+
+    fn now() -> Map<String, Value> {
+        let cases: Map<String, Value> = serde_json::from_str(include_str!("../tests/fixtures/manifest-golden-cases.json")).unwrap();
+        let mut now = Map::new();
+        for (name, text) in &cases {
+            now.insert(name.clone(), answer(parse(text.as_str().unwrap().as_bytes()).map(|m| resolved(&m))));
+        }
+        for (name, r) in made() {
+            assert!(now.insert(name, answer(r)).is_none(), "each case is named once");
+        }
+        now
+    }
+
+    fn refusals_as_refusals(v: &Value) -> Value {
+        match v.get("refused") {
+            Some(_) => json!("refused"),
+            None => v.clone(),
+        }
+    }
+
+    #[test]
+    fn todays_manifests_parse_as_they_did() {
+        let was: Map<String, Value> = serde_json::from_str(include_str!("../tests/fixtures/manifest-golden.json")).unwrap();
+        let now = now();
+        assert_eq!(now.keys().collect::<Vec<_>>(), was.keys().collect::<Vec<_>>(), "the same cases");
+        let differ: Vec<String> = now
+            .iter()
+            .filter(|(name, v)| refusals_as_refusals(v) != refusals_as_refusals(&was[name.as_str()]))
+            .map(|(name, v)| format!("{name}:\n  was {}\n  now {v}", was[name.as_str()]))
+            .collect();
+        assert!(differ.is_empty(), "{} of {} cases parse otherwise:\n{}", differ.len(), now.len(), differ.join("\n"));
+        let taken = now.values().filter(|v| v.get("refused").is_none()).count();
+        assert!(taken > 100 && now.len() - taken > 100, "both sides are covered ({taken} taken of {})", now.len());
+    }
+}
