@@ -71,6 +71,17 @@ final class Library {
     var noticesFailed = false
     var failedNotices: [String: NoticeFailure] = [:]
     var acting: Set<String> = []
+    /// Who they are (their account's identity), whom a wait asks; and what
+    /// each wait's record offers, by its key, read once (`loadWaits`).
+    var me: String?
+    var waitOffers: [String: Wait.Offer] = [:]
+    /// The waits on them at `now` (ms) as notices, atop the band's
+    /// (`NoticeItem.all`): each once its record is read.
+    func waitNotices(at now: Int64) -> [Notice] {
+        Wait.all(fragments, me: me, now: now).compactMap { wait in
+            waitOffers[wait.key].map { Notice(wait: wait, offer: $0, in: fragments.first { $0.name == wait.fragment }, pages: pages) }
+        }
+    }
     /// The refusals whose notice is not shown at `now` (the last read no
     /// longer has it, an invite taken back; or its time passed): each a
     /// line of its own until dismissed, as the band draws it.
@@ -332,6 +343,7 @@ final class Library {
             listed = true
         }
         await loadNotices(api, requestID)
+        await loadWaits(api, requestID)
         await loadImported(api, requestID)
         await loadPages(api)
         await titleUntitled(api)
@@ -379,6 +391,40 @@ final class Library {
         if notices != told { notices = told }
         // a refusal outlives its notice; a call that never reached the server goes with it
         failedNotices = failedNotices.filter { id, f in f.refused || told.contains { $0.id == id } }
+    }
+    /// What each wait on them offers, from its record, read once
+    /// (waiting.js `read`): every wait the list carries, which bounds them
+    /// (a row's listed records are bounded), `waitReadsAtOnce` at a time,
+    /// so many waits hold the load (and the watch after it) little; those
+    /// the list no longer has are forgotten; a read that fails is tried
+    /// again by the next load, the wait unshown till then.
+    static let waitReadsAtOnce = 8
+    private func loadWaits(_ api: FragmentAPI, _ requestID: UUID) async {
+        let waits = Wait.all(fragments, me: me, now: Int64(Date().timeIntervalSince1970 * 1000))
+        let keys = Set(waits.map(\.key))
+        if waitOffers.keys.contains(where: { !keys.contains($0) }) { waitOffers = waitOffers.filter { keys.contains($0.key) } }
+        let unread = waits.filter { waitOffers[$0.key] == nil }
+        for start in stride(from: 0, to: unread.count, by: Self.waitReadsAtOnce) {
+            let batch = Array(unread[start..<min(start + Self.waitReadsAtOnce, unread.count)])
+            let read = await withTaskGroup(of: (String, Wait.Offer?).self) { group in
+                for wait in batch {
+                    group.addTask { (wait.key, await Self.offer(of: wait, api)) }
+                }
+                var out: [(String, Wait.Offer?)] = []
+                for await one in group { out.append(one) }
+                return out
+            }
+            guard loadID == requestID, !Task.isCancelled else { return }
+            for case let (key, offer?) in read { waitOffers[key] = offer }
+        }
+    }
+    /// What `wait`'s record offers, read; `nil` when the read failed. Gone
+    /// from its channel (its retention): Open alone (`Offer.gone`).
+    nonisolated private static func offer(of wait: Wait, _ api: FragmentAPI) async -> Wait.Offer? {
+        struct Page: Decodable, Sendable { let records: [ChannelRecord] }
+        let query = [URLQueryItem(name: "after", value: String(wait.seq - 1)), URLQueryItem(name: "limit", value: "1")]
+        guard let page: Page = try? await api.request("api/f/\(wait.fragment)/channels/\(wait.channel)", query: query) else { return nil }
+        return page.records.first { $0.seq == wait.seq }.map { Wait.Offer($0.body) } ?? .gone
     }
     /// Why an action failed, as its notice says it (Paul, 2026-11-09): the
     /// server's own words for its refusal, else this page's for a call that
@@ -702,6 +748,7 @@ struct FragmentRoot: View {
         // library made anew (`resetNavigation`: its identity or approval
         // changed, as a check of the key finds them) reads and watches anew
         .task(id: "\(api.baseURL)|\(api.identity.publicKey)|\(connection.account?.identity ?? "")|\(connection.account?.approved == true)|\(scenePhase)") {
+            library.me = connection.account?.identity
             if scenePhase == .active { await library.load(api); await library.watch(api) }
         }
         .onChange(of: page) { left, _ in

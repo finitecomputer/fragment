@@ -36,6 +36,7 @@ import { createOnboarding, signInHref } from "./onboarding.js";
 import { createComputer } from "./computer.js";
 import { EMBEDDED, framedNotice } from "./embedded.js";
 import { createNotifications, openChangelog } from "./notifications.js";
+import { createWaiting, untilDelay } from "./waiting.js";
 import { createAgentSettings } from "./agent-settings.js";
 import { createRuntimes, moveAlone } from "./agent-runtimes.js";
 import { createConnections, createAgentHomes, createSimplex, createConnectors, DOOR_CHAT } from "./connections.js";
@@ -2587,6 +2588,23 @@ async function refreshNotices() {
   if (!told.value && told.error?.status !== 404) return;
   if (applyNotices(told, ticket)) renderComputer();
 }
+// What any fragment waits on the person for (waiting.js), from their list:
+// drawn atop the inbox, again as the first of them stops counting.
+let waitTimer = 0;
+const waiting = createWaiting({
+  api,
+  seg,
+  fragments: () => state.fragments,
+  me: () => state.me?.id,
+  open: (name, path) => { leaveSidebar(); openApp(name, path); },
+  changed: () => renderNotifications(),
+});
+function waitsChanged() {
+  clearTimeout(waitTimer);
+  const next = waiting.nextUntil();
+  if (Number.isFinite(next)) waitTimer = setTimeout(waitsChanged, untilDelay(next, Date.now()));
+  renderNotifications();
+}
 const notificationsInbox = createNotifications({
   button: $("notifications-button"),
   badge: $("notifications-badge"),
@@ -2605,6 +2623,8 @@ const notificationsInbox = createNotifications({
   canRefresh: () => Boolean(state.me),
   refresh: refreshNotices,
   load,
+  waits: waiting,
+  titleOf,
 });
 renderNotifications = () => notificationsInbox.render();
 closeNotifications = () => notificationsInbox.close();
@@ -3233,6 +3253,7 @@ async function load(changed = false) {
   // what they are told (FIN-458): failed, what the last read said stays,
   // and the band says it couldn't refresh, with Try again (computer.js)
   applyNotices(told, noticeTicket);
+  if (list) waitsChanged();
   renderChats();
   threads.refresh().catch(() => {});
   sessionArchive.load().catch(() => {});

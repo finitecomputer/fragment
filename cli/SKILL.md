@@ -174,6 +174,11 @@ model should use. A reader has one tool more, `fragment-search`.
 reaches: list, describe, query, read and search, and with `--write`
 call an operation that changes one, or make one from a template.
 
+## Waiting on your person
+
+`fragment waiting` lists what waits on your person. Tell them: only they
+answer.
+
 ## Before you spend
 
 Before a job likely to cost more than about $1 (speech, images, many

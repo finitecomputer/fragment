@@ -237,10 +237,16 @@ pub mod limits {
     /// A listed field's value: a longer string is cut to this many
     /// characters (an npub is 63).
     pub const LISTED_VALUE_MAX_CHARS: usize = 128;
-    /// The posters a listed channel keeps the newest record of, at most
-    /// (the one who posted longest ago goes first), and the listed records
-    /// a row in a person's list carries, at most (the newest first).
+    /// The posters a listed channel keeps records of, at most (the one who
+    /// posted longest ago goes first), and the listed records a row in a
+    /// person's list carries, at most: those asking its member first, so
+    /// nothing else crowds out what waits on them, then the newest.
     pub const LISTED_POSTERS_MAX: usize = 16;
+    /// The records a listed channel keeps of one poster, at most: their
+    /// newest about each `ref` (a record with none is about its channel).
+    /// Past it, one that asks no one goes first, then the one posted
+    /// longest ago: so a poster has this many open questions there.
+    pub const LISTED_REFS_MAX: usize = 16;
     /// How far a listed record's time may fall behind while its poster
     /// posts the same again: the newest is sent once it is this much newer
     /// than the one sent, so a list tells a poster still at it from one
@@ -1479,9 +1485,10 @@ pub struct ListedFragment {
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub owned: bool,
     /// What its members are doing, as its channels that declare `listed`
-    /// last said (each member's newest such record, the newest first, at
-    /// most `limits::LISTED_POSTERS_MAX`): only those of channels this
-    /// row's role may read; none when there are none.
+    /// last said (each member's newest such record about each `ref`, the
+    /// newest first, at most `limits::LISTED_POSTERS_MAX`, those asking
+    /// this row's member taken first): only those of channels this row's
+    /// role may read; none when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub listed: Vec<ListedRecord>,
@@ -2502,6 +2509,7 @@ pub struct ChannelDecl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<IdentityKind>,
     /// Its members' lists show each member's newest record of these kinds
+    /// about each `ref`, a record with none being about its channel
     /// (`"listed": {"kinds": [...], "fields": [...]}`): what a chat's agents
     /// are doing, on their people's rows. The platform never reads what a
     /// kind means: it is the template's. `None`: nothing is listed.
@@ -2516,8 +2524,9 @@ pub struct ChannelDecl {
     pub newest: Vec<String>,
 }
 
-/// A channel's `listed`: the kinds of record whose newest, each member's,
-/// its members' lists show, and the fields of its body they carry. A
+/// A channel's `listed`: the kinds of record whose newest, each member's
+/// about each `ref` (a record with none is about its channel), its
+/// members' lists show, and the fields of its body they carry. A
 /// record's kind here is its body's `kind` (a string), as a template
 /// writes it (a post's record kind is always `message`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2552,6 +2561,19 @@ pub struct ListedRecord {
     /// When it was posted (ms); a poster who posts the same again moves it
     /// at most `limits::LISTED_FRESH_MS` behind.
     pub at: i64,
+    /// Its place in its channel, which an answer to it names (docs/api.md,
+    /// "Questions and answers"): the record whose words these are. None
+    /// from a fragment before it sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub seq: Option<i64>,
+    /// The role that reads its channel, so a list read for someone else
+    /// (an agent's, for its owner) carries only what its reader's own role
+    /// reads there (`fragment_core::listed::for_role`). None from a fragment
+    /// before it sent one, which such a read never carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub read: Option<Role>,
 }
 
 /// A listed kind: `^[A-Za-z0-9._-]{1,64}$` (a chat's `turn.start`).
@@ -3463,6 +3485,7 @@ pub mod owner;
 pub mod routes;
 pub mod search;
 pub mod vault;
+pub mod waiting;
 pub mod wipe;
 
 #[cfg(test)]
@@ -3731,8 +3754,11 @@ mod tests {
         let bare: ListedDecl = serde_json::from_str(r#"{"kinds":["a"]}"#).unwrap();
         assert!(bare.fields.is_empty() && serde_json::to_string(&bare).unwrap() == r#"{"kinds":["a"]}"#, "no fields: none written");
         assert!(serde_json::from_str::<ListedDecl>(r#"{"kinds":["a"],"what":1}"#).is_err(), "a listed names only kinds and fields");
-        let record = ListedRecord { channel: "work".into(), principal: "npub1x".into(), kind: "turn.end".into(), fields: Default::default(), at: 5 };
+        let record = ListedRecord { channel: "work".into(), principal: "npub1x".into(), kind: "turn.end".into(), fields: Default::default(), at: 5, seq: None, read: None };
         assert_eq!(serde_json::to_string(&record).unwrap(), r#"{"channel":"work","principal":"npub1x","kind":"turn.end","at":5}"#);
+        let placed = ListedRecord { seq: Some(12), read: Some(Role::Viewer), ..record.clone() };
+        assert_eq!(serde_json::to_string(&placed).unwrap(), r#"{"channel":"work","principal":"npub1x","kind":"turn.end","at":5,"seq":12,"read":"viewer"}"#, "its place and its channel's reader, once a fragment sends them");
+        assert_eq!(serde_json::from_str::<ListedRecord>(r#"{"channel":"work","principal":"npub1x","kind":"turn.end","at":5}"#).unwrap(), record, "a row from before it reads as placed nowhere");
     }
 
     #[test]
@@ -3831,12 +3857,12 @@ mod tests {
         assert_eq!(serde_json::from_value::<FragmentList>(value(&with_store_parts)).unwrap(), with_store_parts);
         let sharing = Sharing { visibility: Visibility::Link, members: 3, guests: 1, invites: Some(2), reach: false };
         let listed = FragmentList {
-            fragments: vec![ListedFragment { name: "todo-k3x9".into(), role: Role::Owner, kind: FragmentKind::Chat, title: Some("Todo".into()), picture: None, agent_role: None, agents: vec!["npub1juniper".into()], preview: Some("hi".into()), preview_at: Some(1_760_000_000_000), unread: 3, sharing: Some(sharing), archived: true, dock: true, pinned: false, microphone: false, chat_release: false, only_you: false, owned: false, listed: vec![ListedRecord { channel: "work".into(), principal: "npub1juniper".into(), kind: "turn.asked".into(), fields: [("asks".to_string(), "npub1me".to_string())].into(), at: 1_760_000_000_001 }] }],
+            fragments: vec![ListedFragment { name: "todo-k3x9".into(), role: Role::Owner, kind: FragmentKind::Chat, title: Some("Todo".into()), picture: None, agent_role: None, agents: vec!["npub1juniper".into()], preview: Some("hi".into()), preview_at: Some(1_760_000_000_000), unread: 3, sharing: Some(sharing), archived: true, dock: true, pinned: false, microphone: false, chat_release: false, only_you: false, owned: false, listed: vec![ListedRecord { channel: "work".into(), principal: "npub1juniper".into(), kind: "turn.asked".into(), fields: [("asks".to_string(), "npub1me".to_string())].into(), at: 1_760_000_000_001, seq: Some(3), read: Some(Role::Viewer) }] }],
             limits: None,
         };
         assert_eq!(
             value(&listed),
-            serde_json::json!({ "fragments": [{ "name": "todo-k3x9", "role": "owner", "kind": "chat", "title": "Todo", "agents": ["npub1juniper"], "preview": "hi", "previewAt": 1_760_000_000_000_i64, "unread": 3, "sharing": { "visibility": "link", "members": 3, "guests": 1, "invites": 2 }, "archived": true, "listed": [{ "channel": "work", "principal": "npub1juniper", "kind": "turn.asked", "fields": { "asks": "npub1me" }, "at": 1_760_000_000_001_i64 }] }] })
+            serde_json::json!({ "fragments": [{ "name": "todo-k3x9", "role": "owner", "kind": "chat", "title": "Todo", "agents": ["npub1juniper"], "preview": "hi", "previewAt": 1_760_000_000_000_i64, "unread": 3, "sharing": { "visibility": "link", "members": 3, "guests": 1, "invites": 2 }, "archived": true, "listed": [{ "channel": "work", "principal": "npub1juniper", "kind": "turn.asked", "fields": { "asks": "npub1me" }, "at": 1_760_000_000_001_i64, "seq": 3, "read": "viewer" }] }] })
         );
         // a row not archived leaves the flag out, and reads back so
         let read: ListedFragment = serde_json::from_value(serde_json::json!({ "name": "notes-k3x9", "role": "viewer" })).unwrap();

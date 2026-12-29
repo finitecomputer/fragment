@@ -1702,7 +1702,7 @@
       },
       "ListedDecl": {
         "additionalProperties": false,
-        "description": "A channel's `listed`: the kinds of record whose newest, each member's,\nits members' lists show, and the fields of its body they carry. A\nrecord's kind here is its body's `kind` (a string), as a template\nwrites it (a post's record kind is always `message`).",
+        "description": "A channel's `listed`: the kinds of record whose newest, each member's\nabout each `ref` (a record with none is about its channel), its\nmembers' lists show, and the fields of its body they carry. A\nrecord's kind here is its body's `kind` (a string), as a template\nwrites it (a post's record kind is always `message`).",
         "properties": {
           "fields": {
             "default": [],
@@ -1821,7 +1821,7 @@
           },
           "listed": {
             "default": [],
-            "description": "What its members are doing, as its channels that declare `listed`\nlast said (each member's newest such record, the newest first, at\nmost `limits::LISTED_POSTERS_MAX`): only those of channels this\nrow's role may read; none when there are none.",
+            "description": "What its members are doing, as its channels that declare `listed`\nlast said (each member's newest such record about each `ref`, the\nnewest first, at most `limits::LISTED_POSTERS_MAX`, those asking\nthis row's member taken first): only those of channels this row's\nrole may read; none when there are none.",
             "items": {
               "$ref": "#/components/schemas/ListedRecord"
             },
@@ -1940,6 +1940,27 @@
           "principal": {
             "description": "Who posted it: a member of the fragment.",
             "type": "string"
+          },
+          "read": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Role"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The role that reads its channel, so a list read for someone else\n(an agent's, for its owner) carries only what its reader's own role\nreads there (`fragment_core::listed::for_role`). None from a fragment\nbefore it sent one, which such a read never carries."
+          },
+          "seq": {
+            "default": null,
+            "description": "Its place in its channel, which an answer to it names (docs/api.md,\n\"Questions and answers\"): the record whose words these are. None\nfrom a fragment before it sent one.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [

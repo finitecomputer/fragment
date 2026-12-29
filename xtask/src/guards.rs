@@ -254,7 +254,8 @@ mod tests {
     /// workspace of its own, so its file is read); Settings' proto's
     /// `ROLE_MAX_CHARS` and the cell's computer's `AGENTS_MAX`; and the
     /// launcher's knowledge question's proto `search::IN_MAX` and
-    /// `QUERY_MAX_BYTES`. Method: each copy and each Rust source, read and
+    /// `QUERY_MAX_BYTES`; and what the inbox (and the iPhone's band) offers
+    /// of a wait, proto's `waiting` bounds. Method: each copy and each Rust source, read and
     /// evaluated.
     #[test]
     fn the_shell_copies_its_limits() {
@@ -276,6 +277,16 @@ mod tests {
         let launcher = std::fs::read_to_string(root.join("cell/shell/launcher.js")).expect("the shell's launcher reads");
         assert_eq!(constant(&launcher, "const", "KNOWLEDGE_IN_MAX", " = "), fragment_proto::search::IN_MAX as i64);
         assert_eq!(constant(&launcher, "const", "KNOWLEDGE_Q_MAX_BYTES", " = "), fragment_proto::search::QUERY_MAX_BYTES as i64);
+        // what a wait offers (waiting.js), as fragment_proto::waiting bounds it
+        let waiting = std::fs::read_to_string(root.join("cell/shell/waiting.js")).expect("the shell's waits read");
+        assert_eq!(constant(&waiting, "const", "ACTIONS_MAX", " = "), fragment_proto::waiting::ACTIONS_MAX as i64);
+        assert_eq!(constant(&waiting, "const", "LABEL_MAX_CHARS", " = "), fragment_proto::waiting::LABEL_MAX_CHARS as i64);
+        assert_eq!(constant(&waiting, "const", "OPEN_MAX_BYTES", " = "), fragment_proto::waiting::OPEN_MAX_BYTES as i64);
+        // and as the iPhone's band reads one (ios/Sources/Notices.swift `Wait`)
+        let ios = std::fs::read_to_string(root.join("ios/Sources/Notices.swift")).expect("the iPhone's notices read");
+        assert_eq!(constant(&ios, "static let", "actionsMax", " = "), fragment_proto::waiting::ACTIONS_MAX as i64);
+        assert_eq!(constant(&ios, "static let", "labelMaxChars", " = "), fragment_proto::waiting::LABEL_MAX_CHARS as i64);
+        assert_eq!(constant(&ios, "static let", "openMaxBytes", " = "), fragment_proto::waiting::OPEN_MAX_BYTES as i64);
     }
 
     /// Goal: the bridge, which cannot depend on proto yet (images/ is a
