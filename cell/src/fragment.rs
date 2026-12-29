@@ -16,6 +16,7 @@
 //!   DELETE /delete                        delete (owner)
 //!   GET    /api/status                    viewer
 //!   GET    /api/manifest                  viewer: fragment.json at main
+//!   GET    /api/manifest/live             viewer: the manifest live runs now (LiveManifest)
 //!   GET    /api/members                   viewer
 //!   PUT    /api/members/<id|npub>         owner (a key names the identity holding it)
 //!   DELETE /api/members/<id|npub>         owner, or the member themselves
@@ -1388,6 +1389,7 @@ impl FragmentCell {
                 self.claim_address(&caller, body).await
             }
             (Method::Get, ["api", "manifest"]) => self.manifest(&caller),
+            (Method::Get, ["api", "manifest", "live"]) => self.manifest_live(&caller),
             (Method::Get, ["api", "members"]) => json_response(&self.members(&caller).await?),
             (Method::Put, ["api", "members", who]) => {
                 let body = body_json(&mut req).await?;

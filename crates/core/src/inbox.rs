@@ -8,6 +8,8 @@ use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
 
+use fragment_proto::manifest::DeclaredHmac;
+
 use crate::manifest::inbox_header_ok;
 
 /// `signed`, at most this many bytes.
@@ -73,38 +75,34 @@ fn parts(signed: &str) -> Result<Vec<Part<'_>>, String> {
 }
 
 impl HmacDecl {
-    /// `inbox.hmac`, as its code declares it: every key known, each of its shape.
-    pub fn read(v: &Value) -> Result<HmacDecl, String> {
-        let o = v.as_object().ok_or("inbox.hmac must be an object: {secret, header, prefix?, signed, fresh?, within_s?}")?;
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "secret" | "header" | "prefix" | "signed" | "fresh" | "within_s")) {
-            return Err(format!("inbox.hmac.{k} means nothing: inbox.hmac is {{secret, header, prefix?, signed, fresh?, within_s?}}"));
-        }
-        let text = |k: &str| o.get(k).map(|v| v.as_str().ok_or_else(|| format!("inbox.hmac.{k} must be a string"))).transpose();
-        let secret = text("secret")?.unwrap_or("");
-        if !fragment_proto::valid_secret_name(secret) {
+    /// `inbox.hmac`, as its code declares it (`fragment_proto::manifest`'s
+    /// type), held to what its type can't say.
+    pub fn declared(d: DeclaredHmac) -> Result<HmacDecl, String> {
+        let DeclaredHmac { secret, header, prefix, signed, fresh, within_s } = d;
+        if !fragment_proto::valid_secret_name(&secret) {
             return Err(format!("inbox.hmac.secret names one of its secrets (^[A-Z][A-Z0-9_]*$), not {secret:?}"));
         }
-        let header = text("header")?.unwrap_or("");
-        if !inbox_header_ok(header) {
+        if !inbox_header_ok(&header) {
             return Err(format!("inbox.hmac.header is a lower-case header name, not the platform's or a browser's ({header:?})"));
         }
-        let prefix = text("prefix")?.unwrap_or("");
+        let prefix = prefix.unwrap_or_default();
         if prefix.len() > PREFIX_MAX_BYTES || !prefix.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(format!("inbox.hmac.prefix is at most {PREFIX_MAX_BYTES} printable characters, no spaces ({prefix:?})"));
         }
-        let signed = text("signed")?.ok_or("inbox.hmac needs signed: what is signed, naming {body}")?;
         if signed.len() > SIGNED_MAX_BYTES {
             return Err(format!("inbox.hmac.signed is at most {SIGNED_MAX_BYTES} bytes"));
         }
-        let pieces = parts(signed)?;
-        let fresh = match (text("fresh")?, o.get("within_s")) {
+        let pieces = parts(&signed)?;
+        let fresh = match (fresh, within_s) {
             (None, None) => None,
             (Some(h), Some(w)) => {
-                if !inbox_header_ok(h) {
+                if !inbox_header_ok(&h) {
                     return Err(format!("inbox.hmac.fresh is a lower-case header name, not the platform's or a browser's ({h:?})"));
                 }
-                let w = w.as_u64().filter(|w| (1..=WITHIN_MAX_S).contains(w)).ok_or_else(|| format!("inbox.hmac.within_s is whole seconds, 1 to {WITHIN_MAX_S}"))?;
-                Some((h.to_string(), w))
+                if !(1..=WITHIN_MAX_S).contains(&w) {
+                    return Err(format!("inbox.hmac.within_s is whole seconds, 1 to {WITHIN_MAX_S}"));
+                }
+                Some((h, w))
             }
             _ => return Err("inbox.hmac.fresh and within_s come together: the header holding its time, and how far from now it may be".into()),
         };
@@ -125,10 +123,16 @@ impl HmacDecl {
                 "inbox.hmac.signed is <text>{{body}}, or with fresh <text>{{{time}}}<text>{{body}}, its text after the time starting with no digit, so what is signed has one reading (not {signed:?})"
             ));
         }
-        Ok(HmacDecl { secret: secret.into(), header: header.into(), prefix: prefix.into(), signed: signed.into(), fresh })
+        Ok(HmacDecl { secret, header, prefix, signed, fresh })
     }
 
-    /// As its code declared it (`read` reads it back the same).
+    /// As `fragment.json` declares it (`declared` reads it back the same).
+    pub fn written(&self) -> DeclaredHmac {
+        let (fresh, within_s) = self.fresh.clone().map_or((None, None), |(h, w)| (Some(h), Some(w)));
+        DeclaredHmac { secret: self.secret.clone(), header: self.header.clone(), prefix: Some(self.prefix.clone()), signed: self.signed.clone(), fresh, within_s }
+    }
+
+    /// As its code declared it (`declared` reads it back the same).
     pub fn to_json(&self) -> Value {
         let mut v = json!({ "secret": self.secret, "header": self.header, "prefix": self.prefix, "signed": self.signed });
         if let Some((h, w)) = &self.fresh {
@@ -232,8 +236,13 @@ mod tests {
 
     const KEY: &[u8] = b"8f742231b10e8888abcd99yyyzzz85a5";
 
+    /// `inbox.hmac` as `fragment.json` writes it, read as `manifest::parse` reads it.
+    fn read(v: &Value) -> Result<HmacDecl, String> {
+        HmacDecl::declared(serde_json::from_value(v.clone()).map_err(|e| e.to_string())?)
+    }
+
     fn slack() -> HmacDecl {
-        HmacDecl::read(&json!({ "secret": "SLACK_SIGNING_SECRET", "header": "x-slack-signature", "prefix": "v0=",
+        read(&json!({ "secret": "SLACK_SIGNING_SECRET", "header": "x-slack-signature", "prefix": "v0=",
             "signed": "v0:{x-slack-request-timestamp}:{body}", "fresh": "x-slack-request-timestamp", "within_s": 300 }))
         .unwrap()
     }
@@ -290,7 +299,7 @@ mod tests {
     /// shape), is one too.
     #[test]
     fn a_body_alone_with_no_time() {
-        let d = HmacDecl::read(&json!({ "secret": "GITHUB_WEBHOOK_SECRET", "header": "x-hub-signature-256", "prefix": "sha256=", "signed": "{body}" })).unwrap();
+        let d = read(&json!({ "secret": "GITHUB_WEBHOOK_SECRET", "header": "x-hub-signature-256", "prefix": "sha256=", "signed": "{body}" })).unwrap();
         assert_eq!(d.fresh, None);
         let sig = d.sign(b"It's a Secret to Everybody", &headers(&[]), b"Hello, World!").unwrap();
         // GitHub's published example (docs.github.com, "Validating webhook deliveries")
@@ -304,14 +313,14 @@ mod tests {
     #[test]
     fn its_declaration_is_checked() {
         let ok = json!({ "secret": "S", "header": "x-sig", "signed": "v0:{body}" });
-        let d = HmacDecl::read(&ok).unwrap();
+        let d = read(&ok).unwrap();
         assert_eq!(d.prefix, "");
-        assert_eq!(HmacDecl::read(&d.to_json()).unwrap(), d);
-        assert_eq!(HmacDecl::read(&slack().to_json()).unwrap(), slack());
+        assert_eq!(read(&d.to_json()).unwrap(), d);
+        assert_eq!(read(&slack().to_json()).unwrap(), slack());
         let with = |k: &str, v: Value| {
             let mut o = ok.clone();
             o[k] = v;
-            HmacDecl::read(&o)
+            read(&o)
         };
         let refused = [
             with("signed", json!("v0:{x-time}")),
@@ -329,13 +338,13 @@ mod tests {
             with("fresh", json!("x-time")),
             with("within_s", json!(300)),
             with("also", json!(1)),
-            HmacDecl::read(&json!({ "secret": "S", "header": "x-sig" })),
-            HmacDecl::read(&json!("x")),
+            read(&json!({ "secret": "S", "header": "x-sig" })),
+            read(&json!("x")),
         ];
         for r in refused {
             assert!(r.is_err(), "{r:?}");
         }
-        let fresh = |w: Value| HmacDecl::read(&json!({ "secret": "S", "header": "x-sig", "signed": "{x-time}.{body}", "fresh": "x-time", "within_s": w }));
+        let fresh = |w: Value| read(&json!({ "secret": "S", "header": "x-sig", "signed": "{x-time}.{body}", "fresh": "x-time", "within_s": w }));
         assert_eq!(fresh(json!(1)).unwrap().fresh, Some(("x-time".into(), 1)));
         assert_eq!(fresh(json!(WITHIN_MAX_S)).unwrap().fresh, Some(("x-time".into(), WITHIN_MAX_S)));
         for bad in [json!(0), json!(WITHIN_MAX_S + 1), json!(-1), json!(1.5), json!("300")] {
@@ -348,7 +357,7 @@ mod tests {
             if fresh {
                 (o["fresh"], o["within_s"]) = (json!("x-time"), json!(300));
             }
-            HmacDecl::read(&o)
+            read(&o)
         };
         for (signed, fresh) in [("{body}", false), ("v0:{body}", false), ("{x-time}.{body}", true), ("v0:{x-time}:{body}", true)] {
             assert!(shape(signed, fresh).is_ok(), "{signed}");
@@ -389,7 +398,7 @@ mod tests {
         ];
         let mut deployed = vec![];
         for (signed, captured, replayed) in cases {
-            let Ok(d) = HmacDecl::read(&json!({ "secret": "S", "header": "x-sig", "prefix": "v0=", "signed": signed, "fresh": "x-time", "within_s": 300 })) else { continue };
+            let Ok(d) = read(&json!({ "secret": "S", "header": "x-sig", "prefix": "v0=", "signed": signed, "fresh": "x-time", "within_s": 300 })) else { continue };
             deployed.push(signed);
             let sig = d.sign(KEY, &headers(&captured), body).unwrap();
             let signed_with = |hs: &[(&str, &str)]| headers(&[hs, &[("x-sig", sig.as_str())]].concat());

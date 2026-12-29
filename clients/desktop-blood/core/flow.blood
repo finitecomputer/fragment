@@ -35,6 +35,14 @@ pub struct Described {
     pub channels: Vec<Channel>
 }
 
+/// What live runs (`fragments.manifestLive`), each default said: the commit its code came
+/// from (empty without code), its operations and its own channels.
+pub struct Live {
+    pub sha: str
+    pub ops: Vec<Op>
+    pub channels: Vec<Channel>
+}
+
 /// The channels whose records the caller's role may read, by the wire's order of roles.
 pub fn readable(c: stranger.api.Client, d: Described) -> Vec<str> {
     let out: Vec<str> = []
@@ -204,6 +212,52 @@ pub fn describe(c: stranger.api.Client, name: str) -> Described needs { http.Cli
         }
     }
     Described { name: name.clone(), role: text(status, "role"), ops, channels }
+}
+
+/// Describe: the manifest live runs now, as the wire types it.
+pub fn live(c: stranger.api.Client, name: str) -> Live needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let got = c.json("fragments.manifestLive", [("name", name.clone())], "", .None)?
+    live_of(got)
+}
+
+priv fn live_of(got: std.json.Value) -> Live {
+    let m = field(got, "manifest")
+    let ops: Vec<Op> = []
+    if field(m, "operations") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let d = values[i].clone()
+            ops.push(Op { name: keys[i].clone(), kind: text(d, "kind"), role: text(d, "role"), input: field(d, "input"), output: field(d, "output") })
+        }
+    }
+    let channels: Vec<Channel> = []
+    if field(m, "channels") is .Object { keys, values } {
+        for i in 0..keys.len() { channels.push(Channel { name: keys[i].clone(), read: text(values[i], "read") }) }
+    }
+    Live { sha: text(got, "sha"), ops, channels }
+}
+
+/// Where what live runs and what a description says differ, a line each: an operation's kind
+/// or role, or who reads a channel. Empty when they agree.
+pub fn differ(d: Described, l: Live) -> Vec<str> {
+    let out: Vec<str> = []
+    if d.ops.len() != l.ops.len() { out.push("live runs ${l.ops.len()} operations, status declares ${d.ops.len()}") }
+    for op in l.ops {
+        match op_named(d, op.name) {
+            .Some(o) => {
+                if o.kind != op.kind || o.role != op.role { out.push("${op.name}: live a ${op.kind} for ${op.role}, status a ${o.kind} for ${o.role}") }
+            },
+            .None => out.push("${op.name}: live runs it, status declares none"),
+        }
+    }
+    for ch in l.channels {
+        match (d.channels.find_index { c => c.name == ch.name }) {
+            .Some(i) => {
+                if d.channels[i].read != ch.read { out.push("${ch.name}: live read by ${ch.read}, channels.list by ${d.channels[i].read}") }
+            },
+            .None => out.push("${ch.name}: live declares it, channels.list lists none"),
+        }
+    }
+    out
 }
 
 /// A query's list in its answer, as its declared output names it: the first of the
@@ -461,6 +515,24 @@ test "an input fills each required string" {
     assert signed_as("npub1a", "npub1b") == "npub1a, the identity this key was added to"
     assert op_call_body("a", .None) == "{\"id\":\"a\"}"
     assert op_call_body("a", .Some("{}")) == "{\"id\":\"a\",\"input\":{}}"
+}
+
+test "what live runs is read off its typed manifest and set beside a description" {
+    let got = std.json.Value.parse(r#"{"sha":"abc","manifest":{"operations":{"add":{"kind":"mutation","role":"editor","ephemeral":false},"list":{"kind":"query","role":"viewer","ephemeral":false}},"channels":{"notes":{"read":"viewer","signedIn":false}},"triggers":[],"kind":"app"}}"#)?
+    let l = live_of(got)
+    assert l.sha == "abc"
+    assert l.ops.len() == 2u64
+    assert l.channels.len() == 1u64
+    let add = Op { name: "add", kind: "mutation", role: "editor", input: std.json.Value.Null, output: std.json.Value.Null }
+    let list = Op { name: "list", kind: "query", role: "viewer", input: std.json.Value.Null, output: std.json.Value.Null }
+    let d = Described { name: "t", role: "owner", ops: [add.clone(), list.clone()], channels: [Channel { name: "events", read: "viewer" }, Channel { name: "notes", read: "viewer" }] }
+    assert differ(d, l).is_empty()
+    let public = Op { name: "list", kind: "query", role: "public", input: std.json.Value.Null, output: std.json.Value.Null }
+    let other = Described { name: "t", role: "owner", ops: [add, public], channels: [Channel { name: "notes", read: "editor" }] }
+    assert differ(other, live_of(got)).len() == 2u64
+    let bare = live_of(std.json.Value.parse(r#"{"manifest":{"operations":{},"channels":{}}}"#)?)
+    assert bare.sha.is_empty()
+    assert bare.ops.is_empty()
 }
 
 test "a declared output names the answer's list and says its shape" {

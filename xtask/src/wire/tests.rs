@@ -205,10 +205,11 @@ fn bytes_are_raw_in_the_document() {
             }
         }
     }
-    assert_eq!(seen, 4, "the part's upload, the zip's 200 and 206, and a file's 200");
+    assert_eq!(seen, 5, "the part's upload, the zip's 200 and 206, a file's 200, and main's manifest's 200");
     let responses = |path: &str| &doc["paths"][path]["get"]["responses"];
     assert!(responses("/api/migrations/stages/{stage}/zip").get("206").is_some(), "the zip answers a Range");
     assert!(responses("/api/f/{name}/file").get("206").is_none(), "a file is read whole: no 206");
+    assert!(responses("/api/f/{name}/manifest").get("206").is_none(), "main's manifest is read whole: no 206");
 }
 
 #[test]

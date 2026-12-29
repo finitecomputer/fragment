@@ -18,7 +18,8 @@ What it does, with a key of its own:
 - **Discover**: the signer's fragments (`fragments.list`).
 - **Describe**: a fragment's role, operations and channels
   (`fragments.status`, `channels.list`), and which channels the role may
-  read, by the wire's own order of roles.
+  read, by the wire's own order of roles; and what live runs, typed
+  (`fragments.manifestLive`), which must say the same.
 - **Read**: a query's answer (`ops.read`) and a channel's records
   (`channels.read`).
 - **Call**: a mutation, once per id (`ops.call`).

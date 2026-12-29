@@ -331,6 +331,22 @@ we have not scheduled, and a move still under way carry no date.
   or is pinned to retires this entry and the three others waiting on an
   older image.
 
+## The typed manifest is at `manifest/live`
+
+- **Shortcut:** `GET /api/f/{name}/manifest` answers main's
+  `fragment.json` raw (`fragments.manifest`, plane.rs `manifest`), with
+  the title and mark the older CLI renames by (the entry above). The
+  typed answer, `FragmentJson` as live runs it (`LiveManifest`), is at a
+  second path, `GET /api/f/{name}/manifest/live`
+  (`fragments.manifestLive`, plane.rs `manifest_live`).
+- **Risk:** two routes for one manifest, and a client that reads main's
+  raw file when it means what runs.
+- **Delete when:** "An older CLI renames by its fragment.json" retires.
+  Then plain `GET manifest` answers `LiveManifest`, and `manifest/live`
+  goes, through `crates/proto/wire.retired` (no alias), with the Blood
+  client (`clients/desktop-blood`) reading the plain path.
+- **Retire by:** after "An older CLI renames by its fragment.json".
+
 ## A repo whose create's answer is lost can outlive its life
 
 - **Shortcut:** a blessed fragment's repo is made at its first file, by

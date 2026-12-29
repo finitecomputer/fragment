@@ -21,6 +21,7 @@ use fragment_proto::{
     limits, valid_listed_field, valid_listed_kind, valid_repo_path, ChannelDecl, ChannelRecord, ErrorCode, FileList, FragmentKind, IdentityKind, ListedDecl, ListedFile, OpDecl, OpKind, Role,
     StorageAccess, TriggerDecl, TriggerOn,
 };
+use fragment_proto::manifest::LiveManifest;
 use fragment_templates::{blessed, File};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1223,6 +1224,47 @@ impl FragmentCell {
             }
         }
         json_response(&manifest)
+    }
+
+    /// `GET manifest/live`: the manifest live runs now, assembled from what
+    /// install keeps (`install`), never a copy of the file. A refused
+    /// deploy keeps the last good install, but not its `immutable`
+    /// (`code_refused`); live without `app.mjs` keeps no operations or
+    /// triggers, while its `files.status` and `inbox.answer` still name the
+    /// queries they ask; and only installed code has a `sha`. A blessed fragment answers its
+    /// release's declarations, under its template's name. Nothing deployed
+    /// and nothing pending: 404.
+    pub(crate) fn manifest_live(&self, caller: &Caller) -> CellResult<Response> {
+        self.require(caller, false, Role::Viewer)?;
+        let [blessed, meta, files, immutable, inbox] = self.metas([MetaKey::Blessed, MetaKey::MetaLive, MetaKey::FilesLive, MetaKey::ImmutableLive, MetaKey::InboxSecret])?;
+        let live = self.pin("live")?;
+        if live.is_none() && blessed.is_none() {
+            return Err(CellError::new(ErrorCode::NotFound, "nothing is deployed to live"));
+        }
+        let decoded = |what: &str, e: serde_json::Error| CellError::host(format!("the stored {what} does not decode: {e}"));
+        // kept with the commit it was read from: only live's is live's (site.rs `declared_immutable`)
+        let immutable = match immutable {
+            Some(text) => crate::json_text::<site::Declared>(&text).map_err(|e| decoded("immutable", e))?,
+            None => site::Declared { commit: String::new(), paths: vec![] },
+        };
+        // status's own reading of the code row, its operations and why the latest was refused
+        let code = self.code_status()?;
+        let m = manifest::Manifest {
+            operations: code.operations,
+            channels: self.declared_channels()?,
+            meta: meta.map(|t| crate::json_text(&t).map_err(|e| decoded("meta", e))).transpose()?,
+            triggers: self.triggers()?,
+            kind: Some(self.kind()?),
+            template: blessed.map(|b| b.split_once('@').map_or(b.as_str(), |(t, _)| t).to_string()),
+            inbox: inbox.map(|t| manifest::InboxDecl::from_stored(&t).map_err(CellError::host)).transpose()?,
+            files: files.map(|t| crate::json_text(&t).map_err(|e| decoded("files", e))).transpose()?,
+            immutable: match immutable.commit == live.unwrap_or_default() {
+                true => immutable.paths,
+                false => vec![],
+            },
+            ignored: vec![],
+        };
+        json_response(&LiveManifest { sha: code.sha, error: code.error, manifest: manifest::written(&m) })
     }
 
     pub(crate) async fn files(&self, caller: &Caller) -> CellResult<Response> {

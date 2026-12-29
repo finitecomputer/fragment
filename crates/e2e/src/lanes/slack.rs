@@ -63,7 +63,7 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>) -> Result<()> {
     }
     let inbox = format!("{}/api/f/{name}/inbox", api.base);
     let hmac = json!({ "secret": "SLACK_SIGNING_SECRET", "header": "x-slack-signature", "prefix": "v0=", "signed": "v0:{x-slack-request-timestamp}:{body}", "fresh": "x-slack-request-timestamp", "within_s": 300 });
-    let decl = fragment_core::inbox::HmacDecl::read(&hmac).map_err(anyhow::Error::msg)?;
+    let decl = fragment_core::inbox::HmacDecl::declared(serde_json::from_value(hmac.clone())?).map_err(anyhow::Error::msg)?;
     // Slack's delivery, signed by `key` as Slack signs one
     let deliver = |payload: &Value, key: &[u8]| -> Result<Reply> {
         let body = payload.to_string().into_bytes();

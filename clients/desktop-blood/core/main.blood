@@ -115,6 +115,12 @@ priv fn run(c: stranger.api.Client, args: Vec<str>) -> str
     let list = stranger.flow.list_field(q) ?? fail failed("describe: $query declares no output with a list in it")
     let readable = stranger.flow.readable(c, d)
     say("describe: role ${d.role}, ${d.ops.len()} operations, channels ${std.text.join(readable, ", ")}; $query answers ${stranger.flow.shape(q.output)}")
+    // what live runs, typed: the same operations and channels, each default said
+    let running = stranger.flow.live(c, name)?
+    let differ = stranger.flow.differ(d, running)
+    if !differ.is_empty() { fail failed("describe: live's manifest and status differ: ${std.text.join(differ, "; ")}") }
+    if running.sha.is_empty() { fail failed("describe: live's manifest names no commit its code came from") }
+    say("describe: live runs ${running.ops.len()} operations and ${running.channels.len()} channels of its own, its code from ${running.sha}")
     // Files: the manifest it was made with, its bytes whole
     let fs = stranger.flow.files(c, name)?
     let at = fs.paths.find_index { p => p == "fragment.json" } ?? fail failed("files: $name lists no fragment.json")
@@ -157,6 +163,8 @@ priv fn run(c: stranger.api.Client, args: Vec<str>) -> str
     summary.push(",\"role\":")
     summary.push(stranger.flow.quote(d.role))
     summary.push(",\"operations\":${d.ops.len()},\"channels\":${readable.len()}")
+    summary.push(",\"live\":")
+    summary.push(stranger.flow.quote(running.sha))
     summary.push(",\"called\":")
     summary.push(stranger.flow.quote(add.name))
     summary.push(",\"changed\":")

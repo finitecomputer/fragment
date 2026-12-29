@@ -959,7 +959,7 @@ fn inbox_hmac(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
     const CHALLENGE: &str = "3eZbrw1aBm2rZgRNFdxV2595E9CY3gmdALWMmHkvFXO7tYXAYM8P";
     let long = Duration::from_secs(40);
     let hmac = json!({ "secret": "HOOK", "header": "x-hook-signature", "prefix": "v0=", "signed": "v0:{x-hook-time}:{body}", "fresh": "x-hook-time", "within_s": 300 });
-    let decl = fragment_core::inbox::HmacDecl::read(&hmac).map_err(anyhow::Error::msg)?;
+    let decl = fragment_core::inbox::HmacDecl::declared(serde_json::from_value(hmac.clone())?).map_err(anyhow::Error::msg)?;
     let (name, c) = jobs_fragment(s, api, owner, "inbox-hmac", |m| {
         m["operations"]["handshake"] = json!({ "kind": "query" });
         m["inbox"] = json!({ "hmac": hmac, "answer": "handshake" });

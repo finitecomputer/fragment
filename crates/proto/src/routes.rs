@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::live::{LiveIn, LiveOut};
+use crate::manifest::LiveManifest;
 use crate::migrations::{HandedOff, Handoff, Mailbox, MoveAt, OfferYes, Offers, Report, Reported, Roster, RosterTaken, StageComplete, StageCompleted, StageCopied, StageDone, StageOpened, StagePart, StageParts};
 use crate::notice::{DismissNotice, MarkNoticesRead, NoticeList};
 use crate::owner::{AppOwner, MoveAnswered, MoveTo, MovesWaiting, OrgApps};
@@ -463,6 +464,28 @@ pub const ROUTES: &[Route] = &[
         params: &[NAME],
         request: None,
         answer: Answer::Json(ty::<FragmentStatus>()),
+        errors: &[Unauthenticated, Forbidden, NotFound],
+    },
+    Route {
+        operation: "fragments.manifest",
+        method: Method::Get,
+        path: "/api/f/{name}/manifest",
+        summary: "Main's `fragment.json` as written, `meta.title` its name, and to an editor a mark of the read in `meta.titleRead` (an older CLI writes it back to rename it). 404 when main has none. For what live runs, `fragments.manifestLive`.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: None,
+        answer: Answer::Bytes { media: "application/json", ranges: false },
+        errors: &[Unauthenticated, Forbidden, NotFound],
+    },
+    Route {
+        operation: "fragments.manifestLive",
+        method: Method::Get,
+        path: "/api/f/{name}/manifest/live",
+        summary: "The manifest live runs now, each default said: its last good install's, beside why a later deploy was refused (`error`). 404 when nothing is deployed.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: None,
+        answer: Answer::Json(ty::<LiveManifest>()),
         errors: &[Unauthenticated, Forbidden, NotFound],
     },
     Route {
