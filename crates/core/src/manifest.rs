@@ -2,12 +2,17 @@
 //! serving need: the operations and the page metadata. Access control is
 //! not in git (docs/MODEL.md: membership is live cell state), so
 //! `visibility`, `editors`, and `viewers` are reported as ignored.
+//!
+//! Its shape is `fragment_proto::manifest`'s types, which the wire
+//! publishes: `parse` reads them, then holds what a type can't say (bounds,
+//! names, what refers to what) and fills in each default.
 
 use std::collections::BTreeMap;
 
+use fragment_proto::manifest::{DeclaredChannel, DeclaredFiles, DeclaredInbox, DeclaredListed, DeclaredMeta, DeclaredOperation, DeclaredTrigger, FragmentJson};
 use fragment_proto::{
-    limits, valid_channel_name, valid_listed_field, valid_listed_kind, valid_op_name, valid_template_name, ChannelDecl, FragmentKind, IdentityKind,
-    ListedDecl, OpDecl, OpKind, Role, TriggerDecl, TriggerOn, BUILTIN_CHANNELS, RESERVED_OP_NAMES,
+    limits, valid_channel_name, valid_listed_field, valid_listed_kind, valid_op_name, valid_template_name, ChannelDecl, FragmentKind, ListedDecl, OpDecl,
+    OpKind, Role, TriggerDecl, TriggerOn, BUILTIN_CHANNELS, RESERVED_OP_NAMES,
 };
 use serde_json::Value;
 
@@ -118,33 +123,24 @@ pub fn inbox_header_ok(header: &str) -> bool {
         && !RESERVED_INBOX_HEADERS.contains(&header)
 }
 
-/// `inbox`'s own shape; `parse` checks that `answer` is a query of its own.
-fn inbox(v: &Value) -> Result<InboxDecl, String> {
-    let o = v.as_object().ok_or("inbox must be an object: {header, secret} or {hmac}, and answer?")?;
-    if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "header" | "secret" | "hmac" | "answer")) {
-        return Err(format!("inbox.{k} means nothing: inbox is {{header, secret}} or {{hmac}}, and answer?"));
-    }
-    let answer = match o.get("answer") {
-        None => None,
-        Some(Value::String(op)) => Some(op.clone()),
-        Some(_) => return Err("inbox.answer names a query of its own".into()),
-    };
-    let check = match o.get("hmac") {
-        Some(_) if o.contains_key("header") || o.contains_key("secret") => return Err("inbox is {header, secret} or {hmac}, not both".into()),
-        Some(h) => InboxCheck::Hmac(crate::inbox::HmacDecl::read(h)?),
+/// `inbox`'s own rules; `parse` checks that `answer` is a query of its own.
+fn inbox(d: DeclaredInbox) -> Result<InboxDecl, String> {
+    let check = match d.hmac {
+        Some(_) if d.header.is_some() || d.secret.is_some() => return Err("inbox is {header, secret} or {hmac}, not both".into()),
+        Some(h) => InboxCheck::Hmac(crate::inbox::HmacDecl::declared(h)?),
         None => {
-            let header = o.get("header").and_then(Value::as_str).unwrap_or("");
-            if !inbox_header_ok(header) {
+            let header = d.header.unwrap_or_default();
+            if !inbox_header_ok(&header) {
                 return Err(format!("inbox.header is a lower-case header name, not the platform's or a browser's ({header:?})"));
             }
-            let secret = o.get("secret").and_then(Value::as_str).unwrap_or("");
-            if !fragment_proto::valid_secret_name(secret) {
+            let secret = d.secret.unwrap_or_default();
+            if !fragment_proto::valid_secret_name(&secret) {
                 return Err(format!("inbox.secret names one of its secrets (^[A-Z][A-Z0-9_]*$), not {secret:?}"));
             }
-            InboxCheck::Header { header: header.into(), secret: secret.into() }
+            InboxCheck::Header { header, secret }
         }
     };
-    Ok(InboxDecl { check, answer })
+    Ok(InboxDecl { check, answer: d.answer })
 }
 
 impl InboxDecl {
@@ -167,8 +163,8 @@ impl InboxDecl {
     /// What `stored` wrote, read back.
     pub fn from_stored(text: &str) -> Result<InboxDecl, String> {
         if text.starts_with('{') {
-            let v: Value = serde_json::from_slice(text.as_bytes()).map_err(|e| format!("its stored inbox is not JSON: {e}"))?;
-            return inbox(&v);
+            let d: DeclaredInbox = serde_json::from_str(text).map_err(|e| format!("its stored inbox is not an inbox: {e}"))?;
+            return inbox(d);
         }
         let (header, secret) = text.split_once(' ').ok_or_else(|| format!("its stored inbox {text:?} is not `<header> <SECRET>`"))?;
         Ok(InboxDecl { check: InboxCheck::Header { header: header.into(), secret: secret.into() }, answer: None })
@@ -234,12 +230,11 @@ pub fn on_template(own: &Manifest, blessed: &Manifest) -> Result<Manifest, Strin
 
 const ACCESS_KEYS: [&str; 3] = ["visibility", "editors", "viewers"];
 
-fn text(v: &Value, key: &str, max: usize) -> Result<Option<String>, String> {
-    match &v[key] {
-        Value::Null => Ok(None),
-        Value::String(s) if s.chars().count() <= max => Ok(Some(s.clone())),
-        Value::String(_) => Err(format!("meta.{key} is longer than {max} characters")),
-        _ => Err(format!("meta.{key} must be a string")),
+/// `meta`'s text at `key`: at most `max` characters.
+fn text(key: &str, v: Option<String>, max: usize) -> Result<Option<String>, String> {
+    match v {
+        Some(s) if s.chars().count() > max => Err(format!("meta.{key} is longer than {max} characters")),
+        v => Ok(v),
     }
 }
 
@@ -248,13 +243,9 @@ fn text(v: &Value, key: &str, max: usize) -> Result<Option<String>, String> {
 /// choose the operation), with no control characters but line breaks and
 /// tabs. One that says nothing (only whitespace) is refused, not dropped:
 /// the author meant to say something.
-fn description(name: &str, v: Option<&Value>) -> Result<Option<String>, String> {
+fn description(name: &str, v: Option<String>) -> Result<Option<String>, String> {
     let max = limits::OP_DESCRIPTION_MAX_CHARS;
-    let text = match v {
-        None => return Ok(None),
-        Some(Value::String(text)) => text,
-        Some(_) => return Err(format!("operations.{name}.description must be a string")),
-    };
+    let Some(text) = v else { return Ok(None) };
     let chars = text.chars().count();
     if text.trim().is_empty() {
         return Err(format!("operations.{name}.description is empty: say what the operation does, or leave it out"));
@@ -266,55 +257,39 @@ fn description(name: &str, v: Option<&Value>) -> Result<Option<String>, String> 
         return Err(format!("operations.{name}.description is plain text: it holds the control character {c:?}"));
     }
     assert!((1..=max).contains(&chars), "a kept description is within its bounds");
-    Ok(Some(text.clone()))
+    Ok(Some(text))
 }
 
-fn operation(name: &str, v: &Value) -> Result<OpDecl, String> {
-    let obj = v.as_object().ok_or_else(|| format!("operations.{name} must be an object"))?;
-    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "kind" | "role" | "input" | "output" | "ephemeral" | "description")) {
-        return Err(format!("operations.{name} has an unknown key {k:?} (kind, role, input, output, ephemeral, description)"));
-    }
-    let kind = match obj.get("kind").and_then(Value::as_str) {
-        Some("query") => OpKind::Query,
-        Some("mutation") => OpKind::Mutation,
-        Some("job") => OpKind::Job,
-        _ => return Err(format!("operations.{name}.kind must be \"query\", \"mutation\", or \"job\"")),
-    };
-    let role = match obj.get("role") {
-        None => match kind {
-            OpKind::Query => Role::Viewer,
-            OpKind::Mutation | OpKind::Job => Role::Editor,
-        },
-        Some(r) => r
-            .as_str()
-            .and_then(Role::parse)
-            .ok_or_else(|| format!("operations.{name}.role must be public, viewer, editor, or owner"))?,
-    };
-    let input = declared_schema(name, "input", obj.get("input"))?;
+fn operation(name: &str, d: DeclaredOperation) -> Result<OpDecl, String> {
+    let kind = d.kind;
+    let role = d.role.unwrap_or(match kind {
+        OpKind::Query => Role::Viewer,
+        OpKind::Mutation | OpKind::Job => Role::Editor,
+    });
+    let input = declared_schema(name, "input", d.input)?;
     // what it answers (MCP's `outputSchema`): a job's call answers its run,
     // the platform's, so only a query or a mutation answers what its code returns
-    let output = declared_schema(name, "output", obj.get("output"))?;
+    let output = declared_schema(name, "output", d.output)?;
     if output.is_some() && kind == OpKind::Job {
         return Err(format!("operations.{name}.output is a query's or a mutation's: a job's call answers its run, not what its code returns"));
     }
-    let ephemeral = match obj.get("ephemeral") {
-        None | Some(Value::Bool(false)) => false,
-        Some(Value::Bool(true)) if kind == OpKind::Mutation => true,
-        Some(Value::Bool(true)) => return Err(format!("operations.{name}.ephemeral is for a mutation: it keeps no ledger row")),
-        Some(_) => return Err(format!("operations.{name}.ephemeral must be true or false")),
+    let ephemeral = match d.ephemeral {
+        None | Some(false) => false,
+        Some(true) if kind == OpKind::Mutation => true,
+        Some(true) => return Err(format!("operations.{name}.ephemeral is for a mutation: it keeps no ledger row")),
     };
-    let description = description(name, obj.get("description"))?;
+    let description = description(name, d.description)?;
     Ok(OpDecl { kind, role, input, output, ephemeral, description })
 }
 
 /// A schema an operation declares (`input`, `output`): a JSON Schema
 /// object inside the subset one validator enforces (crate::schema).
-fn declared_schema(name: &str, key: &str, v: Option<&Value>) -> Result<Option<Value>, String> {
+fn declared_schema(name: &str, key: &str, v: Option<Value>) -> Result<Option<Value>, String> {
     match v {
         None => Ok(None),
         Some(schema @ Value::Object(_)) => {
-            crate::schema::check(schema).map_err(|e| format!("operations.{name}.{key}{e}"))?;
-            Ok(Some(schema.clone()))
+            crate::schema::check(&schema).map_err(|e| format!("operations.{name}.{key}{e}"))?;
+            Ok(Some(schema))
         }
         Some(_) => Err(format!("operations.{name}.{key} must be a JSON Schema object")),
     }
@@ -326,18 +301,9 @@ fn declared_schema(name: &str, key: &str, v: Option<&Value>) -> Result<Option<Va
 /// trigger's `from`), and which of its records its members' lists show
 /// (`listed`). Whoever may post may read what they posted: a `post`
 /// weaker than `read` is refused.
-fn channel(name: &str, v: &Value) -> Result<ChannelDecl, String> {
-    let obj = v.as_object().ok_or_else(|| format!("channels.{name} must be an object"))?;
-    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "read" | "post" | "signedIn" | "from" | "listed" | "newest")) {
-        return Err(format!("channels.{name} has an unknown key {k:?} (read, post, signedIn, from, listed, newest)"));
-    }
-    let role = |key: &str| -> Result<Option<Role>, String> {
-        obj.get(key)
-            .map(|r| r.as_str().and_then(Role::parse).ok_or_else(|| format!("channels.{name}.{key} must be public, viewer, editor, or owner")))
-            .transpose()
-    };
-    let read = role("read")?.unwrap_or(Role::Viewer);
-    let post = role("post")?;
+fn channel(name: &str, d: DeclaredChannel) -> Result<ChannelDecl, String> {
+    let read = d.read.unwrap_or(Role::Viewer);
+    let post = d.post;
     if let Some(post) = post.filter(|p| *p < read) {
         return Err(format!(
             "channels.{name}.post ({}) is looser than its read ({}): whoever may post to a channel may read it",
@@ -345,55 +311,44 @@ fn channel(name: &str, v: &Value) -> Result<ChannelDecl, String> {
             read.as_str()
         ));
     }
-    let signed_in = match obj.get("signedIn") {
-        None | Some(Value::Bool(false)) => false,
-        Some(Value::Bool(true)) if post.is_some() => true,
-        Some(Value::Bool(true)) => return Err(format!("channels.{name}.signedIn is about who may post: give it a post role")),
-        Some(_) => return Err(format!("channels.{name}.signedIn must be true or false")),
+    let signed_in = match d.signed_in {
+        None | Some(false) => false,
+        Some(true) if post.is_some() => true,
+        Some(true) => return Err(format!("channels.{name}.signedIn is about who may post: give it a post role")),
     };
-    let from = match obj.get("from") {
-        None => None,
-        Some(Value::String(_)) if post.is_none() => return Err(format!("channels.{name}.from is about who may post: give it a post role")),
-        Some(Value::String(k)) => Some(IdentityKind::parse(k).ok_or_else(|| format!("channels.{name}.from is person or agent, not {k:?}"))?),
-        Some(_) => return Err(format!("channels.{name}.from must be a string")),
-    };
-    let listed = obj.get("listed").map(|l| listed(name, l)).transpose()?;
-    let newest = match obj.get("newest") {
+    if d.from.is_some() && post.is_none() {
+        return Err(format!("channels.{name}.from is about who may post: give it a post role"));
+    }
+    let listed = d.listed.map(|l| listed(name, l)).transpose()?;
+    let newest = match d.newest {
         None => vec![],
         Some(v) => {
-            let kinds = names(&format!("channels.{name}.newest"), Some(v), limits::NEWEST_KINDS_MAX, valid_listed_kind, KIND_SHAPE)?;
+            let kinds = names(&format!("channels.{name}.newest"), v, limits::NEWEST_KINDS_MAX, valid_listed_kind, KIND_SHAPE)?;
             if kinds.is_empty() {
                 return Err(format!("channels.{name}.newest names the kinds of record it keeps each poster's newest of: at least one"));
             }
             kinds
         }
     };
-    Ok(ChannelDecl { read, post, signed_in, from, listed, newest })
+    Ok(ChannelDecl { read, post, signed_in, from: d.from, listed, newest })
 }
 
 const KIND_SHAPE: &str = "kind (^[A-Za-z0-9._-]{1,64}$)";
 
-/// A list of names at `at` (absent: none): at most `max`, each `valid`,
-/// none twice.
-fn names(at: &str, v: Option<&Value>, max: usize, valid: fn(&str) -> bool, shape: &str) -> Result<Vec<String>, String> {
-    let list = match v {
-        None => return Ok(vec![]),
-        Some(Value::Array(list)) => list,
-        Some(_) => return Err(format!("{at} must be an array of names")),
-    };
+/// A list of names at `at`: at most `max`, each `valid`, none twice.
+fn names(at: &str, list: Vec<String>, max: usize, valid: fn(&str) -> bool, shape: &str) -> Result<Vec<String>, String> {
     if list.len() > max {
         return Err(format!("{at} names {}: at most {max}", list.len()));
     }
     let mut out: Vec<String> = Vec::with_capacity(list.len());
-    for item in list {
-        let Some(text) = item.as_str() else { return Err(format!("{at} must be an array of names")) };
-        if !valid(text) {
+    for text in list {
+        if !valid(&text) {
             return Err(format!("{at} has {text:?}, which is no {shape}"));
         }
-        if out.iter().any(|o| o == text) {
+        if out.contains(&text) {
             return Err(format!("{at} names {text:?} twice"));
         }
-        out.push(text.to_string());
+        out.push(text);
     }
     assert!(out.len() <= max, "names are within their bound");
     Ok(out)
@@ -403,18 +358,13 @@ fn names(at: &str, v: Option<&Value>, max: usize, valid: fn(&str) -> bool, shape
 /// to `LISTED_KINDS_MAX` and its fields at most `LISTED_FIELDS_MAX`, each
 /// named once. The platform never reads what a kind means; these bounds
 /// keep what every member's row carries small.
-fn listed(name: &str, v: &Value) -> Result<ListedDecl, String> {
+fn listed(name: &str, d: DeclaredListed) -> Result<ListedDecl, String> {
     let at = format!("channels.{name}.listed");
-    let obj = v.as_object().ok_or_else(|| format!("{at} must be an object: {{\"kinds\": [...], \"fields\": [...]}}"))?;
-    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "kinds" | "fields")) {
-        return Err(format!("{at} has an unknown key {k:?} (kinds, fields)"));
-    }
-    let names = |key: &str, max: usize, valid: fn(&str) -> bool, shape: &str| names(&format!("{at}.{key}"), obj.get(key), max, valid, shape);
-    let kinds = names("kinds", limits::LISTED_KINDS_MAX, valid_listed_kind, KIND_SHAPE)?;
+    let kinds = names(&format!("{at}.kinds"), d.kinds, limits::LISTED_KINDS_MAX, valid_listed_kind, KIND_SHAPE)?;
     if kinds.is_empty() {
         return Err(format!("{at}.kinds names the kinds of record its members' lists show: at least one"));
     }
-    let fields = names("fields", limits::LISTED_FIELDS_MAX, valid_listed_field, "field (^[A-Za-z][A-Za-z0-9_]{0,31}$, not kind)")?;
+    let fields = names(&format!("{at}.fields"), d.fields.unwrap_or_default(), limits::LISTED_FIELDS_MAX, valid_listed_field, "field (^[A-Za-z][A-Za-z0-9_]{0,31}$, not kind)")?;
     Ok(ListedDecl { kinds, fields })
 }
 
@@ -423,20 +373,15 @@ fn listed(name: &str, v: &Value) -> Result<ListedDecl, String> {
 /// `"from": "person" | "agent"` (only records a member of that kind posted
 /// start runs) and `"kinds": [...]` (only records of those kinds: a body's
 /// `kind`, named as a channel's `listed` names them).
-fn trigger(i: usize, v: &Value, m: &Manifest) -> Result<TriggerDecl, String> {
+fn trigger(i: usize, d: DeclaredTrigger, m: &Manifest) -> Result<TriggerDecl, String> {
     let at = format!("triggers[{i}]");
-    let obj = v.as_object().ok_or_else(|| format!("{at} must be an object"))?;
-    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "cron" | "channel" | "files" | "installed" | "woke" | "run" | "from" | "kinds")) {
-        return Err(format!("{at} has an unknown key {k:?} (cron, channel, files, installed, woke, run, from, kinds)"));
-    }
-    let text = |k: &str| obj.get(k).map(|v| v.as_str().map(str::to_string).ok_or_else(|| format!("{at}.{k} must be a string"))).transpose();
-    let flag = |k: &str| match obj.get(k) {
+    let flag = |k: &str, v: Option<bool>| match v {
         None => Ok(false),
-        Some(Value::Bool(true)) => Ok(true),
-        Some(_) => Err(format!("{at}.{k} must be true")),
+        Some(true) => Ok(true),
+        Some(false) => Err(format!("{at}.{k} must be true")),
     };
-    let (installed, woke) = (flag("installed")?, flag("woke")?);
-    let on = match (text("cron")?, text("channel")?, text("files")?, installed, woke) {
+    let (installed, woke) = (flag("installed", d.installed)?, flag("woke", d.woke)?);
+    let on = match (d.cron, d.channel, d.files, installed, woke) {
         (None, None, None, true, false) => TriggerOn::Installed(true),
         (None, None, None, false, true) => TriggerOn::Woke(true),
         (Some(c), None, None, false, false) => {
@@ -457,7 +402,7 @@ fn trigger(i: usize, v: &Value, m: &Manifest) -> Result<TriggerDecl, String> {
         }
         _ => return Err(format!("{at} needs exactly one of cron, channel, files, installed, woke")),
     };
-    let run = text("run")?.ok_or_else(|| format!("{at} needs run: the operation it starts"))?;
+    let run = d.run;
     let decl = m.operations.get(&run).ok_or_else(|| format!("{at}.run names no declared operation: {run:?}"))?;
     if decl.kind == OpKind::Query {
         return Err(format!("{at}.run: {run} is a query; a trigger runs a mutation or a job"));
@@ -466,167 +411,203 @@ fn trigger(i: usize, v: &Value, m: &Manifest) -> Result<TriggerDecl, String> {
     if decl.role > Role::Editor {
         return Err(format!("{at}.run: {run} needs the owner role; a trigger acts as an editor"));
     }
-    let from = match text("from")? {
-        None => None,
-        Some(_) if !matches!(on, TriggerOn::Channel(_)) => return Err(format!("{at}.from is a channel trigger's: who posted the record")),
-        Some(k) => Some(IdentityKind::parse(&k).ok_or_else(|| format!("{at}.from is person or agent, not {k:?}"))?),
-    };
-    let kinds = match obj.get("kinds") {
+    if d.from.is_some() && !matches!(on, TriggerOn::Channel(_)) {
+        return Err(format!("{at}.from is a channel trigger's: who posted the record"));
+    }
+    let kinds = match d.kinds {
         None => vec![],
         Some(_) if !matches!(on, TriggerOn::Channel(_)) => return Err(format!("{at}.kinds is a channel trigger's: the kinds of record it starts runs for")),
         Some(v) => {
-            let kinds = names(&format!("{at}.kinds"), Some(v), limits::TRIGGER_KINDS_MAX, valid_listed_kind, KIND_SHAPE)?;
+            let kinds = names(&format!("{at}.kinds"), v, limits::TRIGGER_KINDS_MAX, valid_listed_kind, KIND_SHAPE)?;
             if kinds.is_empty() {
                 return Err(format!("{at}.kinds names the kinds of record it starts runs for: at least one"));
             }
             kinds
         }
     };
-    Ok(TriggerDecl { on, run, from, kinds })
+    Ok(TriggerDecl { on, run, from: d.from, kinds })
 }
 
 /// `files: {page?, home?, status?, graph?}` (`FilesDecl`): `page` and
 /// `graph` true or false; `home` a content path (not the fragment's
 /// machinery, nor its site); `status` a query it declares, since the view
 /// asks it on every visit.
-fn files(v: &Value, m: &Manifest) -> Result<FilesDecl, String> {
-    let obj = v.as_object().ok_or("files must be an object: {\"page\": true, \"home\": …, \"status\": …, \"graph\": true}")?;
-    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "page" | "home" | "status" | "graph")) {
-        return Err(format!("files has an unknown key {k:?} (page, home, status, graph)"));
-    }
-    let flag = |key: &str| match obj.get(key) {
-        None => Ok(false),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(format!("files.{key} must be true or false")),
-    };
-    let page = flag("page")?;
-    let graph = flag("graph")?;
-    let home = match obj.get("home") {
+fn files(d: DeclaredFiles, m: &Manifest) -> Result<FilesDecl, String> {
+    let home = match d.home {
         None => None,
-        Some(Value::String(p)) if fragment_proto::valid_repo_path(p) && !crate::site::is_machinery(p) && !p.starts_with("site/") => Some(p.clone()),
+        Some(p) if fragment_proto::valid_repo_path(&p) && !crate::site::is_machinery(&p) && !p.starts_with("site/") => Some(p),
         Some(_) => return Err("files.home must be a content path: not fragment.json, app.mjs, applib/ or site/".into()),
     };
-    let status = match obj.get("status") {
+    let status = match d.status {
         None => None,
-        Some(Value::String(op)) => match m.operations.get(op) {
-            Some(d) if d.kind == OpKind::Query => Some(op.clone()),
+        Some(op) => match m.operations.get(&op) {
+            Some(d) if d.kind == OpKind::Query => Some(op),
             Some(_) => return Err(format!("files.status: {op} is not a query; the view asks it on every visit, so it must change nothing")),
             None => return Err(format!("files.status names no declared operation: {op:?}")),
         },
-        Some(_) => return Err("files.status must name a query".into()),
     };
-    Ok(FilesDecl { page, home, status, graph })
+    Ok(FilesDecl { page: d.page.unwrap_or(false), home, status, graph: d.graph.unwrap_or(false) })
 }
 
+/// What `fragment.json` wrote where its type has an object is one: serde's
+/// derive also reads a struct from a sequence, by its fields' order, which
+/// the published schema (an object) does not admit. Read off the type's
+/// own writing of what it read (`typed`), so it names no field.
+fn objects_where_written(written: &Value, typed: &Value, at: &str) -> Result<(), String> {
+    let inner = |key: &str| if at.is_empty() { key.to_string() } else { format!("{at}.{key}") };
+    match (typed, written) {
+        (Value::Object(t), Value::Object(w)) => t.iter().try_for_each(|(k, tv)| w.get(k).map_or(Ok(()), |wv| objects_where_written(wv, tv, &inner(k)))),
+        (Value::Object(_), _) => Err(format!("{at} must be an object")),
+        (Value::Array(t), Value::Array(w)) => t.iter().zip(w).enumerate().try_for_each(|(i, (tv, wv))| objects_where_written(wv, tv, &format!("{at}[{i}]"))),
+        _ => Ok(()),
+    }
+}
+
+/// `fragment.json`'s bytes, read as `FragmentJson` (the wire's), then held
+/// to what its type can't say and each default filled in. A key given
+/// twice is its last (read as a JSON value first, as JSON readers take
+/// it); a key left out or `null` is absent.
 pub fn parse(bytes: &[u8]) -> Result<Manifest, String> {
     if bytes.len() > limits::MANIFEST_MAX_BYTES {
         return Err(format!("fragment.json is over {} bytes", limits::MANIFEST_MAX_BYTES));
     }
     let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("fragment.json is not JSON: {e}"))?;
     let obj = v.as_object().ok_or("fragment.json must be an object")?;
-    let mut m = Manifest { ignored: ACCESS_KEYS.into_iter().filter(|k| obj.contains_key(*k)).collect(), ..Manifest::default() };
-    match obj.get("operations") {
-        None | Some(Value::Null) => {}
-        Some(Value::Object(ops)) => {
-            if ops.len() > limits::OPERATIONS_MAX {
-                return Err(format!("at most {} operations", limits::OPERATIONS_MAX));
-            }
-            for (name, decl) in ops {
-                if !valid_op_name(name) {
-                    return Err(format!("operation name {name:?} must match ^[a-z][a-z0-9_]{{0,63}}$"));
-                }
-                if RESERVED_OP_NAMES.contains(&name.as_str()) {
-                    return Err(format!("operation name {name:?} is reserved (the App class's own handlers)"));
-                }
-                m.operations.insert(name.clone(), operation(name, decl)?);
-            }
+    let ignored = ACCESS_KEYS.into_iter().filter(|k| obj.contains_key(*k)).collect();
+    let written: FragmentJson = serde_path_to_error::deserialize(&v).map_err(|e| format!("{}: {}", e.path(), e.inner()))?;
+    // serde's derive also reads a struct from an array; the schema says object
+    objects_where_written(&v, &serde_json::to_value(&written).expect("a read fragment.json writes"), "")?;
+    resolve(written, ignored)
+}
+
+fn resolve(w: FragmentJson, ignored: Vec<&'static str>) -> Result<Manifest, String> {
+    let mut m = Manifest { ignored, ..Manifest::default() };
+    let ops = w.operations.unwrap_or_default();
+    if ops.len() > limits::OPERATIONS_MAX {
+        return Err(format!("at most {} operations", limits::OPERATIONS_MAX));
+    }
+    for (name, decl) in ops {
+        if !valid_op_name(&name) {
+            return Err(format!("operation name {name:?} must match ^[a-z][a-z0-9_]{{0,63}}$"));
         }
-        Some(_) => return Err("operations must be an object".into()),
-    }
-    match obj.get("channels") {
-        None | Some(Value::Null) => {}
-        Some(Value::Object(chs)) => {
-            if chs.len() > limits::CHANNELS_MAX {
-                return Err(format!("at most {} channels", limits::CHANNELS_MAX));
-            }
-            for (name, decl) in chs {
-                if !valid_channel_name(name) || BUILTIN_CHANNELS.contains(&name.as_str()) {
-                    return Err(format!("channel name {name:?} must match ^[a-z][a-z0-9_-]{{0,63}}$ and not be events or ops"));
-                }
-                m.channels.insert(name.clone(), channel(name, decl)?);
-            }
+        if RESERVED_OP_NAMES.contains(&name.as_str()) {
+            return Err(format!("operation name {name:?} is reserved (the App class's own handlers)"));
         }
-        Some(_) => return Err("channels must be an object".into()),
+        let decl = operation(&name, decl)?;
+        m.operations.insert(name, decl);
     }
-    match obj.get("meta") {
-        None | Some(Value::Null) => {}
-        Some(meta @ Value::Object(_)) => {
-            m.meta = Some(Meta {
-                // a default, never a refusal: one past its limit, or no
-                // text, names nothing (a face is set by its route)
-                title: text(meta, "title", limits::TITLE_MAX_CHARS).ok().flatten(),
-                description: text(meta, "description", 400)?,
-                image: text(meta, "image", 500)?,
-            })
+    let chs = w.channels.unwrap_or_default();
+    if chs.len() > limits::CHANNELS_MAX {
+        return Err(format!("at most {} channels", limits::CHANNELS_MAX));
+    }
+    for (name, decl) in chs {
+        if !valid_channel_name(&name) || BUILTIN_CHANNELS.contains(&name.as_str()) {
+            return Err(format!("channel name {name:?} must match ^[a-z][a-z0-9_-]{{0,63}}$ and not be events or ops"));
         }
-        Some(_) => return Err("meta must be an object".into()),
+        let decl = channel(&name, decl)?;
+        m.channels.insert(name, decl);
     }
-    match obj.get("triggers") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(list)) => {
-            if list.len() > limits::TRIGGERS_MAX {
-                return Err(format!("at most {} triggers", limits::TRIGGERS_MAX));
-            }
-            for (i, t) in list.iter().enumerate() {
-                let t = trigger(i, t, &m)?;
-                m.triggers.push(t);
-            }
-        }
-        Some(_) => return Err("triggers must be an array".into()),
+    if let Some(DeclaredMeta { title, description, image }) = w.meta {
+        m.meta = Some(Meta {
+            // a default, never a refusal: one past its limit, or no
+            // text, names nothing (a face is set by its route)
+            title: match title {
+                Some(Value::String(t)) if t.chars().count() <= limits::TITLE_MAX_CHARS => Some(t),
+                _ => None,
+            },
+            description: text("description", description, 400)?,
+            image: text("image", image, 500)?,
+        })
     }
-    match obj.get("kind") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(k)) => m.kind = Some(FragmentKind::parse(k).ok_or_else(|| format!("kind is app, chat, agent, brain or skills, not {k:?}"))?),
-        Some(_) => return Err("kind must be a string".into()),
+    let triggers = w.triggers.unwrap_or_default();
+    if triggers.len() > limits::TRIGGERS_MAX {
+        return Err(format!("at most {} triggers", limits::TRIGGERS_MAX));
     }
-    match obj.get("template") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(t)) if valid_template_name(t) => m.template = Some(t.clone()),
+    for (i, t) in triggers.into_iter().enumerate() {
+        let t = trigger(i, t, &m)?;
+        m.triggers.push(t);
+    }
+    if let Some(k) = w.kind {
+        m.kind = Some(FragmentKind::parse(&k).ok_or_else(|| format!("kind is app, chat, agent, brain or skills, not {k:?}"))?);
+    }
+    match w.template {
+        None => {}
+        Some(t) if valid_template_name(&t) => m.template = Some(t),
         Some(_) => return Err("template names a blessed template (^[a-z][a-z0-9-]{0,31}$)".into()),
     }
-    match obj.get("inbox") {
-        None | Some(Value::Null) => {}
-        Some(v) => {
-            let i = inbox(v)?;
-            // asked as its triggered runs are: as the fragment, an editor
-            if let Some(op) = &i.answer {
-                match m.operations.get(op) {
-                    Some(d) if d.kind == OpKind::Query && d.role <= Role::Editor => {}
-                    Some(_) => return Err(format!("inbox.answer: {op} is not a query an editor may ask; the inbox asks it as the fragment, an editor")),
-                    None => return Err(format!("inbox.answer names no declared operation: {op:?}")),
-                }
-            }
-            m.inbox = Some(i);
-        }
-    }
-    match obj.get("files") {
-        None | Some(Value::Null) => {}
-        Some(v) => m.files = Some(files(v, &m)?),
-    }
-    match obj.get("immutable") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(list)) => {
-            if list.len() > limits::IMMUTABLE_MAX {
-                return Err(format!("immutable names at most {} paths", limits::IMMUTABLE_MAX));
-            }
-            for p in list {
-                let p = p.as_str().ok_or("immutable lists paths under site/, as strings")?;
-                m.immutable.push(immutable_path(p)?.to_string());
+    if let Some(d) = w.inbox {
+        let i = inbox(d)?;
+        // asked as its triggered runs are: as the fragment, an editor
+        if let Some(op) = &i.answer {
+            match m.operations.get(op) {
+                Some(d) if d.kind == OpKind::Query && d.role <= Role::Editor => {}
+                Some(_) => return Err(format!("inbox.answer: {op} is not a query an editor may ask; the inbox asks it as the fragment, an editor")),
+                None => return Err(format!("inbox.answer names no declared operation: {op:?}")),
             }
         }
-        Some(_) => return Err("immutable must be an array of paths under site/ (\"assets/**\")".into()),
+        m.inbox = Some(i);
+    }
+    if let Some(d) = w.files {
+        m.files = Some(files(d, &m)?);
+    }
+    let immutable = w.immutable.unwrap_or_default();
+    if immutable.len() > limits::IMMUTABLE_MAX {
+        return Err(format!("immutable names at most {} paths", limits::IMMUTABLE_MAX));
+    }
+    for p in immutable {
+        m.immutable.push(immutable_path(&p)?.to_string());
     }
     Ok(m)
+}
+
+/// `m` as `fragment.json` writes it, every default filled in (a role, a
+/// channel's read, a flag's `false`, its kind): what
+/// `GET /api/f/{name}/manifest/live` answers, which `parse` reads back as
+/// `m`. A list whose empty form `parse` refuses (`newest`, a trigger's
+/// `kinds`) is left out when empty.
+pub fn written(m: &Manifest) -> FragmentJson {
+    let operation = |d: &OpDecl| DeclaredOperation {
+        kind: d.kind,
+        role: Some(d.role),
+        input: d.input.clone(),
+        output: d.output.clone(),
+        ephemeral: Some(d.ephemeral),
+        description: d.description.clone(),
+    };
+    let channel = |d: &ChannelDecl| DeclaredChannel {
+        read: Some(d.read),
+        post: d.post,
+        signed_in: Some(d.signed_in),
+        from: d.from,
+        listed: d.listed.as_ref().map(|l| DeclaredListed { kinds: l.kinds.clone(), fields: Some(l.fields.clone()) }),
+        newest: (!d.newest.is_empty()).then(|| d.newest.clone()),
+    };
+    let trigger = |t: &TriggerDecl| {
+        let mut d = DeclaredTrigger { cron: None, channel: None, files: None, installed: None, woke: None, run: t.run.clone(), from: t.from, kinds: (!t.kinds.is_empty()).then(|| t.kinds.clone()) };
+        match &t.on {
+            TriggerOn::Cron(c) => d.cron = Some(c.clone()),
+            TriggerOn::Channel(c) => d.channel = Some(c.clone()),
+            TriggerOn::Files(f) => d.files = Some(f.clone()),
+            TriggerOn::Installed(_) => d.installed = Some(true),
+            TriggerOn::Woke(_) => d.woke = Some(true),
+        }
+        d
+    };
+    let inbox = |i: &InboxDecl| match &i.check {
+        InboxCheck::Header { header, secret } => DeclaredInbox { header: Some(header.clone()), secret: Some(secret.clone()), hmac: None, answer: i.answer.clone() },
+        InboxCheck::Hmac(h) => DeclaredInbox { header: None, secret: None, hmac: Some(h.written()), answer: i.answer.clone() },
+    };
+    FragmentJson {
+        operations: Some(m.operations.iter().map(|(n, d)| (n.clone(), operation(d))).collect()),
+        channels: Some(m.channels.iter().map(|(n, d)| (n.clone(), channel(d))).collect()),
+        meta: m.meta.as_ref().map(|x| DeclaredMeta { title: x.title.clone().map(Value::String), description: x.description.clone(), image: x.image.clone() }),
+        triggers: Some(m.triggers.iter().map(trigger).collect()),
+        kind: Some(m.kind().as_str().to_string()),
+        template: m.template.clone(),
+        inbox: m.inbox.as_ref().map(inbox),
+        files: m.files.as_ref().map(|f| DeclaredFiles { page: Some(f.page), home: f.home.clone(), status: f.status.clone(), graph: Some(f.graph) }),
+        immutable: Some(m.immutable.clone()),
+    }
 }
 
 /// One of `immutable`'s paths: a pattern as a file trigger's is (`*`,
@@ -646,6 +627,7 @@ fn immutable_path(p: &str) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fragment_proto::IdentityKind;
 
     #[test]
     fn kinds_and_templates() {
@@ -857,7 +839,7 @@ mod tests {
             (&br#"{"operations":{"j":{"kind":"job","output":{"type":"object"}}}}"#[..], "operations.j.output is a query's or a mutation's"),
             (br#"{"operations":{"q":{"kind":"query","output":"object"}}}"#, "operations.q.output must be a JSON Schema object"),
             (br#"{"operations":{"q":{"kind":"query","output":{"pattern":"^a"}}}}"#, "operations.q.output"),
-            (br#"{"operations":{"q":{"kind":"query","outputSchema":{}}}}"#, "unknown key \"outputSchema\" (kind, role, input, output, ephemeral, description)"),
+            (br#"{"operations":{"q":{"kind":"query","outputSchema":{}}}}"#, "operations.q.outputSchema: unknown field `outputSchema`, expected one of `kind`, `role`, `input`, `output`, `ephemeral`, `description`"),
         ] {
             let why = parse(bad).expect_err(&String::from_utf8_lossy(bad));
             assert!(why.contains(says), "{why}");
@@ -906,17 +888,18 @@ mod tests {
             (json!("é".repeat(max + 1)), "operations.q.description is 1025 characters, over 1024"),
             (json!("ring\u{7}"), "operations.q.description is plain text"),
             (json!("nul\u{0}"), "operations.q.description is plain text"),
-            (json!(7), "operations.q.description must be a string"),
-            (json!(null), "operations.q.description must be a string"),
-            (json!(["a"]), "operations.q.description must be a string"),
-            (json!({ "en": "a" }), "operations.q.description must be a string"),
+            (json!(7), "operations.q.description: invalid type: integer `7`, expected a string"),
+            (json!(["a"]), "operations.q.description: invalid type: sequence, expected a string"),
+            (json!({ "en": "a" }), "operations.q.description: invalid type: map, expected a string"),
         ] {
             let manifest = json!({ "operations": { "q": { "kind": "query", "description": bad } } }).to_string();
             let why = parse(manifest.as_bytes()).expect_err(&manifest);
             assert!(why.contains(says), "{why}");
         }
         let why = parse(br#"{"operations":{"q":{"kind":"query","desc":"x"}}}"#).unwrap_err();
-        assert!(why.contains("description)"), "the unknown-key refusal names it: {why}");
+        assert!(why.contains("`description`"), "the unknown-key refusal names it: {why}");
+        let none = parse(br#"{"operations":{"q":{"kind":"query","description":null}}}"#).unwrap();
+        assert_eq!(none.operations["q"].description, None, "null is left out");
     }
 
     /// Goal: a channel trigger may start runs only for one kind of poster
@@ -932,8 +915,8 @@ mod tests {
         assert_eq!(serde_json::from_value::<TriggerDecl>(wire).unwrap(), m.triggers[0], "it reads back");
         assert!(!serde_json::to_string(&m.triggers[1]).unwrap().contains("from"), "a trigger without from says nothing of it");
         for (bad, says) in [
-            (&br#"{"operations":{"n":{"kind":"job"}},"channels":{"chat":{}},"triggers":[{"channel":"chat","from":"robot","run":"n"}]}"#[..], "from is person or agent"),
-            (br#"{"operations":{"n":{"kind":"job"}},"channels":{"chat":{}},"triggers":[{"channel":"chat","from":7,"run":"n"}]}"#, "from must be a string"),
+            (&br#"{"operations":{"n":{"kind":"job"}},"channels":{"chat":{}},"triggers":[{"channel":"chat","from":"robot","run":"n"}]}"#[..], "triggers[0].from: unknown variant `robot`, expected `person` or `agent`"),
+            (br#"{"operations":{"n":{"kind":"job"}},"channels":{"chat":{}},"triggers":[{"channel":"chat","from":7,"run":"n"}]}"#, "triggers[0].from: invalid type: integer `7`, expected string or map"),
             (br#"{"operations":{"n":{"kind":"job"}},"triggers":[{"cron":"* * * * *","from":"agent","run":"n"}]}"#, "from is a channel trigger's"),
             (br#"{"operations":{"n":{"kind":"job"}},"triggers":[{"files":"a/**","from":"person","run":"n"}]}"#, "from is a channel trigger's"),
         ] {
@@ -960,7 +943,7 @@ mod tests {
             (&br#"{"operations":{"n":{"kind":"job"}},"channels":{"work":{}},"triggers":[{"channel":"work","kinds":[],"run":"n"}]}"#[..], "at least one"),
             (br#"{"operations":{"n":{"kind":"job"}},"channels":{"work":{}},"triggers":[{"channel":"work","kinds":["a","a"],"run":"n"}]}"#, "twice"),
             (br#"{"operations":{"n":{"kind":"job"}},"channels":{"work":{}},"triggers":[{"channel":"work","kinds":["no spaces"],"run":"n"}]}"#, "which is no kind"),
-            (br#"{"operations":{"n":{"kind":"job"}},"channels":{"work":{}},"triggers":[{"channel":"work","kinds":"turn.prompt","run":"n"}]}"#, "must be an array"),
+            (br#"{"operations":{"n":{"kind":"job"}},"channels":{"work":{}},"triggers":[{"channel":"work","kinds":"turn.prompt","run":"n"}]}"#, "triggers[0].kinds: invalid type: string \"turn.prompt\", expected a sequence"),
             (br#"{"operations":{"n":{"kind":"job"}},"triggers":[{"cron":"* * * * *","kinds":["x"],"run":"n"}]}"#, "kinds is a channel trigger's"),
             (br#"{"operations":{"n":{"kind":"job"}},"triggers":[{"installed":true,"kinds":["x"],"run":"n"}]}"#, "kinds is a channel trigger's"),
             (too_many.as_bytes(), &format!("at most {}", limits::TRIGGER_KINDS_MAX)),
@@ -983,12 +966,12 @@ mod tests {
         assert_eq!(serde_json::from_value::<TriggerDecl>(wire).unwrap(), m.triggers[0], "it reads back");
         for (bad, says) in [
             (&br#"{"operations":{"n":{"kind":"job"}},"triggers":[{"installed":false,"run":"n"}]}"#[..], "installed must be true"),
-            (br#"{"operations":{"n":{"kind":"job"}},"triggers":[{"installed":"yes","run":"n"}]}"#, "installed must be true"),
+            (br#"{"operations":{"n":{"kind":"job"}},"triggers":[{"installed":"yes","run":"n"}]}"#, "triggers[0].installed: invalid type: string \"yes\", expected a boolean"),
             (br#"{"operations":{"n":{"kind":"job"}},"triggers":[{"installed":true,"cron":"* * * * *","run":"n"}]}"#, "exactly one of"),
             (br#"{"operations":{"n":{"kind":"job"}},"triggers":[{"installed":true,"from":"agent","run":"n"}]}"#, "from is a channel trigger's"),
             (br#"{"operations":{"n":{"kind":"query"}},"triggers":[{"installed":true,"run":"n"}]}"#, "is a query"),
             (br#"{"operations":{"n":{"kind":"job","role":"owner"}},"triggers":[{"installed":true,"run":"n"}]}"#, "a trigger acts as an editor"),
-            (br#"{"operations":{"n":{"kind":"job"}},"triggers":[{"installed":true}]}"#, "needs run"),
+            (br#"{"operations":{"n":{"kind":"job"}},"triggers":[{"installed":true}]}"#, "triggers[0]: missing field `run`"),
         ] {
             let e = parse(bad).expect_err(&String::from_utf8_lossy(bad));
             assert!(e.contains(says), "{e}");
@@ -1032,10 +1015,10 @@ mod tests {
         assert_eq!(parse(br#"{"files":{}}"#).unwrap().files, Some(FilesDecl::default()), "page is false unless said");
         assert_eq!(parse(b"{}").unwrap().files, None);
         for (bad, says) in [
-            (&br#"{"files":true}"#[..], "files must be an object"),
-            (br#"{"files":{"page":"yes"}}"#, "files.page must be true or false"),
-            (br#"{"files":{"graph":1}}"#, "files.graph must be true or false"),
-            (br#"{"files":{"search":true}}"#, "unknown key \"search\""),
+            (&br#"{"files":true}"#[..], "files: invalid type: boolean `true`, expected struct DeclaredFiles"),
+            (br#"{"files":{"page":"yes"}}"#, "files.page: invalid type: string \"yes\", expected a boolean"),
+            (br#"{"files":{"graph":1}}"#, "files.graph: invalid type: integer `1`, expected a boolean"),
+            (br#"{"files":{"search":true}}"#, "files.search: unknown field `search`, expected one of `page`, `home`, `status`, `graph`"),
             (br#"{"files":{"home":"app.mjs"}}"#, "files.home must be a content path"),
             (br#"{"files":{"home":"site/index.html"}}"#, "files.home must be a content path"),
             (br#"{"files":{"home":"../x.md"}}"#, "files.home must be a content path"),
@@ -1064,10 +1047,10 @@ mod tests {
             (&br#"{"channels":{"chat":{"read":"viewer","post":"public"}}}"#[..], "channels.chat.post (public) is looser than its read (viewer)"),
             (br#"{"channels":{"chat":{"post":"public"}}}"#, "channels.chat.post (public) is looser than its read (viewer)"),
             (br#"{"channels":{"chat":{"read":"owner","post":"editor"}}}"#, "channels.chat.post (editor) is looser than its read (owner)"),
-            (br#"{"channels":{"chat":{"post":"anyone"}}}"#, "channels.chat.post must be public, viewer, editor, or owner"),
-            (br#"{"channels":{"chat":{"post":true}}}"#, "channels.chat.post must be public"),
+            (br#"{"channels":{"chat":{"post":"anyone"}}}"#, "channels.chat.post: unknown variant `anyone`, expected one of `public`, `viewer`, `editor`, `owner`"),
+            (br#"{"channels":{"chat":{"post":true}}}"#, "channels.chat.post: invalid type: boolean `true`, expected string or map"),
             (br#"{"channels":{"chat":{"signedIn":true}}}"#, "channels.chat.signedIn is about who may post: give it a post role"),
-            (br#"{"channels":{"chat":{"post":"viewer","signedIn":"yes"}}}"#, "channels.chat.signedIn must be true or false"),
+            (br#"{"channels":{"chat":{"post":"viewer","signedIn":"yes"}}}"#, "channels.chat.signedIn: invalid type: string \"yes\", expected a boolean"),
         ] {
             let why = parse(bad).expect_err(&String::from_utf8_lossy(bad));
             assert!(why.contains(says), "{why}");
@@ -1085,13 +1068,13 @@ mod tests {
         assert_eq!(serde_json::from_value::<ChannelDecl>(wire).unwrap(), m.channels["work"], "it reads back");
         assert!(!serde_json::to_string(&m.channels["chat"]).unwrap().contains("from"), "a channel without from says nothing of it");
         for (bad, says) in [
-            (&br#"{"channels":{"work":{"post":"editor","from":"robot"}}}"#[..], "channels.work.from is person or agent, not \"robot\""),
-            (br#"{"channels":{"work":{"post":"editor","from":"Agent"}}}"#, "channels.work.from is person or agent"),
-            (br#"{"channels":{"work":{"post":"editor","from":7}}}"#, "channels.work.from must be a string"),
-            (br#"{"channels":{"work":{"post":"editor","from":["agent"]}}}"#, "channels.work.from must be a string"),
+            (&br#"{"channels":{"work":{"post":"editor","from":"robot"}}}"#[..], "channels.work.from: unknown variant `robot`, expected `person` or `agent`"),
+            (br#"{"channels":{"work":{"post":"editor","from":"Agent"}}}"#, "channels.work.from: unknown variant `Agent`, expected `person` or `agent`"),
+            (br#"{"channels":{"work":{"post":"editor","from":7}}}"#, "channels.work.from: invalid type: integer `7`, expected string or map"),
+            (br#"{"channels":{"work":{"post":"editor","from":["agent"]}}}"#, "channels.work.from: invalid type: sequence, expected string or map"),
             (br#"{"channels":{"work":{"from":"agent"}}}"#, "channels.work.from is about who may post: give it a post role"),
             (br#"{"channels":{"work":{"read":"editor","from":"person"}}}"#, "channels.work.from is about who may post"),
-            (br#"{"channels":{"work":{"post":"editor","form":"agent"}}}"#, "unknown key \"form\" (read, post, signedIn, from, listed, newest)"),
+            (br#"{"channels":{"work":{"post":"editor","form":"agent"}}}"#, "channels.work.form: unknown field `form`, expected one of `read`, `post`, `signedIn`, `from`, `listed`, `newest`"),
         ] {
             let why = parse(bad).expect_err(&String::from_utf8_lossy(bad));
             assert!(why.contains(says), "{why}");
@@ -1120,11 +1103,11 @@ mod tests {
         let fields_over = format!(r#"{{"channels":{{"c":{{"listed":{{"kinds":["k"],"fields":{}}}}}}}}}"#, serde_json::json!((0..=limits::LISTED_FIELDS_MAX).map(|i| format!("f{i}")).collect::<Vec<_>>()));
         let long_kind = format!(r#"{{"channels":{{"c":{{"listed":{{"kinds":["{}"]}}}}}}}}"#, "k".repeat(65));
         for (bad, says) in [
-            (&br#"{"channels":{"c":{"listed":true}}}"#[..], "channels.c.listed must be an object"),
-            (br#"{"channels":{"c":{"listed":{}}}}"#, "channels.c.listed.kinds names the kinds of record its members' lists show: at least one"),
+            (&br#"{"channels":{"c":{"listed":true}}}"#[..], "channels.c.listed: invalid type: boolean `true`, expected struct DeclaredListed"),
+            (br#"{"channels":{"c":{"listed":{}}}}"#, "channels.c.listed: missing field `kinds`"),
             (br#"{"channels":{"c":{"listed":{"kinds":[]}}}}"#, "at least one"),
-            (br#"{"channels":{"c":{"listed":{"kinds":"turn.start"}}}}"#, "channels.c.listed.kinds must be an array of names"),
-            (br#"{"channels":{"c":{"listed":{"kinds":[7]}}}}"#, "channels.c.listed.kinds must be an array of names"),
+            (br#"{"channels":{"c":{"listed":{"kinds":"turn.start"}}}}"#, "channels.c.listed.kinds: invalid type: string \"turn.start\", expected a sequence"),
+            (br#"{"channels":{"c":{"listed":{"kinds":[7]}}}}"#, "channels.c.listed.kinds[0]: invalid type: integer `7`, expected a string"),
             (br#"{"channels":{"c":{"listed":{"kinds":["turn start"]}}}}"#, "channels.c.listed.kinds has \"turn start\", which is no kind"),
             (br#"{"channels":{"c":{"listed":{"kinds":["a","a"]}}}}"#, "channels.c.listed.kinds names \"a\" twice"),
             (kinds_over.as_bytes(), "channels.c.listed.kinds names 9: at most 8"),
@@ -1132,9 +1115,9 @@ mod tests {
             (br#"{"channels":{"c":{"listed":{"kinds":["a"],"fields":["kind"]}}}}"#, "channels.c.listed.fields has \"kind\", which is no field"),
             (br#"{"channels":{"c":{"listed":{"kinds":["a"],"fields":["a.b"]}}}}"#, "which is no field"),
             (br#"{"channels":{"c":{"listed":{"kinds":["a"],"fields":["x","x"]}}}}"#, "channels.c.listed.fields names \"x\" twice"),
-            (br#"{"channels":{"c":{"listed":{"kinds":["a"],"fields":{"x":1}}}}}"#, "channels.c.listed.fields must be an array of names"),
+            (br#"{"channels":{"c":{"listed":{"kinds":["a"],"fields":{"x":1}}}}}"#, "channels.c.listed.fields: invalid type: map, expected a sequence"),
             (fields_over.as_bytes(), "channels.c.listed.fields names 5: at most 4"),
-            (br#"{"channels":{"c":{"listed":{"kinds":["a"],"field":["x"]}}}}"#, "channels.c.listed has an unknown key \"field\" (kinds, fields)"),
+            (br#"{"channels":{"c":{"listed":{"kinds":["a"],"field":["x"]}}}}"#, "channels.c.listed.field: unknown field `field`, expected `kinds` or `fields`"),
         ] {
             let why = parse(bad).expect_err(&String::from_utf8_lossy(bad));
             assert!(why.contains(says), "{why}");
@@ -1157,8 +1140,8 @@ mod tests {
         let over = format!(r#"{{"channels":{{"c":{{"newest":{}}}}}}}"#, serde_json::json!((0..=limits::NEWEST_KINDS_MAX).map(|i| format!("k{i}")).collect::<Vec<_>>()));
         for (bad, says) in [
             (&br#"{"channels":{"c":{"newest":[]}}}"#[..], "channels.c.newest names the kinds of record it keeps each poster's newest of: at least one"),
-            (br#"{"channels":{"c":{"newest":"turn.helpers"}}}"#, "channels.c.newest must be an array of names"),
-            (br#"{"channels":{"c":{"newest":[1]}}}"#, "channels.c.newest must be an array of names"),
+            (br#"{"channels":{"c":{"newest":"turn.helpers"}}}"#, "channels.c.newest: invalid type: string \"turn.helpers\", expected a sequence"),
+            (br#"{"channels":{"c":{"newest":[1]}}}"#, "channels.c.newest[0]: invalid type: integer `1`, expected a string"),
             (br#"{"channels":{"c":{"newest":["turn helpers"]}}}"#, "channels.c.newest has \"turn helpers\", which is no kind"),
             (br#"{"channels":{"c":{"newest":["a","a"]}}}"#, "channels.c.newest names \"a\" twice"),
             (over.as_bytes(), "channels.c.newest names 5: at most 4"),
@@ -1166,6 +1149,24 @@ mod tests {
             let why = parse(bad).expect_err(&String::from_utf8_lossy(bad));
             assert!(why.contains(says), "{why}");
         }
+    }
+
+    /// Goal: an array where an object belongs is refused, as the published
+    /// schema (an object) says. serde's derive would read each of these, a
+    /// struct's fields by their order; `objects_where_written` refuses them.
+    #[test]
+    fn an_array_where_an_object_belongs_is_refused() {
+        for (bad, says) in [
+            (&br#"{"files":[true]}"#[..], "files must be an object"),
+            (br#"{"meta":["Garden","d","i"]}"#, "meta must be an object"),
+            (br#"{"operations":{"a":["query"]}}"#, "operations.a must be an object"),
+            (br#"{"channels":{"c":["viewer"]}}"#, "channels.c must be an object"),
+            (br#"{"channels":{"c":{"listed":[["a"]]}}}"#, "channels.c.listed must be an object"),
+            (br#"{"operations":{"q":{"kind":"query"}},"inbox":{"hmac":["S","x-sig",null,"{body}"],"answer":"q"}}"#, "inbox.hmac must be an object"),
+        ] {
+            assert_eq!(parse(bad).unwrap_err(), says, "{}", String::from_utf8_lossy(bad));
+        }
+        assert!(parse(br#"{"files":{"page":true},"meta":{"title":["a"]}}"#).is_ok(), "a value that is any JSON (meta.title) may be an array");
     }
 
     #[test]
@@ -1231,7 +1232,10 @@ mod tests {
 /// `fragment.json` as it was, and a table of each key's edge (null, a
 /// wrong type, a default, a duplicate key, an unknown one, a bound), with
 /// a few too big to list and the inbox as the cell stores it; refusals
-/// compared as refusals (their words may name a path now).
+/// compared as refusals (their words may name a path now). One change is
+/// meant (FIN-1306, the wire's `Option`): a key given `null` is absent, so
+/// a declaration master refused for one (`LOOSENED`) is now taken as that
+/// file without it.
 #[cfg(test)]
 mod golden {
     use super::*;
@@ -1300,6 +1304,41 @@ mod golden {
         now
     }
 
+    /// Master refused these for a `null`, which is now a key left out.
+    const LOOSENED: [&str; 22] = [
+        "case channel from null",
+        "case channel listed fields null",
+        "case channel listed null",
+        "case channel newest null",
+        "case channel post null",
+        "case channel read null",
+        "case channel signedIn null",
+        "case description null",
+        "case ephemeral null",
+        "case files graph null",
+        "case files home null",
+        "case files page null",
+        "case files status null",
+        "case inbox answer null",
+        "case inbox hmac prefix null",
+        "case inbox hmac within alone null",
+        "case input null",
+        "case output null",
+        "case role null",
+        "case trigger from null",
+        "case trigger kinds null",
+        r#"stored inbox {"header":"x-token","secret":"S","answer":null}"#,
+    ];
+
+    /// `v` with every member given `null` left out.
+    fn without_nulls(v: Value) -> Value {
+        match v {
+            Value::Object(o) => Value::Object(o.into_iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k, without_nulls(v))).collect()),
+            Value::Array(a) => Value::Array(a.into_iter().map(without_nulls).collect()),
+            v => v,
+        }
+    }
+
     fn refusals_as_refusals(v: &Value) -> Value {
         match v.get("refused") {
             Some(_) => json!("refused"),
@@ -1307,13 +1346,48 @@ mod golden {
         }
     }
 
+    /// Goal: what `GET …/manifest/live` answers (`written`) is a
+    /// `fragment.json` that reads back as what it describes, for every case
+    /// taken (its kind said, and no key it ignored), and it says each
+    /// default.
+    #[test]
+    fn a_written_manifest_reads_back_as_itself() {
+        let cases: Map<String, Value> = serde_json::from_str(include_str!("../tests/fixtures/manifest-golden-cases.json")).unwrap();
+        let mut taken = 0;
+        for (name, text) in &cases {
+            let Ok(m) = parse(text.as_str().unwrap().as_bytes()) else { continue };
+            let text = serde_json::to_string(&written(&m)).unwrap();
+            let back = parse(text.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e}\n{text}"));
+            assert_eq!(back, Manifest { kind: Some(m.kind()), ignored: vec![], ..m }, "{name}: {text}");
+            taken += 1;
+        }
+        assert!(taken > 100, "{taken} read back");
+        let m = parse(br#"{"operations":{"q":{"kind":"query"}},"channels":{"c":{}},"files":{}}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(written(&m)).unwrap(),
+            json!({ "operations": { "q": { "kind": "query", "role": "viewer", "ephemeral": false } }, "channels": { "c": { "read": "viewer", "signedIn": false } },
+                    "triggers": [], "kind": "app", "files": { "page": false, "graph": false }, "immutable": [] }),
+            "each default said"
+        );
+    }
+
     #[test]
     fn todays_manifests_parse_as_they_did() {
         let was: Map<String, Value> = serde_json::from_str(include_str!("../tests/fixtures/manifest-golden.json")).unwrap();
         let now = now();
         assert_eq!(now.keys().collect::<Vec<_>>(), was.keys().collect::<Vec<_>>(), "the same cases");
+        let cases: Map<String, Value> = serde_json::from_str(include_str!("../tests/fixtures/manifest-golden-cases.json")).unwrap();
+        for name in LOOSENED {
+            assert!(was[name].get("refused").is_some() && now[name].get("refused").is_none(), "{name}: master refused it, and it is taken now: {}", now[name]);
+            let without = match name.strip_prefix("stored inbox ") {
+                Some(stored) => InboxDecl::from_stored(&without_nulls(serde_json::from_str(stored).unwrap()).to_string()).map(|i| Value::String(i.stored())),
+                None => parse(without_nulls(serde_json::from_str(cases[name].as_str().unwrap()).unwrap()).to_string().as_bytes()).map(|m| resolved(&m)),
+            };
+            assert_eq!(now[name], answer(without), "{name}: taken as if its null were left out");
+        }
         let differ: Vec<String> = now
             .iter()
+            .filter(|(name, _)| !LOOSENED.contains(&name.as_str()))
             .filter(|(name, v)| refusals_as_refusals(v) != refusals_as_refusals(&was[name.as_str()]))
             .map(|(name, v)| format!("{name}:\n  was {}\n  now {v}", was[name.as_str()]))
             .collect();

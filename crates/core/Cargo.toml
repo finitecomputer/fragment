@@ -10,6 +10,9 @@ fragment-proto = { path = "../proto" }
 serde = { version = "1", features = ["derive"] }
 # raw_value: an app's result crosses into the response as the text it answered.
 serde_json = { version = "1", features = ["raw_value"] }
+# Where in `fragment.json` its reader refused it (`manifest::parse`):
+# `operations.add.kind`, not serde's words alone.
+serde_path_to_error = "0.1"
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"

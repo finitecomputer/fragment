@@ -100,7 +100,11 @@ pub fn render(doc: &Value) -> Result<String> {
                 let _ = writeln!(md, "- Answer: {}", linked(&type_of(answer, id), schemas));
             }
             if let Some(media) = op.get("x-fragment-bytes").and_then(Value::as_str) {
-                let _ = writeln!(md, "- Answer: bytes (`{media}`); a `Range` asked is answered 206, that range alone");
+                let ranges = match op.pointer("/responses/206") {
+                    Some(_) => "; a `Range` asked is answered 206, that range alone",
+                    None => ", whole",
+                };
+                let _ = writeln!(md, "- Answer: bytes (`{media}`){ranges}");
             }
             if let Some(socket) = op.get("x-fragment-socket") {
                 if !socket["sends"].is_null() {

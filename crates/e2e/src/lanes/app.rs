@@ -42,10 +42,36 @@ pub fn ops(s: &mut Suite, api: &Api) -> Result<()> {
     let name = s.named(api, &owner, "ops")?;
     let c = s.create(api, &owner, &name)?;
     api.share(&name, editor.pubkey_hex(), "editor")?;
-    let live = ship(s, &c, TODO_APP, TODO_JSON);
+    // what live runs, as its install kept it (`fragments.manifestLive`)
+    let live_manifest = |name: &str, keys: &Keys| api.signed(keys, "GET", &format!("/api/f/{name}/manifest/live"), None);
+    let r = live_manifest(&name, &owner)?;
+    s.ok("before its first deploy live runs nothing: its live manifest is 404", r.status == 404 && r.code() == Some(ErrorCode::NotFound), &r);
+    // the todo, with a channel of its own and its site's assets kept for good
+    let mut kept: Value = serde_json::from_slice(TODO_JSON)?;
+    kept["channels"] = json!({ "notes": { "post": "editor" } });
+    kept["immutable"] = json!(["assets/**"]);
+    let todo_json = serde_json::to_vec(&kept)?;
+    let live = ship(s, &c, TODO_APP, &todo_json);
     let r = api.status(&owner, &name)?;
     let own = r.body["code"]["id"].as_str().is_some_and(|id| id.starts_with("app:"));
     s.ok("deploying installs the app from live, its own code", r.body["code"]["sha"] == live.as_str() && own && r.body["code"]["error"].is_null(), &r);
+    let r = live_manifest(&name, &owner)?;
+    let m = &r.body["manifest"];
+    s.ok(
+        "its live manifest is what installed, each default said",
+        r.status == 200
+            && r.body["sha"] == live.as_str()
+            && r.body.get("error").is_none()
+            && m["operations"]["list"] == json!({ "kind": "query", "role": "viewer", "ephemeral": false })
+            && m["operations"]["add_todo"] == json!({ "kind": "mutation", "role": "editor", "input": { "type": "object" }, "ephemeral": false })
+            && m["channels"] == json!({ "notes": { "read": "viewer", "post": "editor", "signedIn": false } })
+            && m["immutable"] == json!(["assets/**"])
+            && m["triggers"] == json!([])
+            && m["kind"] == "app",
+        &r,
+    );
+    let r = live_manifest(&name, &other)?;
+    s.ok("and to someone with no role on it, 403", r.status == 403 && r.code() == Some(ErrorCode::Forbidden), &r);
 
     // how many times the fragment's activation built its worker code for
     // the loader (a test hook): only when the loader holds no worker by id
@@ -110,7 +136,17 @@ pub fn ops(s: &mut Suite, api: &Api) -> Result<()> {
         &r,
     );
     s.ok("and it still answers", count(api, &owner, &name) == before, "count");
-    let live2 = ship(s, &c, TODO_APP, TODO_JSON);
+    let r = live_manifest(&name, &owner)?;
+    s.ok(
+        "its live manifest is still the last good one's, beside why the next was refused, but keeps no paths for good: they described the commit before",
+        r.status == 200
+            && r.body["sha"] == live.as_str()
+            && r.body["error"].as_str().is_some_and(|e| e.contains(&bad[..12]))
+            && r.body["manifest"]["operations"].as_object().map(|o| o.len()) == Some(5)
+            && r.body["manifest"]["immutable"] == json!([]),
+        &r,
+    );
+    let live2 = ship(s, &c, TODO_APP, &todo_json);
     let r = api.status(&owner, &name)?;
     s.ok("the next good deploy installs and clears the error", r.body["code"]["sha"] == live2.as_str() && r.body["code"]["error"].is_null(), &r);
     s.ok("redeploying keeps the app's data", count(api, &owner, &name) == before, "count");
@@ -119,7 +155,7 @@ pub fn ops(s: &mut Suite, api: &Api) -> Result<()> {
     let v3 = String::from_utf8_lossy(TODO_APP).replace("return { n: ", "return { v: 3, n: ");
     if s.store_levers() {
         s.fake.fail_file_reads(true);
-        let during = ship(s, &c, v3.as_bytes(), TODO_JSON);
+        let during = ship(s, &c, v3.as_bytes(), &todo_json);
         let r = api.status(&owner, &name)?;
         s.ok("during an outage the last good code stays", r.body["code"]["sha"] == live2.as_str(), &r);
         s.fake.fail_file_reads(false);
@@ -130,7 +166,7 @@ pub fn ops(s: &mut Suite, api: &Api) -> Result<()> {
         for label in ["during an outage the last good code stays", "after the outage the next refresh installs it"] {
             s.skip_lever(label, "file-read outage");
         }
-        ship(s, &c, v3.as_bytes(), TODO_JSON);
+        ship(s, &c, v3.as_bytes(), &todo_json);
     }
     let r = api.op(&owner, &name, "count", "v3", json!({}))?;
     s.ok("the new code runs, built once for it", r.body["result"]["v"] == 3 && r.body["result"]["n"] == before && builds() == Some(2), format!("{r} {:?}", builds()));
@@ -138,6 +174,34 @@ pub fn ops(s: &mut Suite, api: &Api) -> Result<()> {
     s.deploy(&c);
     let r = api.op(&owner, &name, "list", "q3", json!({}))?;
     s.ok("a live commit without app.mjs has no operations", r.status == 404 && r.error() == "no_code", &r);
+    let r = live_manifest(&name, &owner)?;
+    s.ok(
+        "and its live manifest names no code, operations or triggers: only the channels it keeps",
+        r.status == 200 && r.body.get("sha").is_none() && r.body["manifest"]["operations"] == json!({}) && r.body["manifest"]["triggers"] == json!([]) && r.body["manifest"]["channels"]["notes"]["post"] == "editor",
+        &r,
+    );
+    // a first deploy refused: live runs nothing of it, and says why
+    let first = s.named(api, &owner, "opsrefused")?;
+    let c1 = s.create(api, &owner, &first)?;
+    s.commit(&c1, &[("fragment.json", Some(br#"{"operations":{"x":{"kind":"task"}}}"#))]);
+    let refused = s.deploy(&c1);
+    let r = live_manifest(&first, &owner)?;
+    s.ok(
+        "a first deploy refused answers an empty live manifest, beside why",
+        r.status == 200
+            && r.body.get("sha").is_none()
+            && r.body["error"].as_str().is_some_and(|e| e.contains(&refused[..12]))
+            && r.body["manifest"]["operations"] == json!({})
+            && r.body["manifest"]["channels"] == json!({}),
+        &r,
+    );
+    if s.store_levers() {
+        s.undeploy(&c1);
+        let r = live_manifest(&first, &owner)?;
+        s.ok("live deleted, its live manifest is 404 again", r.status == 404 && r.code() == Some(ErrorCode::NotFound), &r);
+    } else {
+        s.skip_lever("live deleted, its live manifest is 404 again", "live deleted");
+    }
     // a name deleted with app data and made again starts from an empty app
     let r = api.signed(&owner, "DELETE", &format!("/api/f/{name}"), None)?;
     s.ok("a fragment with app data is deleted", r.status == 200, &r);

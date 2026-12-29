@@ -3491,6 +3491,7 @@ pub mod computer;
 pub mod export;
 pub mod ledger;
 pub mod live;
+pub mod manifest;
 pub mod migrations;
 pub mod notice;
 pub mod org;

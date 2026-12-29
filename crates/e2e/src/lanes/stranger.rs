@@ -4,8 +4,8 @@
 //! run is the benchmark of whether every route and type it needs is written
 //! down: built with the pinned Blood (devstack::blood), it says what the
 //! description lacks (`stranger gaps`), then signs in with a key of its own
-//! and says who it is, then discovers, describes, lists and reads the files
-//! of, calls, watches and reads a todo.
+//! and says who it is, then discovers, describes (what live runs too),
+//! lists and reads the files of, calls, watches and reads a todo.
 
 use std::fs;
 use std::path::Path;
@@ -165,6 +165,11 @@ pub fn stranger(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok(
         "it reads the todo's list by the name its declared output gives, as status publishes it",
         summary["answers"] == "todos" && status.body["code"]["operations"]["list"]["output"]["required"] == json!(["todos"]),
+        &ran,
+    );
+    s.ok(
+        "it reads what live runs, typed (`fragments.manifestLive`), as status describes it, its code from the commit status names",
+        summary["live"].as_str().is_some_and(|sha| !sha.is_empty()) && summary["live"] == status.body["code"]["sha"],
         &ran,
     );
 

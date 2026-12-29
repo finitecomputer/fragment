@@ -44,10 +44,53 @@ bound CreateFragment.name default ""
 bound CreateFragment.template default null
 bound CreateFragment.title default null
 bound CreateFragment.visibility default null
+bound DeclaredChannel.from default null
+bound DeclaredChannel.listed default null
+bound DeclaredChannel.newest default null
+bound DeclaredChannel.post default null
+bound DeclaredChannel.read default null
+bound DeclaredChannel.signedIn default null
+bound DeclaredFiles.graph default null
+bound DeclaredFiles.home default null
+bound DeclaredFiles.page default null
+bound DeclaredFiles.status default null
+bound DeclaredHmac.fresh default null
+bound DeclaredHmac.prefix default null
+bound DeclaredHmac.within_s default null
+bound DeclaredHmac.within_s range u64
+bound DeclaredInbox.answer default null
+bound DeclaredInbox.header default null
+bound DeclaredInbox.hmac default null
+bound DeclaredInbox.secret default null
+bound DeclaredListed.fields default null
+bound DeclaredMeta.description default null
+bound DeclaredMeta.image default null
+bound DeclaredMeta.title default null
+bound DeclaredOperation.description default null
+bound DeclaredOperation.ephemeral default null
+bound DeclaredOperation.input default null
+bound DeclaredOperation.output default null
+bound DeclaredOperation.role default null
+bound DeclaredTrigger.channel default null
+bound DeclaredTrigger.cron default null
+bound DeclaredTrigger.files default null
+bound DeclaredTrigger.from default null
+bound DeclaredTrigger.installed default null
+bound DeclaredTrigger.kinds default null
+bound DeclaredTrigger.woke default null
 bound ErrorBody.reason default null
 bound ErrorBody.retry_after_ms default null
 bound ErrorBody.retry_after_ms range u64
 bound FireSchedule.force default false
+bound FragmentJson.channels default null
+bound FragmentJson.files default null
+bound FragmentJson.immutable default null
+bound FragmentJson.inbox default null
+bound FragmentJson.kind default null
+bound FragmentJson.meta default null
+bound FragmentJson.operations default null
+bound FragmentJson.template default null
+bound FragmentJson.triggers default null
 bound FragmentList.limits default null
 bound FragmentStatus.agentRole default null
 bound FragmentStatus.blobMinBytes default null
@@ -111,6 +154,8 @@ bound LiveIn.subscribe.after default null
 bound LiveIn.subscribe.after range i64
 bound LiveIn.subscribe.last default null
 bound LiveIn.subscribe.last range i64
+bound LiveManifest.error default null
+bound LiveManifest.sha default null
 bound LiveOut.draft.at range i64
 bound LiveOut.draft.thinking default null
 bound LiveOut.draft.thinking range u64
@@ -372,6 +417,45 @@ field Created.owner required string
 field Created.repo required string
 field Created.viewToken required string
 field Created.visibility required Visibility
+field DeclaredChannel.from optional IdentityKind|null
+field DeclaredChannel.listed optional DeclaredListed|null
+field DeclaredChannel.newest optional array<string>|null
+field DeclaredChannel.post optional Role|null
+field DeclaredChannel.read optional Role|null
+field DeclaredChannel.signedIn optional boolean|null
+field DeclaredFiles.graph optional boolean|null
+field DeclaredFiles.home optional string|null
+field DeclaredFiles.page optional boolean|null
+field DeclaredFiles.status optional string|null
+field DeclaredHmac.fresh optional string|null
+field DeclaredHmac.header required string
+field DeclaredHmac.prefix optional string|null
+field DeclaredHmac.secret required string
+field DeclaredHmac.signed required string
+field DeclaredHmac.within_s optional integer|null
+field DeclaredInbox.answer optional string|null
+field DeclaredInbox.header optional string|null
+field DeclaredInbox.hmac optional DeclaredHmac|null
+field DeclaredInbox.secret optional string|null
+field DeclaredListed.fields optional array<string>|null
+field DeclaredListed.kinds required array<string>
+field DeclaredMeta.description optional string|null
+field DeclaredMeta.image optional string|null
+field DeclaredMeta.title optional any
+field DeclaredOperation.description optional string|null
+field DeclaredOperation.ephemeral optional boolean|null
+field DeclaredOperation.input optional any
+field DeclaredOperation.kind required OpKind
+field DeclaredOperation.output optional any
+field DeclaredOperation.role optional Role|null
+field DeclaredTrigger.channel optional string|null
+field DeclaredTrigger.cron optional string|null
+field DeclaredTrigger.files optional string|null
+field DeclaredTrigger.from optional IdentityKind|null
+field DeclaredTrigger.installed optional boolean|null
+field DeclaredTrigger.kinds optional array<string>|null
+field DeclaredTrigger.run required string
+field DeclaredTrigger.woke optional boolean|null
 field DismissNotice.id required string
 field Docked.dock required boolean
 field Docked.name required string
@@ -383,6 +467,15 @@ field ErrorBody.retry_after_ms optional integer|null
 field FileList.files required array<ListedFile>
 field FileList.ref required string|null
 field FireSchedule.force optional boolean
+field FragmentJson.channels optional map<DeclaredChannel>|null
+field FragmentJson.files optional DeclaredFiles|null
+field FragmentJson.immutable optional array<string>|null
+field FragmentJson.inbox optional DeclaredInbox|null
+field FragmentJson.kind optional string|null
+field FragmentJson.meta optional DeclaredMeta|null
+field FragmentJson.operations optional map<DeclaredOperation>|null
+field FragmentJson.template optional string|null
+field FragmentJson.triggers optional array<DeclaredTrigger>|null
 field FragmentList.fragments required array<ListedFragment>
 field FragmentList.limits optional UploadLimits|null
 field FragmentStatus.agentRole optional string|null
@@ -496,6 +589,9 @@ field LiveIn.subscribe.last optional integer|null
 field LiveIn.subscribe.type required "subscribe"
 field LiveIn.unsubscribe.channel required string
 field LiveIn.unsubscribe.type required "unsubscribe"
+field LiveManifest.error optional string|null
+field LiveManifest.manifest required FragmentJson
+field LiveManifest.sha optional string|null
 field LiveOut.changed.op required string
 field LiveOut.changed.type required "changed"
 field LiveOut.draft.at required integer
@@ -888,6 +984,8 @@ field fragments.dock.path.name required string
 field fragments.grant.path.name required string
 field fragments.grants.path.name required string
 field fragments.list.query.for optional string
+field fragments.manifest.path.name required string
+field fragments.manifestLive.path.name required string
 field fragments.microphone.path.name required string
 field fragments.pin.path.name required string
 field fragments.seen.path.name required string
@@ -1046,6 +1144,18 @@ route fragments.list accepts session
 route fragments.list path fragments.list.path
 route fragments.list query fragments.list.query
 route fragments.list response FragmentList
+route fragments.manifest GET /api/f/{name}/manifest
+route fragments.manifest accepts nip98
+route fragments.manifest accepts session
+route fragments.manifest bytes application/json
+route fragments.manifest path fragments.manifest.path
+route fragments.manifest query fragments.manifest.query
+route fragments.manifestLive GET /api/f/{name}/manifest/live
+route fragments.manifestLive accepts nip98
+route fragments.manifestLive accepts session
+route fragments.manifestLive path fragments.manifestLive.path
+route fragments.manifestLive query fragments.manifestLive.query
+route fragments.manifestLive response LiveManifest
 route fragments.microphone PUT /api/fragments/{name}/microphone
 route fragments.microphone accepts nip98
 route fragments.microphone accepts session
@@ -1450,6 +1560,14 @@ type ConnectionRef both object closed
 type Counts out object
 type CreateFragment in object closed
 type Created out object
+type DeclaredChannel out object closed
+type DeclaredFiles out object closed
+type DeclaredHmac out object closed
+type DeclaredInbox out object closed
+type DeclaredListed out object closed
+type DeclaredMeta out object
+type DeclaredOperation out object closed
+type DeclaredTrigger out object closed
 type DismissNotice in object closed
 type Docked out object
 type Done out object
@@ -1457,6 +1575,7 @@ type ErrorBody out object
 type ErrorCode out enum open
 type FileList out object
 type FireSchedule in object closed
+type FragmentJson out object
 type FragmentKind out enum open
 type FragmentList out object
 type FragmentStatus out object
@@ -1488,6 +1607,7 @@ type LiveIn.subscribe in object closed
 type LiveIn.subscribe.#0 in object
 type LiveIn.subscribe.#1 in object
 type LiveIn.unsubscribe in object closed
+type LiveManifest out object
 type LiveOut out union(type) open
 type LiveOut.changed out object
 type LiveOut.draft out object
@@ -1659,6 +1779,10 @@ type fragments.grants.path in object
 type fragments.grants.query in object
 type fragments.list.path in object
 type fragments.list.query in object
+type fragments.manifest.path in object
+type fragments.manifest.query in object
+type fragments.manifestLive.path in object
+type fragments.manifestLive.query in object
 type fragments.microphone.path in object
 type fragments.microphone.query in object
 type fragments.pin.path in object

@@ -89,6 +89,22 @@ A signer's list of the fragments they hold a role on, and their own view of each
 - Answer: [`FragmentList`](#fragmentlist)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
 
+#### `fragments.manifest`
+
+`GET /api/f/{name}/manifest`: Main's `fragment.json` as written, `meta.title` its name, and to an editor a mark of the read in `meta.titleRead` (an older CLI writes it back to rename it). 404 when main has none. For what live runs, `fragments.manifestLive`.
+
+- Credentials: NIP-98, the shell's session
+- Answer: bytes (`application/json`), whole
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.manifestLive`
+
+`GET /api/f/{name}/manifest/live`: The manifest live runs now, each default said: its last good install's, beside why a later deploy was refused (`error`). 404 when nothing is deployed.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`LiveManifest`](#livemanifest)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
 #### `fragments.microphone`
 
 `PUT /api/fragments/{name}/microphone`: Let a fragment's page use the signer's microphone, or take it back (on a release chat: every such chat).
@@ -352,7 +368,7 @@ A fragment's files in git, at main: listed, and each one's bytes.
 
 - Credentials: NIP-98, the shell's session
 - Query `path` (`string`, required): The file's relative repo path, as `files.list` names it: no `.` or `..`.
-- Answer: bytes (`*/*`); a `Range` asked is answered 206, that range alone
+- Answer: bytes (`*/*`), whole
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 502 `upstream_failed`; 503 `deploying`
 
 ### channels
@@ -996,6 +1012,101 @@ out. The answer to a create.
 | `viewToken` | `string` | required |  |
 | `visibility` | [`Visibility`](#visibility) | required |  |
 
+### `DeclaredChannel`
+
+out, closed. One of its own channels, as `fragment.json` declares it.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `from` | [`IdentityKind`](#identitykind) or `null` | optional | Which kind of member posts (with `post`). |
+| `listed` | [`DeclaredListed`](#declaredlisted) or `null` | optional | Which of its records its members' lists show. |
+| `newest` | `array` of `string` or `null` | optional | The kinds of record it keeps each poster's newest of (1 to `limits::NEWEST_KINDS_MAX`, each named once). |
+| `post` | [`Role`](#role) or `null` | optional | The weakest role that may post to it, never looser than `read`. Left out: it takes no posts. |
+| `read` | [`Role`](#role) or `null` | optional | The weakest role that may read it. Left out: `viewer`. |
+| `signedIn` | `boolean` or `null` | optional | Only a signed-in poster's post is taken (with `post`). |
+
+### `DeclaredFiles`
+
+out, closed. `files`: its page (`/`) as the platform's files view.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `graph` | `boolean` or `null` | optional | It opens on its graph of links when no file is named. |
+| `home` | `string` or `null` | optional | The file it opens first: a content path, not `fragment.json`, `app.mjs`, `applib/` or `site/`. |
+| `page` | `boolean` or `null` | optional | Its page is the files view. |
+| `status` | `string` or `null` | optional | A query of its own the view asks for a status line (its answer's `line` and `busy`). |
+
+### `DeclaredHmac`
+
+out, closed. `inbox.hmac`: the delivery's `header` holds `prefix` then the HMAC-SHA256 (hex) by the secret `secret` of what `signed` names (`<text>{body}`, or with `fresh` `<text>{<fresh>}<text>{body}`), and with `fresh`, that header's time is within `within_s` seconds (1 to 3600) of now.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `fresh` | `string` or `null` | optional | The header that holds the delivery's time, in unix seconds (with `within_s`). |
+| `header` | `string` | required | The lower-case header that holds the signature. |
+| `prefix` | `string` or `null` | optional | What comes before the signature in `header` (`sha256=`). Left out: nothing. |
+| `secret` | `string` | required | The name of the secret it is signed by (`^[A-Z][A-Z0-9_]*$`). |
+| `signed` | `string` | required | What is signed: text, `{body}`, and with `fresh` `{<fresh>}`. |
+| `within_s` | `integer` or `null` | optional | How far from now `fresh`'s time may be, in seconds (with `fresh`). |
+
+### `DeclaredInbox`
+
+out, closed. `inbox`: `{header, secret}` (a header holds one of its secrets) or `{hmac}` (a signature over its body by one), and `answer`, a query of its own an editor may ask, whose result is each delivery's answer.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `answer` | `string` or `null` | optional | A query of its own whose result is each delivery's answer. |
+| `header` | `string` or `null` | optional | A lower-case header name, not the platform's (`x-fragment-…`) or a browser's. |
+| `hmac` | [`DeclaredHmac`](#declaredhmac) or `null` | optional | A signature over each delivery's body, instead of `header` and `secret`. |
+| `secret` | `string` or `null` | optional | The name of one of its secrets (`^[A-Z][A-Z0-9_]*$`). |
+
+### `DeclaredListed`
+
+out, closed. A channel's `listed`: the kinds of record its members' lists show (1 to `limits::LISTED_KINDS_MAX`), and the fields of each they carry (at most `limits::LISTED_FIELDS_MAX`, never `kind`), each named once.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `fields` | `array` of `string` or `null` | optional | The fields of each such record the lists carry. Left out: none. |
+| `kinds` | `array` of `string` | required | The kinds of record (a body's `kind`) its lists show. |
+
+### `DeclaredMeta`
+
+out. `meta`: a page's face before its own. Its other keys refuse nothing.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `description` | `string` or `null` | optional | At most 400 characters. |
+| `image` | `string` or `null` | optional | Its Open Graph image's address, at most 500 characters. |
+| `title` | `any` | optional | The title its face starts with, if a string of at most `limits::TITLE_MAX_CHARS` characters; any other value names none, and refuses nothing. |
+
+### `DeclaredOperation`
+
+out, closed. An operation, as `fragment.json` declares it.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `description` | `string` or `null` | optional | What it does, in plain text (1 to `limits::OP_DESCRIPTION_MAX_CHARS` characters, no control characters but line breaks and tabs). |
+| `ephemeral` | `boolean` or `null` | optional | A mutation's alone: its calls keep no ledger row (no replay, no effects). |
+| `input` | `any` | optional | Its input's JSON Schema, an object in the subset the platform checks every call by; also its tool's `inputSchema`. |
+| `kind` | [`OpKind`](#opkind) | required | What it is: a query reads, a mutation writes, a job runs long. |
+| `output` | `any` | optional | What it answers, a JSON Schema object in the subset `input` takes (a query's or a mutation's alone): an answer it does not admit is refused (`app_failed`, reason `output_mismatch`). |
+| `role` | [`Role`](#role) or `null` | optional | The weakest role that may call it. Left out: `viewer` for a query, `editor` for a mutation or a job. |
+
+### `DeclaredTrigger`
+
+out, closed. One of `triggers`: exactly one of `cron`, `channel`, `files`, `installed` and `woke`, and the operation it starts (`run`, a mutation or a job an editor may run: a triggered run acts as the fragment).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `channel` | `string` or `null` | optional | Each record appended to `inbox` or a channel it declares. |
+| `cron` | `string` or `null` | optional | A schedule, as cron's five fields write it (UTC). |
+| `files` | `string` or `null` | optional | Each change to a file at main matching this relative pattern (`*`, `**`, `?`). |
+| `from` | [`IdentityKind`](#identitykind) or `null` | optional | A channel trigger's: only records a member of this kind posted. |
+| `installed` | `boolean` or `null` | optional | `true`: each install of new code (a deploy that moves `live`, or a blessed template's changed release installed again). |
+| `kinds` | `array` of `string` or `null` | optional | A channel trigger's: only records of these kinds (a body's `kind`; 1 to `limits::TRIGGER_KINDS_MAX`, each named once). |
+| `run` | `string` | required | The operation it starts, by name. |
+| `woke` | `boolean` or `null` | optional | `true`: its object waking for someone, the first request of its activation a person or an agent made (at most once an activation). |
+
 ### `DismissNotice`
 
 in, closed. `POST /api/notices/dismiss`: dismiss a dismissible notice.
@@ -1054,6 +1165,22 @@ in, closed. `POST /api/f/<name>/schedules/<id>/fire` (editor): trigger a schedul
 | field | type | | |
 | --- | --- | --- | --- |
 | `force` | `boolean` | optional | When true, bypass the `when.field` truthiness check while still enforcing live target access and role checks. |
+
+### `FragmentJson`
+
+out. A fragment's `fragment.json`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `channels` | `map` of [`DeclaredChannel`](#declaredchannel) or `null` | optional | Its own channels by name (`^[a-z][a-z0-9_-]{0,63}$`, not `events`, `ops` or `inbox`, at most `limits::CHANNELS_MAX`). |
+| `files` | [`DeclaredFiles`](#declaredfiles) or `null` | optional | Its page as the platform's files view. |
+| `immutable` | `array` of `string` or `null` | optional | Its site's paths kept for good (at most `limits::IMMUTABLE_MAX`): patterns under `site/` as a file trigger's are, each naming its first folder or file (`assets/**`). |
+| `inbox` | [`DeclaredInbox`](#declaredinbox) or `null` | optional | How its inbox knows a delivery, by one of its secrets, and what it says back. |
+| `kind` | `string` or `null` | optional | What it is: `app` (left out), `chat`, `agent`, `brain`, `skills` or `sessions`. |
+| `meta` | [`DeclaredMeta`](#declaredmeta) or `null` | optional | Its page's face, before its own (a default its face takes). |
+| `operations` | `map` of [`DeclaredOperation`](#declaredoperation) or `null` | optional | Its operations by name (`^[a-z][a-z0-9_]{0,63}$`, at most `limits::OPERATIONS_MAX`), each a method of its `app.mjs`. |
+| `template` | `string` or `null` | optional | The blessed template whose code it runs (`^[a-z][a-z0-9-]{0,31}$`): the platform's release serves it, and this file names only its face. |
+| `triggers` | `array` of [`DeclaredTrigger`](#declaredtrigger) or `null` | optional | What starts its runs (at most `limits::TRIGGERS_MAX`). |
 
 ### `FragmentKind`
 
@@ -1325,6 +1452,16 @@ Exactly one of these holds:
 | `data` | `any` | optional |  |
 
 `type: "ping"`. 
+
+### `LiveManifest`
+
+out. `GET /api/f/{name}/manifest/live`: what live runs now, kept by its install, every default filled in (a blessed template's the release's, with its own face). After a refused deploy it is the last good code's, but for `immutable`: those paths described that commit's tree, and live's is the refused one's now; a first deploy refused answers an empty manifest beside its `error`. A live commit with no `app.mjs` runs no operations or triggers, so it names none. 404 before the first deploy.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `error` | `string` or `null` | optional | Why the latest live commit was not installed, if it was not (status's `code.error`). |
+| `manifest` | [`FragmentJson`](#fragmentjson) | required |  |
+| `sha` | `string` or `null` | optional | The live commit its code was installed from (status's `code.sha`; empty before a blessed fragment's first commit); none without app code. |
 
 ### `LiveOut`
 

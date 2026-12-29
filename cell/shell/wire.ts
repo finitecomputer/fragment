@@ -405,6 +405,189 @@ export type Created = {
   visibility: Visibility;
 };
 
+/** One of its own channels, as `fragment.json` declares it. */
+export type DeclaredChannel = {
+  /** Which kind of member posts (with `post`). */
+  from?: IdentityKind | null;
+  /** Which of its records its members' lists show. */
+  listed?: DeclaredListed | null;
+  /**
+   * The kinds of record it keeps each poster's newest of (1 to
+   * `limits::NEWEST_KINDS_MAX`, each named once).
+   */
+  newest?: string[] | null;
+  /**
+   * The weakest role that may post to it, never looser than `read`.
+   * Left out: it takes no posts.
+   */
+  post?: Role | null;
+  /** The weakest role that may read it. Left out: `viewer`. */
+  read?: Role | null;
+  /** Only a signed-in poster's post is taken (with `post`). */
+  signedIn?: boolean | null;
+};
+
+/** `files`: its page (`/`) as the platform's files view. */
+export type DeclaredFiles = {
+  /** It opens on its graph of links when no file is named. */
+  graph?: boolean | null;
+  /**
+   * The file it opens first: a content path, not `fragment.json`,
+   * `app.mjs`, `applib/` or `site/`.
+   */
+  home?: string | null;
+  /** Its page is the files view. */
+  page?: boolean | null;
+  /**
+   * A query of its own the view asks for a status line (its answer's
+   * `line` and `busy`).
+   */
+  status?: string | null;
+};
+
+/**
+ * `inbox.hmac`: the delivery's `header` holds `prefix` then the HMAC-SHA256
+ * (hex) by the secret `secret` of what `signed` names (`<text>{body}`, or
+ * with `fresh` `<text>{<fresh>}<text>{body}`), and with `fresh`, that
+ * header's time is within `within_s` seconds (1 to 3600) of now.
+ */
+export type DeclaredHmac = {
+  /**
+   * The header that holds the delivery's time, in unix seconds (with
+   * `within_s`).
+   */
+  fresh?: string | null;
+  /** The lower-case header that holds the signature. */
+  header: string;
+  /**
+   * What comes before the signature in `header` (`sha256=`). Left out:
+   * nothing.
+   */
+  prefix?: string | null;
+  /** The name of the secret it is signed by (`^[A-Z][A-Z0-9_]*$`). */
+  secret: string;
+  /** What is signed: text, `{body}`, and with `fresh` `{<fresh>}`. */
+  signed: string;
+  /** How far from now `fresh`'s time may be, in seconds (with `fresh`). */
+  within_s?: number | null;
+};
+
+/**
+ * `inbox`: `{header, secret}` (a header holds one of its secrets) or
+ * `{hmac}` (a signature over its body by one), and `answer`, a query of
+ * its own an editor may ask, whose result is each delivery's answer.
+ */
+export type DeclaredInbox = {
+  /** A query of its own whose result is each delivery's answer. */
+  answer?: string | null;
+  /**
+   * A lower-case header name, not the platform's (`x-fragment-…`) or a
+   * browser's.
+   */
+  header?: string | null;
+  /**
+   * A signature over each delivery's body, instead of `header` and
+   * `secret`.
+   */
+  hmac?: DeclaredHmac | null;
+  /** The name of one of its secrets (`^[A-Z][A-Z0-9_]*$`). */
+  secret?: string | null;
+};
+
+/**
+ * A channel's `listed`: the kinds of record its members' lists show (1 to
+ * `limits::LISTED_KINDS_MAX`), and the fields of each they carry (at most
+ * `limits::LISTED_FIELDS_MAX`, never `kind`), each named once.
+ */
+export type DeclaredListed = {
+  /** The fields of each such record the lists carry. Left out: none. */
+  fields?: string[] | null;
+  /** The kinds of record (a body's `kind`) its lists show. */
+  kinds: string[];
+};
+
+/** `meta`: a page's face before its own. Its other keys refuse nothing. */
+export type DeclaredMeta = {
+  /** At most 400 characters. */
+  description?: string | null;
+  /** Its Open Graph image's address, at most 500 characters. */
+  image?: string | null;
+  /**
+   * The title its face starts with, if a string of at most
+   * `limits::TITLE_MAX_CHARS` characters; any other value names none,
+   * and refuses nothing.
+   */
+  title?: unknown;
+};
+
+/** An operation, as `fragment.json` declares it. */
+export type DeclaredOperation = {
+  /**
+   * What it does, in plain text (1 to `limits::OP_DESCRIPTION_MAX_CHARS`
+   * characters, no control characters but line breaks and tabs).
+   */
+  description?: string | null;
+  /**
+   * A mutation's alone: its calls keep no ledger row (no replay, no
+   * effects).
+   */
+  ephemeral?: boolean | null;
+  /**
+   * Its input's JSON Schema, an object in the subset the platform
+   * checks every call by; also its tool's `inputSchema`.
+   */
+  input?: unknown;
+  /** What it is: a query reads, a mutation writes, a job runs long. */
+  kind: OpKind;
+  /**
+   * What it answers, a JSON Schema object in the subset `input` takes (a
+   * query's or a mutation's alone): an answer it does not admit is
+   * refused (`app_failed`, reason `output_mismatch`).
+   */
+  output?: unknown;
+  /**
+   * The weakest role that may call it. Left out: `viewer` for a query,
+   * `editor` for a mutation or a job.
+   */
+  role?: Role | null;
+};
+
+/**
+ * One of `triggers`: exactly one of `cron`, `channel`, `files`,
+ * `installed` and `woke`, and the operation it starts (`run`, a mutation
+ * or a job an editor may run: a triggered run acts as the fragment).
+ */
+export type DeclaredTrigger = {
+  /** Each record appended to `inbox` or a channel it declares. */
+  channel?: string | null;
+  /** A schedule, as cron's five fields write it (UTC). */
+  cron?: string | null;
+  /**
+   * Each change to a file at main matching this relative pattern
+   * (`*`, `**`, `?`).
+   */
+  files?: string | null;
+  /** A channel trigger's: only records a member of this kind posted. */
+  from?: IdentityKind | null;
+  /**
+   * `true`: each install of new code (a deploy that moves `live`, or a
+   * blessed template's changed release installed again).
+   */
+  installed?: boolean | null;
+  /**
+   * A channel trigger's: only records of these kinds (a body's `kind`;
+   * 1 to `limits::TRIGGER_KINDS_MAX`, each named once).
+   */
+  kinds?: string[] | null;
+  /** The operation it starts, by name. */
+  run: string;
+  /**
+   * `true`: its object waking for someone, the first request of its
+   * activation a person or an agent made (at most once an activation).
+   */
+  woke?: boolean | null;
+};
+
 /** `POST /api/notices/dismiss`: dismiss a dismissible notice. */
 export type DismissNotice = {
   id: string;
@@ -474,6 +657,47 @@ export type FireSchedule = {
    * enforcing live target access and role checks.
    */
   force?: boolean;
+};
+
+/** A fragment's `fragment.json`. */
+export type FragmentJson = {
+  /**
+   * Its own channels by name (`^[a-z][a-z0-9_-]{0,63}$`, not `events`,
+   * `ops` or `inbox`, at most `limits::CHANNELS_MAX`).
+   */
+  channels?: Record<string, DeclaredChannel> | null;
+  /** Its page as the platform's files view. */
+  files?: DeclaredFiles | null;
+  /**
+   * Its site's paths kept for good (at most `limits::IMMUTABLE_MAX`):
+   * patterns under `site/` as a file trigger's are, each naming its
+   * first folder or file (`assets/**`).
+   */
+  immutable?: string[] | null;
+  /**
+   * How its inbox knows a delivery, by one of its secrets, and what it
+   * says back.
+   */
+  inbox?: DeclaredInbox | null;
+  /**
+   * What it is: `app` (left out), `chat`, `agent`, `brain`, `skills` or
+   * `sessions`.
+   */
+  kind?: string | null;
+  /** Its page's face, before its own (a default its face takes). */
+  meta?: DeclaredMeta | null;
+  /**
+   * Its operations by name (`^[a-z][a-z0-9_]{0,63}$`, at most
+   * `limits::OPERATIONS_MAX`), each a method of its `app.mjs`.
+   */
+  operations?: Record<string, DeclaredOperation> | null;
+  /**
+   * The blessed template whose code it runs (`^[a-z][a-z0-9-]{0,31}$`):
+   * the platform's release serves it, and this file names only its face.
+   */
+  template?: string | null;
+  /** What starts its runs (at most `limits::TRIGGERS_MAX`). */
+  triggers?: DeclaredTrigger[] | null;
 };
 
 /**
@@ -984,6 +1208,30 @@ export type LiveIn = {
   type: "presence";
 } | {
   type: "ping";
+};
+
+/**
+ * `GET /api/f/{name}/manifest/live`: what live runs now, kept by its
+ * install, every default filled in (a blessed template's the release's,
+ * with its own face). After a refused deploy it is the last good code's,
+ * but for `immutable`: those paths described that commit's tree, and live's
+ * is the refused one's now; a first deploy refused answers an empty
+ * manifest beside its `error`. A live commit with no `app.mjs` runs no
+ * operations or triggers, so it names none. 404 before the first deploy.
+ */
+export type LiveManifest = {
+  /**
+   * Why the latest live commit was not installed, if it was not
+   * (status's `code.error`).
+   */
+  error?: string | null;
+  manifest: FragmentJson;
+  /**
+   * The live commit its code was installed from (status's `code.sha`;
+   * empty before a blessed fragment's first commit); none without app
+   * code.
+   */
+  sha?: string | null;
 };
 
 /**
@@ -2442,6 +2690,16 @@ export interface Routes {
   "DELETE /api/f/{name}/grants/{target}/{op}": {
     body: undefined;
     answer: CallGrantRemoved;
+  };
+  /** `fragments.manifest`: Main's `fragment.json` as written, `meta.title` its name, and to an editor a mark of the read in `meta.titleRead` (an older CLI writes it back to rename it). 404 when main has none. For what live runs, `fragments.manifestLive`. */
+  "GET /api/f/{name}/manifest": {
+    body: undefined;
+    answer: unknown;
+  };
+  /** `fragments.manifestLive`: The manifest live runs now, each default said: its last good install's, beside why a later deploy was refused (`error`). 404 when nothing is deployed. */
+  "GET /api/f/{name}/manifest/live": {
+    body: undefined;
+    answer: LiveManifest;
   };
   /** `members.list`: A fragment's members, the first added first. */
   "GET /api/f/{name}/members": {
