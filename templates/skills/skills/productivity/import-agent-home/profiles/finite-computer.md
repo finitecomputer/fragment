@@ -133,7 +133,7 @@ W="$HOME/home-import/work/brains/<id>" H="$HOME/home-import/home/workspace/finit
 python3 -I "<profiles>/finite-computer.brains.py" start --restricted-file "$HOME/home-import/survey.json" <id> "$H.json" "$W" "$H" <each folder left out, quoted>
 ```
 
-End it with each folder you leave out ("If no one brings it over"), as
+End it with each folder you leave out ("Sharing it out"), as
 `ls` names it; for a brain you keep whole, with none. Never remove one
 yourself: it does, with or without versions. When `survey.json` (or the
 copy's `<id>.json`) carries `restricted_folders` for `<id>`, `start`
@@ -300,23 +300,6 @@ for a person, and lists it:
 It never changes **unread folders** (folders you couldn't read on the old
 Finite, so your copy has none of them).
 
-**Tell your owner which folders it changed** (`changed`), in the report,
-or in a message when no import is running. If your copy came without
-`restricted_folders` (a box's move never has them), nothing here knows
-whether one of those folders was kept to some of the team on the old
-Finite after the real one was made. If your owner says one shouldn't be
-in the real one, take it out on their word:
-
-```sh
-W="$HOME/old-finite-brains/<id>.out" && mkdir -p "$W" && fragment sync <its name> --dir "$W" && \
-python3 -I "<profiles>/finite-computer.brains.py" leave-out <id> "$W" "<folder>" && \
-fragment sync <its name> --dir "$W" && rm -rf -- "$W"
-```
-
-That takes the whole folder out of the real one, for everyone, and no
-later catch-up brings it back. Your copy keeps it, and it can be a brain
-of its own for those who may read it ("Sharing it out").
-
 - **`settled` is true:** the real one holds what your copy does. Delete
   the copy, its line in the README, and the memory once no copy is left:
 
@@ -341,6 +324,29 @@ Every teammate who moves later does the same, so the real one comes
 together one move at a time. The last to move leaves it holding all of
 the old brain, or a list of what still needs a person.
 
+**Tell your owner which folders it changed** (`changed`, from both runs
+together), in the report, or in a message when no import is running. If
+your copy came without `restricted_folders` (a box's move never has
+them), nothing here knows whether one of those folders was kept to some
+of the team on the old Finite after the real one was made. If your owner
+says one shouldn't be in the real one, take it out on their word: one of
+its folders as `imported-from-finite.json` names them (`folders`), and
+with it the attachments its notes name:
+
+```sh
+W="$HOME/old-finite-brains/<id>.out" && rm -rf -- "$W" && mkdir -p "$W" && fragment sync <its name> --dir "$W" && \
+python3 -I "<profiles>/finite-computer.brains.py" leave-out <id> "$W" "<folder>" && \
+fragment sync <its name> --dir "$W" --apply-mass-delete && rm -rf -- "$W"
+```
+
+`--apply-mass-delete` lets this one sync delete what `leave-out` listed
+(`removed`), however much of the brain that is. It takes the whole
+folder out of the real one, for everyone, and no later catch-up brings
+it back. Its history still holds what came in, for whoever is in the
+brain: say so to your owner, and to the brain's owner if that isn't
+them. Your copy keeps the folder, for a brain of its own for those who
+may read it ("Sharing it out").
+
 **Catching up later.** A team's brain you made as your owner's own
 ("Not found") may turn up later from a teammate, shared with your owner.
 Mark its line in `$HOME/old-finite-brains/README.md` `catch up later`.
@@ -353,11 +359,15 @@ fragment schedule add --routine "Old Finite brains: for each copy marked 'catch 
 
 Each day it looks for each marked one ("Whose it is", the sync and
 `old`), in brains you didn't make. When one names `<id>`, catch it up from
-the copy ("Once you are in the real one"). Tell your owner which folders
-it changed, and that the team's now holds what their own did, so they can
-archive theirs (`fragment archive <its name>`, which `fragment unarchive`
-undoes). Then unmark it. Once none is marked, remove the routine
-(`fragment schedule list`, then `fragment schedule rm` with its id).
+the copy ("Once you are in the real one"), and tell your owner which
+folders it changed. If it is `settled`, tell them the team's now holds
+the old brain's pages from your copy. Anything they wrote in their own
+since is only in theirs: once they have moved it over, they can archive
+theirs (`fragment archive <its name>`, which `fragment unarchive` undoes).
+If it isn't, tell them what it left, as "`settled` is false" says. Either
+way, unmark it once you have told them. Once none is marked, remove the
+routine (`fragment schedule list`, then `fragment schedule rm` with its
+id).
 
 **Sharing it out.** A brain you made is your owner's alone until they
 share it. Before they share one that was a team's, tell them plainly:
@@ -381,18 +391,29 @@ and wait for each answer:
    same readers) using `--include-restricted "<folder>"` and inviting
    only those readers. When no `restricted_folders` are listed, name its
    folders (`ls "$HOME/old-finite-brains/<id>"`) and ask which, if any,
-   only some should read. Take those out of it before it is shared, and
-   never copy from a narrower brain into a wider one.
+   only some should read. Never copy from a narrower brain into a wider
+   one.
 
-To take a folder out of the brain you made, use the `leave-out` command
-above. Your copy keeps it. To make a
-brain for a folder's readers alone, make it as above, from the copy:
-the same steps, with `H` the copy's folder
-(`$HOME/old-finite-brains/<id>`, so its name file is `$H.json`), no
-`fragment home extract`, and "Record it"'s command ended with each
-other folder. Then ask your owner for their teammates' emails, and
-invite each as an editor, so their agents come in with them and bring in
-what changed when they move:
+If every folder may be read by all of them, share the brain you made as
+it is. If any should stay out, don't take it out of that one and share
+it: whoever is in a brain reads its whole history, and that brain's
+first push held every folder. Make a new brain to share instead, from
+the copy, holding only what they may read, and leave your owner's own as
+theirs. Make it as above (another short label, the same `--title`
+unless your owner names another), with:
+- `W` a new folder of its own, `$HOME/old-finite-brains/<id>.<its label>`,
+  never the first brain's work folder (a folder syncs one brain);
+- `H` the copy's folder (`$HOME/old-finite-brains/<id>`, so its name file
+  is `$H.json`), and no `fragment home extract`;
+- "Record it"'s command ended with each folder left out.
+A brain for one folder's readers alone is made the same way, ended with
+each other folder. For a brain you kept no copy of (your owner's own),
+make the copy first, as "A brain you don't make" says, from your
+storage's files.
+
+Then ask your owner for their teammates' emails, and invite each as an
+editor, so their agents come in with them and bring in what changed when
+they move:
 
 ```sh
 fragment members add <its name> <email> --role editor
@@ -679,14 +700,11 @@ Tell your owner, in the report:
 - **Sharing:** sites and brains are shared again with people, by them.
 - **Teammates:** they invite teammates to a brain once those teammates
   have moved.
-- **Team brains:** for each one you kept a reference copy of, that it is
-  their team's brain (or whose it is), and that you will join the real
-  one once someone on the team brings it over and invites them. Ask
-  whether anyone is: if every teammate's agent just waited, no one
-  would. If no one is, and they run that team, you can set it up from
-  the copy, and they invite the others.
-- **Brains no one could place:** ask whether each is theirs or a team's
-  ("Whose it is").
+- **Team brains:** for each, either which folders you changed in the
+  team's brain a teammate shared with them ("Tell your owner which
+  folders it changed"), or that you made it as their own, shared with no
+  one, for them to share out, with the plain note ("Sharing it out"),
+  and that you look each day for the team's ("Catching up later").
 - **Old sites:** one made public here sends its old address's visitors
   to its new one. The others keep serving at their old addresses until
   they are turned off. Give them the new addresses. For one kept private

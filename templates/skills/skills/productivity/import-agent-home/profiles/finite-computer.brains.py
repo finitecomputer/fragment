@@ -397,9 +397,13 @@ if mode == "leave-out":
         return any(rel == f or rel.startswith(f + "/") for f in gone)
 
     for f in gone:
-        if not clean(f) or at(work, f) is None:
-            stop(f"{f} is no folder of {work}: name each as `ls` names it")
-    removed = sorted(rel for rel in files_in(work) if under(rel) and rel != RECORD)
+        # Only a folder the old brain had: a catch-up decides by those alone.
+        if f not in record["folders"] or at(work, f) is None:
+            stop(f"{f} is no folder this brain shares; those are: {', '.join(sorted(record['folders'])) or 'none'}")
+    # Out with it goes each attachment a note of it names (the rule: kept out
+    # when a note it doesn't bring in names it), wherever the attachment sits.
+    named = {a for a, by in namers((work,)).items() if any(under(rel) for _, rel in by)}
+    removed = sorted(rel for rel in files_in(work) if (under(rel) or rel in named) and rel != RECORD)
     try:
         for rel in removed:
             os.unlink(os.path.join(work, *rel.split("/")))  # a link itself, never what it names
@@ -407,8 +411,9 @@ if mode == "leave-out":
         stop(f"{e.filename} can't be taken out ({e.strerror}): push nothing")
     record["folders"] = {f: seen for f, seen in record["folders"].items() if not under(f)}
     record["pages"] = {p: seen for p, seen in record["pages"].items() if not under(p)}
+    record["withheld"] = sorted(set(record["withheld"]) | named)
     save(record_path, record)
-    print(json.dumps({"left_out": sorted(gone), "removed": removed}))
+    print(json.dumps({"left_out": sorted(gone), "removed": removed, "withheld": sorted(named)}))
     sys.exit(0)
 
 old, name_file = pos[0:2]
@@ -689,7 +694,9 @@ for path, (id_, revision, _) in sorted(listed.items()):
         kind = "updated"  # changed in the old brain, and not here
     else:
         kind = "beside"  # changed or deleted here, made here, or another page
-        entry = {"id": id_, "revision": revision, "written": here}
+        # Its revision taken, as no text here: a later one goes beside it too,
+        # never over the page people work in.
+        entry = {"id": id_, "revision": revision, "written": None}
     if plan is None:
         held["both"].append(path)  # its asset differs here, or can't come
         continue
@@ -713,7 +720,9 @@ for kind, path, entry, (plan, out) in take:
     # already from a run before.
     fresh = kind in ("added", "updated") or kind == "beside" and sha(work, to) is None
     brought = [a for a in plan if sha(work, a) is None]
-    if not all(put(copy_dir, work, a) for a in brought) or (fresh and not put(copy_dir, work, path, to)):
+    went = [a for a in brought if put(copy_dir, work, a)]
+    changed.update(folder_of(a, known) or a.split("/")[0] for a in went)
+    if len(went) < len(brought) or (fresh and not put(copy_dir, work, path, to)):
         held["both"].append(path)  # something here in the way
         continue
     took["assets"] += len(brought)
@@ -722,8 +731,8 @@ for kind, path, entry, (plan, out) in take:
         put_beside.append(to)
     elif kind in ("added", "updated"):
         took[kind] += 1
-    if fresh or brought:
-        changed.add(folder_of(path, known) or path.split("/")[0])
+    if fresh:
+        changed.add(folder_of(to, known) or to.split("/")[0])
     if entry is not None:
         record["pages"][path] = entry
 

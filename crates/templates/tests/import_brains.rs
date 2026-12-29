@@ -975,16 +975,18 @@ fn a_page_changed_on_both_sides_keeps_both() {
     let brain = d.files("brain");
     assert_eq!((brain["Notes/a.md"].as_str(), brain[side].as_str()), ("a1, edited by the team", "a2"));
     assert_eq!(brain["Notes/b (from Kite Ops, 2026-03-03).md"], "someone else's", "never written over");
-    assert_eq!(d.record()["pages"]["Notes/a.md"], json!({"id": [null, "a"], "revision": 2, "written": hex("a1, edited by the team")}));
+    assert_eq!(d.record()["pages"]["Notes/a.md"], json!({"id": [null, "a"], "revision": 2, "written": null}), "its revision taken, as no text here");
     assert_eq!(d.run(&args).unwrap(), answer(json!({"both": ["Notes/b.md"]})), "replay: nothing more beside it");
     assert_eq!(d.files("brain"), brain, "replay: nothing moves");
-    // without --from: named for no one in particular
-    d.put("brain/Notes/a.md", "a1, edited again");
+    // a later teammate's newer revision, the team's page as it was: beside
+    // it too, never over it; and without --from, named for no one in particular
     let at30 = Old { sequence: 30, folders: vec![("Notes", "n", true)], pages: vec![("Notes/a.md", "a", 3, "a3"), ("Notes/b.md", "b", 2, "b2")] };
     d.copy("t30", &at30, &[]);
     d.rm("brain/Notes/b (from Kite Ops, 2026-03-03).md");
     let third = d.catch_up("t30");
     assert_eq!(third["beside"], json!(["Notes/a (from an old copy, 2026-03-03).md", "Notes/b (from an old copy, 2026-03-03).md"]), "{third}");
+    assert_eq!(third["updated"], json!(0), "{third}");
+    assert_eq!(d.read("brain/Notes/a.md").as_deref(), Some("a1, edited by the team"), "the team's page, never written over");
     assert_eq!(d.read("brain/Notes/a (from an old copy, 2026-03-03).md").as_deref(), Some("a3"));
 }
 
@@ -1020,7 +1022,7 @@ fn a_folder_can_be_taken_back_out() {
     assert_eq!(none.read("brain/Leadership/m.md").as_deref(), Some("m"), "nothing taken out by hand's work");
 
     let out = d.run(&["leave-out", OLD, "brain", "Leadership"]).unwrap();
-    assert_eq!(out, json!({"left_out": ["Leadership"], "removed": ["Leadership/m.md"]}));
+    assert_eq!(out, json!({"left_out": ["Leadership"], "removed": ["Leadership/m.md"], "withheld": []}));
     assert!(d.read("brain/Leadership/m.md").is_none());
     assert_eq!(d.read("brain/General/a.md").as_deref(), Some("a2"), "the rest stays");
     let record = d.record();
@@ -1028,4 +1030,50 @@ fn a_folder_can_be_taken_back_out() {
     let again = d.catch_up("t20");
     assert_eq!(again, answer(json!({"unshared": ["Leadership"]})), "never brought in again: {again}");
     assert!(d.read("brain/Leadership/m.md").is_none());
+
+    // A folder inside a wiki: what its notes name sits in the wiki's
+    // `raw/assets/`, and goes with it, withheld, so no catch-up brings it
+    // back. A part of a folder the old brain never had as one is refused:
+    // a catch-up decides by the old brain's folders alone.
+    let n = Dir::new("leave-out-nested");
+    let note = "---\nresource: raw/assets/payroll.pdf\n---\np1";
+    let at10 = Old {
+        sequence: 10,
+        folders: vec![("Notes", "n", true), ("Notes/Private", "np", true)],
+        pages: vec![("Notes/a.md", "a", 1, "a1"), ("Notes/Sub/s.md", "s", 1, "s1"), ("Notes/Private/p.md", "p", 1, note)],
+    };
+    n.copy("founder", &at10, &[]);
+    n.put("founder/Notes/raw/assets/payroll.pdf", "payroll");
+    n.make(&[]);
+    let refused = n.run(&["leave-out", OLD, "brain", "Notes/Sub"]).unwrap_err();
+    assert!(refused.starts_with("STOP:") && refused.contains("Notes, Notes/Private"), "{refused}");
+    assert_eq!(n.read("brain/Notes/Sub/s.md").as_deref(), Some("s1"), "refused: nothing taken out");
+    let out = n.run(&["leave-out", OLD, "brain", "Notes/Private"]).unwrap();
+    assert_eq!(out, json!({"left_out": ["Notes/Private"], "removed": ["Notes/Private/p.md", "Notes/raw/assets/payroll.pdf"], "withheld": ["Notes/raw/assets/payroll.pdf"]}));
+    let at20 = Old {
+        sequence: 20,
+        folders: vec![("Notes", "n", true), ("Notes/Private", "np", true)],
+        pages: vec![("Notes/a.md", "a", 1, "a1"), ("Notes/Sub/s.md", "s", 1, "s1"), ("Notes/Private/p.md", "p", 2, note)],
+    };
+    n.copy("t20", &at20, &[]);
+    n.put("t20/Notes/raw/assets/payroll.pdf", "payroll, newer");
+    let again = n.catch_up("t20");
+    assert_eq!(again["unshared"], json!(["Notes/Private"]), "{again}");
+    assert_eq!(again["changed"], json!([]), "{again}");
+    assert!(n.read("brain/Notes/Private/p.md").is_none() && n.read("brain/Notes/raw/assets/payroll.pdf").is_none(), "never back");
+}
+
+/// Goal: `changed` names the folder of every file a catch-up writes: a
+/// note's own, and its wiki's when the note brings an attachment there.
+#[test]
+fn changed_names_every_folder_written() {
+    let d = Dir::new("changed");
+    let at10 = Old { sequence: 10, folders: vec![("Notes", "n", true), ("Notes/Sub", "ns", true)], pages: vec![("Notes/Sub/s.md", "s", 1, "s1")] };
+    d.found(&at10, &[], &[]);
+    let note = "---\nresource: raw/assets/t.png\n---\nt1";
+    let at20 = Old { sequence: 20, folders: vec![("Notes", "n", true), ("Notes/Sub", "ns", true)], pages: vec![("Notes/Sub/s.md", "s", 1, "s1"), ("Notes/Sub/t.md", "t", 1, note)] };
+    d.copy("t20", &at20, &[]);
+    d.put("t20/Notes/raw/assets/t.png", "t-png");
+    let caught = d.catch_up("t20");
+    assert_eq!(caught, answer(json!({"added": 1, "assets": 1, "changed": ["Notes", "Notes/Sub"], "settled": true})), "{caught}");
 }
