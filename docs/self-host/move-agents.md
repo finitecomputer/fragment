@@ -162,8 +162,12 @@ Tell each person:
   key. They connect those again.
 - Files the scan held back aren't in it. `scan-list.md` beside its files
   lists them.
-- A Brain folder that was open to only some of a team stays out of the
-  team's Brain unless its person chooses to include it.
+- Their agent's Brains come with it, shared with no one. A team's Brain
+  comes as a copy their agent keeps for them, and catches the team's up
+  from once someone shares that with them.
+- Whoever they share a Brain with sees all of its folders, including
+  ones only some of the team could read on the old service. They check
+  its folders before they share it.
 - **Not now** asks them again the next day. **Never** stops asking, and
   they can change their mind on the move page, `https://chat.example.net/move`.
 
@@ -254,7 +258,6 @@ offer under that address goes to its new holder, who is asked afresh.
 | `waiting: not marked to bring over` | Put `yes` in `Bring over` when it should be offered. |
 | `waiting: bring over from <date>` | Nothing: it's offered on that day. |
 | `waiting: its files are not staged yet` | Finite hasn't delivered them yet, or the folder isn't named by its Agent ID. |
-| `waiting: its zip holds Brains, and no brains.json beside it yet` | Ask Finite for its `brains.json`. It says which Brain folders were open to only some of a team. Finite writes it for that agent's files, and one written for another agent's is refused. |
 | `refused: …` | The row can't be used as it is. The line says why: an Agent ID on two rows, say, or an address that isn't an email. |
 
 If the list can't be read, or the staged folder isn't there (a drive
