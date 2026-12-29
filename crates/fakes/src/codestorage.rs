@@ -977,17 +977,25 @@ impl Inner {
             let repo = &st.repos[&url];
             let main = repo.branches.get("main").cloned().filter(|_| !st.listing_lags.contains(name));
             let tree = main.as_ref().map(|sha| repo.commits[sha].tree.clone()).unwrap_or_default();
-            let files: Vec<Value> = tree
+            let files: Vec<fragment_proto::ListedFile> = tree
                 .iter()
                 .map(|(path, e)| {
                     let bytes = repo.blobs.get(&e.blob).map(Vec::as_slice).unwrap_or_default();
-                    match fragment_core::blob::parse(bytes) {
-                        Some(p) => json!({ "path": path, "size": p.size, "blob": true, "sha256": p.sha256 }),
-                        None => json!({ "path": path, "size": bytes.len() }),
+                    let pointer = fragment_core::blob::parse(bytes);
+                    fragment_proto::ListedFile {
+                        path: path.clone(),
+                        size: pointer.as_ref().map_or(bytes.len() as u64, |p| p.size),
+                        mode: "100644".into(),
+                        last_commit_sha: e.last_commit.clone(),
+                        machinery: fragment_core::site::is_machinery(path),
+                        blob: pointer.is_some(),
+                        sha256: pointer.map(|p| p.sha256),
+                        release: false,
                     }
                 })
                 .collect();
-            return Some(Response::json(200, &json!({ "ref": main, "files": files })));
+            let listed = serde_json::to_value(fragment_proto::FileList { at: main, files }).expect("a file list serializes");
+            return Some(Response::json(200, &listed));
         }
         let sha = rest.strip_prefix("blobs/")?;
         let key = (name.to_string(), sha.to_string());

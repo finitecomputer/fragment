@@ -17,8 +17,8 @@ pub struct Route {
 }
 
 /// One thing the client reads or writes, which the description must name. `at` is where:
-/// `route` (only that it exists), `answer`, `body`, `sends` or `receives` (a socket's frames).
-/// `field` is a path of steps (see `Wire.has`).
+/// `route` (only that it exists), `answer`, `body`, `sends` or `receives` (a socket's frames),
+/// or `bytes` (it answers bytes, not JSON). `field` is a path of steps (see `Wire.has`).
 pub struct Need {
     pub op: str
     pub at: str
@@ -28,6 +28,11 @@ pub struct Need {
 
 priv fn need(op: str, at: str, field: str, why: str) -> Need {
     Need { op: op.clone(), at: at.clone(), field: field.clone(), why: why.clone() }
+}
+
+/// How many things `gaps` checks: each of `needs()`, the order of roles, and the server.
+pub fn checks() -> u64 {
+    needs().len() + 2u64
 }
 
 /// Everything the client needs from the wire, verb by verb. Its gaps are the benchmark.
@@ -65,6 +70,13 @@ pub fn needs() -> Vec<Need> {
         need("live.open", "receives", "@result.result", "watch: a query's answer"),
         need("live.open", "receives", "@record.seq", "watch: a new record"),
         need("live.open", "receives", "@subscribed.more", "watch: the socket is live on a channel"),
+        need("identities.me", "answer", "id", "who: the identity this key signs as"),
+        need("identities.me", "answer", "kind", "who: a person or an agent"),
+        need("identities.me", "answer", "keys.[].npub", "who: the keys that sign as it"),
+        need("files.list", "answer", "ref", "files: the commit they are listed at"),
+        need("files.list", "answer", "files.[].path", "files: each one's path"),
+        need("files.list", "answer", "files.[].size", "files: each one's size"),
+        need("files.read", "bytes", "", "files: one file's bytes"),
     ]
 }
 
@@ -112,6 +124,27 @@ pub fn Wire.route(w: Wire, id: str) -> Option<Route> {
         }
     }
     .None
+}
+
+/// The origin every route is on: the description's first server, its `platform` variable the
+/// deployment the person names, any other variable its published default. None when it names
+/// no server, or one with a variable it gives no value.
+pub fn Wire.server(w: Wire, platform: str) -> Option<str> {
+    let .List { items } = at(w.doc, ["servers"]) else { return .None }
+    if items.len() == 0u64 { return .None }
+    let url = text_of(at(items[0], ["url"]))
+    if at(items[0], ["variables"]) is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let value = if keys[i] == "platform" { platform.clone() } else { text_of(at(values[i], ["default"])) }
+            let slot = "{"
+            slot.push(keys[i])
+            slot.push("}")
+            url = url.replace(slot, value)
+        }
+    }
+    if url.contains("{") || !url.contains("://") { return .None }
+    if url.ends_with("/") { return .Some(url[0..url.len() - 1u64].clone()) }
+    .Some(url)
 }
 
 /// Every operationId the description names, in its order.
@@ -257,12 +290,20 @@ pub fn Wire.gaps(w: Wire) -> Vec<str> {
     if w.roles().len() < 2u64 {
         out.push("Role: no order of roles (describe: whether the caller may read a channel or call an operation)")
     }
+    let probe = "http://stranger.test:1"
+    if w.server(probe) != .Some(probe) {
+        out.push("servers: none is the platform the person names (every route: the host it is on, live.open's too)")
+    }
     for n in needs() {
         let .Some(r) = w.route(n.op) else {
             out.push("${n.op}: no such operation (${n.why})")
             continue
         }
         if n.at == "route" { continue }
+        if n.at == "bytes" {
+            if text_of(at(r.spec, ["x-fragment-bytes"])).is_empty() { out.push("${n.op}: answers no bytes (${n.why})") }
+            continue
+        }
         let s = w.schema(r, n.at)
         if s.is_null() {
             out.push("${n.op}: no ${n.at} schema (${n.why})")
@@ -319,6 +360,18 @@ test "routes are found by operationId, schemas through refs and variants" {
     assert w.operations().len() == 2u64
     assert w.roles().is_empty()
     assert !w.may("owner", "public")
+}
+
+test "the server is the platform the person names" {
+    let w = Wire.parse(r#"{"paths": {}, "servers": [{"url": "{platform}", "variables": {"platform": {"default": "https://finite.chat"}}}]}"#)?
+    assert w.server("http://127.0.0.1:8791") == .Some("http://127.0.0.1:8791")
+    assert w.server("http://127.0.0.1:8791/") == .Some("http://127.0.0.1:8791")
+    let fixed = Wire.parse(r#"{"paths": {}, "servers": [{"url": "https://{host}/v1", "variables": {"host": {"default": "example.com"}}}]}"#)?
+    assert fixed.server("http://h:1") == .Some("https://example.com/v1")
+    let none = Wire.parse(r#"{"paths": {}}"#)?
+    assert none.server("http://h:1") is .None
+    let unfilled = Wire.parse(r#"{"paths": {}, "servers": [{"url": "{origin}"}]}"#)?
+    assert unfilled.server("http://h:1") is .None
 }
 
 test "roles compare in the description's order" {

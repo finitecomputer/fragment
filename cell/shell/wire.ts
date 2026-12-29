@@ -454,6 +454,17 @@ export type ErrorBody = {
 export type ErrorCode = "invalid_request" | "unauthenticated" | "forbidden" | "not_found" | "unknown_operation" | "no_code" | "already_exists" | "conflicting_body" | "conflict" | "too_large" | "app_failed" | "rate_limited" | "host_failed" | "upstream_failed" | "registry_unavailable" | "budget_used_up" | "storage_full" | "node_full" | "wont_wake" | "not_connected" | "schema_refused" | "deploying" | (string & {});
 
 /**
+ * `GET /api/f/<name>/files` (a viewer): the fragment's files at main, in
+ * path order, and beneath them a blessed template's data from the release
+ * (`release`), which the fragment holds no file of its own at.
+ */
+export type FileList = {
+  files: ListedFile[];
+  /** Main's commit they are listed at; null before its first. */
+  ref: string | null;
+};
+
+/**
  * `POST /api/f/<name>/schedules/<id>/fire` (editor): trigger a scheduled
  * record immediately outside its regular cron tick.
  */
@@ -611,6 +622,83 @@ export type HeldReason = "mover_down" | "stage_failed" | "not_opened" | "import_
  */
 export type IdentityKind = "person" | "agent";
 
+/** An identity as it, or its owner, sees it. */
+export type IdentityView = {
+  /** A person's agents, by id. */
+  agents?: string[];
+  /** Whether this answer made it (a registration's replay answers false). */
+  created?: boolean | null;
+  createdAt: number;
+  /** A person's email: their latest sign-in's, verified (decision 45). */
+  email?: string | null;
+  /**
+   * The npub of the key it was made with, which names it for good: a
+   * key added later (`keys`) signs as this identity, under this name
+   * (the live socket's `principal`).
+   */
+  id: string;
+  /** Its keys, live and revoked, the oldest first. */
+  keys: KeyView[];
+  kind: IdentityKind;
+  /**
+   * On a person's own `GET /api/identities/me`, the messengers they may
+   * set up for their agents here (docs/api.md, "An agent's doors"): each
+   * a connector template's id (`simplex`, `telegram`, `slack`) that the
+   * deployment's connectors allow and it runs
+   * (`fragment_core::connectors::Policy::offered`); `[]` when none.
+   * Absent from a release before it, whose Settings offered all three.
+   */
+  messengers?: string[] | null;
+  /** An agent's owner. */
+  owner?: string | null;
+  /** Where a person's picture is served (`/api/identities/<npub>/picture`). */
+  picture?: string | null;
+  /**
+   * On a person's own `GET /api/identities/me`, their other places
+   * (docs/api.md, "Places"): each private home the deployment lists for
+   * them, and whether its key is paired. None listed, none named.
+   */
+  places?: PlaceView[];
+  /**
+   * `true` on a person's own `GET /api/identities/me` when they may put
+   * an agent on the platform (docs/cloudflare-v1.md, decision 15): one of
+   * the deployment's operators, while it runs agents there.
+   */
+  platformAgents?: boolean | null;
+  /**
+   * On a person's own `GET /api/identities/me`, their private home,
+   * when the deployment lists one for them (docs/api.md, "A private
+   * agent"): where the shell frames it.
+   */
+  privateHome?: PrivateHome | null;
+  /** A person's sign-ins. */
+  subjects?: Subject[];
+};
+
+/** One of an identity's keys, live or revoked (docs/api.md, Identities). */
+export type KeyView = {
+  /** When it was added, in ms. */
+  addedAt: number;
+  /** The identity that added it. */
+  addedBy: string;
+  /**
+   * What its holder is called, where the platform knows: an MCP
+   * client's connection, by the client's name and the host it sends
+   * its person back to (docs/api.md, "Connecting an MCP client").
+   */
+  label?: string | null;
+  npub: string;
+  /**
+   * The place whose key it is (docs/api.md, "Places"), by its origin:
+   * a private home of its person's, paired with no page between. A
+   * CLI's, an app's or an agent's names none.
+   */
+  place?: string | null;
+  revokedAt?: number | null;
+  /** A live connection's: whether its person let it change things. */
+  writes?: boolean | null;
+};
+
 export type LeftBehind = {
   bytes: number;
   path: string;
@@ -687,6 +775,34 @@ export type ListedDecl = {
   fields?: string[];
   /** 1 to `limits::LISTED_KINDS_MAX`, each `valid_listed_kind`, no repeats. */
   kinds: string[];
+};
+
+/** One of a fragment's files as `GET /api/f/<name>/files` lists it. */
+export type ListedFile = {
+  /** Its bytes are a blob (docs/api.md, Blobs): git holds a pointer. */
+  blob?: boolean;
+  /**
+   * The commit that last changed it at main, which with its path names
+   * its bytes; a release's data file's is `release:` and the first 24 hex
+   * of its SHA-256.
+   */
+  lastCommitSha: string;
+  /**
+   * One of the fragment's own organs (`fragment.json`, `app.mjs`, a
+   * dotfile, `lib/`…), which its pages never serve
+   * (`fragment_core::site::is_machinery`).
+   */
+  machinery: boolean;
+  /** Its git mode (`100644`, `100755`, `120000`). */
+  mode: string;
+  /** A relative repo path. */
+  path: string;
+  /** A blessed template's data, from the release, not the fragment's git. */
+  release?: boolean;
+  /** A blob's SHA-256, lower-case hex. */
+  sha256?: string | null;
+  /** Its bytes' length: a blob's, never its pointer's. */
+  size: number;
 };
 
 /**
@@ -1571,6 +1687,16 @@ export type PlaceSigned = {
 };
 
 /**
+ * One of a person's other places, as their own view names it: its
+ * origin, and the key it acts here with once paired (an npub: revoking
+ * it unpairs the place), none until then.
+ */
+export type PlaceView = {
+  key?: string | null;
+  origin: string;
+};
+
+/**
  * `POST /api/f/<name>/channels/<channel>` (the channel's `post` role): a
  * record the platform appends as the poster. `id` is the poster's own
  * (`^[A-Za-z0-9._:-]{1,128}$`): the same id with the same body answers the
@@ -1610,6 +1736,14 @@ export type Present = {
   data: unknown;
   id: string;
   principal: string;
+};
+
+/**
+ * A person's private home, as their own view names it: its origin, which
+ * the shell frames (and its page lets frame it).
+ */
+export type PrivateHome = {
+  origin: string;
 };
 
 /**
@@ -2155,6 +2289,17 @@ export type StageParts = {
 };
 
 /**
+ * One of a person's sign-ins, as their identity shows it: the email is an
+ * attribute, refreshed at each sign-in and never the key.
+ */
+export type Subject = {
+  email: string | null;
+  /** `workos:<client id>`: the environment that vouches for it. */
+  issuer: string;
+  linkedAt: number;
+};
+
+/**
  * A time a notice counts down to: a client shows `said`, then how long
  * until `at` (" in 23 min"), live, and drops the notice once it passes.
  */
@@ -2260,6 +2405,20 @@ export interface Routes {
   "GET /api/f/{name}/channels/{channel}/newest": {
     body: undefined;
     answer: ChannelNewest;
+  };
+  /** `files.read`: One of a fragment's files at main, its bytes whole (a blob's too), typed by its path's extension. A file read from git names the commit read in `x-fragment-ref`; a blob's bytes (`blob` in its listing) carry no ref, and its `sha256` as their `etag`. With no file of its own at the path, a blessed template's data file, `x-fragment-ref` its `release:` version. */
+  "GET /api/f/{name}/file": {
+    query: {
+      /** The file's relative repo path, as `files.list` names it: no `.` or `..`. */
+      path: string;
+    };
+    body: undefined;
+    answer: Blob;
+  };
+  /** `files.list`: A fragment's files at main, in path order, and a blessed template's data from the release beneath them. */
+  "GET /api/f/{name}/files": {
+    body: undefined;
+    answer: FileList;
   };
   /** `fragments.grants`: The cross-fragment operation calls (`job.invoke`) granted to this fragment. */
   "GET /api/f/{name}/grants": {
@@ -2388,6 +2547,11 @@ export interface Routes {
   "PUT /api/fragments/{name}/seen": {
     body: undefined;
     answer: Seen;
+  };
+  /** `identities.me`: The signer's own identity, as they see it: the npub that names it, its keys, live and revoked, and a person's agents, sign-ins and places. */
+  "GET /api/identities/me": {
+    body: undefined;
+    answer: IdentityView;
   };
   /** `migrations.report`: What happened on an old agent's current command: a stale command's report is 409 and changes nothing. */
   "POST /api/migrations/mover/agents/{old}/report": {

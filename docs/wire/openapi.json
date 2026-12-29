@@ -1052,6 +1052,30 @@
         "x-fragment-direction": "out",
         "x-fragment-open": true
       },
+      "FileList": {
+        "description": "`GET /api/f/<name>/files` (a viewer): the fragment's files at main, in\npath order, and beneath them a blessed template's data from the release\n(`release`), which the fragment holds no file of its own at.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/ListedFile"
+            },
+            "type": "array"
+          },
+          "ref": {
+            "description": "Main's commit they are listed at; null before its first.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ref",
+          "files"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
       "FireSchedule": {
         "additionalProperties": false,
         "description": "`POST /api/f/<name>/schedules/<id>/fire` (editor): trigger a scheduled\nrecord immediately outside its regular cron tick.",
@@ -1382,6 +1406,180 @@
         "type": "string",
         "x-fragment-direction": "out"
       },
+      "IdentityView": {
+        "description": "An identity as it, or its owner, sees it.",
+        "properties": {
+          "agents": {
+            "default": [],
+            "description": "A person's agents, by id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "created": {
+            "default": null,
+            "description": "Whether this answer made it (a registration's replay answers false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "email": {
+            "default": null,
+            "description": "A person's email: their latest sign-in's, verified (decision 45).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The npub of the key it was made with, which names it for good: a\nkey added later (`keys`) signs as this identity, under this name\n(the live socket's `principal`).",
+            "type": "string"
+          },
+          "keys": {
+            "description": "Its keys, live and revoked, the oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/KeyView"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/IdentityKind"
+          },
+          "messengers": {
+            "default": null,
+            "description": "On a person's own `GET /api/identities/me`, the messengers they may\nset up for their agents here (docs/api.md, \"An agent's doors\"): each\na connector template's id (`simplex`, `telegram`, `slack`) that the\ndeployment's connectors allow and it runs\n(`fragment_core::connectors::Policy::offered`); `[]` when none.\nAbsent from a release before it, whose Settings offered all three.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "owner": {
+            "default": null,
+            "description": "An agent's owner.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "picture": {
+            "default": null,
+            "description": "Where a person's picture is served (`/api/identities/<npub>/picture`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "places": {
+            "default": [],
+            "description": "On a person's own `GET /api/identities/me`, their other places\n(docs/api.md, \"Places\"): each private home the deployment lists for\nthem, and whether its key is paired. None listed, none named.",
+            "items": {
+              "$ref": "#/components/schemas/PlaceView"
+            },
+            "type": "array"
+          },
+          "platformAgents": {
+            "default": null,
+            "description": "`true` on a person's own `GET /api/identities/me` when they may put\nan agent on the platform (docs/cloudflare-v1.md, decision 15): one of\nthe deployment's operators, while it runs agents there.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "privateHome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PrivateHome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "On a person's own `GET /api/identities/me`, their private home,\nwhen the deployment lists one for them (docs/api.md, \"A private\nagent\"): where the shell frames it."
+          },
+          "subjects": {
+            "default": [],
+            "description": "A person's sign-ins.",
+            "items": {
+              "$ref": "#/components/schemas/Subject"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "createdAt",
+          "keys"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "KeyView": {
+        "description": "One of an identity's keys, live or revoked (docs/api.md, Identities).",
+        "properties": {
+          "addedAt": {
+            "description": "When it was added, in ms.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "addedBy": {
+            "description": "The identity that added it.",
+            "type": "string"
+          },
+          "label": {
+            "default": null,
+            "description": "What its holder is called, where the platform knows: an MCP\nclient's connection, by the client's name and the host it sends\nits person back to (docs/api.md, \"Connecting an MCP client\").",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "npub": {
+            "type": "string"
+          },
+          "place": {
+            "default": null,
+            "description": "The place whose key it is (docs/api.md, \"Places\"), by its origin:\na private home of its person's, paired with no page between. A\nCLI's, an app's or an agent's names none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revokedAt": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "writes": {
+            "default": null,
+            "description": "A live connection's: whether its person let it change things.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "npub",
+          "addedAt",
+          "addedBy"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
       "LeftBehind": {
         "properties": {
           "bytes": {
@@ -1524,6 +1722,60 @@
         },
         "required": [
           "kinds"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "ListedFile": {
+        "description": "One of a fragment's files as `GET /api/f/<name>/files` lists it.",
+        "properties": {
+          "blob": {
+            "default": false,
+            "description": "Its bytes are a blob (docs/api.md, Blobs): git holds a pointer.",
+            "type": "boolean"
+          },
+          "lastCommitSha": {
+            "description": "The commit that last changed it at main, which with its path names\nits bytes; a release's data file's is `release:` and the first 24 hex\nof its SHA-256.",
+            "type": "string"
+          },
+          "machinery": {
+            "description": "One of the fragment's own organs (`fragment.json`, `app.mjs`, a\ndotfile, `lib/`…), which its pages never serve\n(`fragment_core::site::is_machinery`).",
+            "type": "boolean"
+          },
+          "mode": {
+            "description": "Its git mode (`100644`, `100755`, `120000`).",
+            "type": "string"
+          },
+          "path": {
+            "description": "A relative repo path.",
+            "type": "string"
+          },
+          "release": {
+            "default": false,
+            "description": "A blessed template's data, from the release, not the fragment's git.",
+            "type": "boolean"
+          },
+          "sha256": {
+            "default": null,
+            "description": "A blob's SHA-256, lower-case hex.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size": {
+            "description": "Its bytes' length: a blob's, never its pointer's.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "size",
+          "mode",
+          "lastCommitSha",
+          "machinery"
         ],
         "type": "object",
         "x-fragment-direction": "out"
@@ -3734,6 +3986,26 @@
         "type": "object",
         "x-fragment-direction": "out"
       },
+      "PlaceView": {
+        "description": "One of a person's other places, as their own view names it: its\norigin, and the key it acts here with once paired (an npub: revoking\nit unpairs the place), none until then.",
+        "properties": {
+          "key": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "origin": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "origin"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
       "PostRecord": {
         "additionalProperties": false,
         "description": "`POST /api/f/<name>/channels/<channel>` (the channel's `post` role): a\nrecord the platform appends as the poster. `id` is the poster's own\n(`^[A-Za-z0-9._:-]{1,128}$`): the same id with the same body answers the\nrecord it appended and appends nothing; with another body it is 409.",
@@ -3817,6 +4089,19 @@
           "id",
           "principal",
           "data"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "PrivateHome": {
+        "description": "A person's private home, as their own view names it: its origin, which\nthe shell frames (and its page lets frame it).",
+        "properties": {
+          "origin": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "origin"
         ],
         "type": "object",
         "x-fragment-direction": "out"
@@ -5013,6 +5298,32 @@
         "type": "object",
         "x-fragment-direction": "out"
       },
+      "Subject": {
+        "description": "One of a person's sign-ins, as their identity shows it: the email is an\nattribute, refreshed at each sign-in and never the key.",
+        "properties": {
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issuer": {
+            "description": "`workos:<client id>`: the environment that vouches for it.",
+            "type": "string"
+          },
+          "linkedAt": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "issuer",
+          "email",
+          "linkedAt"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
       "Until": {
         "description": "A time a notice counts down to: a client shows `said`, then how long\nuntil `at` (\" in 23 min\"), live, and drops the notice once it passes.",
         "properties": {
@@ -6051,6 +6362,261 @@
         "summary": "Each poster's newest record of each kind the channel keeps the newest of, the newest first.",
         "tags": [
           "channels"
+        ]
+      }
+    },
+    "/api/f/{name}/file": {
+      "get": {
+        "operationId": "files.read",
+        "parameters": [
+          {
+            "description": "The fragment's name, in full.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The file's relative repo path, as `files.list` names it: no `.` or `..`.",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "*/*": {}
+            },
+            "description": "OK: the bytes, whole."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "One of a fragment's files at main, its bytes whole (a blob's too), typed by its path's extension. A file read from git names the commit read in `x-fragment-ref`; a blob's bytes (`blob` in its listing) carry no ref, and its `sha256` as their `etag`. With no file of its own at the path, a blessed template's data file, `x-fragment-ref` its `release:` version.",
+        "tags": [
+          "files"
+        ],
+        "x-fragment-bytes": "*/*"
+      }
+    },
+    "/api/f/{name}/files": {
+      "get": {
+        "operationId": "files.list",
+        "parameters": [
+          {
+            "description": "The fragment's name, in full.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "A fragment's files at main, in path order, and a blessed template's data from the release beneath them.",
+        "tags": [
+          "files"
         ]
       }
     },
@@ -9088,6 +9654,101 @@
         "summary": "The signer has seen a fragment's messages: its row counts none unread.",
         "tags": [
           "fragments"
+        ]
+      }
+    },
+    "/api/identities/me": {
+      "get": {
+        "operationId": "identities.me",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "The signer's own identity, as they see it: the npub that names it, its keys, live and revoked, and a person's agents, sign-ins and places.",
+        "tags": [
+          "identities"
         ]
       }
     },
@@ -14128,10 +14789,26 @@
       }
     }
   },
+  "servers": [
+    {
+      "description": "The platform's host: every route here, the `/f/{name}/…` ones too, is on the deployment's own origin, where its people sign in. A fragment is served on an origin of its own as well (its `canonical`, `<name>.<suffix>`), where its pages are and its live socket at `/__live`; every path there is the fragment's, `/api/…` included, so no route here is described there.",
+      "url": "{platform}",
+      "variables": {
+        "platform": {
+          "default": "https://finite.chat",
+          "description": "The deployment's origin: scheme, host and, where it has one, port (a dev stack's `http://127.0.0.1:8790`)."
+        }
+      }
+    }
+  ],
   "tags": [
     {
       "description": "A new key's sign-in: the code its person types on a page signed in to the platform, which adds the key to them.",
       "name": "cli"
+    },
+    {
+      "description": "Who signs: an identity, named by the npub of the key it was made with, and the keys that sign as it.",
+      "name": "identities"
     },
     {
       "description": "A signer's list of the fragments they hold a role on, and their own view of each.",
@@ -14160,6 +14837,10 @@
     {
       "description": "A fragment's operations, as its status declares them: called once per id, a query read alone.",
       "name": "ops"
+    },
+    {
+      "description": "A fragment's files in git, at main: listed, and each one's bytes.",
+      "name": "files"
     },
     {
       "description": "A fragment's channels: its records, read, posted and drafted.",

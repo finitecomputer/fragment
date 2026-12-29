@@ -18,7 +18,7 @@ use fragment_core::codestorage::TreeEntry;
 use fragment_core::tree::{self, Indexed};
 use fragment_core::{face, manifest, npub, site};
 use fragment_proto::{
-    limits, valid_listed_field, valid_listed_kind, valid_repo_path, ChannelDecl, ChannelRecord, ErrorCode, FragmentKind, IdentityKind, ListedDecl, OpDecl, OpKind, Role,
+    limits, valid_listed_field, valid_listed_kind, valid_repo_path, ChannelDecl, ChannelRecord, ErrorCode, FileList, FragmentKind, IdentityKind, ListedDecl, ListedFile, OpDecl, OpKind, Role,
     StorageAccess, TriggerDecl, TriggerOn,
 };
 use fragment_templates::{blessed, File};
@@ -1232,24 +1232,37 @@ impl FragmentCell {
         let blobs = self.pointers_at("main")?;
         let rows = self.tree_rows("main")?;
         let release = self.release_data(&rows.iter().map(|r| r.path.as_str()).gathered())?;
-        let mut files: Vec<Value> = rows
+        let mut files: Vec<ListedFile> = rows
             .into_iter()
             .map(|r| {
-                let mut f = json!({ "path": r.path, "size": r.size, "mode": r.mode, "lastCommitSha": r.last_commit, "machinery": site::is_machinery(&r.path) });
                 // a pointer's bytes: their size, and the blob that holds them
-                if let Some((sha, size)) = blobs.get(&r.path) {
-                    f["size"] = json!(size);
-                    f["blob"] = json!(true);
-                    f["sha256"] = json!(sha);
+                let pointer = blobs.get(&r.path);
+                ListedFile {
+                    machinery: site::is_machinery(&r.path),
+                    size: pointer.map_or(r.size, |(_, size)| *size),
+                    blob: pointer.is_some(),
+                    sha256: pointer.map(|(sha, _)| sha.clone()),
+                    path: r.path,
+                    mode: r.mode,
+                    last_commit_sha: r.last_commit,
+                    release: false,
                 }
-                f
             })
             .collect();
         // a blessed template's data, beneath the fragment's own files (decision 40)
-        files.extend(release.iter().map(|d| json!({ "path": d.path, "size": d.size, "mode": "100644", "lastCommitSha": blessed::data_version(d), "machinery": false, "release": true })));
+        files.extend(release.iter().map(|d| ListedFile {
+            path: d.path.to_string(),
+            size: d.size,
+            mode: "100644".into(),
+            last_commit_sha: blessed::data_version(d),
+            machinery: false,
+            blob: false,
+            sha256: None,
+            release: true,
+        }));
         // each path once (`release_data` leaves out the fragment's own), so no order of equals to keep
-        files.sort_unstable_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
-        json_response(&json!({ "ref": facts.pin_main, "files": files }))
+        files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        json_response(&FileList { at: facts.pin_main, files })
     }
 
     /// The data of the blessed template live runs (blessed.rs `data`), less

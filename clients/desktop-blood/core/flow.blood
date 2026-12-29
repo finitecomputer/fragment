@@ -42,6 +42,21 @@ pub fn readable(c: stranger.api.Client, d: Described) -> Vec<str> {
     out
 }
 
+/// The identity the client signs as (`identities.me`): the npub that names it, a person or an
+/// agent, and the npubs of its keys, live and revoked.
+pub struct Me {
+    pub id: str
+    pub kind: str
+    pub keys: Vec<str>
+}
+
+/// A fragment's files at main (`files.list`): the commit, and each path with its size.
+pub struct Files {
+    pub at: str
+    pub paths: Vec<str>
+    pub sizes: Vec<u64>
+}
+
 /// A call's answer.
 pub struct Called {
     pub result: std.json.Value
@@ -109,6 +124,62 @@ pub fn create(c: stranger.api.Client, name: str, template: str) -> str needs { h
 /// of its own or its template's; answers the name it gave.
 pub fn make(c: stranger.api.Client, label: str, template: str, title: Option<str>) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
     created(c, "label", label, template, title)?
+}
+
+/// Who: the identity this key signs as.
+pub fn me(c: stranger.api.Client) -> Me needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let got = c.json("identities.me", [], "", .None)?
+    let keys: Vec<str> = []
+    if field(got, "keys") is .List { items } {
+        for i in 0..items.len() { keys.push(text(items[i], "npub")) }
+    }
+    let id = text(got, "id")
+    if id.is_empty() { fail stranger.failed("identities.me: its answer names no identity") }
+    Me { id, kind: text(got, "kind"), keys }
+}
+
+/// Files: what `name` holds at main.
+pub fn files(c: stranger.api.Client, name: str) -> Files needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let got = c.json("files.list", [("name", name.clone())], "", .None)?
+    let paths: Vec<str> = []
+    let sizes: Vec<u64> = []
+    if field(got, "files") is .List { items } {
+        for i in 0..items.len() {
+            paths.push(text(items[i], "path"))
+            sizes.push(field(items[i], "size").as_u64() ?? 0u64)
+        }
+    }
+    Files { at: text(got, "ref"), paths, sizes }
+}
+
+/// `s` as a query's value: each byte but an unreserved one or `/` as `%XX`.
+pub fn query_value(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let plain = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 || b == 47u8
+        if plain {
+            out.push(s[i..i + 1u64])
+        } else {
+            out.push("%")
+            let hi = (b / 16u8).to_u64()
+            let lo = (b % 16u8).to_u64()
+            out.push(hex[hi..hi + 1u64])
+            out.push(hex[lo..lo + 1u64])
+        }
+    }
+    out
+}
+
+/// Files: one of `name`'s files at main, its bytes as text.
+pub fn file(c: stranger.api.Client, name: str, path: str) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let reply = c.send("files.read", [("name", name.clone())], "path=${query_value(path)}", .None)?
+    if reply.status != 200u16 {
+        fail stranger.failed("files.read answered ${reply.status}: ${reply.text}")
+    }
+    reply.text
 }
 
 /// Describe: the caller's role, the operations and the channels of `name`.
@@ -309,6 +380,12 @@ pub fn wait_changed(mut l: stranger.live.Live, op: str) -> Watched
 pub fn signed_as(principal: str, key: str) -> str {
     if principal == key { return "$principal, the identity this key made" }
     "$principal, the identity this key was added to"
+}
+
+test "a query's value keeps a path's slashes and escapes the rest" {
+    assert query_value("site/index.html") == "site/index.html"
+    assert query_value("a b&c=d") == "a%20b%26c%3Dd"
+    assert query_value("~_-.") == "~_-."
 }
 
 test "an input fills each required string" {
