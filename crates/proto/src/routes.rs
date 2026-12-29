@@ -21,11 +21,14 @@ use crate::notice::{DismissNotice, MarkNoticesRead, NoticeList};
 use crate::owner::{AppOwner, MoveAnswered, MoveTo, MovesWaiting, OrgApps};
 use crate::vault::{AnswerAsk, AskSecret, LendSecret, OrgSecretList, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use crate::{
-    AddSchedule, Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelNewest, ChannelPage, Docked, ErrorCode, FireSchedule, FragmentList, FragmentStatus, Lend, MemberList, Microphone,
+    AddSchedule, Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelList, ChannelNewest, ChannelPage, CliCode, CreateFragment, Created, Docked, ErrorCode, FireSchedule, FragmentList, FragmentStatus, Lend, MemberList, Microphone,
     Pinned, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutCallGrant, PutDraft, ScheduleAdded, ScheduleFired, ScheduleList, ScheduleRemoved, SearchAnswer, Seen, SetArchived,
-    SetDock, SetMicrophone, SetPinned, PairPlace, PlaceKey, PlacePaired, PlaceSign, PlaceSigned, WatchTicket,
+    SetDock, SetMicrophone, SetPinned, OpCall, OpResult, PairPlace, PlaceKey, PlacePaired, PlaceSign, PlaceSigned, WatchTicket,
 };
-use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated, UpstreamFailed};
+use ErrorCode::{
+    AlreadyExists, AppFailed, BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NoCode, NodeFull, NotFound, RateLimited, RegistryUnavailable, StorageFull, TooLarge, Unauthenticated,
+    UnknownOperation, UpstreamFailed,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -169,13 +172,15 @@ pub struct Route {
 pub const ANY_ROUTE: [ErrorCode; 2] = [ErrorCode::Deploying, ErrorCode::SchemaRefused];
 
 /// Each group's tag: its name and what its routes are about.
-pub const TAGS: [(&str, &str); 11] = [
+pub const TAGS: [(&str, &str); 13] = [
+    ("cli", "A new key's sign-in: the code its person types on a page signed in to the platform, which adds the key to them."),
     ("fragments", "A signer's list of the fragments they hold a role on, and their own view of each."),
     ("notices", "What the platform tells a person, each in its own words, with what they may do about it."),
     ("search", "A signer's search over their own list."),
     ("members", "Who is in a fragment."),
     ("owners", "Who owns an app, a person or an org, and its move from one to the other: offered by its owner, accepted by the new owner."),
     ("schedules", "A fragment's scheduled records, with optional pre-fire guards and manual triggers."),
+    ("ops", "A fragment's operations, as its status declares them: called once per id, a query read alone."),
     ("channels", "A fragment's channels: its records, read, posted and drafted."),
     ("live", "A fragment's live socket: records as they are appended, presence, drafts and queries."),
     ("migrations", "The move of finite.computer's agents (docs/migrations.md): the mover's roster, mailbox and reports, a person's answers to the offer to bring an old agent over, and a new agent's stage. Removable, with the move."),
@@ -210,6 +215,7 @@ const PART: Param = Param { name: "n", at: ParamAt::Path, required: true, schema
 const SECRET: Param = Param { name: "secret", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The secret's name: 1 to 32 of a-z, 0-9 and -." };
 const ASK: Param = Param { name: "ask", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The ask's id: 32 lower-case hex." };
 const CHANNEL: Param = Param { name: "channel", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The channel's name." };
+const OP: Param = Param { name: "op", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The operation's name, as the fragment's status declares it." };
 const APP: Param = Param { name: "app", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The app's fragment name, in full." };
 /// The org an admin's write to its Vault means (FIN-1299).
 const ORG_MEANT: Param = Param {
@@ -237,6 +243,17 @@ pub const ROUTES: &[Route] = &[
         request: None,
         answer: Answer::Json(ty::<FragmentList>()),
         errors: &[Unauthenticated, Forbidden, RegistryUnavailable],
+    },
+    Route {
+        operation: "fragments.create",
+        method: Method::Post,
+        path: "/api/fragments",
+        summary: "Make a fragment, owned by the signer (an agent's by its owner): named, or named by the platform from a label, and started from a template if one is named.",
+        auth: SIGNED,
+        params: &[],
+        request: Some(Body::Json(ty::<CreateFragment>())),
+        answer: Answer::Json(ty::<Created>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, AlreadyExists, TooLarge, BudgetUsedUp, UpstreamFailed, RegistryUnavailable],
     },
     Route {
         operation: "fragments.watch",
@@ -632,6 +649,26 @@ pub const ROUTES: &[Route] = &[
         errors: &[Unauthenticated, Forbidden, RegistryUnavailable],
     },
     Route {
+        operation: "channels.list",
+        method: Method::Get,
+        path: "/api/f/{name}/channels",
+        summary: "A fragment's channels: who may read and post each, and its newest seq.",
+        auth: SIGNED,
+        params: &[
+            NAME,
+            Param {
+                name: "joined",
+                at: ParamAt::Query,
+                required: false,
+                schema: shape::<String>,
+                doc: "A channel of the app's that viewers read: the answer's `join` says where the signer's own membership starts reading it, when they are a person and a direct member and the platform knows where.",
+            },
+        ],
+        request: None,
+        answer: Answer::Json(ty::<ChannelList>()),
+        errors: &[Unauthenticated, Forbidden, NotFound],
+    },
+    Route {
         operation: "channels.read",
         method: Method::Get,
         path: "/api/f/{name}/channels/{channel}",
@@ -691,6 +728,28 @@ pub const ROUTES: &[Route] = &[
         request: Some(Body::Json(ty::<PutDraft>())),
         answer: Answer::Json(ty::<Done>()),
         errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, TooLarge, RateLimited],
+    },
+    Route {
+        operation: "ops.call",
+        method: Method::Post,
+        path: "/api/f/{name}/ops/{op}",
+        summary: "Call one of a fragment's operations (a query, a mutation or a job) as the signer; a mutation or a job runs once per id.",
+        auth: SIGNED,
+        params: &[NAME, OP],
+        request: Some(Body::Json(ty::<OpCall>())),
+        answer: Answer::Json(ty::<OpResult>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, UnknownOperation, NoCode, ConflictingBody, TooLarge, AppFailed, RateLimited, BudgetUsedUp, StorageFull, NodeFull],
+    },
+    Route {
+        operation: "ops.read",
+        method: Method::Post,
+        path: "/api/f/{name}/reads/{op}",
+        summary: "Run one of a fragment's queries as the signer; any other kind is refused (403) and nothing runs.",
+        auth: SIGNED,
+        params: &[NAME, OP],
+        request: Some(Body::Json(ty::<OpCall>())),
+        answer: Answer::Json(ty::<OpResult>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, UnknownOperation, NoCode, TooLarge, AppFailed, RateLimited, NodeFull],
     },
     Route {
         operation: "live.open",
@@ -1039,6 +1098,17 @@ pub const ROUTES: &[Route] = &[
         answer: Answer::Json(ty::<SecretAsk>()),
         errors: &[Unauthenticated, Forbidden, NotFound],
     },
+    Route {
+        operation: "cli.begin",
+        method: Method::Post,
+        path: "/cli/begin",
+        summary: "A new key asks for the code its person types at `url`, on a page signed in to the platform, which adds the key to them; signed by that key, which no one holds yet.",
+        auth: SIGNATURE,
+        params: &[],
+        request: None,
+        answer: Answer::Json(ty::<CliCode>()),
+        errors: &[Unauthenticated, InvalidRequest, Conflict, TooLarge, RateLimited],
+    },
 ];
 
 // Shapes the cell writes as text rather than through a type (a frame
@@ -1082,7 +1152,8 @@ mod tests {
 
     /// Goal: each route's credentials are what its dispatch takes. Method:
     /// an `/api/…` route is a signer's alone (`signer`, `signer_for`), the
-    /// move's a signature alone (cell/src/migrations.rs), a place's a
+    /// move's a signature alone (cell/src/migrations.rs), a new CLI key's
+    /// a signature alone (cell/src/auth.rs, `cli/begin`), a place's a
     /// signature alone and the live list a place's ticket too
     /// (cell/src/places.rs, lib.rs `watch_list`), a home's key its
     /// owner's session alone (`places::key`), and a fragment's page's
@@ -1093,6 +1164,8 @@ mod tests {
             match r.path {
                 "/api/fragments/watch" => assert_eq!(r.auth, WATCHER, "{}", r.operation),
                 "/api/fragments/watch/ticket" => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),
+                // the new key's own, which no one holds yet (auth.rs, `cli/begin`)
+                "/cli/begin" => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),
                 "/api/places/key" | "/api/places/sign" => assert_eq!(r.auth, SESSION, "{}", r.operation),
                 p if p.starts_with("/api/places/") => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),
                 p if p.starts_with("/api/migrations/offers") => assert_eq!(r.auth, SIGNED, "{}", r.operation),

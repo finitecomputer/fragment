@@ -298,6 +298,135 @@
         "type": "object",
         "x-fragment-direction": "out"
       },
+      "ChannelJoin": {
+        "description": "Where a person's own direct membership starts reading a channel: the\nfirst subscription reads after `after`, the last seq at their join.\nProgress saved for the same fragment's life (`fragment`, its npub),\nperson, channel and `version` resumes; `version` grows when they join\nagain and stays on a role change. It grants nothing: reads still check.",
+        "properties": {
+          "after": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "channel": {
+            "type": "string"
+          },
+          "fragment": {
+            "type": "string"
+          },
+          "principal": {
+            "description": "The person's npub.",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "version": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "fragment",
+          "principal",
+          "role",
+          "version",
+          "channel",
+          "after"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "ChannelList": {
+        "description": "`GET /api/f/<name>/channels` (a viewer): the fragment's channels, the\nbuilt-ins (`events`, `ops`, `inbox`) first, then the app's. `join`: with\n`?joined=<channel>`, where a person's own membership starts reading that\nchannel (docs/api.md, Channels), when the platform knows it.",
+        "properties": {
+          "channels": {
+            "items": {
+              "$ref": "#/components/schemas/ChannelListed"
+            },
+            "type": "array"
+          },
+          "join": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChannelJoin"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "None without `?joined=`, or when the platform knows no start."
+          }
+        },
+        "required": [
+          "channels"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "ChannelListed": {
+        "description": "A channel as its fragment lists it: its declaration's rules\n(`ChannelDecl`, each null where it declares none) and its newest seq.",
+        "properties": {
+          "from": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IdentityKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only this kind of member posts; null: whoever holds `post`."
+          },
+          "listed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ListedDecl"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What its members' lists show of it; null: nothing."
+          },
+          "name": {
+            "type": "string"
+          },
+          "post": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Role"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The weakest role that may post to it; null: it takes no posts."
+          },
+          "read": {
+            "$ref": "#/components/schemas/Role",
+            "description": "The weakest role that may read its records: the caller reads them\nwhen their role is at least this one (`Role` is ordered)."
+          },
+          "seq": {
+            "description": "Its newest record's seq; 0 while it has none.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "signedIn": {
+            "description": "Only a signed-in poster's post is appended.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "read",
+          "post",
+          "signedIn",
+          "from",
+          "listed",
+          "seq"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
       "ChannelNewest": {
         "description": "`GET /api/f/<name>/channels/<channel>/newest` (the channel's reader):\neach poster's newest record of each kind the channel keeps the newest\nof (`ChannelDecl::newest`), the newest first, at most\n`limits::NEWEST_KEPT_MAX`. A record the channel no longer keeps (past\nits retention) is none; a channel that keeps no kind answers none.",
         "properties": {
@@ -419,6 +548,29 @@
           "principal",
           "kind",
           "body"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "CliCode": {
+        "description": "`POST <platform>/cli/begin`'s answer (signed by a new key, which no one\nholds yet): the code its person types at `url`, a page signed in to the\nplatform, by `expires_at` (ms), once.",
+        "properties": {
+          "code": {
+            "description": "As shown: `WDJB-MJHT`.",
+            "type": "string"
+          },
+          "expiresAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "url",
+          "expiresAt"
         ],
         "type": "object",
         "x-fragment-direction": "out"
@@ -599,6 +751,104 @@
           "files",
           "events",
           "members"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "CreateFragment": {
+        "additionalProperties": false,
+        "description": "`POST /api/fragments`. The fragment's own key is made by the node's\n`KEYS` and stays sealed there; no client sends one.",
+        "properties": {
+          "agent": {
+            "default": null,
+            "description": "One of its maker's own agents (its identity), an editor from the\nfirst moment: in every list row of the fragment, and its computer\ntold it joined once its template is installed, as `PUT\n/api/f/{name}/members/{agent}` does after. Anyone else's is refused,\nas it is with a connector's template, and nothing is made.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "default": null,
+            "description": "The label of a fragment the platform names (`todo` makes\n`todo--k3x9`, its suffix random: decision 47). A create names a\nlabel or a name, never both.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "default": "",
+            "description": "The name to make, in full (`todo--k3x9`), for a client that must\nknow it beforehand (an ask's chat, a test); a name taken is 409.\nEmpty: the platform makes one from `label`.",
+            "type": "string"
+          },
+          "template": {
+            "default": null,
+            "description": "Starts the fragment from one of the platform's templates (`todo`,\n`blank`, …): its files are the first commit, and live. A blessed\ntemplate (`chat`, `agent`: decision 40) is named, not copied: the\nfirst commit is a `fragment.json` that names it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "default": null,
+            "description": "With `template`, the fragment's title, over the template's (at most\n`limits::TITLE_MAX_CHARS`): its face's from its making.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visibility": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Visibility"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
+      "Created": {
+        "description": "The answer to a create.",
+        "properties": {
+          "canonical": {
+            "type": "string"
+          },
+          "inboxToken": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "npub": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "repo": {
+            "description": "Its code.storage repo: `\"\"` while not made yet (a chat's, made\nafter the create answers: docs/api.md, Names).",
+            "type": "string"
+          },
+          "viewToken": {
+            "type": "string"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/Visibility"
+          }
+        },
+        "required": [
+          "name",
+          "npub",
+          "owner",
+          "visibility",
+          "viewToken",
+          "inboxToken",
+          "repo",
+          "canonical"
         ],
         "type": "object",
         "x-fragment-direction": "out"
@@ -1252,6 +1502,32 @@
         "x-fragment-direction": "out",
         "x-fragment-open": true
       },
+      "ListedDecl": {
+        "additionalProperties": false,
+        "description": "A channel's `listed`: the kinds of record whose newest, each member's\nabout each `ref` (a record with none is about its channel), its\nmembers' lists show, and the fields of its body they carry. A\nrecord's kind here is its body's `kind` (a string), as a template\nwrites it (a post's record kind is always `message`).",
+        "properties": {
+          "fields": {
+            "default": [],
+            "description": "At most `limits::LISTED_FIELDS_MAX`, each `valid_listed_field`, no\nrepeats; a body's field that is no string is left out.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kinds": {
+            "description": "1 to `limits::LISTED_KINDS_MAX`, each `valid_listed_kind`, no repeats.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "kinds"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
       "ListedFragment": {
         "description": "A fragment the signer holds a role on: a row of `GET /api/fragments`\n(and of a search's fragments), with the role they hold.",
         "properties": {
@@ -1289,7 +1565,7 @@
           "kind": {
             "$ref": "#/components/schemas/FragmentKind",
             "default": "app",
-            "description": "What it is, as its live `fragment.json` last said (an app until it\nhas), and its title, its face's (`PUT /api/f/{name}/face`)."
+            "description": "What it is, as its live `fragment.json` last said (an app until it\nhas)."
           },
           "listed": {
             "default": [],
@@ -1364,6 +1640,7 @@
           },
           "title": {
             "default": null,
+            "description": "Its title, its face's (`PUT /api/f/{name}/face`): the one it was\nmade with (`CreateFragment::title`), else its template's, so two\nmade from one template may share it; `name` tells them apart.",
             "type": [
               "string",
               "null"
@@ -1596,6 +1873,7 @@
             "description": "First on every socket: who the page is to the fragment (the role is\nfixed while the socket stays open), the origin of the one page that\nframes it with its person's session, whose messages a framed page\nmay take (`platform`: the platform's, or a private home's for a\nframe session made for that home; docs/api.md, The shell), and\neveryone on the page who shares presence; and what a message of the person's may\ncarry (add-only: absent from an older platform). `inbox`: the origin\noutside senders reach apps' inboxes at, where it is not `platform`\n(a self-hosted box's public inbox, or the platform's own when\n`platform` names a private home; add-only, and absent where senders\nuse `platform`).",
             "properties": {
               "id": {
+                "description": "This socket's own id, random, as `presence` names it.",
                 "type": "string"
               },
               "inbox": {
@@ -1626,6 +1904,7 @@
                 "type": "array"
               },
               "principal": {
+                "description": "Whom the socket is to the fragment: the identity holding the key\nit was signed with, named by the npub of the key that identity\nwas made with (so not the signer's own npub when the key was\nadded later: `cli.begin`), or `anon:` and a hash for a visitor.",
                 "type": "string"
               },
               "role": {
@@ -2962,6 +3241,25 @@
         "type": "object",
         "x-fragment-direction": "in"
       },
+      "OpCall": {
+        "additionalProperties": false,
+        "description": "`POST /api/f/<name>/ops/<op>` (and `reads/<op>`, a query alone): one\ncall of an operation the fragment's status declares.",
+        "properties": {
+          "id": {
+            "description": "The caller's for this call, `^[A-Za-z0-9._:-]{1,128}$` and not\nstarting `job:`. A mutation or a job called again with the same id\nruns nothing more and answers `replayed`: a mutation its first\nresult, a job its run as it stands. A query runs each time.",
+            "type": "string"
+          },
+          "input": {
+            "default": null,
+            "description": "What the operation's `input` schema asks; none when it declares none."
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
       "OpDecl": {
         "description": "An operation as `fragment.json` declares it.",
         "properties": {
@@ -3012,6 +3310,24 @@
             "type": "string"
           }
         ],
+        "x-fragment-direction": "out"
+      },
+      "OpResult": {
+        "description": "An operation's answer.",
+        "properties": {
+          "replayed": {
+            "description": "True when this operation id already ran and the stored result is returned.",
+            "type": "boolean"
+          },
+          "result": {
+            "description": "What it answered: the app's own JSON; a job's is `{run, status}`."
+          }
+        },
+        "required": [
+          "result",
+          "replayed"
+        ],
+        "type": "object",
         "x-fragment-direction": "out"
       },
       "OrgApps": {
@@ -4785,7 +5101,7 @@
           "members"
         ],
         "type": "string",
-        "x-fragment-direction": "out"
+        "x-fragment-direction": "both"
       },
       "WatchTicket": {
         "description": "`POST /api/fragments/watch/ticket`'s answer: a one-use ticket that\nopens the signer's live list (`GET /api/fragments/watch?ticket=`)\nfrom their place's page, which a browser's socket cannot sign.",
@@ -4820,7 +5136,7 @@
         "type": "apiKey"
       },
       "nip98": {
-        "description": "NIP-98: `Authorization: Nostr <base64 event>`, a kind-27235 event signed over the method, the URL and the body's SHA-256 (crates/nip98).",
+        "description": "NIP-98: `Authorization: Nostr <event>`, the event's JSON in standard base64 (padded). The event: `kind` 27235, `content` empty (signed, never read), `created_at` (unix seconds) within 60 s of the platform's clock (`limits::AUTH_WINDOW_S`), and the tags `[\"u\", <the absolute URL called>]`, `[\"method\", <its method, upper case>]` and `[\"payload\", <the lower-case hex SHA-256 of the body's bytes>]`, which a request with a body must carry and one without may leave out. `id` is NIP-01's, the lower-case hex SHA-256 of the compact JSON `[0, pubkey, created_at, kind, tags, content]`, and `sig` its BIP-340 Schnorr signature by `pubkey` (x-only, lower-case hex). The `u` names the origin, the path and the query the request arrives on, the query as sent (a lone `?` is none); a socket names its `http` or `https` URL, never `ws` or `wss`. Each field is required; a request whose signature fails any of this is 401. A signed request is answered as the identity that holds its key, a person or an agent, which the platform names (`principal`) by the npub of the key it was made with: a key added to it later (`cli.begin`) signs as an npub that is not its own. A key no identity holds, or a revoked one, is 401, but on a route a new key signs (`cli.begin`).",
         "scheme": "Nostr",
         "type": "http"
       },
@@ -4852,6 +5168,120 @@
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",
   "paths": {
+    "/api/f/{name}/channels": {
+      "get": {
+        "operationId": "channels.list",
+        "parameters": [
+          {
+            "description": "The fragment's name, in full.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "A channel of the app's that viewers read: the answer's `join` says where the signer's own membership starts reading it, when they are a person and a direct member and the platform knows where.",
+            "in": "query",
+            "name": "joined",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "A fragment's channels: who may read and post each, and its newest seq.",
+        "tags": [
+          "channels"
+        ]
+      }
+    },
     "/api/f/{name}/channels/{channel}": {
       "get": {
         "operationId": "channels.read",
@@ -6246,6 +6676,224 @@
         ]
       }
     },
+    "/api/f/{name}/ops/{op}": {
+      "post": {
+        "operationId": "ops.call",
+        "parameters": [
+          {
+            "description": "The fragment's name, in full.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The operation's name, as the fragment's status declares it.",
+            "in": "path",
+            "name": "op",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpCall"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`budget_used_up`",
+            "x-fragment-codes": [
+              "budget_used_up"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`no_code`, `not_found`, `unknown_operation`",
+            "x-fragment-codes": [
+              "no_code",
+              "not_found",
+              "unknown_operation"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflicting_body`",
+            "x-fragment-codes": [
+              "conflicting_body"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`too_large`",
+            "x-fragment-codes": [
+              "too_large"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`app_failed`",
+            "x-fragment-codes": [
+              "app_failed"
+            ]
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`rate_limited`",
+            "x-fragment-codes": [
+              "rate_limited"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `node_full`",
+            "x-fragment-codes": [
+              "deploying",
+              "node_full"
+            ]
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`storage_full`",
+            "x-fragment-codes": [
+              "storage_full"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Call one of a fragment's operations (a query, a mutation or a job) as the signer; a mutation or a job runs once per id.",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
     "/api/f/{name}/owner": {
       "get": {
         "operationId": "owners.get",
@@ -6621,6 +7269,185 @@
         "summary": "Takes back the move waiting on an app: its owner's, in person.",
         "tags": [
           "owners"
+        ]
+      }
+    },
+    "/api/f/{name}/reads/{op}": {
+      "post": {
+        "operationId": "ops.read",
+        "parameters": [
+          {
+            "description": "The fragment's name, in full.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The operation's name, as the fragment's status declares it.",
+            "in": "path",
+            "name": "op",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpCall"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`no_code`, `not_found`, `unknown_operation`",
+            "x-fragment-codes": [
+              "no_code",
+              "not_found",
+              "unknown_operation"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`too_large`",
+            "x-fragment-codes": [
+              "too_large"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`app_failed`",
+            "x-fragment-codes": [
+              "app_failed"
+            ]
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`rate_limited`",
+            "x-fragment-codes": [
+              "rate_limited"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `node_full`",
+            "x-fragment-codes": [
+              "deploying",
+              "node_full"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Run one of a fragment's queries as the signer; any other kind is refused (403) and nothing runs.",
+        "tags": [
+          "ops"
         ]
       }
     },
@@ -7353,6 +8180,161 @@
           }
         ],
         "summary": "The signer's fragments, a row each.",
+        "tags": [
+          "fragments"
+        ]
+      },
+      "post": {
+        "operationId": "fragments.create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateFragment"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Created"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`budget_used_up`",
+            "x-fragment-codes": [
+              "budget_used_up"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`already_exists`",
+            "x-fragment-codes": [
+              "already_exists"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`too_large`",
+            "x-fragment-codes": [
+              "too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "Make a fragment, owned by the signer (an agent's by its owner): named, or named by the platform from a label, and started from a template if one is named.",
         "tags": [
           "fragments"
         ]
@@ -12915,6 +13897,123 @@
         ]
       }
     },
+    "/cli/begin": {
+      "post": {
+        "operationId": "cli.begin",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CliCode"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`too_large`",
+            "x-fragment-codes": [
+              "too_large"
+            ]
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`rate_limited`",
+            "x-fragment-codes": [
+              "rate_limited"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`",
+            "x-fragment-codes": [
+              "deploying"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          }
+        ],
+        "summary": "A new key asks for the code its person types at `url`, on a page signed in to the platform, which adds the key to them; signed by that key, which no one holds yet.",
+        "tags": [
+          "cli"
+        ]
+      }
+    },
     "/f/{name}/__live": {
       "get": {
         "operationId": "live.open",
@@ -13031,6 +14130,10 @@
   },
   "tags": [
     {
+      "description": "A new key's sign-in: the code its person types on a page signed in to the platform, which adds the key to them.",
+      "name": "cli"
+    },
+    {
       "description": "A signer's list of the fragments they hold a role on, and their own view of each.",
       "name": "fragments"
     },
@@ -13053,6 +14156,10 @@
     {
       "description": "A fragment's scheduled records, with optional pre-fire guards and manual triggers.",
       "name": "schedules"
+    },
+    {
+      "description": "A fragment's operations, as its status declares them: called once per id, a query read alone.",
+      "name": "ops"
     },
     {
       "description": "A fragment's channels: its records, read, posted and drafted.",

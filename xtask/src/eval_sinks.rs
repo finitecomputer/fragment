@@ -82,8 +82,9 @@ pub const RUNTIME: [(&str, &str); 12] = [
 ];
 
 /// The repo's other directories, each with why its code is not runtime code.
-pub const NOT_RUNTIME: [(&str, &str); 9] = [
+pub const NOT_RUNTIME: [(&str, &str); 10] = [
     ("bench/", "benchmarks, run by hand on a machine of one's own"),
+    ("clients/", "the stranger client, a benchmark of the published wire run with test keys against dev and e2e stacks, never shipped"),
     ("crates/e2e/", "the e2e, which drives Chrome by Runtime.evaluate (crates/e2e/src/browser.rs)"),
     ("crates/fakes/", "the vendors' fakes, for dev and the e2e"),
     ("crates/devstack/", "the dev stack, for dev and the e2e"),

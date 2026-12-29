@@ -1,0 +1,336 @@
+namespace stranger.flow
+
+// The five verbs (Discover, Describe, Read, Call, Watch) over the published wire, for the
+// command line and the desktop app alike.
+
+/// A fragment as `fragments.list` lists it.
+pub struct Row {
+    pub name: str
+    pub kind: str
+    pub role: str
+    pub title: str
+}
+
+/// An operation as `fragments.status` declares it.
+pub struct Op {
+    pub name: str
+    pub kind: str
+    pub role: str
+    pub input: std.json.Value
+}
+
+/// A channel as `channels.list` names it: `read` is the role its records need.
+pub struct Channel {
+    pub name: str
+    pub read: str
+}
+
+/// A fragment described: the caller's role, its operations and its channels.
+pub struct Described {
+    pub name: str
+    pub role: str
+    pub ops: Vec<Op>
+    pub channels: Vec<Channel>
+}
+
+/// The channels whose records the caller's role may read, by the wire's order of roles.
+pub fn readable(c: stranger.api.Client, d: Described) -> Vec<str> {
+    let out: Vec<str> = []
+    for ch in d.channels {
+        if c.wire.may(d.role, ch.read) { out.push(ch.name.clone()) }
+    }
+    out
+}
+
+/// A call's answer.
+pub struct Called {
+    pub result: std.json.Value
+    pub replayed: bool
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    field(v, key).as_str() ?? ""
+}
+
+/// `s` as a JSON string.
+pub fn quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    out.to_str() ?? "\"\""
+}
+
+/// Discover: the signer's fragments.
+pub fn discover(c: stranger.api.Client) -> Vec<Row> needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let reply = c.send("fragments.list", [], "", .None)?
+    if reply.status == 401u16 {
+        fail stranger.failed("this key is not added to anyone yet: run `stranger begin`, then type its code")
+    }
+    if reply.status != 200u16 {
+        fail stranger.failed("fragments.list answered ${reply.status}: ${reply.text}")
+    }
+    let list = std.json.Value.parse(reply.text) ?? fail stranger.failed("fragments.list: not JSON")
+    let rows: Vec<Row> = []
+    let .List { items } = field(list, "fragments") else { return rows }
+    for i in 0..items.len() {
+        let f = items[i].clone()
+        rows.push(Row { name: text(f, "name"), kind: text(f, "kind"), role: text(f, "role"), title: text(f, "title") })
+    }
+    rows
+}
+
+priv fn created(c: stranger.api.Client, key: str, value: str, template: str, title: Option<str>) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let body = "{"
+    body.push(quote(key))
+    body.push(":")
+    body.push(quote(value))
+    body.push(",\"template\":")
+    body.push(quote(template))
+    if title is .Some(t) {
+        body.push(",\"title\":")
+        body.push(quote(t))
+    }
+    body.push("}")
+    let made = c.json("fragments.create", [], "", .Some(body))?
+    let got = text(made, "name")
+    if got.is_empty() { fail stranger.failed("fragments.create: its answer names no fragment") }
+    got
+}
+
+/// Publish: a new fragment named `name` from a template; answers its name.
+pub fn create(c: stranger.api.Client, name: str, template: str) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    created(c, "name", name, template, Option<str>.None)?
+}
+
+/// Publish: a new fragment the platform names from `label`, with a `title`
+/// of its own or its template's; answers the name it gave.
+pub fn make(c: stranger.api.Client, label: str, template: str, title: Option<str>) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    created(c, "label", label, template, title)?
+}
+
+/// Describe: the caller's role, the operations and the channels of `name`.
+pub fn describe(c: stranger.api.Client, name: str) -> Described needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let status = c.json("fragments.status", [("name", name.clone())], "", .None)?
+    let ops: Vec<Op> = []
+    let declared = field(field(status, "code"), "operations")
+    if declared is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let d = values[i].clone()
+            ops.push(Op { name: keys[i].clone(), kind: text(d, "kind"), role: text(d, "role"), input: field(d, "input") })
+        }
+    }
+    let listed = c.json("channels.list", [("name", name.clone())], "", .None)?
+    let channels: Vec<Channel> = []
+    if field(listed, "channels") is .List { items } {
+        for i in 0..items.len() {
+            let ch = items[i].clone()
+            channels.push(Channel { name: text(ch, "name"), read: text(ch, "read") })
+        }
+    }
+    Described { name: name.clone(), role: text(status, "role"), ops, channels }
+}
+
+/// The operation `name` of a description.
+pub fn op_named(d: Described, name: str) -> Option<Op> {
+    for op in d.ops {
+        if op.name == name { return .Some(op.clone()) }
+    }
+    .None
+}
+
+/// An input for `op` as its schema asks it: each required string property is `words`. No
+/// schema: no input.
+pub fn input_for(op: Op, words: str) -> Option<str> {
+    if op.input.is_null() { return .None }
+    let out = "{"
+    let first = true
+    let props = field(op.input, "properties")
+    if field(op.input, "required") is .List { items } {
+        for i in 0..items.len() {
+            let key = items[i].as_str() ?? ""
+            if text(field(props, key), "type") == "string" {
+                if !first { out.push(",") }
+                first = false
+                out.push(quote(key))
+                out.push(":")
+                out.push(quote(words))
+            }
+        }
+    }
+    out.push("}")
+    .Some(out)
+}
+
+/// Whether `op`'s input asks for words: a required string property, which `input_for` fills.
+pub fn takes_words(op: Op) -> bool {
+    let props = field(op.input, "properties")
+    if field(op.input, "required") is .List { items } {
+        for i in 0..items.len() {
+            if text(field(props, items[i].as_str() ?? ""), "type") == "string" { return true }
+        }
+    }
+    false
+}
+
+/// Whether `v` holds `words` as a string, anywhere in it (decoded, so a quote in the words
+/// matches, and a field's name never does).
+pub fn holds(v: std.json.Value, words: str) -> bool {
+    if v.as_str() is .Some(t) { return t == words }
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if holds(items[i].clone(), words) { return true }
+        }
+    }
+    if v is .Object { keys: _, values } {
+        for i in 0..values.len() {
+            if holds(values[i].clone(), words) { return true }
+        }
+    }
+    false
+}
+
+/// The input a query of `d` is read with: what its schema asks, with nothing to say. None
+/// for an operation `d` doesn't declare.
+pub fn query_input(d: Described, op: str) -> Option<str> {
+    match op_named(d, op) {
+        .Some(o) => input_for(o, ""),
+        .None => Option<str>.None,
+    }
+}
+
+priv fn op_call_body(id: str, input: Option<str>) -> str {
+    let body = "{\"id\":"
+    body.push(quote(id))
+    if input is .Some(i) {
+        body.push(",\"input\":")
+        body.push(i)
+    }
+    body.push("}")
+    body
+}
+
+/// Call: runs a mutation once per `id`.
+pub fn call(c: stranger.api.Client, name: str, op: str, id: str, input: Option<str>) -> Called needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let got = c.json("ops.call", [("name", name.clone()), ("op", op.clone())], "", .Some(op_call_body(id, input)))?
+    Called { result: field(got, "result"), replayed: field(got, "replayed").as_bool() ?? false }
+}
+
+/// Read: runs a query.
+pub fn read(c: stranger.api.Client, name: str, op: str, input: Option<str>) -> std.json.Value needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let got = c.json("ops.read", [("name", name.clone()), ("op", op.clone())], "", .Some(op_call_body("read", input)))?
+    field(got, "result")
+}
+
+/// Read: a channel's first page of records.
+pub fn records(c: stranger.api.Client, name: str, channel: str) -> Vec<std.json.Value> needs { http.Client, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let page = c.json("channels.read", [("name", name.clone()), ("channel", channel.clone())], "after=0", .None)?
+    let out: Vec<std.json.Value> = []
+    if field(page, "records") is .List { items } {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+/// Watch: a query run on the socket, answered by the `result` with its id.
+pub fn live_query(mut l: stranger.live.Live, id: str, op: str, input: Option<str>) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    let frame = "{\"type\":\"query\",\"id\":"
+    frame.push(quote(id))
+    frame.push(",\"op\":")
+    frame.push(quote(op))
+    if input is .Some(i) {
+        frame.push(",\"input\":")
+        frame.push(i)
+    }
+    frame.push("}")
+    l.send(frame)?
+    loop {
+        let f = l.next(15000u64)?
+        if stranger.live.kind(f) == "result" && text(f, "id") == id {
+            if !field(f, "error").is_null() {
+                fail stranger.failed("query $op refused: ${text(f, "message")}")
+            }
+            return field(f, "result")
+        }
+    }
+}
+
+/// Watch: follows `channel` from its start, reading pages until the socket is live on it.
+/// Answers how many records it read.
+pub fn subscribe(mut l: stranger.live.Live, channel: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    loop (after: u64 = 0, seen: u64 = 0) {
+        let frame = "{\"type\":\"subscribe\",\"channel\":"
+        frame.push(quote(channel))
+        frame.push(",\"after\":")
+        std.text.push_u64(mut frame, after)
+        frame.push("}")
+        l.send(frame)?
+        let page = loop (n: u64 = 0) {
+            let f = l.next(15000u64)?
+            let k = stranger.live.kind(f)
+            if k == "record" && text(f, "channel") == channel { continue(n + 1u64) }
+            if k == "error" { fail stranger.failed("subscribe $channel refused: $f") }
+            if k == "subscribed" && text(f, "channel") == channel {
+                break (n, field(f, "more").as_bool() ?? false, field(f, "next").as_u64() ?? after)
+            }
+            continue(n)
+        }
+        if !page.1 { break seen + page.0 }
+        continue(page.2, seen + page.0)
+    }
+}
+
+/// What the socket showed while waiting for a mutation to apply.
+pub struct Watched {
+    pub changed: str
+    pub records: u64
+}
+
+/// Watch: waits for the `changed` frame of `op`, counting the records that arrive meanwhile.
+pub fn wait_changed(mut l: stranger.live.Live, op: str) -> Watched
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
+    loop (records: u64 = 0) {
+        let f = l.next(15000u64)?
+        let k = stranger.live.kind(f)
+        if k == "record" { continue(records + 1u64) }
+        if k == "changed" && text(f, "op") == op { break Watched { changed: op.clone(), records } }
+        continue(records)
+    }
+}
+
+/// Who a socket's hello says the client is, beside the key it signs with.
+/// The wire names an identity by the npub of the key it was made with, and
+/// a key added to it later signs as it (the `nip98` scheme, `LiveOut`'s
+/// hello `principal`): so the two differ for any key a person added.
+pub fn signed_as(principal: str, key: str) -> str {
+    if principal == key { return "$principal, the identity this key made" }
+    "$principal, the identity this key was added to"
+}
+
+test "an input fills each required string" {
+    let schema = std.json.Value.parse(r#"{"type":"object","properties":{"text":{"type":"string"},"n":{"type":"integer"}},"required":["text","n"]}"#)?
+    let op = Op { name: "add", kind: "mutation", role: "public", input: schema.clone() }
+    assert input_for(op, "milk") == .Some("{\"text\":\"milk\"}")
+    let bare = Op { name: "list", kind: "query", role: "public", input: std.json.Value.Null }
+    assert input_for(bare, "x") is .None
+    // a query whose schema is an object asks for one, even with nothing to say
+    let list = Op { name: "list", kind: "query", role: "viewer", input: std.json.Value.parse(r#"{"type":"object","properties":{}}"#)? }
+    let d = Described { name: "t", role: "owner", ops: [list.clone()], channels: [] }
+    assert query_input(d, "list") == .Some("{}")
+    assert query_input(d, "nope") is .None
+    assert !takes_words(list)
+    let add = Op { name: "add", kind: "mutation", role: "viewer", input: schema }
+    assert takes_words(add)
+    let answer = std.json.Value.parse(r#"{"todos":[{"id":1,"text":"buy \"milk\""}]}"#)?
+    assert holds(answer, "buy \"milk\"")
+    assert !holds(answer, "todos")
+    assert !holds(answer, "buy")
+    assert signed_as("npub1a", "npub1a") == "npub1a, the identity this key made"
+    assert signed_as("npub1a", "npub1b") == "npub1a, the identity this key was added to"
+    assert op_call_body("a", .None) == "{\"id\":\"a\"}"
+    assert op_call_body("a", .Some("{}")) == "{\"id\":\"a\",\"input\":{}}"
+}

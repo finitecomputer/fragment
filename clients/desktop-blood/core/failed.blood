@@ -1,0 +1,16 @@
+namespace stranger
+
+/// Why the client stopped, in words for the person running it.
+pub struct Failed {
+    pub what: str
+}
+
+impl std.Show for Failed {
+    fn show(f: Failed, mut out: str) {
+        out.push(f.what)
+    }
+}
+
+pub fn failed(what: str) -> Failed {
+    Failed { what: what.clone() }
+}

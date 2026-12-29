@@ -1,0 +1,184 @@
+namespace stranger
+
+// The command line: the client's verbs, end to end, for the e2e's `stranger` section and for
+// a person at a terminal. Every route comes from the published wire (`--wire`).
+//
+//   stranger keygen KEY_FILE
+//   stranger gaps --wire openapi.json
+//   stranger begin --host ORIGIN --key KEY_FILE --wire openapi.json
+//   stranger run --host ORIGIN --key KEY_FILE --wire openapi.json --name NAME --text WORDS
+
+priv fn flag(args: Vec<str>, name: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == name && i + 1u64 < args.len() { return .Some(args[i + 1u64].clone()) }
+    }
+    .None
+}
+
+priv fn need_flag(args: Vec<str>, name: str) -> str fails { Failed } {
+    flag(args, name) ?? fail failed("missing $name")
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn out(line: str) needs { std.sys.Stdio } fails { Failed } {
+    let l = line.clone()
+    l.push("\n")
+    try { std.sys.Stdio.write_out(std.bytes.of_str(l))? } catch { _ => fail failed("can't write stdout") }
+}
+
+/// A new secret key, written to `path` (never printed).
+priv fn keygen(path: str) needs { std.sys.Fs, std.sys.Random } fails { Failed } {
+    let secret = std.sys.Random.bytes(32u64) ?? fail failed("no randomness for a key")
+    try { std.sys.write_text(path, std.enc.hex_str(secret))? } catch { _ => fail failed("can't write $path") }
+}
+
+priv fn client(args: Vec<str>) -> stranger.api.Client needs { std.sys.Fs } fails { Failed } {
+    let wire = stranger.wire.Wire.load(need_flag(args, "--wire")?)?
+    let path = need_flag(args, "--key")?
+    let hex = try { std.sys.Fs.read_text(path)? } catch { _ => fail failed("can't read the key at $path") }
+    let curve = stranger.schnorr.Curve.new()
+    let keys = stranger.nostr.Keys.from_hex(curve, hex)?
+    let base = need_flag(args, "--host")?
+    let base = if base.ends_with("/") { base[0..base.len() - 1u64].clone() } else { base }
+    stranger.api.Client { base, keys, curve, wire }
+}
+
+priv fn gaps(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let wire = stranger.wire.Wire.load(need_flag(args, "--wire")?)?
+    let found = wire.gaps()
+    for g in found { out("gap: $g")? }
+    let total = stranger.wire.needs().len()
+    say("stranger: ${total - found.len()} of $total needs in the published wire")
+    if found.is_empty() { 0u8 } else { 1u8 }
+}
+
+priv fn begin(c: stranger.api.Client) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failed } {
+    let got = c.json("cli.begin", [], "", .None)?
+    let code = (got.get("code") ?? std.json.Value.Null).as_str() ?? fail failed("cli.begin: no code")
+    let url = (got.get("url") ?? std.json.Value.Null).as_str() ?? ""
+    say("stranger: type $code at $url to add this key")
+    out("{\"code\":${stranger.flow.quote(code)},\"url\":${stranger.flow.quote(url)}}")?
+}
+
+priv fn watch_steps(mut l: stranger.live.Live, c: stranger.api.Client, name: str, add: stranger.flow.Op, query: str, asked: Option<str>, words: str, id: str, readable: Vec<str>) -> stranger.flow.Watched
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failed } {
+    let before = stranger.flow.live_query(mut l, "before", query, asked.clone())?
+    if stranger.flow.holds(before, words) { fail failed("$query already holds \"$words\" before the call") }
+    for ch in readable {
+        let n = stranger.flow.subscribe(mut l, ch)?
+        say("watch: live on $ch after $n records")
+    }
+    let input = stranger.flow.input_for(add, words)
+    let called = stranger.flow.call(c, name, add.name, id, input)?
+    if called.replayed { fail failed("call: a new id answered replayed") }
+    say("call: ${add.name} answered ${called.result}")
+    let watched = stranger.flow.wait_changed(mut l, add.name)?
+    let after = stranger.flow.live_query(mut l, "after", query, asked.clone())?
+    if !stranger.flow.holds(after, words) { fail failed("watch: $query does not hold \"$words\" after the change") }
+    say("watch: changed ${watched.changed}, ${watched.records} new records, $query now holds it")
+    watched
+}
+
+priv fn run(c: stranger.api.Client, args: Vec<str>) -> str
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } fails { Failed } {
+    let words = need_flag(args, "--text")?
+    let op_name = flag(args, "--op") ?? "add"
+    let query = flag(args, "--query") ?? "list"
+    // Discover
+    let rows = stranger.flow.discover(c)?
+    say("discover: ${rows.len()} fragments")
+    // Publish
+    // a name of its own (the e2e's), or one the platform makes from a label
+    let name = match flag(args, "--name") {
+        .Some(wanted) => stranger.flow.create(c, wanted, "todo")?,
+        .None => stranger.flow.make(c, need_flag(args, "--label")?, "todo", Option<str>.None)?,
+    }
+    let rows = stranger.flow.discover(c)?
+    if (rows.find_index { r => r.name == name }) is .None { fail failed("discover: $name is not listed after its create") }
+    say("discover: $name listed among ${rows.len()}")
+    // Describe
+    let d = stranger.flow.describe(c, name)?
+    let add = stranger.flow.op_named(d, op_name) ?? fail failed("describe: $name declares no $op_name")
+    if add.kind != "mutation" { fail failed("describe: $op_name is a ${add.kind}, not a mutation") }
+    let q = stranger.flow.op_named(d, query) ?? fail failed("describe: $name declares no $query")
+    if q.kind != "query" { fail failed("describe: $query is a ${q.kind}, not a query") }
+    let asked = stranger.flow.query_input(d, query)
+    let readable = stranger.flow.readable(c, d)
+    say("describe: role ${d.role}, ${d.ops.len()} operations, channels ${std.text.join(readable, ", ")}")
+    // Watch, around a Call
+    let id = (std.Uuid.v4() ?? fail failed("no randomness for an id")).text()
+    let live = stranger.live.open(c, name)?
+    let principal = (live.hello.get("principal") ?? std.json.Value.Null).as_str() ?? ""
+    say("watch: hello as ${stranger.flow.signed_as(principal, c.keys.npub())}, role ${(live.hello.get("role") ?? std.json.Value.Null).as_str() ?? ""}")
+    let got = try watch_steps(mut live, c, name, add, query, asked.clone(), words, id, readable)
+    live.close()
+    let watched = match move got {
+        .Ok(w) => w,
+        .Err(e) => fail e,
+    }
+    // Read
+    let listed = stranger.flow.read(c, name, query, asked)?
+    if !stranger.flow.holds(listed, words) { fail failed("read: $query does not hold \"$words\"") }
+    let records: u64 = loop (i: u64 = 0, n: u64 = 0) {
+        if i == readable.len() { break n }
+        continue(i + 1u64, n + stranger.flow.records(c, name, readable[i])?.len())
+    }
+    say("read: $query holds it; $records records in its channels")
+    // The same call again is the same call.
+    let again = stranger.flow.call(c, name, add.name, id, stranger.flow.input_for(add, words))?
+    if !again.replayed { fail failed("call: the same id ran twice") }
+    say("call: the same id again answered replayed")
+    let summary = "{\"fragment\":"
+    summary.push(stranger.flow.quote(name))
+    summary.push(",\"role\":")
+    summary.push(stranger.flow.quote(d.role))
+    summary.push(",\"operations\":${d.ops.len()},\"channels\":${readable.len()}")
+    summary.push(",\"called\":")
+    summary.push(stranger.flow.quote(add.name))
+    summary.push(",\"changed\":")
+    summary.push(stranger.flow.quote(watched.changed))
+    summary.push(",\"watchedRecords\":${watched.records},\"readRecords\":$records,\"replayed\":true}")
+    summary
+}
+
+priv fn main_with(args: Vec<str>) -> u8
+    needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } fails { Failed } {
+    let verb = args.get(0u64) ?? ""
+    if verb == "keygen" {
+        keygen(args.get(1u64) ?? fail failed("keygen needs a file"))?
+        return 0u8
+    }
+    if verb == "gaps" { return gaps(args)? }
+    if verb == "begin" {
+        begin(client(args)?)?
+        return 0u8
+    }
+    if verb == "create" {
+        let c = client(args)?
+        let made = stranger.flow.make(c, need_flag(args, "--label")?, need_flag(args, "--template")?, flag(args, "--title"))?
+        out(made)?
+        return 0u8
+    }
+    if verb == "run" {
+        let summary = run(client(args)?, args)?
+        out(summary)?
+        return 0u8
+    }
+    say("usage: stranger keygen KEY | gaps --wire W | begin --host H --key KEY --wire W | create --host H --key KEY --wire W --label L --template T [--title T] | run --host H --key KEY --wire W (--name N | --label L) --text T")
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let args = std.os.args()
+        try { main_with(args)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("stranger: $e")
+                1u8
+            },
+        }
+    }
+}

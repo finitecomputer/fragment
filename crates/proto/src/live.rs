@@ -126,7 +126,12 @@ pub enum LiveOut {
     /// `platform` names a private home; add-only, and absent where senders
     /// use `platform`).
     Hello {
+        /// This socket's own id, random, as `presence` names it.
         id: String,
+        /// Whom the socket is to the fragment: the identity holding the key
+        /// it was signed with, named by the npub of the key that identity
+        /// was made with (so not the signer's own npub when the key was
+        /// added later: `cli.begin`), or `anon:` and a hash for a visitor.
         principal: String,
         role: Role,
         platform: String,

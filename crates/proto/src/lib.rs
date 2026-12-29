@@ -1157,29 +1157,35 @@ impl Visibility {
 /// `POST /api/fragments`. The fragment's own key is made by the node's
 /// `KEYS` and stays sealed there; no client sends one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct CreateFragment {
-    /// The name to make, in full (`todo-k3x9`), for a client that must
+    /// The name to make, in full (`todo--k3x9`), for a client that must
     /// know it beforehand (an ask's chat, a test); a name taken is 409.
     /// Empty: the platform makes one from `label`.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = "")))]
     pub name: String,
     /// The label of a fragment the platform names (`todo` makes
-    /// `todo-k3x9`, its suffix random: decision 47). A create names a
+    /// `todo--k3x9`, its suffix random: decision 47). A create names a
     /// label or a name, never both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub visibility: Option<Visibility>,
     /// Starts the fragment from one of the platform's templates (`todo`,
     /// `blank`, …): its files are the first commit, and live. A blessed
     /// template (`chat`, `agent`: decision 40) is named, not copied: the
     /// first commit is a `fragment.json` that names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub template: Option<String>,
     /// With `template`, the fragment's title, over the template's (at most
     /// `limits::TITLE_MAX_CHARS`): its face's from its making.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub title: Option<String>,
     /// One of its maker's own agents (its identity), an editor from the
     /// first moment: in every list row of the fragment, and its computer
@@ -1187,11 +1193,13 @@ pub struct CreateFragment {
     /// /api/f/{name}/members/{agent}` does after. Anyone else's is refused,
     /// as it is with a connector's template, and nothing is made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub agent: Option<String>,
 }
 
 /// The answer to a create.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Created {
     pub name: String,
@@ -1382,9 +1390,12 @@ pub struct ListedFragment {
     pub name: String,
     pub role: Role,
     /// What it is, as its live `fragment.json` last said (an app until it
-    /// has), and its title, its face's (`PUT /api/f/{name}/face`).
+    /// has).
     #[serde(default)]
     pub kind: FragmentKind,
+    /// Its title, its face's (`PUT /api/f/{name}/face`): the one it was
+    /// made with (`CreateFragment::title`), else its template's, so two
+    /// made from one template may share it; `name` tells them apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub title: Option<String>,
@@ -1981,6 +1992,7 @@ pub struct AddKey {
 /// holds yet): the code its person types at `url`, a page signed in to the
 /// platform, by `expires_at` (ms), once.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct CliCode {
     /// As shown: `WDJB-MJHT`.
@@ -2493,6 +2505,7 @@ pub struct ChannelDecl {
 /// record's kind here is its body's `kind` (a string), as a template
 /// writes it (a post's record kind is always `message`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ListedDecl {
     /// 1 to `limits::LISTED_KINDS_MAX`, each `valid_listed_kind`, no repeats.
@@ -2500,6 +2513,7 @@ pub struct ListedDecl {
     /// At most `limits::LISTED_FIELDS_MAX`, each `valid_listed_field`, no
     /// repeats; a body's field that is no string is left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub fields: Vec<String>,
 }
 
@@ -2703,6 +2717,59 @@ pub struct Posted {
 
 /// The kind of every posted record (a mutation's publish names its own).
 pub const POST_KIND: &str = "message";
+
+/// `GET /api/f/<name>/channels` (a viewer): the fragment's channels, the
+/// built-ins (`events`, `ops`, `inbox`) first, then the app's. `join`: with
+/// `?joined=<channel>`, where a person's own membership starts reading that
+/// channel (docs/api.md, Channels), when the platform knows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ChannelList {
+    pub channels: Vec<ChannelListed>,
+    /// None without `?joined=`, or when the platform knows no start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub join: Option<ChannelJoin>,
+}
+
+/// A channel as its fragment lists it: its declaration's rules
+/// (`ChannelDecl`, each null where it declares none) and its newest seq.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelListed {
+    pub name: String,
+    /// The weakest role that may read its records: the caller reads them
+    /// when their role is at least this one (`Role` is ordered).
+    pub read: Role,
+    /// The weakest role that may post to it; null: it takes no posts.
+    pub post: Option<Role>,
+    /// Only a signed-in poster's post is appended.
+    pub signed_in: bool,
+    /// Only this kind of member posts; null: whoever holds `post`.
+    pub from: Option<IdentityKind>,
+    /// What its members' lists show of it; null: nothing.
+    pub listed: Option<ListedDecl>,
+    /// Its newest record's seq; 0 while it has none.
+    pub seq: i64,
+}
+
+/// Where a person's own direct membership starts reading a channel: the
+/// first subscription reads after `after`, the last seq at their join.
+/// Progress saved for the same fragment's life (`fragment`, its npub),
+/// person, channel and `version` resumes; `version` grows when they join
+/// again and stays on a role change. It grants nothing: reads still check.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ChannelJoin {
+    pub fragment: String,
+    /// The person's npub.
+    pub principal: String,
+    pub role: Role,
+    pub version: i64,
+    pub channel: String,
+    pub after: i64,
+}
 
 /// `GET /api/f/<name>/channels/<channel>?after=` (the channel's reader):
 /// A page in ascending seq order. `next` is its last seq for a forward
@@ -3247,17 +3314,27 @@ pub struct Replay {
     pub run: i64,
 }
 
-/// `POST /api/f/<name>/ops/<op>`
+/// `POST /api/f/<name>/ops/<op>` (and `reads/<op>`, a query alone): one
+/// call of an operation the fragment's status declares.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct OpCall {
+    /// The caller's for this call, `^[A-Za-z0-9._:-]{1,128}$` and not
+    /// starting `job:`. A mutation or a job called again with the same id
+    /// runs nothing more and answers `replayed`: a mutation its first
+    /// result, a job its run as it stands. A query runs each time.
     pub id: String,
+    /// What the operation's `input` schema asks; none when it declares none.
     #[serde(default)]
     pub input: Value,
 }
 
+/// An operation's answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OpResult {
+    /// What it answered: the app's own JSON; a job's is `{run, status}`.
     pub result: Value,
     /// True when this operation id already ran and the stored result is returned.
     pub replayed: bool,

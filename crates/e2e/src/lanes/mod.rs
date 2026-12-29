@@ -57,6 +57,7 @@ mod idor;
 mod isolation;
 pub(crate) mod jobs;
 mod keys;
+mod stranger;
 mod levers;
 mod ledger;
 mod limits;
@@ -116,6 +117,7 @@ const LANES: &[Lane] = &[
     chat_seed::chat_seed,
     control::lockdown,
     keys::keys,
+    stranger::stranger,
     members::members,
     idor::idor,
     public_inbox::public_inbox,
@@ -283,7 +285,7 @@ pub const SHARDS: [&[&str]; 5] = [
     ],
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
-        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
+        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "stranger", "offload", "idor", "add-to-phone",
         "public-inbox", "platform-agents", "box-prices", "members-only", "mcp-connect",
     ],
 ];

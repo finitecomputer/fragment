@@ -61,8 +61,8 @@ use fragment_core::effects::{self, Effect};
 use fragment_core::mandate::{self, Mandate};
 use fragment_core::{door, npub};
 use fragment_proto::{
-    limits, unkept_raw, valid_channel_name, valid_op_id, Author, ChannelDecl, ChannelNewest, ChannelPage, ChannelRecord, ErrorCode, IdentityKind, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutDraft,
-    Role, BUILTIN_CHANNELS, POST_KIND,
+    limits, unkept_raw, valid_channel_name, valid_op_id, Author, ChannelDecl, ChannelJoin, ChannelList, ChannelListed, ChannelNewest, ChannelPage, ChannelRecord, ErrorCode, IdentityKind, PostRecord,
+    Posted, PostsHeld, PostsHeldAsk, PutDraft, Role, BUILTIN_CHANNELS, POST_KIND,
 };
 use futures_util::lock::{Mutex, OwnedMutexGuard};
 use serde::Deserialize;
@@ -1053,11 +1053,11 @@ impl FragmentCell {
     /// `GET /api/f/<name>/channels`
     pub(crate) fn channels(&self, caller: &Caller, joined: Option<&str>) -> CellResult<Response> {
         let role = self.require(caller, false, Role::Viewer)?;
-        let mut out: Vec<Value> = vec![];
+        let mut channels: Vec<ChannelListed> = vec![];
         let mut add = |name: &str, decl: &ChannelDecl| -> CellResult<()> {
             let last = self.rows("SELECT MAX(seq) AS n FROM records WHERE channel = ?", vec![name.into()])?;
             let seq = last.first().and_then(|r| r["n"].as_i64()).unwrap_or(0);
-            out.push(json!({ "name": name, "read": decl.read, "post": decl.post, "signedIn": decl.signed_in, "from": decl.from, "listed": decl.listed, "seq": seq }));
+            channels.push(ChannelListed { name: name.to_string(), read: decl.read, post: decl.post, signed_in: decl.signed_in, from: decl.from, listed: decl.listed.clone(), seq });
             Ok(())
         };
         let builtin = ChannelDecl { read: Role::Viewer, post: None, signed_in: false, from: None, listed: None, newest: vec![] };
@@ -1068,23 +1068,20 @@ impl FragmentCell {
         for (name, decl) in &declared {
             add(name, decl)?;
         }
-        let mut body = json!({ "channels": out });
+        let mut list = ChannelList { channels, join: None };
         if let Some(channel) = joined.filter(|c| declared.get(*c).is_some_and(|d| d.read <= Role::Viewer)) {
-            if let Some(join) = self.channel_join(caller, channel, role)? {
-                body["join"] = join;
-            }
+            list.join = self.channel_join(caller, channel, role)?;
         }
-        json_response(&body)
+        json_response(&list)
     }
 
     /// Only a person's own direct membership. An absent channel has no
     /// known boundary, except for the creator who joined an empty fragment
     /// before its app was installed. The caller checks today's declaration.
-    fn channel_join(&self, caller: &Caller, channel: &str, role: Role) -> CellResult<Option<Value>> {
+    fn channel_join(&self, caller: &Caller, channel: &str, role: Role) -> CellResult<Option<ChannelJoin>> {
         let Some(person) = caller.signed.as_ref().filter(|p| p.kind == IdentityKind::Person && p.acting_for.is_none()) else { return Ok(None) };
         let Some((version, Some(after))) = self.join_boundary(&person.id, channel)? else { return Ok(None) };
-        Ok(Some(json!({ "fragment": self.must(MetaKey::Npub)?, "principal": npub::display(&person.id),
-            "role": role, "version": version, "channel": channel, "after": after })))
+        Ok(Some(ChannelJoin { fragment: self.must(MetaKey::Npub)?, principal: npub::display(&person.id), role, version, channel: channel.to_string(), after }))
     }
 
     /// Both the channel reader and background search use the same membership snapshot.

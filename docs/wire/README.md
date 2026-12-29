@@ -8,6 +8,18 @@ says what each route means, who may call it and its limits;
 
 ## Routes
 
+### cli
+
+A new key's sign-in: the code its person types on a page signed in to the platform, which adds the key to them.
+
+#### `cli.begin`
+
+`POST /cli/begin`: A new key asks for the code its person types at `url`, on a page signed in to the platform, which adds the key to them; signed by that key, which no one holds yet.
+
+- Credentials: NIP-98
+- Answer: [`CliCode`](#clicode)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 409 `conflict`; 413 `too_large`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`
+
 ### fragments
 
 A signer's list of the fragments they hold a role on, and their own view of each.
@@ -20,6 +32,15 @@ A signer's list of the fragments they hold a role on, and their own view of each
 - Body: [`SetArchived`](#setarchived)
 - Answer: [`Archived`](#archived)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.create`
+
+`POST /api/fragments`: Make a fragment, owned by the signer (an agent's by its owner): named, or named by the platform from a label, and started from a template if one is named.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`CreateFragment`](#createfragment)
+- Answer: [`Created`](#created)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 409 `already_exists`; 413 `too_large`; 500 `schema_refused`; 502 `upstream_failed`; 503 `deploying`, `registry_unavailable`
 
 #### `fragments.dock`
 
@@ -279,6 +300,28 @@ A fragment's scheduled records, with optional pre-fire guards and manual trigger
 - Answer: [`ScheduleRemoved`](#scheduleremoved)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
 
+### ops
+
+A fragment's operations, as its status declares them: called once per id, a query read alone.
+
+#### `ops.call`
+
+`POST /api/f/{name}/ops/{op}`: Call one of a fragment's operations (a query, a mutation or a job) as the signer; a mutation or a job runs once per id.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`OpCall`](#opcall)
+- Answer: [`OpResult`](#opresult)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `no_code`, `not_found`, `unknown_operation`; 409 `conflicting_body`; 413 `too_large`; 422 `app_failed`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`, `node_full`; 507 `storage_full`
+
+#### `ops.read`
+
+`POST /api/f/{name}/reads/{op}`: Run one of a fragment's queries as the signer; any other kind is refused (403) and nothing runs.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`OpCall`](#opcall)
+- Answer: [`OpResult`](#opresult)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `no_code`, `not_found`, `unknown_operation`; 413 `too_large`; 422 `app_failed`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`, `node_full`
+
 ### channels
 
 A fragment's channels: its records, read, posted and drafted.
@@ -300,6 +343,15 @@ A fragment's channels: its records, read, posted and drafted.
 - Body: [`PostsHeldAsk`](#postsheldask)
 - Answer: [`PostsHeld`](#postsheld)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 413 `too_large`; 500 `schema_refused`; 503 `deploying`
+
+#### `channels.list`
+
+`GET /api/f/{name}/channels`: A fragment's channels: who may read and post each, and its newest seq.
+
+- Credentials: NIP-98, the shell's session
+- Query `joined` (`string`, optional): A channel of the app's that viewers read: the answer's `join` says where the signer's own membership starts reading it, when they are a person and a direct member and the platform knows where.
+- Answer: [`ChannelList`](#channellist)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
 
 #### `channels.newest`
 
@@ -749,6 +801,42 @@ out. `DELETE /api/f/<name>/grants/<target>/<op>` (owner, in person).
 | `op` | `string` | required |  |
 | `target` | `string` | required |  |
 
+### `ChannelJoin`
+
+out. Where a person's own direct membership starts reading a channel: the first subscription reads after `after`, the last seq at their join. Progress saved for the same fragment's life (`fragment`, its npub), person, channel and `version` resumes; `version` grows when they join again and stays on a role change. It grants nothing: reads still check.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `after` | `integer` | required |  |
+| `channel` | `string` | required |  |
+| `fragment` | `string` | required |  |
+| `principal` | `string` | required | The person's npub. |
+| `role` | [`Role`](#role) | required |  |
+| `version` | `integer` | required |  |
+
+### `ChannelList`
+
+out. `GET /api/f/<name>/channels` (a viewer): the fragment's channels, the built-ins (`events`, `ops`, `inbox`) first, then the app's. `join`: with `?joined=<channel>`, where a person's own membership starts reading that channel (docs/api.md, Channels), when the platform knows it.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `channels` | `array` of [`ChannelListed`](#channellisted) | required |  |
+| `join` | [`ChannelJoin`](#channeljoin) or `null` | optional | None without `?joined=`, or when the platform knows no start. |
+
+### `ChannelListed`
+
+out. A channel as its fragment lists it: its declaration's rules (`ChannelDecl`, each null where it declares none) and its newest seq.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `from` | [`IdentityKind`](#identitykind) or `null` | required | Only this kind of member posts; null: whoever holds `post`. |
+| `listed` | [`ListedDecl`](#listeddecl) or `null` | required | What its members' lists show of it; null: nothing. |
+| `name` | `string` | required |  |
+| `post` | [`Role`](#role) or `null` | required | The weakest role that may post to it; null: it takes no posts. |
+| `read` | [`Role`](#role) | required | The weakest role that may read its records: the caller reads them when their role is at least this one (`Role` is ordered). |
+| `seq` | `integer` | required | Its newest record's seq; 0 while it has none. |
+| `signedIn` | `boolean` | required | Only a signed-in poster's post is appended. |
+
 ### `ChannelNewest`
 
 out. `GET /api/f/<name>/channels/<channel>/newest` (the channel's reader): each poster's newest record of each kind the channel keeps the newest of (`ChannelDecl::newest`), the newest first, at most `limits::NEWEST_KEPT_MAX`. A record the channel no longer keeps (past its retention) is none; a channel that keeps no kind answers none.
@@ -785,6 +873,16 @@ out. One record in a channel. Records are appended by the platform (`events`, `o
 | `principal` | `string` | required | npub, `anon:…`, or `platform` |
 | `schedule` | `integer` or `null` | optional | The schedule id that fired this record (`record_schedules.id`; FIN-1081), stamped only on platform-appended schedule fires. Absent on all other records. |
 | `seq` | `integer` | required |  |
+
+### `CliCode`
+
+out. `POST <platform>/cli/begin`'s answer (signed by a new key, which no one holds yet): the code its person types at `url`, a page signed in to the platform, by `expires_at` (ms), once.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `code` | `string` | required | As shown: `WDJB-MJHT`. |
+| `expiresAt` | `integer` | required |  |
+| `url` | `string` | required |  |
 
 ### `CodeStatus`
 
@@ -836,6 +934,34 @@ out.
 | `events` | `integer` | required | Records of its `events` channel. |
 | `files` | `integer` | required | Files at main. |
 | `members` | `integer` | required | Its members. |
+
+### `CreateFragment`
+
+in, closed. `POST /api/fragments`. The fragment's own key is made by the node's `KEYS` and stays sealed there; no client sends one.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `agent` | `string` or `null` | optional | One of its maker's own agents (its identity), an editor from the first moment: in every list row of the fragment, and its computer told it joined once its template is installed, as `PUT /api/f/{name}/members/{agent}` does after. Anyone else's is refused, as it is with a connector's template, and nothing is made. |
+| `label` | `string` or `null` | optional | The label of a fragment the platform names (`todo` makes `todo--k3x9`, its suffix random: decision 47). A create names a label or a name, never both. |
+| `name` | `string` | optional | The name to make, in full (`todo--k3x9`), for a client that must know it beforehand (an ask's chat, a test); a name taken is 409. Empty: the platform makes one from `label`. |
+| `template` | `string` or `null` | optional | Starts the fragment from one of the platform's templates (`todo`, `blank`, …): its files are the first commit, and live. A blessed template (`chat`, `agent`: decision 40) is named, not copied: the first commit is a `fragment.json` that names it. |
+| `title` | `string` or `null` | optional | With `template`, the fragment's title, over the template's (at most `limits::TITLE_MAX_CHARS`): its face's from its making. |
+| `visibility` | [`Visibility`](#visibility) or `null` | optional |  |
+
+### `Created`
+
+out. The answer to a create.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `canonical` | `string` | required |  |
+| `inboxToken` | `string` | required |  |
+| `name` | `string` | required |  |
+| `npub` | `string` | required |  |
+| `owner` | `string` | required |  |
+| `repo` | `string` | required | Its code.storage repo: `""` while not made yet (a chat's, made after the create answers: docs/api.md, Names). |
+| `viewToken` | `string` | required |  |
+| `visibility` | [`Visibility`](#visibility) | required |  |
 
 ### `DismissNotice`
 
@@ -1020,6 +1146,15 @@ out, open. A frame of `GET /api/fragments/watch`, the socket that follows a sign
 
 `type: "invited"`. The invites waiting on their emails changed. Sent no more since FIN-458 (an invite is a notice: `changed`); kept for the readers that know it.
 
+### `ListedDecl`
+
+out, closed. A channel's `listed`: the kinds of record whose newest, each member's about each `ref` (a record with none is about its channel), its members' lists show, and the fields of its body they carry. A record's kind here is its body's `kind` (a string), as a template writes it (a post's record kind is always `message`).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `fields` | `array` of `string` | optional | At most `limits::LISTED_FIELDS_MAX`, each `valid_listed_field`, no repeats; a body's field that is no string is left out. |
+| `kinds` | `array` of `string` | required | 1 to `limits::LISTED_KINDS_MAX`, each `valid_listed_kind`, no repeats. |
+
 ### `ListedFragment`
 
 out. A fragment the signer holds a role on: a row of `GET /api/fragments` (and of a search's fragments), with the role they hold.
@@ -1031,7 +1166,7 @@ out. A fragment the signer holds a role on: a row of `GET /api/fragments` (and o
 | `archived` | `boolean` | optional | The signer archived it: their own view, not the fragment's (the shell's sidebar leaves it out; search still finds it). |
 | `chatRelease` | `boolean` | optional | It runs the release's chat template, its page the platform's code, as its face says (its blessed release): `microphone` is then the signer's one yes for every such chat. Left out while false. |
 | `dock` | `boolean` | optional | On the signer's dock: their own choice, not the fragment's (`PUT /api/fragments/{name}/dock`), true until they take it off (the shell's dock shows apps and brains, less these and the archived). Left out while true, so a row from before the choice, or from an older platform, reads as on it. |
-| `kind` | [`FragmentKind`](#fragmentkind) | required | What it is, as its live `fragment.json` last said (an app until it has), and its title, its face's (`PUT /api/f/{name}/face`). |
+| `kind` | [`FragmentKind`](#fragmentkind) | required | What it is, as its live `fragment.json` last said (an app until it has). |
 | `listed` | `array` of [`ListedRecord`](#listedrecord) | optional | What its members are doing, as its channels that declare `listed` last said (each member's newest such record about each `ref`, the newest first, at most `limits::LISTED_POSTERS_MAX`, those asking this row's member taken first): only those of channels this row's role may read; none when there are none. |
 | `microphone` | `boolean` | optional | The signer lets its page use their microphone: their own yes, asked in the shell once (docs/api.md, "One ask"; `PUT /api/fragments/{name}/microphone`), one for every chat on the release's chat template. Left out while false. |
 | `name` | `string` | required |  |
@@ -1043,7 +1178,7 @@ out. A fragment the signer holds a role on: a row of `GET /api/fragments` (and o
 | `previewAt` | `integer` or `null` | optional | With `preview`: when its message was said (ms), so a list can put its chats newest first. |
 | `role` | [`Role`](#role) | required |  |
 | `sharing` | [`Sharing`](#sharing) or `null` | optional | Its owner's row only: who else is in it, as the fragment last said (`None` until it has). |
-| `title` | `string` or `null` | optional |  |
+| `title` | `string` or `null` | optional | Its title, its face's (`PUT /api/f/{name}/face`): the one it was made with (`CreateFragment::title`), else its template's, so two made from one template may share it; `name` tells them apart. |
 | `unread` | `integer` | optional | A chat's messages the signer's search holds that came after the last they saw (`PUT /api/fragments/{name}/seen`), at most `limits::LISTED_UNREAD_MAX`; left out at 0. |
 
 ### `ListedRecord`
@@ -1107,12 +1242,12 @@ out, open. A frame the fragment sends. Open (`x-fragment-open`, docs/wire): a re
 
 | field | type | | |
 | --- | --- | --- | --- |
-| `id` | `string` | required |  |
+| `id` | `string` | required | This socket's own id, random, as `presence` names it. |
 | `inbox` | `string` or `null` | optional |  |
 | `limits` | [`UploadLimits`](#uploadlimits) or `null` | optional |  |
 | `platform` | `string` | required |  |
 | `presence` | `array` of [`Present`](#present) | required |  |
-| `principal` | `string` | required |  |
+| `principal` | `string` | required | Whom the socket is to the fragment: the identity holding the key it was signed with, named by the npub of the key that identity was made with (so not the signer's own npub when the key was added later: `cli.begin`), or `anon:` and a hash for a visitor. |
 | `role` | [`Role`](#role) | required |  |
 
 `type: "record"`. A record of a channel: one of a page, or a new one while live.
@@ -1450,6 +1585,15 @@ in.
 | `name` | `string` | required |  |
 | `public` | `boolean` | required |  |
 
+### `OpCall`
+
+in, closed. `POST /api/f/<name>/ops/<op>` (and `reads/<op>`, a query alone): one call of an operation the fragment's status declares.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `id` | `string` | required | The caller's for this call, `^[A-Za-z0-9._:-]{1,128}$` and not starting `job:`. A mutation or a job called again with the same id runs nothing more and answers `replayed`: a mutation its first result, a job its run as it stands. A query runs each time. |
+| `input` | `any` | optional | What the operation's `input` schema asks; none when it declares none. |
+
 ### `OpDecl`
 
 out. An operation as `fragment.json` declares it.
@@ -1467,6 +1611,15 @@ out. An operation as `fragment.json` declares it.
 out. 
 
 Values: `query`, `mutation`, `job`.
+
+### `OpResult`
+
+out. An operation's answer.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `replayed` | `boolean` | required | True when this operation id already ran and the stored result is returned. |
+| `result` | `any` | required | What it answered: the app's own JSON; a job's is `{run, status}`. |
 
 ### `OrgApps`
 
@@ -2108,7 +2261,7 @@ out.
 
 ### `Visibility`
 
-out. Who can see a fragment: everyone, holders of its share link, or members.
+both. Who can see a fragment: everyone, holders of its share link, or members.
 
 Values: `public`, `link`, `members`.
 
