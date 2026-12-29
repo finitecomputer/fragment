@@ -1264,7 +1264,10 @@ impl FragmentCell {
             },
             ignored: vec![],
         };
-        json_response(&LiveManifest { sha: code.sha, error: code.error, manifest: manifest::written(&m) })
+        // written through `to_value`, as `parse`'s as-written check writes
+        // them: these types' Serialize is in the cell once (about 11 KB)
+        let answer = serde_json::to_value(LiveManifest { sha: code.sha, error: code.error, manifest: manifest::written(&m) }).map_err(|e| CellError::host(e.to_string()))?;
+        json_response(&answer)
     }
 
     pub(crate) async fn files(&self, caller: &Caller) -> CellResult<Response> {

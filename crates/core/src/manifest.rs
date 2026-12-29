@@ -163,7 +163,9 @@ impl InboxDecl {
     /// What `stored` wrote, read back.
     pub fn from_stored(text: &str) -> Result<InboxDecl, String> {
         if text.starts_with('{') {
-            let d: DeclaredInbox = serde_json::from_str(text).map_err(|e| format!("its stored inbox is not an inbox: {e}"))?;
+            // read as `parse` reads one, through its one decoder of these types
+            let v: Value = serde_json::from_str(text).map_err(|e| format!("its stored inbox is not an inbox: {e}"))?;
+            let d: DeclaredInbox = serde_path_to_error::deserialize(&v).map_err(|e| format!("its stored inbox is not an inbox: {e}"))?;
             return inbox(d);
         }
         let (header, secret) = text.split_once(' ').ok_or_else(|| format!("its stored inbox {text:?} is not `<header> <SECRET>`"))?;
