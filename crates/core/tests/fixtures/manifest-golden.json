@@ -199,6 +199,9 @@
     "template": null,
     "triggers": []
   },
+  "case channel named by serde_json's reserved key": {
+    "refused": "channel name \"$serde_json::private::RawValue\" must match ^[a-z][a-z0-9_-]{0,63}$ and not be events or ops"
+  },
   "case channel newest": {
     "channels": {
       "c": {
@@ -1340,6 +1343,22 @@
     "template": null,
     "triggers": []
   },
+  "case meta title raw JSON 126 deep": {
+    "channels": {},
+    "files": null,
+    "ignored": [],
+    "immutable": [],
+    "inbox": null,
+    "kind": null,
+    "meta": {
+      "description": null,
+      "image": null,
+      "title": null
+    },
+    "operations": {},
+    "template": null,
+    "triggers": []
+  },
   "case mutation role defaults to editor": {
     "channels": {},
     "files": null,
@@ -1415,6 +1434,9 @@
   },
   "case op unknown key": {
     "refused": "operations.a has an unknown key \"cache\" (kind, role, input, output, ephemeral, description)"
+  },
+  "case operation named by serde_json's reserved key": {
+    "refused": "operation name \"$serde_json::private::RawValue\" must match ^[a-z][a-z0-9_]{0,63}$"
   },
   "case operations array": {
     "refused": "operations must be an object"
