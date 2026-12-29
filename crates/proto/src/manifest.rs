@@ -297,7 +297,10 @@ pub struct DeclaredFiles {
 /// but for `immutable`: those paths described that commit's tree, and live's
 /// is the refused one's now; a first deploy refused answers an empty
 /// manifest beside its `error`. A live commit with no `app.mjs` runs no
-/// operations or triggers, so it names none. 404 before the first deploy.
+/// operations or triggers, so it names none, while its `files.status` and
+/// `inbox.answer` still name the queries they would ask. 404 before the
+/// first deploy. It describes what runs, so it is no file to deploy: each
+/// default said, it may be longer than `limits::MANIFEST_MAX_BYTES`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LiveManifest {

@@ -85,6 +85,9 @@
   "case channel from without post": {
     "refused": "channels.c.from is about who may post: give it a post role"
   },
+  "case channel from written as a variant object": {
+    "refused": "channels.c.from must be a string"
+  },
   "case channel listed": {
     "channels": {
       "c": {
@@ -253,6 +256,9 @@
   "case channel post number": {
     "refused": "channels.c.post must be public, viewer, editor, or owner"
   },
+  "case channel post written as a variant object": {
+    "refused": "channels.c.post must be public, viewer, editor, or owner"
+  },
   "case channel read null": {
     "refused": "channels.c.read must be public, viewer, editor, or owner"
   },
@@ -274,6 +280,9 @@
     "triggers": []
   },
   "case channel read unknown": {
+    "refused": "channels.c.read must be public, viewer, editor, or owner"
+  },
+  "case channel read written as a variant object": {
     "refused": "channels.c.read must be public, viewer, editor, or owner"
   },
   "case channel signedIn false": {
@@ -1103,6 +1112,9 @@
   "case kind unknown": {
     "refused": "kind is app, chat, agent, brain or skills, not \"site\""
   },
+  "case kind written as a variant object": {
+    "refused": "operations.a.kind must be \"query\", \"mutation\", or \"job\""
+  },
   "case meta array": {
     "refused": "meta must be an object"
   },
@@ -1576,6 +1588,9 @@
     "template": null,
     "triggers": []
   },
+  "case role written as a variant object": {
+    "refused": "operations.a.role must be public, viewer, editor, or owner"
+  },
   "case string": {
     "refused": "fragment.json must be an object"
   },
@@ -1953,6 +1968,9 @@
   },
   "case trigger from unknown": {
     "refused": "triggers[0].from is person or agent, not \"bot\""
+  },
+  "case trigger from written as a variant object": {
+    "refused": "triggers[0].from must be a string"
   },
   "case trigger installed": {
     "channels": {

@@ -1455,7 +1455,7 @@ Exactly one of these holds:
 
 ### `LiveManifest`
 
-out. `GET /api/f/{name}/manifest/live`: what live runs now, kept by its install, every default filled in (a blessed template's the release's, with its own face). After a refused deploy it is the last good code's, but for `immutable`: those paths described that commit's tree, and live's is the refused one's now; a first deploy refused answers an empty manifest beside its `error`. A live commit with no `app.mjs` runs no operations or triggers, so it names none. 404 before the first deploy.
+out. `GET /api/f/{name}/manifest/live`: what live runs now, kept by its install, every default filled in (a blessed template's the release's, with its own face). After a refused deploy it is the last good code's, but for `immutable`: those paths described that commit's tree, and live's is the refused one's now; a first deploy refused answers an empty manifest beside its `error`. A live commit with no `app.mjs` runs no operations or triggers, so it names none, while its `files.status` and `inbox.answer` still name the queries they would ask. 404 before the first deploy. It describes what runs, so it is no file to deploy: each default said, it may be longer than `limits::MANIFEST_MAX_BYTES`.
 
 | field | type | | |
 | --- | --- | --- | --- |

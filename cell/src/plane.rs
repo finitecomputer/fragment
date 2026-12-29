@@ -1229,8 +1229,9 @@ impl FragmentCell {
     /// `GET manifest/live`: the manifest live runs now, assembled from what
     /// install keeps (`install`), never a copy of the file. A refused
     /// deploy keeps the last good install, but not its `immutable`
-    /// (`code_refused`); live without `app.mjs` keeps only its channels;
-    /// and only installed code has a `sha`. A blessed fragment answers its
+    /// (`code_refused`); live without `app.mjs` keeps no operations or
+    /// triggers, while its `files.status` and `inbox.answer` still name the
+    /// queries they ask; and only installed code has a `sha`. A blessed fragment answers its
     /// release's declarations, under its template's name. Nothing deployed
     /// and nothing pending: 404.
     pub(crate) fn manifest_live(&self, caller: &Caller) -> CellResult<Response> {
@@ -1246,8 +1247,10 @@ impl FragmentCell {
             Some(text) => crate::json_text::<site::Declared>(&text).map_err(|e| decoded("immutable", e))?,
             None => site::Declared { commit: String::new(), paths: vec![] },
         };
+        // status's own reading of the code row, its operations and why the latest was refused
+        let code = self.code_status()?;
         let m = manifest::Manifest {
-            operations: self.operations()?,
+            operations: code.operations,
             channels: self.declared_channels()?,
             meta: meta.map(|t| crate::json_text(&t).map_err(|e| decoded("meta", e))).transpose()?,
             triggers: self.triggers()?,
@@ -1261,7 +1264,6 @@ impl FragmentCell {
             },
             ignored: vec![],
         };
-        let code = self.code_status()?;
         json_response(&LiveManifest { sha: code.sha, error: code.error, manifest: manifest::written(&m) })
     }
 

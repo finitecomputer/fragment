@@ -449,17 +449,23 @@ fn files(d: DeclaredFiles, m: &Manifest) -> Result<FilesDecl, String> {
     Ok(FilesDecl { page: d.page.unwrap_or(false), home, status, graph: d.graph.unwrap_or(false) })
 }
 
-/// What `fragment.json` wrote where its type has an object is one: serde's
-/// derive also reads a struct from a sequence, by its fields' order, which
-/// the published schema (an object) does not admit. Read off the type's
-/// own writing of what it read (`typed`), so it names no field.
-fn objects_where_written(written: &Value, typed: &Value, at: &str) -> Result<(), String> {
+/// What `fragment.json` wrote is, value by value, the JSON its type reads:
+/// serde's derive also reads a struct from a sequence (by its fields'
+/// order), and a role or a kind (a unit variant, `"query"`) from a one-key
+/// object (`{"query": null}`), neither of which the published schema
+/// admits. Read off the type's own writing of what it read (`typed`), so
+/// it names no field.
+fn as_written(written: &Value, typed: &Value, at: &str) -> Result<(), String> {
     let inner = |key: &str| if at.is_empty() { key.to_string() } else { format!("{at}.{key}") };
     match (typed, written) {
-        (Value::Object(t), Value::Object(w)) => t.iter().try_for_each(|(k, tv)| w.get(k).map_or(Ok(()), |wv| objects_where_written(wv, tv, &inner(k)))),
+        (Value::Object(t), Value::Object(w)) => t.iter().try_for_each(|(k, tv)| w.get(k).map_or(Ok(()), |wv| as_written(wv, tv, &inner(k)))),
+        (Value::Array(t), Value::Array(w)) => t.iter().zip(w).enumerate().try_for_each(|(i, (tv, wv))| as_written(wv, tv, &format!("{at}[{i}]"))),
+        (Value::String(_), Value::String(_)) | (Value::Bool(_), Value::Bool(_)) | (Value::Number(_), Value::Number(_)) | (Value::Null, _) => Ok(()),
         (Value::Object(_), _) => Err(format!("{at} must be an object")),
-        (Value::Array(t), Value::Array(w)) => t.iter().zip(w).enumerate().try_for_each(|(i, (tv, wv))| objects_where_written(wv, tv, &format!("{at}[{i}]"))),
-        _ => Ok(()),
+        (Value::Array(_), _) => Err(format!("{at} must be an array")),
+        (Value::String(_), _) => Err(format!("{at} must be a string")),
+        (Value::Bool(_), _) => Err(format!("{at} must be true or false")),
+        (Value::Number(_), _) => Err(format!("{at} must be a number")),
     }
 }
 
@@ -475,8 +481,8 @@ pub fn parse(bytes: &[u8]) -> Result<Manifest, String> {
     let obj = v.as_object().ok_or("fragment.json must be an object")?;
     let ignored = ACCESS_KEYS.into_iter().filter(|k| obj.contains_key(*k)).collect();
     let written: FragmentJson = serde_path_to_error::deserialize(&v).map_err(|e| format!("{}: {}", e.path(), e.inner()))?;
-    // serde's derive also reads a struct from an array; the schema says object
-    objects_where_written(&v, &serde_json::to_value(&written).expect("a read fragment.json writes"), "")?;
+    // serde's derive also reads a struct from an array and a variant from an object; the schema says neither
+    as_written(&v, &serde_json::to_value(&written).expect("a read fragment.json writes"), "")?;
     resolve(written, ignored)
 }
 
@@ -1153,7 +1159,7 @@ mod tests {
 
     /// Goal: an array where an object belongs is refused, as the published
     /// schema (an object) says. serde's derive would read each of these, a
-    /// struct's fields by their order; `objects_where_written` refuses them.
+    /// struct's fields by their order; `as_written` refuses them.
     #[test]
     fn an_array_where_an_object_belongs_is_refused() {
         for (bad, says) in [
@@ -1167,6 +1173,23 @@ mod tests {
             assert_eq!(parse(bad).unwrap_err(), says, "{}", String::from_utf8_lossy(bad));
         }
         assert!(parse(br#"{"files":{"page":true},"meta":{"title":["a"]}}"#).is_ok(), "a value that is any JSON (meta.title) may be an array");
+    }
+
+    /// Goal: a role, a kind or a kind of member is a string, as the
+    /// published schema says. serde's derive would read each of these, a
+    /// unit variant written as a one-key object; `as_written` refuses them.
+    #[test]
+    fn a_variant_written_as_an_object_is_refused() {
+        for (bad, says) in [
+            (&br#"{"operations":{"a":{"kind":{"query":null}}}}"#[..], "operations.a.kind must be a string"),
+            (br#"{"operations":{"a":{"kind":"query","role":{"public":null}}}}"#, "operations.a.role must be a string"),
+            (br#"{"channels":{"c":{"read":{"viewer":null}}}}"#, "channels.c.read must be a string"),
+            (br#"{"channels":{"c":{"post":"editor","from":{"agent":null}}}}"#, "channels.c.from must be a string"),
+            (br#"{"operations":{"a":{"kind":"mutation"}},"channels":{"c":{"post":"viewer"}},"triggers":[{"channel":"c","from":{"person":null},"run":"a"}]}"#, "triggers[0].from must be a string"),
+        ] {
+            assert_eq!(parse(bad).unwrap_err(), says, "{}", String::from_utf8_lossy(bad));
+        }
+        assert!(parse(br#"{"operations":{"a":{"kind":"query","input":{"type":"object","properties":{"x":{"enum":[{"query":null}]}}}}}}"#).is_ok(), "an input schema is any JSON");
     }
 
     #[test]
@@ -1261,20 +1284,24 @@ mod golden {
     }
 
     /// The cases too big to list, and the inbox as the cell stores it.
-    fn made() -> Vec<(String, Result<Value, String>)> {
+    /// The manifests made here, too long to keep as text: each list at and
+    /// past its most, and a file past its most bytes.
+    fn generated() -> Vec<(&'static str, String)> {
         let many = |key: &str, n: usize, one: &dyn Fn(usize) -> String| -> String { format!("{{\"{key}\":{{{}}}}}", (0..n).map(one).collect::<Vec<_>>().join(",")) };
-        let at_most = [
+        let triggers = |n: usize| format!("{{\"operations\":{{\"a\":{{\"kind\":\"job\"}}}},\"triggers\":[{}]}}", vec![r#"{"installed":true,"run":"a"}"#; n].join(","));
+        vec![
             ("operations at their most", many("operations", limits::OPERATIONS_MAX, &|i| format!("\"op{i}\":{{\"kind\":\"query\"}}"))),
             ("operations past their most", many("operations", limits::OPERATIONS_MAX + 1, &|i| format!("\"op{i}\":{{\"kind\":\"query\"}}"))),
             ("channels at their most", many("channels", limits::CHANNELS_MAX, &|i| format!("\"c{i}\":{{}}"))),
             ("channels past their most", many("channels", limits::CHANNELS_MAX + 1, &|i| format!("\"c{i}\":{{}}"))),
-        ];
-        let triggers = |n: usize| format!("{{\"operations\":{{\"a\":{{\"kind\":\"job\"}}}},\"triggers\":[{}]}}", vec![r#"{"installed":true,"run":"a"}"#; n].join(","));
-        let mut out: Vec<(String, Result<Value, String>)> = at_most.into_iter().map(|(k, text)| (k.to_string(), parse(text.as_bytes()).map(|m| resolved(&m)))).collect();
-        out.push(("triggers at their most".into(), parse(triggers(limits::TRIGGERS_MAX).as_bytes()).map(|m| resolved(&m))));
-        out.push(("triggers past their most".into(), parse(triggers(limits::TRIGGERS_MAX + 1).as_bytes()).map(|m| resolved(&m))));
-        let big = format!("{{\"meta\":{{\"description\":\"d\"}},\"x\":\"{}\"}}", "x".repeat(limits::MANIFEST_MAX_BYTES));
-        out.push(("past its most bytes".into(), parse(big.as_bytes()).map(|m| resolved(&m))));
+            ("triggers at their most", triggers(limits::TRIGGERS_MAX)),
+            ("triggers past their most", triggers(limits::TRIGGERS_MAX + 1)),
+            ("past its most bytes", format!("{{\"meta\":{{\"description\":\"d\"}},\"x\":\"{}\"}}", "x".repeat(limits::MANIFEST_MAX_BYTES))),
+        ]
+    }
+
+    fn made() -> Vec<(String, Result<Value, String>)> {
+        let mut out: Vec<(String, Result<Value, String>)> = generated().into_iter().map(|(k, text)| (k.to_string(), parse(text.as_bytes()).map(|m| resolved(&m)))).collect();
         let hmac = r#"{"secret":"SLACK_SIGNING_SECRET","header":"x-slack-signature","prefix":"v0=","signed":"v0:{x-slack-request-timestamp}:{body}","fresh":"x-slack-request-timestamp","within_s":300}"#;
         let stored = [
             "x-telegram-bot-api-secret-token TELEGRAM_SECRET".to_string(),
@@ -1354,7 +1381,8 @@ mod golden {
     fn a_written_manifest_reads_back_as_itself() {
         let cases: Map<String, Value> = serde_json::from_str(include_str!("../tests/fixtures/manifest-golden-cases.json")).unwrap();
         let mut taken = 0;
-        for (name, text) in &cases {
+        let made = generated().into_iter().map(|(k, text)| (k.to_string(), Value::String(text)));
+        for (name, text) in cases.iter().map(|(k, v)| (k.clone(), v.clone())).chain(made) {
             let Ok(m) = parse(text.as_str().unwrap().as_bytes()) else { continue };
             let text = serde_json::to_string(&written(&m)).unwrap();
             let back = parse(text.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e}\n{text}"));
