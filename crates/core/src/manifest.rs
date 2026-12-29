@@ -483,8 +483,10 @@ pub fn parse(bytes: &[u8]) -> Result<Manifest, String> {
     let obj = v.as_object().ok_or("fragment.json must be an object")?;
     let ignored = ACCESS_KEYS.into_iter().filter(|k| obj.contains_key(*k)).collect();
     let written: FragmentJson = serde_path_to_error::deserialize(&v).map_err(|e| format!("{}: {}", e.path(), e.inner()))?;
-    // serde's derive also reads a struct from an array and a variant from an object; the schema says neither
-    as_written(&v, &serde_json::to_value(&written).expect("a read fragment.json writes"), "")?;
+    // serde's derive also reads a struct from an array and a variant from an object; the schema says neither.
+    // Written as bytes, as the cell answers these types: their Serialize is in the cell once (about 11 KB)
+    let back: Value = serde_json::from_slice(&serde_json::to_vec(&written).expect("a read fragment.json writes")).expect("and reads back");
+    as_written(&v, &back, "")?;
     resolve(written, ignored)
 }
 
