@@ -1838,8 +1838,10 @@ ssh fragment@<Studio A> '. ~/.zprofile; limactl shell box -- cat /etc/sandcastle
 ```
 
 It prints `copied`. If it doesn't, Studio B keeps the list it had: run
-it again. Do this again at each upgrade, after `activate` and before
-Fragment starts on the new release ([operate.md](operate.md#upgrades)).
+it again. Do this again after each `activate`: at each upgrade, before
+Fragment starts on the new release ([operate.md](operate.md#upgrades)),
+and in a restore that puts an older release back
+([operate.md](operate.md#restore)).
 
 **Check:** `sha256sum /etc/sandcastle/release-images.json` prints the
 same in Studio B's VM as in Studio A's box.
