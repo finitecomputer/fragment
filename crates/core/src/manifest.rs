@@ -568,9 +568,12 @@ fn resolve(w: FragmentJson, ignored: Vec<&'static str>) -> Result<Manifest, Stri
 
 /// `m` as `fragment.json` writes it, every default filled in (a role, a
 /// channel's read, a flag's `false`, its kind): what
-/// `GET /api/f/{name}/manifest/live` answers, which `parse` reads back as
-/// `m`. A list whose empty form `parse` refuses (`newest`, a trigger's
-/// `kinds`) is left out when empty.
+/// `GET /api/f/{name}/manifest/live` answers. A manifest `parse` read
+/// reads back as itself, if the defaults said keep it within
+/// `limits::MANIFEST_MAX_BYTES`; one assembled from what live runs need
+/// not (without `app.mjs`, `files.status` and `inbox.answer` name queries
+/// it doesn't run). A list whose empty form `parse` refuses (`newest`, a
+/// trigger's `kinds`) is left out when empty.
 pub fn written(m: &Manifest) -> FragmentJson {
     let operation = |d: &OpDecl| DeclaredOperation {
         kind: d.kind,
