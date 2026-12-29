@@ -482,10 +482,10 @@ impl FragmentCell {
             let mut change = IndexChange { role, left: role.is_none(), ..IndexChange::gone(name.clone(), incarnation, version) };
             // every row a role names: the channels searched, the
             // fragment's face and its agents, and the listed records of the
-            // channels its role reads, as they are now
+            // channels its role reads, as they are now, those asking them first
             if let Some(role) = role {
                 change.searched = Some(searched.clone());
-                change.listed = fragment_core::listed::for_role(&listed, role);
+                change.listed = fragment_core::listed::for_row(&listed, role, &principal);
                 // none stored yet (no template, one not blessed, a release
                 // read at its making that failed, nothing installed): the
                 // face a list reads a row without one as, an untitled app,
