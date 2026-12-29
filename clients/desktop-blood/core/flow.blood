@@ -206,15 +206,24 @@ pub fn describe(c: stranger.api.Client, name: str) -> Described needs { http.Cli
     Described { name: name.clone(), role: text(status, "role"), ops, channels }
 }
 
-/// The field of `op`'s answers its declared `output` names as a list: its first property whose
-/// schema is an array's. None when it declares no output, or none that is.
+/// A query's list in its answer, as its declared output names it: the first of the
+/// output's `required` names whose schema is an array (a JSON array keeps its order; an
+/// object's keys don't, and status writes them sorted), else its one array, if one.
 pub fn list_field(op: Op) -> Option<str> {
-    if field(op.output, "properties") is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if text(values[i], "type") == "array" { return .Some(keys[i].clone()) }
+    let props = field(op.output, "properties")
+    if field(op.output, "required") is .List { items } {
+        for i in 0..items.len() {
+            let name = items[i].as_str() ?? ""
+            if !name.is_empty() && text(field(props, name), "type") == "array" { return .Some(name) }
         }
     }
-    .None
+    let arrays: Vec<str> = []
+    if props is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if text(values[i], "type") == "array" { arrays.push(keys[i].clone()) }
+        }
+    }
+    if arrays.len() == 1 { .Some(arrays[0].clone()) } else { .None }
 }
 
 /// Whether `v`'s field `key` is a list.
@@ -459,6 +468,14 @@ test "a declared output names the answer's list and says its shape" {
     let list = Op { name: "list", kind: "query", role: "public", input: std.json.Value.Null, output: output.clone() }
     assert list_field(list) == .Some("todos")
     assert shape(output) == "{todos: [{done, id, text}]}"
+    // two lists, keys sorted as status writes them: the required one is the list
+    let two = std.json.Value.parse(r#"{"type":"object","required":["todos"],"properties":{"asks":{"type":"array"},"todos":{"type":"array"}}}"#)?
+    assert list_field(Op { name: "list", kind: "query", role: "public", input: std.json.Value.Null, output: two }) == .Some("todos")
+    // none required: its one list, and no guess between two
+    let one = std.json.Value.parse(r#"{"type":"object","properties":{"n":{"type":"integer"},"items":{"type":"array"}}}"#)?
+    assert list_field(Op { name: "list", kind: "query", role: "public", input: std.json.Value.Null, output: one }) == .Some("items")
+    let loose = std.json.Value.parse(r#"{"type":"object","properties":{"asks":{"type":"array"},"todos":{"type":"array"}}}"#)?
+    assert list_field(Op { name: "list", kind: "query", role: "public", input: std.json.Value.Null, output: loose }) is .None
     let bare = Op { name: "list", kind: "query", role: "public", input: std.json.Value.Null, output: std.json.Value.Null }
     assert list_field(bare) is .None
     assert shape(std.json.Value.Null) == ""
