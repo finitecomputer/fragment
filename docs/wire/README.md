@@ -1225,7 +1225,7 @@ out, open. A frame of `GET /api/fragments/watch`, the socket that follows a sign
 
 ### `ListedDecl`
 
-out, closed. A channel's `listed`: the kinds of record whose newest, each member's, its members' lists show, and the fields of its body they carry. A record's kind here is its body's `kind` (a string), as a template writes it (a post's record kind is always `message`).
+out, closed. A channel's `listed`: the kinds of record whose newest, each member's about each `ref` (a record with none is about its channel), its members' lists show, and the fields of its body they carry. A record's kind here is its body's `kind` (a string), as a template writes it (a post's record kind is always `message`).
 
 | field | type | | |
 | --- | --- | --- | --- |
@@ -1259,7 +1259,7 @@ out. A fragment the signer holds a role on: a row of `GET /api/fragments` (and o
 | `chatRelease` | `boolean` | optional | It runs the release's chat template, its page the platform's code, as its face says (its blessed release): `microphone` is then the signer's one yes for every such chat. Left out while false. |
 | `dock` | `boolean` | optional | On the signer's dock: their own choice, not the fragment's (`PUT /api/fragments/{name}/dock`), true until they take it off (the shell's dock shows apps and brains, less these and the archived). Left out while true, so a row from before the choice, or from an older platform, reads as on it. |
 | `kind` | [`FragmentKind`](#fragmentkind) | required | What it is, as its live `fragment.json` last said (an app until it has). |
-| `listed` | `array` of [`ListedRecord`](#listedrecord) | optional | What its members are doing, as its channels that declare `listed` last said (each member's newest such record, the newest first, at most `limits::LISTED_POSTERS_MAX`): only those of channels this row's role may read; none when there are none. |
+| `listed` | `array` of [`ListedRecord`](#listedrecord) | optional | What its members are doing, as its channels that declare `listed` last said (each member's newest such record about each `ref`, the newest first, at most `limits::LISTED_POSTERS_MAX`, those asking this row's member taken first): only those of channels this row's role may read; none when there are none. |
 | `microphone` | `boolean` | optional | The signer lets its page use their microphone: their own yes, asked in the shell once (docs/api.md, "One ask"; `PUT /api/fragments/{name}/microphone`), one for every chat on the release's chat template. Left out while false. |
 | `name` | `string` | required |  |
 | `onlyYou` | `boolean` | optional | Its signer's own and theirs alone (`Sharing::only_you`): the label "Only you", which a row they own without it reads as "Shared" (FIN-615 PR 18). Derived as the row is read, never kept; left out while false, and on a row they don't own. |
@@ -1284,6 +1284,8 @@ out. A listed record as a person's list carries it (`ListedFragment.listed`): a 
 | `fields` | `map` of `string` | optional | Its body's listed fields that are strings, each cut to `limits::LISTED_VALUE_MAX_CHARS` characters. |
 | `kind` | `string` | required | Its body's `kind`. |
 | `principal` | `string` | required | Who posted it: a member of the fragment. |
+| `read` | [`Role`](#role) or `null` | optional | The role that reads its channel, so a list read for someone else (an agent's, for its owner) carries only what its reader's own role reads there (`fragment_core::listed::for_role`). None from a fragment before it sent one, which such a read never carries. |
+| `seq` | `integer` or `null` | optional | Its place in its channel, which an answer to it names (docs/api.md, "Questions and answers"): the record whose words these are. None from a fragment before it sent one. |
 
 ### `LiveIn`
 

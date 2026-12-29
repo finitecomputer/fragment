@@ -761,8 +761,9 @@ export type ListWatchFrame = {
 };
 
 /**
- * A channel's `listed`: the kinds of record whose newest, each member's,
- * its members' lists show, and the fields of its body they carry. A
+ * A channel's `listed`: the kinds of record whose newest, each member's
+ * about each `ref` (a record with none is about its channel), its
+ * members' lists show, and the fields of its body they carry. A
  * record's kind here is its body's `kind` (a string), as a template
  * writes it (a post's record kind is always `message`).
  */
@@ -846,9 +847,10 @@ export type ListedFragment = {
   kind: FragmentKind;
   /**
    * What its members are doing, as its channels that declare `listed`
-   * last said (each member's newest such record, the newest first, at
-   * most `limits::LISTED_POSTERS_MAX`): only those of channels this
-   * row's role may read; none when there are none.
+   * last said (each member's newest such record about each `ref`, the
+   * newest first, at most `limits::LISTED_POSTERS_MAX`, those asking
+   * this row's member taken first): only those of channels this row's
+   * role may read; none when there are none.
    */
   listed?: ListedRecord[];
   /**
@@ -937,6 +939,19 @@ export type ListedRecord = {
   kind: string;
   /** Who posted it: a member of the fragment. */
   principal: string;
+  /**
+   * The role that reads its channel, so a list read for someone else
+   * (an agent's, for its owner) carries only what its reader's own role
+   * reads there (`fragment_core::listed::for_role`). None from a fragment
+   * before it sent one, which such a read never carries.
+   */
+  read?: Role | null;
+  /**
+   * Its place in its channel, which an answer to it names (docs/api.md,
+   * "Questions and answers"): the record whose words these are. None
+   * from a fragment before it sent one.
+   */
+  seq?: number | null;
 };
 
 /**

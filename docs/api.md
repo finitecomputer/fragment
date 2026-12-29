@@ -1225,7 +1225,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | method & path | who | body → answer |
 | --- | --- | --- |
 | `POST /api/fragments` | a person who is not a guest; an agent for its owner (the owner's, billed to them, its maker an editor) | `{label \| name, visibility?, template?, title?, agent?}` (Names) → `{name, npub, owner, visibility, viewToken, inboxToken, repo, canonical}`. `agent`, one of the maker's own agents (its identity), is an editor from the first moment, in every list row of it, its computer told it joined, as `PUT members/{agent}` adds one after, once its template is installed (a template that fails to land tells it when a retry lands it); anyone else's is 403, and nothing is made; with a connector's template (`telegram`, whose only editor is its owner) it is 400, and nothing is made. A guest is 403 `forbidden` (`Spend::Create`), however asked, and past the overdraft 402 `budget_used_up`; a ledger that does not answer refuses none. `visibility` defaults to `link`, but `members` for a chat, an agent or a session archive (`Visibility::made_from`). The fragment's own key is made in its cell, sealed. With `template` (`blank`, `todo`, `inbox`, `calories`, `doc`; any other is 400 and nothing is made), the template's files are main's first commit (its `fragment.json` stamped with the name, and `title`, a default its face, made with `title`, has already) and live once the create answers; one that fails to land is retried by the alarm (`template.failed`). `agent`, `chat`, `brain`, `skills`, `sessions`, `telegram`, `simplex`, `slack` are blessed (decision 40): no repo until its first file (Names), whose seed makes main's first commit `{"template"}`, and the release serves the rest (Apps; a session archive, which `fragment session import` makes: templates/sessions/README.md). `board`, `notes`, `slides` are the CLI's only. A `title` (1 to `TITLE_MAX_CHARS`) needs a `template` (400): it is the face's from its making (An agent's name and picture). A blessed template's `repo` is `""`: made at its first file (Names); its agent's computer is told it joined once the release's install stands. Its waits, in `Server-Timing` (`<part>;dur=<ms>`): `ledger`, `object` and, an agent's, `agent`; then its object's `identity` (with `agent`), `key`, `repo`, `manifest`, `list`, `seed` (with `template`), `joined` (with `agent` and no `template`: its computer told; a template's seed tells it once it lands) and `alarm` (a blessed template's: `identity` with `agent`, `key`, `manifest`, `install`, `list` and `alarm`) |
-| `GET /api/fragments` | any signer | → `FragmentList` (docs/wire, `fragments.list`): a `ListedFragment` row for each fragment they hold a role on. `limits` (`UploadLimits`), what a message of theirs may carry. An agent's `?for=<id>` lists that identity's, as the agent acts with them, with the agent's own `limits` |
+| `GET /api/fragments` | any signer | → `FragmentList` (docs/wire, `fragments.list`): a `ListedFragment` row for each fragment they hold a role on. `limits` (`UploadLimits`), what a message of theirs may carry. An agent's `?for=<id>` lists that identity's, as the agent acts with them, with the agent's own `limits`, and of their listed records those its role there reads (Listed records) |
 | `GET /api/fragments/watch` | any signer; the shell's session with the platform's exact `Origin`; a place's `?ticket=` from that place's page (Places) | a WebSocket of `ListWatchFrame`s (docs/wire, `fragments.watch`). A fragment's page is refused like no one (401). At most `LIST_WATCHERS_MAX` a list (429). Not for `for` |
 | `PUT /api/fragments/{name}/archived` | any signer with a role on it | `SetArchived` → `Archived` (docs/wire): their own view, in their list's row only. It goes when they leave, or the fragment is made again. No role, none, or a bare label 404; a bad body 400. Not for `for` |
 | `PUT /api/fragments/{name}/dock` | the same | `SetDock` → `Docked`: whether their dock shows it, as archiving is (every fragment is on it until taken off); their list's sockets are told. Not for `for` |
@@ -1386,6 +1386,8 @@ A question is answered only by whom it asks (FIN-615,
   no one, is not kept, or is on a channel its poster may not read: one
   refusal for all three. A malformed `answers` is 400. The same post again
   is the record it appended, whatever became of its question.
+- **Answered,** a listed question leaves its members' lists (Listed
+  records): a wait's Done or Dismiss (Waiting on you), a chat's card.
 
 A reader still attributes an answer by its `principal`, as any record: a
 record stored before this rule promises nothing.
@@ -1461,16 +1463,77 @@ what a kind means.
 - **What is listed.** A record whose body's `kind` is a string the channel
   lists (a post's record kind is always `message`; a published record is
   listed only if its body names the kind too), as `ListedRecord {channel,
-  principal, kind, fields?, at}`: its listed fields that are strings, each
-  cut to `LISTED_VALUE_MAX_CHARS`. Only members' records, each member's
-  newest a channel, its `LISTED_POSTERS_MAX` latest posters.
+  principal, kind, fields?, at, seq?, read?}`: its listed fields that are
+  strings, each cut to `LISTED_VALUE_MAX_CHARS`; its `seq`, which an answer
+  to it names; and `read`, the role that reads its channel. Only members'
+  records: each member's newest a channel about each thing, a record being
+  about its body's `ref` (a string; past `LISTED_VALUE_MAX_CHARS`, keyed by
+  its SHA-256), else its channel. So a chat's turns,
+  with no `ref`, are each its agent's last word there, and a wait about a
+  thing stands beside its poster's others. A channel keeps its
+  `LISTED_POSTERS_MAX` latest posters, and `LISTED_REFS_MAX` records a
+  poster (past it, one that asks no one goes first, then the oldest). A
+  question answered (Questions and answers) is listed no more, in its
+  answer's own append, while it is its poster's newest about its thing.
 - **When rows go.** When a record shows something the last sent did not,
   or the same `LISTED_FRESH_MS` later; at most once in `LISTED_MIN_GAP_MS`
   a fragment. The person's pages are told (`watch`'s `changed`).
+- **A row** carries at most `LISTED_POSTERS_MAX`, the newest first: those
+  asking its member (`asks`) taken first, so no number of others crowds
+  out what waits on them (`fragment_core::listed::for_row`).
 - **The fence.** Rows are made as sent, from what is installed then, only
   for channels the row's role may read; a role change, a removal, or a
   deploy changing `read` or `listed` sends them again. An agent's list
-  read `for` someone carries none of theirs. History is never read back.
+  read `for` someone carries of theirs only the records of channels the
+  role it acts with there reads (`permit::listed_role`,
+  `fragment_core::listed::for_role`), and none without `read`. History is
+  never read back.
+
+### Waiting on you
+
+A fragment says it waits on someone with one record any client draws the
+same way, never reading what it is about (`fragment_proto::waiting`,
+FIN-1306): the shell's and iOS's "Waiting for you", `fragment waiting`,
+an agent's list of what its owner has to decide. It is a question carried
+as a listed record, not a mechanism of its own.
+
+- **A wait** is a record `{kind: "waiting", asks, title, text?, until?,
+  open?, actions?, ref?}` on a channel that lists it (`"listed": {"kinds":
+  ["waiting", "waiting.done"], "fields": ["asks", "title", "text",
+  "until"]}`): `asks`, whom it waits on, an identity; `title`, one short
+  line; `text`, a sentence; `until`, when it stops by the clock alone (ms,
+  as digits); `open`, where to look, a path in the fragment's own site
+  (`/trip`; anything else is no place, and the page is); `actions`, at most
+  `waiting::ACTIONS_MAX` `{label, op}` (a label cut to `LABEL_MAX_CHARS`),
+  each the answer's kind and the operation the channel's trigger for that
+  kind runs; `ref`, the app's own name for what it asks about, which keys
+  it (Listed records): a poster's next record about the same `ref` replaces
+  it, and one about another stands beside it. A wait with no `ref` is about
+  its channel, so give each wait about a thing its own.
+- **Who asks whom.** Whoever may append to the channel (its `post` role,
+  or the app's code in an operation) may ask anyone; it reaches only the
+  members whose role reads it (the fence above). A poster has
+  `LISTED_REFS_MAX` open waits a channel.
+- **Its answer** is a post by whom it asks, on its channel: `{kind: <an
+  action's op> | "dismissed", answers: {channel, seq}, ref?}`, its `ref`
+  carried back, its post id the wait's (`waiting::answer_id`:
+  `wait:{channel}:{seq}`), so the same answer from any client is one post
+  and another to an answered wait is refused (409). Only they answer it,
+  as themselves (Questions and answers): never another member, an agent
+  for them, app code or a door. An app acts on an answer through a
+  trigger, and checks the `ref` against what it asked whom, since whoever
+  answers could send any. A wait asked again, however it reads, is a new
+  one: the rows name its own seq.
+- **Its ways out.** Answered, it is listed no more (an action, or Dismiss,
+  which every client offers); its poster takes it back with their next
+  listed record about it (`{kind: "waiting.done", ref}`); its `until`
+  passes. The record and its answer stay in the channel.
+- **A client** draws a list's wait on its person (`asks` them, `until` to
+  come) from the row alone, and reads the record itself
+  (`…/channels/{channel}?after={seq − 1}&limit=1`, with the list's `for`)
+  only for `open`, `actions` and `ref`; it answers only once that is read,
+  so the `ref` goes back. A record its channel no longer keeps offers Open
+  alone: no record says whom it asks, so an answer is refused.
 
 ### Newest records
 

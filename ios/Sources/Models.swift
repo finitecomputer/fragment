@@ -14,6 +14,10 @@ struct FragmentSummary: Codable, Identifiable, Hashable, Sendable {
     var pinned: Bool?
     var role: String?
     var picture: String?
+    /// Each member's newest record of each kind its channels list, as the
+    /// list carries it (docs/api.md, "Listed records"): a wait on the
+    /// person is one (`Wait.all`).
+    var listed: [ListedRecord]?
     // A navigation selection in the session archive, never an authentication token.
     var sessionKey: String?
     /// A page of it a link named, to open there (`Library.fragment(linkedBy:)`):
@@ -21,6 +25,19 @@ struct FragmentSummary: Codable, Identifiable, Hashable, Sendable {
     var link: URL?
     var id: String { name }
     var displayTitle: String { title ?? name }
+}
+
+/// A member's newest record of a listed kind (fragment_proto::ListedRecord):
+/// its channel, who posted it, its kind, its listed fields, when, and its
+/// place in its channel, which an answer to it names (none from an older
+/// platform).
+struct ListedRecord: Codable, Hashable, Sendable {
+    let channel: String
+    let principal: String
+    let kind: String
+    var fields: [String: String]?
+    let at: Int64
+    var seq: Int64?
 }
 
 struct SearchResults: Decodable, Sendable {

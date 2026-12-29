@@ -225,7 +225,9 @@ its own (`fragment_core::release`).
   `inbox_secret`, FIN-508; Computer step 5, an agent's grants taken by
   its fragment, #1309; Vault step 5, a value with a space inside,
   FIN-1144; Fragment step 21, a wake subscription that names its agent;
-  Fragment step 22, an agent's `computer` renamed its `host`).
+  Fragment step 22, an agent's `computer` renamed its `host`; Fragment
+  step 28, listed records kept by what each is about, step 2's table
+  dropped).
 
 A deploy is all at once (a gradual deployment would refuse between its
 two versions), and done when every object class answers it within 90 s

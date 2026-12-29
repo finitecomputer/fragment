@@ -351,6 +351,8 @@ impl FragmentCell {
             // and, of a kind it keeps the newest of, as its poster's newest
             self.keep_newest(channel, &d.newest, principal, seq, body)?;
         }
+        // an answer, wherever it is posted, takes its question off the lists
+        self.listed_answered(body)?;
         if let Some(kept) = kept.filter(|_| !posted) {
             assert!(kept >= 1, "a channel keeps the record just appended");
             self.exec(

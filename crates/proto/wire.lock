@@ -102,6 +102,9 @@ bound ListedFragment.unread default 0
 bound ListedFragment.unread range u32
 bound ListedRecord.at range i64
 bound ListedRecord.fields default {}
+bound ListedRecord.read default null
+bound ListedRecord.seq default null
+bound ListedRecord.seq range i64
 bound LiveIn.presence.data default null
 bound LiveIn.query.input default null
 bound LiveIn.subscribe.after default null
@@ -474,6 +477,8 @@ field ListedRecord.channel required string
 field ListedRecord.fields optional map<string>
 field ListedRecord.kind required string
 field ListedRecord.principal required string
+field ListedRecord.read optional Role|null
+field ListedRecord.seq optional integer|null
 field LiveIn.ping.type required "ping"
 field LiveIn.presence.data optional any
 field LiveIn.presence.type required "presence"

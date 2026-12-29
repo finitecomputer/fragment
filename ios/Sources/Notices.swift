@@ -18,6 +18,11 @@ struct Notice: Decodable, Identifiable, Equatable, Sendable {
         var post: String?
         var body: JSONValue?
         var open: String?
+        /// A page of one of theirs to open here, as an answer's is
+        /// (`Library.answered`): a wait's place (`Notice(wait:)`), never
+        /// from the wire.
+        var page: FragmentSummary? = nil
+        private enum CodingKeys: String, CodingKey { case label, post, body, open }
     }
     let id: String
     let kind: String
@@ -69,6 +74,130 @@ struct Notice: Decodable, Identifiable, Equatable, Sendable {
         guard minutes > 60 else { return "\(until.said) in \(minutes) min." }
         let (h, m) = (minutes / 60, minutes % 60)
         return "\(until.said) in \(h) h\(m > 0 ? " \(m) min" : "")."
+    }
+}
+
+/// A wait on the person (docs/api.md, "Waiting on you"; the web's
+/// cell/shell/waiting.js): a question a fragment of theirs asks them,
+/// carried as a listed record on their list. Its row says whom it asks, a
+/// title, a line and until when; its record, read once (`Offer`), says
+/// where to look and what to answer. It is drawn as a notice is
+/// (`Notice(wait:)`), atop them: its answers and Dismiss each post the
+/// person's own answer naming it, which only whom it asks may make, and
+/// the platform then lists it no more. Nothing here reads what it is about.
+struct Wait: Equatable, Sendable {
+    static let kind = "waiting"
+    static let dismissed = "dismissed"
+    // fragment_proto::waiting's, as the web copies them (xtask/src/guards.rs,
+    // `the_shell_copies_its_limits`)
+    static let actionsMax = 3
+    static let labelMaxChars = 32
+    static let openMaxBytes = 512
+    let fragment: String
+    let channel: String
+    let seq: Int64
+    let title: String
+    var text: String?
+    var until: Int64?
+    let at: Int64
+    var key: String { "\(fragment)\n\(channel)\n\(seq)" }
+
+    /// The waits on `me` in `fragments` at `now` (ms), the newest first
+    /// (waiting.js `waitsOn`): a `waiting` record with its seq, asking
+    /// them, with a title, whose `until` (ms) has not passed.
+    static func all(_ fragments: [FragmentSummary], me: String?, now: Int64) -> [Wait] {
+        guard let me, !me.isEmpty else { return [] }
+        func said(_ value: String?) -> String? { value.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 } }
+        var found: [Wait] = []
+        for fragment in fragments {
+            for record in fragment.listed ?? [] {
+                guard record.kind == kind, let seq = record.seq, seq >= 1, said(record.fields?["asks"]) == me,
+                      let title = said(record.fields?["title"]) else { continue }
+                let until = said(record.fields?["until"]).flatMap { $0.utf8.count <= 16 && $0.utf8.allSatisfy { (48...57).contains($0) } ? Int64($0) : nil }
+                if let until, until <= now { continue }
+                found.append(Wait(fragment: fragment.name, channel: record.channel, seq: seq, title: title,
+                                  text: said(record.fields?["text"]), until: until, at: record.at))
+            }
+        }
+        return found.sorted { $0.at > $1.at }
+    }
+
+    /// What its record offers (fragment_proto::waiting::Waiting::read; the
+    /// web's `offered`): at most three answers, each an op its channel's
+    /// trigger runs, labelled; where in its fragment to look; and the `ref`
+    /// its answer carries back.
+    struct Offer: Equatable, Sendable {
+        struct Answer: Equatable, Sendable { let label: String; let op: String }
+        var answers: [Answer] = []
+        var open = "/"
+        var ref: String?
+        /// Its channel no longer keeps its record (its retention): no record
+        /// says whom it asks, so an answer to it is refused; Open alone.
+        var gone = false
+
+        /// A wait whose record is gone.
+        static let gone: Offer = { var o = Offer(.null); o.gone = true; return o }()
+
+        init(_ body: JSONValue) {
+            for action in body["actions"].array {
+                guard answers.count < Wait.actionsMax else { break }
+                guard let label = action["label"].string, !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      let op = action["op"].string, Wait.isKind(op), op != Wait.dismissed else { continue }
+                answers.append(Answer(label: String(label.prefix(Wait.labelMaxChars)), op: op))
+            }
+            if let open = body["open"].string, Wait.isPlace(open) { self.open = open }
+            ref = body["ref"].string
+        }
+    }
+
+    /// A listed kind (fragment_proto::valid_listed_kind): an answer's.
+    static func isKind(_ kind: String) -> Bool {
+        (1...64).contains(kind.utf8.count) && kind.utf8.allSatisfy { $0.isLetterOrDigit || $0 == 46 || $0 == 95 || $0 == 45 }
+    }
+    /// A place in its fragment's own site (fragment_proto::waiting::place).
+    static func isPlace(_ path: String) -> Bool {
+        let bytes = Array(path.utf8)
+        guard bytes.first == 47, bytes.count <= openMaxBytes, bytes.count < 2 || (bytes[1] != 47 && bytes[1] != 92) else { return false }
+        return !path.unicodeScalars.contains { $0.value < 0x20 || (0x7f...0x9f).contains($0.value) }
+    }
+
+    /// Its answer of `kind` (an answer's op, or `dismissed`), as the post
+    /// that says it: its id the wait's, as the web's is
+    /// (fragment_proto::waiting::answer_id), so either's again is the same post.
+    func answer(_ kind: String, ref: String?) -> JSONValue {
+        var body: [String: JSONValue] = ["kind": .string(kind), "answers": .object(["channel": .string(channel), "seq": .number(Double(seq))])]
+        if let ref { body["ref"] = .string(ref) }
+        return .object(["id": .string("wait:\(channel):\(seq)"), "body": .object(body)])
+    }
+}
+
+private extension UInt8 {
+    var isLetterOrDigit: Bool { (48...57).contains(self) || (65...90).contains(self) || (97...122).contains(self) }
+}
+
+extension Notice {
+    /// `wait` as a notice, so it is drawn as every notice is: its title and
+    /// line, the app it is in, its answers, Open (where it says to look,
+    /// `page`: its fragment, at its place once `pages` is known) and Dismiss.
+    init(wait: Wait, offer: Wait.Offer, in fragment: FragmentSummary?, pages: FragmentPages?) {
+        let post = "/api/f/\(wait.fragment)/channels/\(wait.channel)"
+        var page = fragment
+        if let pages, page?.kind != "chat" {
+            page?.link = URL(string: "\(pages.scheme)://\(wait.fragment).\(pages.domain)\(pages.port.map { ":\($0)" } ?? "")\(offer.open)")
+        }
+        id = "wait:\(wait.fragment):\(wait.channel):\(wait.seq)"
+        kind = Wait.kind
+        level = "info"
+        title = wait.title
+        text = wait.text
+        detail = "In \(fragment?.displayTitle ?? wait.fragment)"
+        until = nil
+        let open = page.map { [Action(label: "Open", page: $0)] } ?? []
+        actions = offer.gone ? open
+            : offer.answers.map { Action(label: $0.label, post: post, body: wait.answer($0.op, ref: offer.ref)) }
+                + open + [Action(label: "Dismiss", post: post, body: wait.answer(Wait.dismissed, ref: offer.ref))]
+        mustAnswer = false
+        quiet = false
     }
 }
 
@@ -307,6 +436,7 @@ private enum NoticeItem: Identifiable {
     }
     @MainActor static func all(_ library: Library, now: Int64) -> [NoticeItem] {
         (library.noticesFailed ? [.refresh] : [])
+            + library.waitNotices(at: now).map(NoticeItem.notice)
             + library.notices.filter { $0.shown(at: now) && !$0.mustAnswer && !$0.quiet }.map(NoticeItem.notice)
             + library.refusals(at: now).map { .refusal($0.id, $0.failure) }
     }
@@ -416,7 +546,8 @@ private struct NoticeItemView: View {
     @ViewBuilder private func button(_ notice: Notice, _ action: Notice.Action, main: Bool, wide: Bool = false) -> some View {
         let pressed = library.acting.contains(notice.id)
         let tap = {
-            if let open = action.open, let url = URL(string: open) { openURL(url) }
+            if let page = action.page { library.answered = page }
+            else if let open = action.open, let url = URL(string: open) { openURL(url) }
             else { Task { if let outside = await library.act(notice, action, api: api) { openURL(outside) } } }
         }
         if wide {

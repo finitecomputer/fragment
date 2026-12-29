@@ -240,7 +240,7 @@ pub(crate) fn fragment_lever(raw: &JsValue, sql: SqlStorage, id: &str, op: &str,
             // whole above); step 1's index step 15 replaced; and step 1's
             // column step 22 renamed (`ended_agents.computer`, its `host`),
             // step 26's checked subject, step 27's meter batch payer and
-            // step 28's operation output.
+            // step 29's operation output.
             let later = "ALTER TABLE code_ops DROP COLUMN output; ALTER TABLE meter_batches DROP COLUMN payer; ALTER TABLE search_log DROP COLUMN subject; ALTER TABLE ended DROP COLUMN search; ALTER TABLE records DROP COLUMN author; ALTER TABLE pending DROP COLUMN code; ALTER TABLE records DROP COLUMN asker; ALTER TABLE runs DROP COLUMN asker; ALTER TABLE runs DROP COLUMN acting_for; ALTER TABLE members DROP COLUMN lend; ALTER TABLE records DROP COLUMN carried; CREATE UNIQUE INDEX runs_call ON runs (principal, call_id) WHERE call_id IS NOT NULL; ALTER TABLE ended_agents RENAME COLUMN host TO computer; DROP TABLE _schema";
             sql.exec(&format!("{later}; {plant}"), None)?;
             Ok(json!({ "members": columns(&sql, "members")?, "runs": columns(&sql, "runs")? }))
