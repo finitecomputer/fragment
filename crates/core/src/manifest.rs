@@ -271,8 +271,8 @@ fn description(name: &str, v: Option<&Value>) -> Result<Option<String>, String> 
 
 fn operation(name: &str, v: &Value) -> Result<OpDecl, String> {
     let obj = v.as_object().ok_or_else(|| format!("operations.{name} must be an object"))?;
-    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "kind" | "role" | "input" | "ephemeral" | "description")) {
-        return Err(format!("operations.{name} has an unknown key {k:?} (kind, role, input, ephemeral, description)"));
+    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "kind" | "role" | "input" | "output" | "ephemeral" | "description")) {
+        return Err(format!("operations.{name} has an unknown key {k:?} (kind, role, input, output, ephemeral, description)"));
     }
     let kind = match obj.get("kind").and_then(Value::as_str) {
         Some("query") => OpKind::Query,
@@ -290,14 +290,13 @@ fn operation(name: &str, v: &Value) -> Result<OpDecl, String> {
             .and_then(Role::parse)
             .ok_or_else(|| format!("operations.{name}.role must be public, viewer, editor, or owner"))?,
     };
-    let input = match obj.get("input") {
-        None => None,
-        Some(schema @ Value::Object(_)) => {
-            crate::schema::check(schema).map_err(|e| format!("operations.{name}.input{e}"))?;
-            Some(schema.clone())
-        }
-        Some(_) => return Err(format!("operations.{name}.input must be a JSON Schema object")),
-    };
+    let input = declared_schema(name, "input", obj.get("input"))?;
+    // what it answers (MCP's `outputSchema`): a job's call answers its run,
+    // the platform's, so only a query or a mutation answers what its code returns
+    let output = declared_schema(name, "output", obj.get("output"))?;
+    if output.is_some() && kind == OpKind::Job {
+        return Err(format!("operations.{name}.output is a query's or a mutation's: a job's call answers its run, not what its code returns"));
+    }
     let ephemeral = match obj.get("ephemeral") {
         None | Some(Value::Bool(false)) => false,
         Some(Value::Bool(true)) if kind == OpKind::Mutation => true,
@@ -305,7 +304,20 @@ fn operation(name: &str, v: &Value) -> Result<OpDecl, String> {
         Some(_) => return Err(format!("operations.{name}.ephemeral must be true or false")),
     };
     let description = description(name, obj.get("description"))?;
-    Ok(OpDecl { kind, role, input, ephemeral, description })
+    Ok(OpDecl { kind, role, input, output, ephemeral, description })
+}
+
+/// A schema an operation declares (`input`, `output`): a JSON Schema
+/// object inside the subset one validator enforces (crate::schema).
+fn declared_schema(name: &str, key: &str, v: Option<&Value>) -> Result<Option<Value>, String> {
+    match v {
+        None => Ok(None),
+        Some(schema @ Value::Object(_)) => {
+            crate::schema::check(schema).map_err(|e| format!("operations.{name}.{key}{e}"))?;
+            Ok(Some(schema.clone()))
+        }
+        Some(_) => Err(format!("operations.{name}.{key} must be a JSON Schema object")),
+    }
 }
 
 /// One entry of `channels`: who reads it (default `viewer`), who may post
@@ -791,7 +803,7 @@ mod tests {
             "operations":{"list":{"kind":"query"},"add":{"kind":"mutation","input":{"type":"object"}},
             "sign":{"kind":"mutation","role":"public"}},"meta":{"title":"T"}}"#)
         .unwrap();
-        assert_eq!(m.operations["list"], OpDecl { kind: OpKind::Query, role: Role::Viewer, input: None, ephemeral: false, description: None });
+        assert_eq!(m.operations["list"], OpDecl { kind: OpKind::Query, role: Role::Viewer, input: None, output: None, ephemeral: false, description: None });
         assert_eq!(m.operations["add"].role, Role::Editor);
         assert_eq!(m.operations["add"].input, Some(serde_json::json!({"type":"object"})));
         assert_eq!(m.operations["sign"].role, Role::Public);
@@ -811,13 +823,45 @@ mod tests {
             "triggers":[{"cron":"0 9 * * *","run":"digest"},{"channel":"inbox","run":"save"},{"channel":"chat","run":"digest"},
             {"files":"notes/**","run":"digest"}]}"#)
         .unwrap();
-        assert_eq!(m.operations["digest"], OpDecl { kind: OpKind::Job, role: Role::Editor, input: None, ephemeral: false, description: None });
+        assert_eq!(m.operations["digest"], OpDecl { kind: OpKind::Job, role: Role::Editor, input: None, output: None, ephemeral: false, description: None });
         assert_eq!(m.triggers.len(), 4);
         assert_eq!(m.triggers[0], TriggerDecl { on: TriggerOn::Cron("0 9 * * *".into()), run: "digest".into(), from: None, kinds: vec![] });
         assert_eq!(m.triggers[1].on, TriggerOn::Channel("inbox".into()));
         assert_eq!(m.triggers[3].on, TriggerOn::Files("notes/**".into()));
         let back: TriggerDecl = serde_json::from_value(serde_json::to_value(&m.triggers[0]).unwrap()).unwrap();
         assert_eq!(back, m.triggers[0], "stored triggers read back");
+    }
+
+    /// Goal: an operation may declare what it answers (`output`, MCP's
+    /// `outputSchema`) in the subset `input` takes, and status carries it
+    /// as the manifest gave it. Method: a query's and a mutation's read
+    /// back from the wire, and again (a replay changes nothing); one that
+    /// declares none has none, absent from the wire; a job's, one that is
+    /// no object, and one outside the subset are each refused, naming the
+    /// operation and the key.
+    #[test]
+    fn output_schemas() {
+        let list = serde_json::json!({"type":"object","required":["todos"],"properties":{"todos":{"type":"array","items":{"type":"object"}}}});
+        let text = format!(r#"{{"operations":{{"list":{{"kind":"query","output":{list}}},
+            "add":{{"kind":"mutation","output":{{"type":"object","properties":{{"id":{{"type":"integer"}}}}}}}},"plain":{{"kind":"query"}}}}}}"#);
+        let m = parse(text.as_bytes()).unwrap();
+        assert_eq!(m.operations["list"].output, Some(list));
+        assert_eq!(m.operations["add"].output.as_ref().map(|o| o["properties"]["id"]["type"].clone()), Some(serde_json::json!("integer")));
+        assert_eq!(m.operations["plain"].output, None, "an operation declaring none checks no answer");
+        let wire = serde_json::to_value(&m.operations).unwrap();
+        assert!(wire["plain"].get("output").is_none(), "none declared, none on the wire");
+        let back: BTreeMap<String, OpDecl> = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(back, m.operations, "read back as declared");
+        assert_eq!(serde_json::to_value(&back).unwrap(), wire, "and again");
+        for (bad, says) in [
+            (&br#"{"operations":{"j":{"kind":"job","output":{"type":"object"}}}}"#[..], "operations.j.output is a query's or a mutation's"),
+            (br#"{"operations":{"q":{"kind":"query","output":"object"}}}"#, "operations.q.output must be a JSON Schema object"),
+            (br#"{"operations":{"q":{"kind":"query","output":{"pattern":"^a"}}}}"#, "operations.q.output"),
+            (br#"{"operations":{"q":{"kind":"query","outputSchema":{}}}}"#, "unknown key \"outputSchema\" (kind, role, input, output, ephemeral, description)"),
+        ] {
+            let why = parse(bad).expect_err(&String::from_utf8_lossy(bad));
+            assert!(why.contains(says), "{why}");
+        }
     }
 
     /// Goal: an operation may say what it does, in plain text within its

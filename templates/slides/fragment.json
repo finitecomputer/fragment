@@ -9,6 +9,31 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {}
+      },
+      "output": {
+        "type": "object",
+        "required": ["notes"],
+        "properties": {
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "anchor", "quote", "text", "author", "role", "at", "resolved"],
+              "properties": {
+                "id": { "type": "integer" },
+                "anchor": { "type": "string" },
+                "quote": { "type": "string" },
+                "text": { "type": "string" },
+                "author": { "type": "string" },
+                "agent": { "type": ["string", "null"] },
+                "role": { "type": "string" },
+                "reply_to": { "type": ["integer", "null"] },
+                "at": { "type": "integer" },
+                "resolved": { "type": "boolean" }
+              }
+            }
+          }
+        }
       }
     },
     "annotate": {

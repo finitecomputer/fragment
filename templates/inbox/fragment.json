@@ -12,7 +12,26 @@
         "properties": { "text": { "type": "string", "maxLength": 2000 }, "source": { "type": "string", "maxLength": 200 } }
       }
     },
-    "list": { "kind": "query", "description": "The newest 100 items, newest first: {items: [{id, text, source, at}]}.", "role": "public", "input": { "type": "object", "additionalProperties": false } }
+    "list": {
+      "kind": "query",
+      "description": "The newest 100 items, newest first: {items: [{id, text, source, at}]}.",
+      "role": "public",
+      "input": { "type": "object", "additionalProperties": false },
+      "output": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "text", "source", "at"],
+              "properties": { "id": { "type": "integer" }, "text": { "type": "string" }, "source": { "type": "string" }, "at": { "type": "integer" } }
+            }
+          }
+        }
+      }
+    }
   },
   "channels": { "feed": { "read": "public" } },
   "triggers": [{ "channel": "inbox", "run": "ingest" }],

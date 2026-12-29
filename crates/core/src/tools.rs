@@ -7,8 +7,11 @@
 //! that the caller's role may call, and whose input is an object (a tool's
 //! arguments are one): a query always, and a mutation or a job only where
 //! writes are served, since they change state (`OpKind`: master's one mark
-//! of a read). Its name and description are the operation's, and its input
-//! schema the operation's (`{"type": "object"}` when it declares none).
+//! of a read). Its name and description are the operation's, its input
+//! schema the operation's (`{"type": "object"}` when it declares none), and
+//! its output schema the operation's `output` when that is an object's, as
+//! MCP's `outputSchema` must be (the platform checks every answer against
+//! it, so a result's `structuredContent` is always one it admits).
 //!
 //! Beside its operations, a reader has `fragment-search`: fragments'
 //! indexes searched as one (`POST /api/search`), and everyone has
@@ -62,9 +65,17 @@ pub fn input_schema(decl: &OpDecl) -> Option<Value> {
     }
 }
 
+/// An operation's output schema as a tool's (MCP's `outputSchema`): its
+/// `output` when that is an object's, as MCP's must be; none when it
+/// declares none, or one that admits another type (its answers are still
+/// checked against it).
+pub fn output_schema(decl: &OpDecl) -> Option<Value> {
+    decl.output.as_ref().filter(|o| o["type"] == "object").cloned()
+}
+
 /// `op` as a tool for a caller holding `role`, served read-only or with
 /// `write`: its definition (`{name, description, inputSchema,
-/// annotations}`, MCP's), or why it is none.
+/// outputSchema?, annotations}`, MCP's), or why it is none.
 pub fn tool(op: &str, decl: &OpDecl, role: Role, write: bool) -> Result<Value, NotTool> {
     let Some(description) = &decl.description else { return Err(NotTool::Undescribed) };
     if decl.kind != OpKind::Query && !write {
@@ -82,7 +93,11 @@ pub fn tool(op: &str, decl: &OpDecl, role: Role, write: bool) -> Result<Value, N
         OpKind::Mutation => json!({ "readOnlyHint": false, "idempotentHint": false, "openWorldHint": false }),
         OpKind::Job => json!({ "readOnlyHint": false, "idempotentHint": false, "openWorldHint": true }),
     };
-    Ok(json!({ "name": op, "description": description, "inputSchema": schema, "annotations": annotations }))
+    let mut tool = json!({ "name": op, "description": description, "inputSchema": schema, "annotations": annotations });
+    if let Some(output) = output_schema(decl) {
+        tool["outputSchema"] = output;
+    }
+    Ok(tool)
 }
 
 /// The tools of a fragment's operations, in name order.
@@ -170,7 +185,7 @@ mod tests {
 
     #[test]
     fn an_operations_input_schema_is_its_tools() {
-        let op = |input: Option<Value>| OpDecl { kind: OpKind::Query, role: Role::Viewer, input, ephemeral: false, description: Some("d".into()) };
+        let op = |input: Option<Value>| OpDecl { kind: OpKind::Query, role: Role::Viewer, input, output: None, ephemeral: false, description: Some("d".into()) };
         assert_eq!(input_schema(&op(None)), Some(json!({ "type": "object" })));
         assert_eq!(input_schema(&op(Some(json!({ "properties": {} })))), Some(json!({ "type": "object", "properties": {} })));
         let closed = json!({ "type": "object", "additionalProperties": false });
@@ -181,6 +196,22 @@ mod tests {
         assert_eq!(tool("j", &job, Role::Editor, false), Err(NotTool::Writes));
         assert_eq!(tool("j", &job, Role::Editor, true).map(|t| t["annotations"]["openWorldHint"].clone()), Ok(json!(true)), "a job may reach the world");
         assert_eq!(tool("q", &OpDecl { description: None, ..op(None) }, Role::Owner, true), Err(NotTool::Undescribed));
+    }
+
+    /// Goal: an operation's declared `output` is its tool's `outputSchema`
+    /// where MCP's can be one (an object's), and no tool claims an output
+    /// its operation never declared.
+    #[test]
+    fn an_operations_output_schema_is_its_tools() {
+        let op = |output: Option<Value>| OpDecl { kind: OpKind::Query, role: Role::Viewer, input: None, output, ephemeral: false, description: Some("d".into()) };
+        let todos = json!({ "type": "object", "required": ["todos"], "properties": { "todos": { "type": "array" } } });
+        let listed = tool("list", &op(Some(todos.clone())), Role::Viewer, false).unwrap();
+        assert_eq!(listed["outputSchema"], todos);
+        assert!(tool("list", &op(None), Role::Viewer, false).unwrap().get("outputSchema").is_none(), "none declared, none claimed");
+        for other in [json!({ "type": "array" }), json!({ "type": ["object", "null"] }), json!({ "properties": {} })] {
+            let t = tool("list", &op(Some(other.clone())), Role::Viewer, false).unwrap();
+            assert!(t.get("outputSchema").is_none(), "{other}: MCP's is an object's");
+        }
     }
 
     /// Goal: the platform's tools are named as no operation can be, and a

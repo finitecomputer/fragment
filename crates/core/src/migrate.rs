@@ -139,6 +139,7 @@ pub const FRAGMENT: Class = Class {
         step!("chat_subject", "fragment/0026_chat_subject.sql"),
         step!("meter_batch_payer", "fragment/0027_meter_batch_payer.sql"),
         step!("listed_refs", "fragment/0028_listed_refs.sql"),
+        step!("op_output", "fragment/0029_op_output.sql"),
     ],
     variants: &[Variant {
         name: "members",

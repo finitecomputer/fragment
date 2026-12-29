@@ -1,0 +1,10 @@
+{
+  "name": "todo",
+  "operations": {
+    "add_todo": { "kind": "mutation", "input": { "type": "object" }, "output": { "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } } } },
+    "add_then_throw": { "kind": "mutation" },
+    "add_async": { "kind": "mutation" },
+    "list": { "kind": "query", "output": { "type": "array" } },
+    "count": { "kind": "query", "output": { "type": "object", "required": ["n"], "properties": { "n": { "type": "integer", "minimum": 0 } } } }
+  }
+}

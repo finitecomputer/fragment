@@ -9,6 +9,36 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {}
+      },
+      "output": {
+        "type": "object",
+        "required": ["frames", "max", "file_max_bytes"],
+        "properties": {
+          "frames": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "kind", "label", "file", "rev", "at", "by"],
+              "properties": {
+                "id": { "type": "string" },
+                "kind": { "type": "string" },
+                "label": { "type": "string" },
+                "file": { "type": "string" },
+                "size": { "type": ["string", "null"] },
+                "width": { "type": ["number", "null"] },
+                "height": { "type": ["number", "null"] },
+                "x": { "type": ["number", "null"] },
+                "y": { "type": ["number", "null"] },
+                "rev": { "type": "integer" },
+                "at": { "type": "integer" },
+                "by": { "type": "string" },
+                "agent": { "type": ["string", "null"] }
+              }
+            }
+          },
+          "max": { "type": "integer" },
+          "file_max_bytes": { "type": "integer" }
+        }
       }
     },
     "put_frame": {

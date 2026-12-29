@@ -14,6 +14,9 @@ use crate::Suite;
 
 const TODO_APP: &[u8] = include_bytes!("../../fixtures/todo.mjs");
 const TODO_JSON: &[u8] = include_bytes!("../../fixtures/todo.json");
+/// The same app, its operations declaring what they answer: `count` as it
+/// does, `list` and `add_todo` as they never do.
+const TODO_OUTPUT_JSON: &[u8] = include_bytes!("../../fixtures/todo-output.json");
 const GUESTBOOK_APP: &[u8] = include_bytes!("../../fixtures/guestbook.mjs");
 const GUESTBOOK_JSON: &[u8] = include_bytes!("../../fixtures/guestbook.json");
 const EFFECTS_APP: &[u8] = include_bytes!("../../fixtures/effects.mjs");
@@ -144,6 +147,54 @@ pub fn ops(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("made again under the same name, its app writes, starting from nothing", r.status == 200 && count(api, &owner, &name) == 1, &r);
     let (cleaned, last) = s.ended_cleaned(api, &name);
     s.ok("the ended life's app database is deleted after, the new life's untouched", cleaned && count(api, &owner, &name) == 1, last);
+
+    // What an operation answers (`output`, MCP's `outputSchema`): an answer
+    // it admits passes; one it does not is refused wherever it is asked and
+    // never passed on, a mutation's change standing; and the manifest
+    // before, declaring none, answers as it always did.
+    let declared = ship(s, &again, TODO_APP, TODO_OUTPUT_JSON);
+    let r = api.status(&owner, &name)?;
+    let ops = &r.body["code"]["operations"];
+    s.ok(
+        "a manifest declaring outputs installs, and status carries each as declared, and none where none is",
+        r.body["code"]["sha"] == declared.as_str() && r.body["code"]["error"].is_null() && ops["count"]["output"]["required"] == json!(["n"]) && ops["add_then_throw"].get("output").is_none(),
+        &r,
+    );
+    let r = api.op(&owner, &name, "count", "o1", json!({}))?;
+    s.ok("an answer its output admits passes as it was", r.status == 200 && r.body["result"] == json!({ "n": 1 }), &r);
+    let r = api.op(&owner, &name, "list", "o2", json!({}))?;
+    s.ok(
+        "an answer its output does not admit is 422 app_failed, reason output_mismatch, naming why, and the answer is not passed on",
+        r.status == 422
+            && r.code() == Some(ErrorCode::AppFailed)
+            && r.body["reason"] == "output_mismatch"
+            && r.message().contains("the answer: must be array, not object")
+            && r.body.get("result").is_none()
+            && !r.text.contains("again"),
+        &r,
+    );
+    let r = api.op(&owner, &name, "add_todo", "o3", json!({ "text": "shaped" }))?;
+    s.ok(
+        "a mutation's answer it does not admit is refused too, and its change stands: it committed before it answered",
+        r.status == 422 && r.body["reason"] == "output_mismatch" && r.message().contains("/id: must be string, not integer") && r.message().contains("its change stands") && count(api, &owner, &name) == 2,
+        &r,
+    );
+    let r = api.op(&owner, &name, "add_todo", "o3", json!({ "text": "shaped" }))?;
+    s.ok("its replay is refused as it was, and writes nothing again", r.status == 422 && r.body["reason"] == "output_mismatch" && count(api, &owner, &name) == 2, &r);
+    let mut sock = Socket::open(api, &name, "__live", Some(&owner), None)?;
+    sock.until("hello", 5)?;
+    sock.send(&json!({ "type": "query", "id": "o4", "op": "list", "input": {} }))?;
+    let got = sock.until("result", 10)?;
+    sock.close();
+    s.ok("on the live socket too, with no result", got["id"] == "o4" && got["error"] == "app_failed" && got["status"] == 422 && got.get("result").is_none(), &got);
+    let r = api.signed(&owner, "GET", &format!("/api/f/{name}/events"), None)?;
+    let refused = |op: &str, why: &str| {
+        r.body["events"].as_array().is_some_and(|a| a.iter().any(|e| e["kind"] == "output.refused" && e["data"]["op"] == op && e["data"]["why"].as_str().is_some_and(|w| w.contains(why))))
+    };
+    s.ok("each refusal is in the author's events, naming the operation and why", refused("list", "the answer") && refused("add_todo", "/id"), &r);
+    ship(s, &again, TODO_APP, TODO_JSON);
+    let r = api.op(&owner, &name, "list", "o5", json!({}))?;
+    s.ok("the manifest declaring none, deployed again, answers as it always did", r.status == 200 && r.body["result"]["todos"].as_array().map_or(0, Vec::len) == 2, &r);
     Ok(())
 }
 

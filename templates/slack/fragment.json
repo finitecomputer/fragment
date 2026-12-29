@@ -16,7 +16,7 @@
     "answer": "handshake"
   },
   "operations": {
-    "state": { "kind": "query", "role": "owner", "description": "The app (its bot's name and workspace), whether Slack has checked this chat's address, the Slack account paired, a pairing waiting, and the connect attempts answered lately: {bot, error, verified, paired, pairing, answered, refused}, `refused` its door's trouble: the refusal its platform gave it last that no retry mends, in its owner's words, or null." },
+    "state": { "kind": "query", "role": "owner", "description": "The app (its bot's name and workspace), whether Slack has checked this chat's address, the Slack account paired, a pairing waiting, and the connect attempts answered lately: {bot, error, verified, paired, pairing, answered, refused}, `refused` its door's trouble: the refusal its platform gave it last that no retry mends, in its owner's words, or null.", "output": {"type": "object", "required": ["bot", "verified", "paired", "pairing"], "properties": {"bot": {"type": ["object", "null"]}, "verified": {"type": "boolean"}, "paired": {"type": ["object", "null"]}, "pairing": {"type": ["object", "null"]}}} },
     "connect": { "kind": "job", "role": "owner", "input": { "type": "object", "properties": { "api": { "type": "string", "maxLength": 200 }, "attempt": { "type": "string", "maxLength": 64 } }, "additionalProperties": false }, "description": "Checks the app's bot token (SLACK_BOT_TOKEN) and keeps its workspace and bot." },
     "pair": { "kind": "mutation", "role": "owner", "description": "Starts pairing: a code to send the app's bot in a Slack DM, good for ten minutes." },
     "confirm": { "kind": "mutation", "role": "owner", "input": { "type": "object", "required": ["user"], "properties": { "user": { "type": "string", "maxLength": 128 } }, "additionalProperties": false }, "description": "Its owner, in person, says the Slack account that sent the pairing code is theirs." },
@@ -26,13 +26,13 @@
     "propose": { "kind": "mutation", "input": { "type": "object", "required": ["code", "user", "dm", "name"], "properties": { "code": { "type": "string" }, "user": { "type": "string" }, "dm": { "type": "string" }, "name": { "type": "string" } } } },
     "seen": { "kind": "mutation", "input": { "type": "object", "required": ["key"], "properties": { "key": { "type": "string" }, "channel": { "type": "string", "maxLength": 64 } } } },
     "verified": { "kind": "mutation" },
-    "named": { "kind": "query", "role": "editor", "input": { "type": "object", "required": ["ids"], "properties": { "ids": { "type": "array", "items": { "type": "string" } } } } },
+    "named": { "kind": "query", "role": "editor", "input": { "type": "object", "required": ["ids"], "properties": { "ids": { "type": "array", "items": { "type": "string" } } } }, "output": {"type": "object", "required": ["names"], "properties": {"names": {"type": "object"}}} },
     "remember": { "kind": "mutation", "input": { "type": "object", "required": ["names"], "properties": { "names": { "type": "object" } } } },
     "room": { "kind": "mutation", "input": { "type": "object", "required": ["room"], "properties": { "room": { "type": "string" } } } },
     "took": { "kind": "mutation", "input": { "type": "object", "required": ["turn", "channel", "ts"], "properties": { "turn": { "type": "string" }, "channel": { "type": "string" }, "thread": { "type": ["string", "null"] }, "ts": { "type": "string" } } } },
-    "thread": { "kind": "query", "role": "editor", "input": { "type": "object", "required": ["turn"], "properties": { "turn": { "type": "string" } } } },
-    "route": { "kind": "query", "role": "editor" },
-    "handshake": { "kind": "query", "role": "editor" },
+    "thread": { "kind": "query", "role": "editor", "input": { "type": "object", "required": ["turn"], "properties": { "turn": { "type": "string" } } }, "output": {"type": "object", "required": ["to"], "properties": {"to": {"type": ["object", "null"], "required": ["channel", "ts"], "properties": {"channel": {"type": "string"}, "ts": {"type": "string"}}}}} },
+    "route": { "kind": "query", "role": "editor", "output": {"type": "object", "required": ["api", "paired", "verified"], "properties": {"api": {"type": "string"}, "bot": {"type": ["object", "null"]}, "paired": {"type": ["object", "null"]}, "verified": {"type": "boolean"}}} },
+    "handshake": { "kind": "query", "role": "editor", "output": {"type": ["object", "null"], "required": ["body"], "properties": {"body": {"type": "string"}}} },
     "intake": { "kind": "job" },
     "mirror": { "kind": "job" }
   },

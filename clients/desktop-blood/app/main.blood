@@ -81,9 +81,30 @@ priv fn first_list(v: std.json.Value) -> Vec<std.json.Value> {
     out
 }
 
-pub fn items_of(result: std.json.Value) -> Vec<Item> {
+/// A query's answer's list: the one its declared output names (`list`), or where it declares
+/// none, the first list in it.
+priv fn list_of(v: std.json.Value, list: Option<str>) -> Vec<std.json.Value> {
+    if list is .Some(key) {
+        let out: Vec<std.json.Value> = []
+        if (v.get(key) ?? std.json.Value.Null) is .List { items } {
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            return out
+        }
+    }
+    first_list(v)
+}
+
+/// The list query `q` of a description declares in its output, if it declares one.
+priv fn declared_list(d: stranger.flow.Described, q: str) -> Option<str> {
+    match stranger.flow.op_named(d, q) {
+        .Some(op) => stranger.flow.list_field(op),
+        .None => .None,
+    }
+}
+
+pub fn items_of(result: std.json.Value, list: Option<str>) -> Vec<Item> {
     let out: Vec<Item> = []
-    for e in first_list(result) {
+    for e in list_of(result, list) {
         if e.as_str() is .Some(t) {
             out.push(Item { text: t, done: .None })
             continue
@@ -136,7 +157,7 @@ priv fn loaded(c: stranger.api.Client, name: str) -> (stranger.flow.Described, s
     let d = stranger.flow.describe(c, name)?
     let files = stranger.flow.files(c, name)?
     let q = query_of(d)
-    let items: Vec<Item> = if q.is_empty() { [] } else { items_of(stranger.flow.read(c, name, q, stranger.flow.query_input(d, q))?) }
+    let items: Vec<Item> = if q.is_empty() { [] } else { items_of(stranger.flow.read(c, name, q, stranger.flow.query_input(d, q))?, declared_list(d, q)) }
     let records: u64 = 0
     for ch in stranger.flow.readable(c, d) {
         records = records + stranger.flow.records(c, name, ch)?.len()
@@ -197,7 +218,7 @@ priv fn short(npub: str) -> str {
 
 /// Watch around a Call: the channels followed, the mutation called, and what came back on
 /// the socket before the query is asked again on it.
-priv fn watched_steps(mut l: stranger.live.Live, c: stranger.api.Client, name: str, op: stranger.flow.Op, query: str, asked: Option<str>, words: str, chans: Vec<str>, mut log: Vec<str>)
+priv fn watched_steps(mut l: stranger.live.Live, c: stranger.api.Client, name: str, op: stranger.flow.Op, query: str, asked: Option<str>, list: Option<str>, words: str, chans: Vec<str>, mut log: Vec<str>)
     needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { stranger.Failed } {
     for ch in chans {
         let n = stranger.flow.subscribe(mut l, ch)?
@@ -209,7 +230,7 @@ priv fn watched_steps(mut l: stranger.live.Live, c: stranger.api.Client, name: s
     let w = stranger.flow.wait_changed(mut l, op.name)?
     log.push("changed ${w.changed}, ${count(w.records, "new record")}")
     if !query.is_empty() {
-        let after = items_of(stranger.flow.live_query(mut l, "after", query, asked)?)
+        let after = items_of(stranger.flow.live_query(mut l, "after", query, asked)?, list)
         log.push("query $query on the socket: ${count(after.len(), "item")}")
     }
 }
@@ -234,7 +255,7 @@ priv fn call_and_watch(mut s: State, words: str)
             // the socket names who it is as `identities.me` did, or the window says it doesn't
             let same = if principal == s.me.id { "as signed in above" } else { "not ${short(s.me.id)}, as signed in above" }
             log.push("hello: ${short(principal)}, $same · $role")
-            let ran = try watched_steps(mut live, s.client, s.selected, op, s.query, stranger.flow.query_input(d, s.query), words, stranger.flow.readable(s.client, d), mut log)
+            let ran = try watched_steps(mut live, s.client, s.selected, op, s.query, stranger.flow.query_input(d, s.query), declared_list(d, s.query), words, stranger.flow.readable(s.client, d), mut log)
             live.close()
             if ran is .Err(e) { s.status = "$e" }
         },
@@ -349,11 +370,19 @@ priv fn draw_main(s: State, mut v: ui.View<Msg>) {
             v.text("h", "OPERATIONS · ${d.ops.len()}", head)
             for i in 0..d.ops.len() {
                 let op = d.ops[i].clone()
-                v.row("o$i", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    v.text("n", op.name, mono)
-                    ui.kit.badge(mut v, "k", op.kind, tone_of(op.kind), k)
-                    v.space()
-                    v.text("r", who(s.client, op.role), muted)
+                // what it answers, as its declared output says (none said: nothing
+                // shown), tucked under its operation so it reads as that one's
+                let said = stranger.flow.shape(op.output)
+                v.col("o$i", ui.Box { gap: 2.0 }) { mut v =>
+                    v.row("op", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.text("n", op.name, mono)
+                        ui.kit.badge(mut v, "k", op.kind, tone_of(op.kind), k)
+                        v.space()
+                        v.text("r", who(s.client, op.role), muted)
+                    }
+                    if !said.is_empty() {
+                        v.col("a", ui.Box { pad: ui.Insets { left: 16.0 } }) { mut v => v.text("t", "answers $said", muted) }
+                    }
                 }
             }
             v.text("ch", "Channels: ${std.text.join(stranger.flow.readable(s.client, d), ", ")} · ${count(s.records, "record")}", muted)

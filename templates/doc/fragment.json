@@ -5,7 +5,32 @@
       "kind": "query",
       "role": "public",
       "description": "Every note on the page, oldest first: {notes: [{id, anchor, quote, text, author, agent, role, reply_to, at, resolved}]}. `anchor` is the paragraph's data-a id; a reply has `reply_to`, its thread's first note, which alone says whether the thread is `resolved`. `author` is who wrote it (an agent acting for someone: them, with the agent in `agent`); `role` theirs on the page then; `at` epoch ms.",
-      "input": { "type": "object", "additionalProperties": false, "properties": {} }
+      "input": { "type": "object", "additionalProperties": false, "properties": {} },
+      "output": {
+        "type": "object",
+        "required": ["notes"],
+        "properties": {
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "anchor", "quote", "text", "author", "role", "at", "resolved"],
+              "properties": {
+                "id": { "type": "integer" },
+                "anchor": { "type": "string" },
+                "quote": { "type": "string" },
+                "text": { "type": "string" },
+                "author": { "type": "string" },
+                "agent": { "type": ["string", "null"] },
+                "role": { "type": "string" },
+                "reply_to": { "type": ["integer", "null"] },
+                "at": { "type": "integer" },
+                "resolved": { "type": "boolean" }
+              }
+            }
+          }
+        }
+      }
     },
     "annotate": {
       "kind": "mutation",

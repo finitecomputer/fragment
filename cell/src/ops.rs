@@ -349,7 +349,7 @@ impl FragmentCell {
         // is refused before anything runs
         kept_raw(&input_text).map_err(|why| CellError::invalid(format!("an operation's input: {why}")))?;
         if let Some(schema) = &inv.decl.input {
-            fragment_core::schema::validate(schema, &inv.input).map_err(|e| CellError::invalid(format!("input {e}")))?;
+            fragment_core::schema::validate(schema, &inv.input, fragment_core::schema::Checked::Input).map_err(|e| CellError::invalid(format!("input {e}")))?;
         }
         let input_sha = input_sha(inv.op, &input_text);
         if inv.decl.kind == OpKind::Job {
@@ -372,7 +372,7 @@ impl FragmentCell {
         let facet = self.facet()?;
         self.sweep(&facet).await?;
         let (told, agent) = told(inv.principal, inv.asker);
-        match inv.decl.kind {
+        let answered = match inv.decl.kind {
             OpKind::Query => {
                 // a query publishes nothing, so it is told no channels
                 let meta = json!({ "principal": told, "agent": agent, "role": inv.role });
@@ -391,7 +391,27 @@ impl FragmentCell {
                 self.mutate(&facet, &inv, &input_sha, &input_text, meta).await
             }
             OpKind::Job => unreachable!("a job's call records a run above"),
-        }
+        }?;
+        self.as_declared(&inv, answered)
+    }
+
+    /// An answer its operation's declared `output` admits, checked by the
+    /// one validator inputs are (fragment_core::schema), or the refusal its
+    /// author sees: an `output.refused` event in the fragment's log, and to
+    /// the caller `app_failed` with reason `output_mismatch`. The answer is
+    /// never passed on. A mutation's change stands: it committed in the
+    /// facet before it answered, as a result too large to pass on does
+    /// (`bounded`). An answer too deep to read is refused the same way, the
+    /// app's to fix, never retried as the host's. The refusal names only
+    /// what the schema declares (`Checked::Answer`): every viewer reads the
+    /// log. An operation that declares none answers as it always did.
+    fn as_declared(&self, inv: &Invocation<'_>, answered: Answered) -> CellResult<Answered> {
+        let Some(schema) = &inv.decl.output else { return Ok(answered) };
+        let Err(why) = fragment_core::schema::check_answer(schema, answered.result.get()) else { return Ok(answered) };
+        let stands = if inv.decl.kind == OpKind::Mutation { " (its change stands: it committed before it answered)" } else { "" };
+        let message = format!("{} answered what its declared output does not admit, so the answer was not passed on: {why}{stands}", inv.op);
+        self.event("output.refused", &message, json!({ "op": inv.op, "id": inv.id, "principal": npub::display(inv.principal), "why": why }));
+        Err(CellError::new(ErrorCode::AppFailed, message).because(fragment_proto::Reason::OutputMismatch))
     }
 
     /// A mutation: recorded as pending, run in the facet (where it and its

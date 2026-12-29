@@ -1698,7 +1698,9 @@ does not ship is never answered from its repo (Serving).
     "add":  { "kind": "mutation", "role": "editor", "description": "Add a todo with this text. Answers its {id}.",
               "input": { "type": "object", "required": ["text"],
               "properties": { "text": { "type": "string", "maxLength": 200 } }, "additionalProperties": false } },
-    "list": { "kind": "query", "description": "Every todo, oldest first: {todos: [{id, text, done}]}." }
+    "list": { "kind": "query", "description": "Every todo, oldest first: {todos: [{id, text, done}]}.",
+              "output": { "type": "object", "required": ["todos"],
+              "properties": { "todos": { "type": "array", "items": { "type": "object" } } } } }
   },
   "channels": { "activity": { "read": "viewer" } },
   "meta": { "title": "Todo", "description": "…", "image": "https://…" }
@@ -1712,6 +1714,24 @@ does not ship is never answered from its repo (Serving).
   annotations allowed, any other keyword refused at deploy). A call whose
   input does not fit is 400 naming the JSON pointer (`input /text: is
   required`).
+- `output` (a query or a mutation: a job's call answers its run, so one
+  is refused at deploy there) says what it answers, a JSON Schema in the
+  same subset (MCP's `outputSchema`). Every answer is checked against it
+  by the validator inputs are, wherever it is asked (a call, a read, the
+  live socket, a job's `job.call`, an inbox's answer), and one it does not
+  admit is never passed on. The refusal is `app_failed` naming the JSON
+  pointer (`the answer: must be object, not array`): 422 with reason
+  `output_mismatch` to a call or a read, a live query's result frame with
+  `error: "app_failed"`, `status: 422` and the message (a frame has no
+  reason), and a job's step failed for good, never retried. The fragment's
+  log keeps an `output.refused` event, which every viewer reads, so a path
+  names only what the schema declares: a key it does not name reads
+  `<key>`. An answer nested 128 levels deep or more cannot be read to
+  check, and is refused the same way. A mutation's change stands: it
+  committed before it answered. An operation that declares none answers as
+  it always did. Status carries it under `code.operations`, and a
+  described operation whose `output` is an object's has it as its tool's
+  `outputSchema`.
 - `description` (1 to `OP_DESCRIPTION_MAX_CHARS` characters; line breaks
   and tabs, no other control character) says what the operation does and
   answers. Anything else is refused at deploy, naming the operation. A

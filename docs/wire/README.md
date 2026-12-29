@@ -1696,6 +1696,7 @@ out. An operation as `fragment.json` declares it.
 | `ephemeral` | `boolean` | optional | A mutation whose calls leave no ledger row (`"ephemeral": true`): no replay (the same id runs again) and no effects (docs/api.md, Apps). |
 | `input` | `any` | optional | Its input's JSON Schema (the supported subset); also its tool schema. |
 | `kind` | [`OpKind`](#opkind) | required |  |
+| `output` | `any` | optional | What it answers, a JSON Schema in the subset `input` takes (MCP's `outputSchema`; a query's or a mutation's alone): every answer is checked against it, and one it does not admit is refused (`app_failed`, reason `output_mismatch`), never passed on. None when the manifest declares none, and then absent from the wire. |
 | `role` | [`Role`](#role) | required | The weakest role that may call it. |
 
 ### `OpKind`
@@ -1967,9 +1968,9 @@ in, closed. `PUT /api/vault/{secret}`: a secret set (or set again), whole. Only 
 
 ### `Reason`
 
-out, open. A refusal's cause, for the people who read it: billing's, seats', orgs', reach's and a home's. Open: a reason a reader does not know reads as none.
+out, open. A refusal's cause, for the people who read it: billing's, seats', orgs', reach's, a home's and an app's answer's. Open: a reason a reader does not know reads as none.
 
-Values: `trial_unknown`, `trial_ended`, `trial_used`, `trial_taken`, `trial_not_here`, `not_sold`, `stripe_refused`, `holds_seat`, `org_pays`, `no_seat`, `not_payer`, `pays`, `last_admin`, `step_down_first`, `payer_only`, `gone`, `org_not_paying`, `not_admin`, `not_an_email`, `already_offered`, `org_full`, `admins_full`, `too_many_offers`, `offers_per_day`, `last_paid_seat`, `private_while_reaching`, `unshare_first`, `trial_seat_of_one`, `prepaid_seats_taken`, `members_only_here`.
+Values: `trial_unknown`, `trial_ended`, `trial_used`, `trial_taken`, `trial_not_here`, `not_sold`, `stripe_refused`, `holds_seat`, `org_pays`, `no_seat`, `not_payer`, `pays`, `last_admin`, `step_down_first`, `payer_only`, `gone`, `org_not_paying`, `not_admin`, `not_an_email`, `already_offered`, `org_full`, `admins_full`, `too_many_offers`, `offers_per_day`, `last_paid_seat`, `private_while_reaching`, `unshare_first`, `trial_seat_of_one`, `prepaid_seats_taken`, `members_only_here`, `output_mismatch`.
 
 ### `Report`
 

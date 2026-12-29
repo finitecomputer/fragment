@@ -11,12 +11,14 @@ pub struct Row {
     pub title: str
 }
 
-/// An operation as `fragments.status` declares it.
+/// An operation as `fragments.status` declares it: `input` and `output` its schemas, null
+/// where it declares none.
 pub struct Op {
     pub name: str
     pub kind: str
     pub role: str
     pub input: std.json.Value
+    pub output: std.json.Value
 }
 
 /// A channel as `channels.list` names it: `read` is the role its records need.
@@ -190,7 +192,7 @@ pub fn describe(c: stranger.api.Client, name: str) -> Described needs { http.Cli
     if declared is .Object { keys, values } {
         for i in 0..keys.len() {
             let d = values[i].clone()
-            ops.push(Op { name: keys[i].clone(), kind: text(d, "kind"), role: text(d, "role"), input: field(d, "input") })
+            ops.push(Op { name: keys[i].clone(), kind: text(d, "kind"), role: text(d, "role"), input: field(d, "input"), output: field(d, "output") })
         }
     }
     let listed = c.json("channels.list", [("name", name.clone())], "", .None)?
@@ -202,6 +204,55 @@ pub fn describe(c: stranger.api.Client, name: str) -> Described needs { http.Cli
         }
     }
     Described { name: name.clone(), role: text(status, "role"), ops, channels }
+}
+
+/// A query's list in its answer, as its declared output names it: the first of the
+/// output's `required` names whose schema is an array (a JSON array keeps its order; an
+/// object's keys don't, and status writes them sorted), else its one array, if one.
+pub fn list_field(op: Op) -> Option<str> {
+    let props = field(op.output, "properties")
+    if field(op.output, "required") is .List { items } {
+        for i in 0..items.len() {
+            let name = items[i].as_str() ?? ""
+            if !name.is_empty() && text(field(props, name), "type") == "array" { return .Some(name) }
+        }
+    }
+    let arrays: Vec<str> = []
+    if props is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if text(values[i], "type") == "array" { arrays.push(keys[i].clone()) }
+        }
+    }
+    if arrays.len() == 1 { .Some(arrays[0].clone()) } else { .None }
+}
+
+/// Whether `v`'s field `key` is a list.
+pub fn lists(v: std.json.Value, key: str) -> bool {
+    if field(v, key) is .List { items } { return items.len() == items.len() }
+    false
+}
+
+/// The shape a declared schema says, in a line: `{todos: [{done, id, text}]}`, a type's name
+/// beneath two levels, and an empty string for none.
+pub fn shape(schema: std.json.Value) -> str { shape_at(schema, 0u64) }
+
+priv fn shape_at(schema: std.json.Value, depth: u64) -> str {
+    let t = text(schema, "type")
+    if t == "array" {
+        // a list is no level of its own: its items are at its depth
+        let inner = shape_at(field(schema, "items"), depth)
+        return if inner.is_empty() { "[…]" } else { "[$inner]" }
+    }
+    if field(schema, "properties") is .Object { keys, values } {
+        if depth >= 2u64 { return "{…}" }
+        let parts: Vec<str> = []
+        for i in 0..keys.len() {
+            let inner = shape_at(values[i].clone(), depth + 1u64)
+            if inner.starts_with("[") || inner.starts_with("{") { parts.push("${keys[i]}: $inner") } else { parts.push(keys[i].clone()) }
+        }
+        return "{${std.text.join(parts, ", ")}}"
+    }
+    t
 }
 
 /// The operation `name` of a description.
@@ -390,17 +441,17 @@ test "a query's value keeps a path's slashes and escapes the rest" {
 
 test "an input fills each required string" {
     let schema = std.json.Value.parse(r#"{"type":"object","properties":{"text":{"type":"string"},"n":{"type":"integer"}},"required":["text","n"]}"#)?
-    let op = Op { name: "add", kind: "mutation", role: "public", input: schema.clone() }
+    let op = Op { name: "add", kind: "mutation", role: "public", input: schema.clone(), output: std.json.Value.Null }
     assert input_for(op, "milk") == .Some("{\"text\":\"milk\"}")
-    let bare = Op { name: "list", kind: "query", role: "public", input: std.json.Value.Null }
+    let bare = Op { name: "list", kind: "query", role: "public", input: std.json.Value.Null, output: std.json.Value.Null }
     assert input_for(bare, "x") is .None
     // a query whose schema is an object asks for one, even with nothing to say
-    let list = Op { name: "list", kind: "query", role: "viewer", input: std.json.Value.parse(r#"{"type":"object","properties":{}}"#)? }
+    let list = Op { name: "list", kind: "query", role: "viewer", input: std.json.Value.parse(r#"{"type":"object","properties":{}}"#)?, output: std.json.Value.Null }
     let d = Described { name: "t", role: "owner", ops: [list.clone()], channels: [] }
     assert query_input(d, "list") == .Some("{}")
     assert query_input(d, "nope") is .None
     assert !takes_words(list)
-    let add = Op { name: "add", kind: "mutation", role: "viewer", input: schema }
+    let add = Op { name: "add", kind: "mutation", role: "viewer", input: schema, output: std.json.Value.Null }
     assert takes_words(add)
     let answer = std.json.Value.parse(r#"{"todos":[{"id":1,"text":"buy \"milk\""}]}"#)?
     assert holds(answer, "buy \"milk\"")
@@ -410,4 +461,26 @@ test "an input fills each required string" {
     assert signed_as("npub1a", "npub1b") == "npub1a, the identity this key was added to"
     assert op_call_body("a", .None) == "{\"id\":\"a\"}"
     assert op_call_body("a", .Some("{}")) == "{\"id\":\"a\",\"input\":{}}"
+}
+
+test "a declared output names the answer's list and says its shape" {
+    let output = std.json.Value.parse(r#"{"type":"object","required":["todos"],"properties":{"todos":{"type":"array","items":{"type":"object","properties":{"done":{"type":"boolean"},"id":{"type":"integer"},"text":{"type":"string"}}}}}}"#)?
+    let list = Op { name: "list", kind: "query", role: "public", input: std.json.Value.Null, output: output.clone() }
+    assert list_field(list) == .Some("todos")
+    assert shape(output) == "{todos: [{done, id, text}]}"
+    // two lists, keys sorted as status writes them: the required one is the list
+    let two = std.json.Value.parse(r#"{"type":"object","required":["todos"],"properties":{"asks":{"type":"array"},"todos":{"type":"array"}}}"#)?
+    assert list_field(Op { name: "list", kind: "query", role: "public", input: std.json.Value.Null, output: two }) == .Some("todos")
+    // none required: its one list, and no guess between two
+    let one = std.json.Value.parse(r#"{"type":"object","properties":{"n":{"type":"integer"},"items":{"type":"array"}}}"#)?
+    assert list_field(Op { name: "list", kind: "query", role: "public", input: std.json.Value.Null, output: one }) == .Some("items")
+    let loose = std.json.Value.parse(r#"{"type":"object","properties":{"asks":{"type":"array"},"todos":{"type":"array"}}}"#)?
+    assert list_field(Op { name: "list", kind: "query", role: "public", input: std.json.Value.Null, output: loose }) is .None
+    let bare = Op { name: "list", kind: "query", role: "public", input: std.json.Value.Null, output: std.json.Value.Null }
+    assert list_field(bare) is .None
+    assert shape(std.json.Value.Null) == ""
+    let answer = std.json.Value.parse(r#"{"todos":[],"n":3}"#)?
+    assert lists(answer, "todos")
+    assert !lists(answer, "n")
+    assert !lists(answer, "gone")
 }

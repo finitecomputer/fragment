@@ -101,13 +101,14 @@ fn store_installed(sql: &SqlStorage, code: &Installed<'_>) -> Result<()> {
     assert!(code.channels.len() <= limits::CHANNELS_MAX, "a manifest's channels are bounded");
     assert!(code.triggers.len() <= limits::TRIGGERS_MAX, "a manifest's triggers are bounded");
     clear_installed(sql)?;
+    let schema_text = |schema: &Option<Value>| schema.as_ref().map_or(SqlStorageValue::Null, |s| SqlStorageValue::from(s.to_string()));
     for (op, d) in code.operations {
-        let input = match &d.input {
-            Some(schema) => SqlStorageValue::from(schema.to_string()),
-            None => SqlStorageValue::Null,
-        };
+        assert!(d.output.is_none() || d.kind != OpKind::Job, "a checked manifest declares no job's output");
         let ephemeral = SqlStorageValue::Integer(d.ephemeral.into());
-        sql.exec("INSERT INTO code_ops (op, kind, role, input, ephemeral) VALUES (?, ?, ?, ?, ?)", vec![op.as_str().into(), d.kind.as_str().into(), d.role.as_str().into(), input, ephemeral])?;
+        sql.exec(
+            "INSERT INTO code_ops (op, kind, role, input, output, ephemeral) VALUES (?, ?, ?, ?, ?, ?)",
+            vec![op.as_str().into(), d.kind.as_str().into(), d.role.as_str().into(), schema_text(&d.input), schema_text(&d.output), ephemeral],
+        )?;
         if let Some(description) = &d.description {
             assert!(!description.trim().is_empty() && description.chars().count() <= limits::OP_DESCRIPTION_MAX_CHARS, "a checked manifest's description is within its bounds");
             sql.exec("INSERT INTO code_op_descriptions (op, description) VALUES (?, ?)", vec![op.as_str().into(), description.as_str().into()])?;
@@ -187,6 +188,7 @@ struct OpRow {
     kind: String,
     role: String,
     input: Option<String>,
+    output: Option<String>,
     ephemeral: i64,
     /// From `code_op_descriptions`, joined (`OPS`).
     description: Option<String>,
@@ -194,7 +196,7 @@ struct OpRow {
 
 /// The installed operations' rows, each with its description (a table of
 /// its own: crates/core/migrations/fragment).
-const OPS: &str = "SELECT o.op, o.kind, o.role, o.input, o.ephemeral, d.description FROM code_ops o LEFT JOIN code_op_descriptions d ON d.op = o.op";
+const OPS: &str = "SELECT o.op, o.kind, o.role, o.input, o.output, o.ephemeral, d.description FROM code_ops o LEFT JOIN code_op_descriptions d ON d.op = o.op";
 
 /// One way to fail for a stored row that does not decode: the cell wrote
 /// it from a checked manifest, so it is corruption.
@@ -205,11 +207,9 @@ fn stored(what: &str, why: impl std::fmt::Display) -> CellError {
 fn op_decl(row: OpRow) -> CellResult<(String, OpDecl)> {
     let kind = OpKind::parse(&row.kind).ok_or_else(|| stored(&format!("operation {}", row.op), format!("kind {:?}", row.kind)))?;
     let role = Role::parse(&row.role).ok_or_else(|| stored(&format!("operation {}", row.op), format!("role {:?}", row.role)))?;
-    let input = match row.input {
-        Some(text) => Some(crate::json_text(&text).map_err(|e| stored(&format!("operation {}", row.op), e))?),
-        None => None,
-    };
-    Ok((row.op, OpDecl { kind, role, input, ephemeral: row.ephemeral != 0, description: row.description }))
+    let schema = |text: Option<String>| text.map(|t| crate::json_text(&t).map_err(|e| stored(&format!("operation {}", row.op), e))).transpose();
+    let (input, output) = (schema(row.input)?, schema(row.output)?);
+    Ok((row.op, OpDecl { kind, role, input, output, ephemeral: row.ephemeral != 0, description: row.description }))
 }
 
 #[derive(Deserialize)]
@@ -1366,11 +1366,12 @@ impl FragmentCell {
             kind: Option<String>,
             role: Option<String>,
             input: Option<String>,
+            output: Option<String>,
             ephemeral: Option<i64>,
             description: Option<String>,
         }
         let rows: Vec<Found> = self.typed(
-            "SELECT o.op, o.kind, o.role, o.input, o.ephemeral, d.description FROM code c LEFT JOIN code_ops o ON o.op = ?
+            "SELECT o.op, o.kind, o.role, o.input, o.output, o.ephemeral, d.description FROM code c LEFT JOIN code_ops o ON o.op = ?
              LEFT JOIN code_op_descriptions d ON d.op = o.op WHERE c.id = 1",
             vec![op.into()],
         )?;
@@ -1378,7 +1379,7 @@ impl FragmentCell {
             return Err(CellError::new(ErrorCode::NoCode, "the live commit has no app.mjs (deploy one)"));
         };
         match (found.op, found.kind, found.role, found.ephemeral) {
-            (Some(op), Some(kind), Some(role), Some(ephemeral)) => Ok(op_decl(OpRow { op, kind, role, input: found.input, ephemeral, description: found.description })?.1),
+            (Some(op), Some(kind), Some(role), Some(ephemeral)) => Ok(op_decl(OpRow { op, kind, role, input: found.input, output: found.output, ephemeral, description: found.description })?.1),
             (None, None, None, None) => Err(CellError::new(ErrorCode::UnknownOperation, format!("no operation named {op:?}"))),
             _ => Err(stored(&format!("operation {op}"), "a partial row")),
         }

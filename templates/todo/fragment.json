@@ -34,7 +34,34 @@
         "properties": { "id": { "type": "integer", "minimum": 1 } }
       }
     },
-    "list": { "kind": "query", "description": "The newest 500 todos, oldest first, and the asks open on them, to members: {todos: [{id, text, done}], asks: [{todo, by, who, seq}]} (seq: the wait's place in asks, once known).", "role": "public", "input": { "type": "object", "additionalProperties": false } },
+    "list": {
+      "kind": "query",
+      "description": "The newest 500 todos, oldest first, and the asks open on them, to members: {todos: [{id, text, done}], asks: [{todo, by, who, seq}]} (seq: the wait's place in asks, once known).",
+      "role": "public",
+      "input": { "type": "object", "additionalProperties": false },
+      "output": {
+        "type": "object",
+        "required": ["todos"],
+        "properties": {
+          "todos": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "text", "done"],
+              "properties": { "id": { "type": "integer" }, "text": { "type": "string" }, "done": { "type": "boolean" } }
+            }
+          },
+          "asks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["todo", "by", "who"],
+              "properties": { "todo": { "type": "integer" }, "by": { "type": "string" }, "who": { "type": "string" }, "seq": { "type": ["integer", "null"] } }
+            }
+          }
+        }
+      }
+    },
     "ask": {
       "kind": "mutation",
       "description": "Ask a member of this list to do the todo with this id (`who`: their identity; `from`: how you are named to them). It waits on them, in their notifications, with Done and Dismiss. A todo has one ask: asking again about it replaces yours, and one someone else asked is refused. Answers {id, who}.",
