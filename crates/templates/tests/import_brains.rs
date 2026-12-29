@@ -1063,6 +1063,32 @@ fn a_folder_can_be_taken_back_out() {
     assert!(n.read("brain/Notes/Private/p.md").is_none() && n.read("brain/Notes/raw/assets/payroll.pdf").is_none(), "never back");
 }
 
+/// Goal: a brain made with a folder left out never gets it back by a
+/// catch-up. With versions, `start` leaves out only a folder the old brain
+/// had: a catch-up decides by those alone, so a part of one left out would
+/// come back by it. Invalid: such a part stops it, before anything is taken
+/// out of the push or recorded.
+#[test]
+fn a_folder_left_out_at_the_start_stays_out() {
+    let d = Dir::new("left-out-start");
+    let at10 = Old { sequence: 10, folders: vec![("Notes", "n", true)], pages: vec![("Notes/a.md", "a", 1, "a1"), ("Notes/Sub/p.md", "p", 1, "p1")] };
+    d.copy("founder", &at10, &[]);
+    d.lay();
+    let refused = d.start(&["Notes/Sub"]).unwrap_err();
+    assert!(refused.starts_with("STOP:") && refused.contains("those are: Notes"), "{refused}");
+    assert!(d.read(RECORD).is_none(), "nothing recorded");
+    assert_eq!(d.read("brain/Notes/Sub/p.md").as_deref(), Some("p1"), "nothing taken out of the push");
+    // the folder the old brain had, left out: no catch-up brings any of it in
+    let at10b = Old { sequence: 10, folders: vec![("Notes", "n", true), ("Notes/Sub", "ns", true)], pages: vec![("Notes/a.md", "a", 1, "a1"), ("Notes/Sub/p.md", "p", 1, "p1")] };
+    let e = Dir::new("left-out-start-folder");
+    e.found(&at10b, &[], &["Notes/Sub"]);
+    assert!(e.read("brain/Notes/Sub/p.md").is_none());
+    e.copy("t10", &at10b, &[]);
+    let caught = e.catch_up("t10");
+    assert_eq!(caught, answer(json!({"unshared": ["Notes/Sub"]})), "{caught}");
+    assert!(e.read("brain/Notes/Sub/p.md").is_none(), "never back");
+}
+
 /// Goal: `changed` names the folder of every file a catch-up writes: a
 /// note's own, and its wiki's when the note brings an attachment there.
 #[test]

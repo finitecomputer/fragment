@@ -405,7 +405,8 @@ unless your owner names another), with:
   never the first brain's work folder (a folder syncs one brain);
 - `H` the copy's folder (`$HOME/old-finite-brains/<id>`, so its name file
   is `$H.json`), and no `fragment home extract`;
-- "Record it"'s command ended with each folder left out.
+- "Record it"'s command ended with each folder left out, as the old
+  brain had them (a part of one is refused, and `start` names those).
 A brain for one folder's readers alone is made the same way, ended with
 each other folder. For a brain you kept no copy of (your owner's own),
 make the copy first, as "A brain you don't make" says, from your

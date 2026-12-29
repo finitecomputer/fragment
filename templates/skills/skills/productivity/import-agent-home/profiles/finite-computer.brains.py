@@ -471,6 +471,10 @@ if mode == "start":
     for f in explicit_left_out:
         if not clean(f) or not os.path.isdir(at(staged, f) or ""):
             stop(f"{f} is no folder of {staged}: name each folder left out as `ls` names it")
+        # With versions, only a folder the old brain had: a catch-up decides
+        # by those alone, so a part of one left out would come back by it.
+        if versions and f not in folders:
+            stop(f"{f} is no folder of the old brain; those are: {', '.join(sorted(folders)) or 'none'}")
     for f in include_restricted:
         if not clean(f):
             stop(f"{f} is no valid folder name for --include-restricted")
