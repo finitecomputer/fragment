@@ -407,8 +407,8 @@ again. Step 3 below shows the release and commit the backup names.
      `/opt/fragment-box/releases/<the release>/bin/fragment-box activate`.
      If you added Macs for computers, copy the list it wrote to each of
      them again ([install.md](install.md#the-agents-system-image-list)):
-     they still hold the newer release's. Step 5 restarts their engines
-     and nodes, which then read it.
+     they still hold the newer release's. Their engines read it as each
+     computer starts, so it needs no restart.
    - **The engine,** if `versions` names another sandcastle commit than
      `~/src/sandcastle` has checked out: put back the programs and
      libraries that [Upgrades](#upgrades) step 4 kept, and check that
