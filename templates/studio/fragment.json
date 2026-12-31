@@ -1,0 +1,205 @@
+{
+  "name": "studio",
+  "operations": {
+    "pictures": {
+      "kind": "query",
+      "role": "public",
+      "description": "The gallery, the newest first: {pictures: [{id, kind, prompt, parent, status, path, v, width, height, by, at}], more}. `status` is `drawing`, `ready`, `blending` (a changed part, waiting for a page to put it back in its picture) or `failed` (`why`). `path` is its JPEG at main (while `blending`, the part alone). `parent` is the picture it was made from. `before` an id for older ones.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 100 }, "before": { "type": "integer", "minimum": 1 } }
+      },
+      "output": {
+        "type": "object",
+        "required": ["pictures", "more"],
+        "properties": {
+          "pictures": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "kind", "status", "by", "at"],
+              "properties": {
+                "id": { "type": "integer" },
+                "kind": { "type": "string" },
+                "prompt": { "type": "string" },
+                "shape": { "type": "string" },
+                "parent": { "type": "integer" },
+                "status": { "type": "string" },
+                "why": { "type": "string" },
+                "path": { "type": "string" },
+                "v": { "type": "string" },
+                "width": { "type": "integer" },
+                "height": { "type": "integer" },
+                "by": { "type": "string" },
+                "agent": { "type": "string" },
+                "at": { "type": "integer" }
+              }
+            }
+          },
+          "more": { "type": "boolean" }
+        }
+      }
+    },
+    "picture": {
+      "kind": "query",
+      "role": "public",
+      "description": "One picture, as `pictures` lists it: ask until its `status` is `ready`.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": { "id": { "type": "integer", "minimum": 1 } }
+      },
+      "output": {
+        "type": "object",
+        "required": ["id", "kind", "status", "by", "at"],
+        "properties": {
+          "id": { "type": "integer" },
+          "kind": { "type": "string" },
+          "prompt": { "type": "string" },
+          "shape": { "type": "string" },
+          "parent": { "type": "integer" },
+          "status": { "type": "string" },
+          "why": { "type": "string" },
+          "path": { "type": "string" },
+          "v": { "type": "string" },
+          "width": { "type": "integer" },
+          "height": { "type": "integer" },
+          "by": { "type": "string" },
+          "agent": { "type": "string" },
+          "at": { "type": "integer" }
+        }
+      }
+    },
+    "create": {
+      "kind": "job",
+      "role": "editor",
+      "description": "Draw a new picture from words. `prompt`: its subject, medium, composition, light and mood, in a sentence or two. `shape`: 1:1 unless named. `instead`: a failed picture it takes the place of. Takes a few seconds and costs the owner well under a cent. Answers {id, status, path}: `failed` says `why`.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["prompt"],
+        "properties": {
+          "prompt": { "type": "string", "minLength": 1, "maxLength": 1000 },
+          "shape": { "enum": ["1:1", "4:3", "3:4", "16:9", "9:16"] },
+          "instead": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "edit": {
+      "kind": "job",
+      "role": "editor",
+      "description": "Change picture `id` as `prompt` asks (\"make it dusk\", \"the mug is red\", \"as a watercolour\"), into a new picture; the old one stays. The whole picture is drawn again, at about a megapixel, so say what to keep. Costs as `create`. Answers {id, status, path}. `part` is the studio's page's: a painted spot, which the page cuts out and later blends back (`blend`); with no `prompt`, what is painted is erased.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 1 },
+          "prompt": { "type": "string", "minLength": 1, "maxLength": 1000 },
+          "instead": { "type": "integer", "minimum": 1 },
+          "part": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["sha256", "x", "y", "width", "height", "mask"],
+            "properties": {
+              "sha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+              "x": { "type": "integer", "minimum": 0, "maximum": 8192 },
+              "y": { "type": "integer", "minimum": 0, "maximum": 8192 },
+              "width": { "type": "integer", "minimum": 1, "maximum": 8192 },
+              "height": { "type": "integer", "minimum": 1, "maximum": 8192 },
+              "mask": { "type": "string", "minLength": 1, "maxLength": 16000 }
+            }
+          }
+        }
+      }
+    },
+    "add": {
+      "kind": "job",
+      "role": "editor",
+      "description": "Keep an uploaded picture: `sha256` a JPEG uploaded to this fragment (`fragment blob put`, or a page's fragment.blob(file)), `width` and `height` its pixels. With `parent`, it is a crop of that picture. Answers {id, status, path}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sha256", "width", "height"],
+        "properties": {
+          "sha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+          "width": { "type": "integer", "minimum": 1, "maximum": 8192 },
+          "height": { "type": "integer", "minimum": 1, "maximum": 8192 },
+          "parent": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "blend": {
+      "kind": "job",
+      "role": "editor",
+      "description": "The page's: a `blending` picture's changed part, put back in its whole picture, which it uploaded (`sha256`).",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "sha256"],
+        "properties": { "id": { "type": "integer", "minimum": 1 }, "sha256": { "type": "string", "minLength": 64, "maxLength": 64 } }
+      }
+    },
+    "remove": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Remove a picture and its file. Those made from it stay. Answers {removed}: 1, or 0 when it was gone already.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": { "id": { "type": "integer", "minimum": 1 } }
+      }
+    },
+    "begin": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "The studio's own, called by its jobs: a picture's row, before it is made.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind"],
+        "properties": {
+          "kind": { "enum": ["create", "edit", "part", "erase", "upload", "crop"] },
+          "instead": { "type": "integer", "minimum": 1 },
+          "prompt": { "type": "string", "minLength": 1, "maxLength": 1000 },
+          "shape": { "enum": ["1:1", "4:3", "3:4", "16:9", "9:16"] },
+          "parent": { "type": "integer", "minimum": 1 },
+          "part": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["x", "y", "width", "height", "mask"],
+            "properties": {
+              "x": { "type": "integer", "minimum": 0, "maximum": 8192 },
+              "y": { "type": "integer", "minimum": 0, "maximum": 8192 },
+              "width": { "type": "integer", "minimum": 1, "maximum": 8192 },
+              "height": { "type": "integer", "minimum": 1, "maximum": 8192 },
+              "mask": { "type": "string", "minLength": 1, "maxLength": 16000 }
+            }
+          }
+        }
+      }
+    },
+    "settle": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "The studio's own, called by its jobs: how making a picture went.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "status"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 1 },
+          "status": { "enum": ["ready", "blending", "failed"] },
+          "v": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "width": { "type": "integer", "minimum": 1, "maximum": 8192 },
+          "height": { "type": "integer", "minimum": 1, "maximum": 8192 },
+          "why": { "type": "string", "maxLength": 300 }
+        }
+      }
+    }
+  },
+  "meta": { "title": "Studio", "description": "Make pictures from words, change any part of them, and keep them together." }
+}

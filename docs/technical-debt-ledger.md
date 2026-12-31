@@ -1178,10 +1178,11 @@ we have not scheduled, and a move still under way carry no date.
 - **Delete when:** the catalog answers a request id a step can poll (one
   step starts it, the next ones poll, as the celld era's did).
 
-## An icon's drawings skip the AI Gateway
+## FLUX.2's drawings skip the AI Gateway
 
-- **Shortcut:** `js::ai_run_form` calls the AI binding without the
-  gateway, which refuses FLUX.2's multipart body.
+- **Shortcut:** `js::ai_run_form` (an icon's drawings, and
+  `job.ai.image` from pictures or at a shape) calls the AI binding
+  without the gateway, which refuses FLUX.2's multipart body.
 - **Risk:** a drawing has no gateway log.
 - **Delete when:** the gateway takes a form's body through the binding;
   then `ai_run_form` passes the gateway as `ai_run` does.

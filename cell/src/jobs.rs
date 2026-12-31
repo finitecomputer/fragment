@@ -165,6 +165,12 @@ pub(crate) fn permanent(m: impl Into<String>) -> StepFail {
     StepFail::Permanent(m.into())
 }
 
+/// A file step's write key: the same on every try and replay, so it lands
+/// once.
+fn write_key(run: &RunRow, index: u32) -> String {
+    format!("{JOB_ID_PREFIX}{}:{index}", run.id)
+}
+
 /// A file step's failure: `main` or code.storage not answering passes;
 /// anything else (a bad path, a file too large) is for good.
 fn settle_files(e: CellError) -> StepFail {
@@ -976,6 +982,19 @@ impl FragmentCell {
                 if fragment_core::blob::parse(&bytes).is_some() {
                     return Err(permanent(format!("{}: an app does not write blob pointers", w.path)));
                 }
+                if bytes.len() > limits::FILE_WRITE_MAX_BYTES {
+                    return Err(settle_files(CellError::too_large("the files written", bytes.len(), limits::FILE_WRITE_MAX_BYTES)));
+                }
+                self.step_write(run, index, &w.path, Some(bytes), w.expect).await
+            }
+            Step::FilesWriteBlob(w) => {
+                // a replay's, written before: the upload may be collected by now
+                if let Some(commit) = self.committed(&write_key(run, index)).map_err(settle_files)? {
+                    return Ok(json!({ "commit": commit }));
+                }
+                // under a blob's size, or a pointer: past what an app's own
+                // bytes may be, as a drawing's are (`store_media`)
+                let bytes = self.blob_file(&w.sha256).await?;
                 self.step_write(run, index, &w.path, Some(bytes), w.expect).await
             }
             Step::FilesWriteBatch { writes } => self.step_write_batch(run, index, writes).await,
@@ -1704,18 +1723,38 @@ impl FragmentCell {
         Ok(json!({ "seq": record.seq }))
     }
 
+    /// What a file that is one of the fragment's own blobs holds in git
+    /// (`job.files.write(path, {sha256})`): its bytes, or its pointer from
+    /// a blob's size.
+    async fn blob_file(&self, sha: &str) -> Result<Vec<u8>, StepFail> {
+        let found = match fragment_core::blob::valid_sha(sha) {
+            true => self.blob(sha).await?,
+            false => None,
+        };
+        let found = found.ok_or_else(|| permanent(format!("{sha:?} is no blob of this fragment's: name one by its sha256, as fragment.blob(file) answers")))?;
+        if found.size >= fragment_core::blob::BLOB_MIN_BYTES as u64 {
+            return Ok(fragment_core::blob::pointer(sha, found.size).into_bytes());
+        }
+        let bytes = crate::ai::read_blob(found).await?;
+        if fragment_core::blob::parse(&bytes).is_some() {
+            return Err(permanent("an app does not write blob pointers"));
+        }
+        Ok(bytes)
+    }
+
     /// `job.files.write` and `remove` (`bytes: None`): one commit per step,
-    /// compare-and-swapped when the step names what it expects.
+    /// compare-and-swapped when the step names what it expects. Its caller
+    /// bounds the bytes.
     async fn step_write(&self, run: &RunRow, index: u32, path: &str, bytes: Option<Vec<u8>>, expect: Option<Option<String>>) -> Result<Value, StepFail> {
         let path = fragment_proto::RepoPath::parse(path).map_err(|not| permanent(not.to_string()))?;
         let mut expected = BTreeMap::new();
         if let Some(e) = expect {
             expected.insert(path.to_string(), e);
         }
-        let key = format!("{JOB_ID_PREFIX}{}:{index}", run.id);
+        let key = write_key(run, index);
         let message = format!("{} run {}: {} {path}", run.op, run.id, if bytes.is_some() { "write" } else { "remove" });
         let writes = [crate::files::FileWrite { path, bytes }];
-        match self.commit_files(&key, &writes, &expected, &message, &run.principal, run.acting_for(), run.depth).await.map_err(settle_files)? {
+        match self.commit(&key, &writes, &expected, &message, &run.principal, run.acting_for(), run.depth).await.map_err(settle_files)? {
             crate::files::Wrote::Commit(sha) => Ok(json!({ "commit": sha })),
             crate::files::Wrote::Conflict(why) => Err(permanent(format!("conflict: {why}"))),
         }

@@ -46,7 +46,8 @@ pub(crate) enum Wrote {
 
 fn describe(sha: &Option<String>) -> String {
     match sha {
-        Some(s) => format!("blob {}", &s[..s.len().min(12)]),
+        // what a caller expects is any text: cut by its characters
+        Some(s) => format!("blob {}", s.chars().take(12).collect::<String>()),
         None => "absent".into(),
     }
 }
@@ -95,6 +96,12 @@ impl FragmentCell {
         self.commit(key, writes, expect, message, principal, asker, depth).await
     }
 
+    /// The commit a write's `key` made already, while keys are remembered
+    /// (`WRITES_KEPT_MS`).
+    pub(crate) fn committed(&self, key: &str) -> CellResult<Option<String>> {
+        Ok(self.rows("SELECT sha FROM file_commits WHERE key = ?", vec![key.into()])?.first().map(|r| r["sha"].as_str().unwrap_or("").to_string()))
+    }
+
     /// [`Self::commit_files`] without a write's limits: the platform's own
     /// commits (a template).
     #[allow(clippy::too_many_arguments)]
@@ -108,8 +115,8 @@ impl FragmentCell {
         asker: Option<&str>,
         depth: u32,
     ) -> CellResult<Wrote> {
-        if let Some(r) = self.rows("SELECT sha FROM file_commits WHERE key = ?", vec![key.into()])?.first() {
-            return Ok(Wrote::Commit(r["sha"].as_str().unwrap_or("").to_string()));
+        if let Some(sha) = self.committed(key)? {
+            return Ok(Wrote::Commit(sha));
         }
         // a write before its template's first commit makes the repo and
         // lands that commit first (plane.rs `repo_ready`)
@@ -131,8 +138,8 @@ impl FragmentCell {
         asker: Option<&str>,
         depth: u32,
     ) -> CellResult<Wrote> {
-        if let Some(r) = self.rows("SELECT sha FROM file_commits WHERE key = ?", vec![key.into()])?.first() {
-            return Ok(Wrote::Commit(r["sha"].as_str().unwrap_or("").to_string()));
+        if let Some(sha) = self.committed(key)? {
+            return Ok(Wrote::Commit(sha));
         }
         // whoever's ask it is: past here, it may land
         self.stamp_others(principal, asker)?;

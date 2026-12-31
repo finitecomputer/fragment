@@ -41,6 +41,8 @@ pub enum Step {
     FilesStat { path: String },
     #[serde(rename = "files.write")]
     FilesWrite(FileWrite),
+    #[serde(rename = "files.write_blob")]
+    FilesWriteBlob(BlobWrite),
     /// `job.files.writeBatch(writes)`: up to `FILE_WRITES_MAX` files in one commit to `main`,
     /// with per-file optional `expect` compare-and-swap checks.
     #[serde(rename = "files.write_batch")]
@@ -185,6 +187,19 @@ impl Form {
     }
 }
 
+/// `job.files.write(path, {sha256}, {expect})`: one of the fragment's own
+/// blobs (a file its page uploaded) written to `main` at `path`, as one
+/// commit, of any size: in git, or as its pointer from
+/// `blob::BLOB_MIN_BYTES`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlobWrite {
+    pub path: String,
+    pub sha256: String,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub expect: Option<Option<String>>,
+}
+
 /// `job.files.write(path, content, {expect})`: one commit to `main`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "FileWriteFields", into = "FileWriteFields")]
@@ -274,17 +289,29 @@ pub struct AiText {
     pub draft: Option<Value>,
 }
 
-/// `job.ai.image`: a JPEG drawn by the one image model (crate::media),
-/// written to `main` at `path`. A key it does not take (a model, an
-/// aspect ratio) is refused, not ignored: there is no other model.
+/// `job.ai.image`: a JPEG written to `main` at `path`, drawn from words
+/// alone (crate::media), or, when it names pictures or a shape, by the
+/// model that takes them (crate::picture). A key it does not take (a
+/// model) is refused, not ignored: which model draws is the platform's.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AiImage {
     pub prompt: String,
     pub path: String,
-    /// Diffusion steps (crate::media: 4 unless named, at most 8).
+    /// Diffusion steps, of words alone (crate::media: 4 unless named, at
+    /// most 8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steps: Option<u32>,
+    /// The pictures it is drawn from, each a file's path at `main` or one
+    /// of the fragment's blobs (`{sha256}`): checked, and refused saying
+    /// why, by crate::picture, not by their decoding here (the cell's Wasm
+    /// stays within its budget).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<Value>>,
+    /// Its shape (crate::media's list): the first picture's unless named,
+    /// and a square of words alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
 }
 
 /// `job.ai.video`: an MP4 made by the one video model (crate::media),
@@ -334,6 +361,7 @@ impl Step {
             Step::FilesList { .. } => "files.list",
             Step::FilesStat { .. } => "files.stat",
             Step::FilesWrite(_) => "files.write",
+            Step::FilesWriteBlob(_) => "files.write_blob",
             Step::FilesWriteBatch { .. } => "files.write_batch",
             Step::FilesRemove { .. } => "files.remove",
             Step::AiText(_) => "ai.text",
@@ -423,6 +451,7 @@ mod tests {
             ("files.list", json!({ "prefix": "" })),
             ("files.stat", json!({ "path": "log.txt" })),
             ("files.write", json!({ "path": "log.txt", "text": "a\n", "expect": null })),
+            ("files.write_blob", json!({ "path": "in.jpg", "sha256": "4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393", "expect": null })),
             ("files.write_batch", json!({ "writes": [{ "path": "a.md", "text": "a\n", "expect": null }, { "path": "b.md", "text": "b\n", "expect": null }] })),
             ("files.remove", json!({ "path": "log.txt" })),
             ("ai.text", json!({ "model": "medium", "prompt": "hi", "reasoning_effort": "low", "max_tokens": 100 })),
@@ -437,6 +466,7 @@ mod tests {
             ),
             ("ai.decide", json!({ "input": "chips", "questions": { "snack": { "type": "predicate", "instructions": "Is this a snack?" } } })),
             ("ai.image", json!({ "prompt": "a cat", "path": "cat.jpg", "steps": 6 })),
+            ("ai.image", json!({ "prompt": "a hat on it", "path": "hat.jpg", "images": ["cat.jpg", { "sha256": "4d7a" }], "aspect_ratio": "4:3" })),
             ("ai.video", json!({ "prompt": "waves", "path": "v.mp4", "duration": 6, "resolution": "1080p", "aspect_ratio": "9:16" })),
             ("members", json!({})),
             ("people", json!({ "ids": ["id:00112233445566778899aabbccddeeff"] })),
@@ -449,7 +479,7 @@ mod tests {
     #[test]
     fn every_kind_platform_mjs_sends_decodes_as_itself() {
         let kinds = every_kind();
-        assert_eq!(kinds.len(), 21, "a new kind of step is added here too");
+        assert_eq!(kinds.len(), 23, "a new kind of step is added here too");
         for (kind, args) in kinds {
             let s = step(kind, args.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
             assert_eq!(s.kind(), kind);
@@ -502,7 +532,7 @@ mod tests {
         let Ok(Step::Fetch(f)) = step("fetch", json!({ "url": "https://x/", "method": "GET", "headers": {}, "keep": true, "type": "image/jpeg" })) else { panic!() };
         assert_eq!((f.keep, f.kept_type.as_deref()), (true, Some("image/jpeg")), "a kept file's type, as its job names it");
         let Ok(Step::AiImage(i)) = step("ai.image", json!({ "prompt": "p", "path": "a.jpg" })) else { panic!() };
-        assert_eq!(i.steps, None, "the model's own default unless named");
+        assert_eq!((i.steps, i.images, i.aspect_ratio), (None, None, None), "words alone, at the model's own default, unless named");
         // meatproxy's shape: a prompt, a path and a duration, the rest the model's defaults
         let Ok(Step::AiVideo(v)) = step("ai.video", json!({ "prompt": "waves", "path": "v.mp4", "duration": 6 })) else { panic!() };
         assert_eq!((v.duration, v.resolution, v.aspect_ratio), (Some(6), None, None));
@@ -529,6 +559,10 @@ mod tests {
         refused("ai.image", json!({ "prompt": "p" }), "missing field `path`");
         refused("ai.image", json!({ "prompt": "p", "path": "a.jpg", "model": "google/gemini-3.1-flash-lite-image" }), "unknown field `model`");
         refused("ai.image", json!({ "prompt": "p", "path": "a.jpg", "steps": -1 }), "invalid value");
+        // a picture's shape and a ratio's are crate::picture's to refuse; a list is a list
+        refused("ai.image", json!({ "prompt": "p", "path": "a.jpg", "images": "b.jpg" }), "invalid type");
+        refused("files.write_blob", json!({ "path": "a.jpg" }), "missing field `sha256`");
+        refused("files.write_blob", json!({ "path": "a.jpg", "sha256": "ab", "text": "hi" }), "unknown field `text`");
         refused("ai.video.start", json!({ "prompt": "p" }), "unknown variant `ai.video.start`");
         refused("ai.video", json!({ "path": "v.mp4" }), "missing field `prompt`");
         refused("ai.video", json!({ "prompt": "p", "path": "v.mp4", "model": "minimax/hailuo-3-max" }), "unknown field `model`");

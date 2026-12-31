@@ -971,12 +971,12 @@ pub async fn ai_run(env: &JsValue, model: &str, input: &serde_json::Value, optio
 
 /// `env.AI.run(model, {multipart: {body, contentType}}, {returnRawResponse:
 /// true})`: a model whose input is a multipart form (FLUX.2's), its fields
-/// `fields`'s, each sent as text. Not through the AI Gateway: the binding
+/// `fields`'s, each sent as text, then `files`'s, each a JPEG. Not through the AI Gateway: the binding
 /// refuses a gateway for a form's streamed body ("AI Gateway does not
 /// support ReadableStreams yet", 2026-10-24), and as bytes the gateway
 /// answers 400 (docs/technical-debt-ledger.md).
-pub async fn ai_run_form(env: &JsValue, model: &str, fields: &serde_json::Map<String, serde_json::Value>) -> CellResult<worker::Response> {
-    use worker::web_sys::{FormData, Response};
+pub async fn ai_run_form(env: &JsValue, model: &str, fields: &serde_json::Map<String, serde_json::Value>, files: &[(String, Vec<u8>)]) -> CellResult<worker::Response> {
+    use worker::web_sys::{Blob, FormData, Response};
     let ai = binding(env, "AI", "ai")?;
     let failed = |what: &str, e: JsValue| CellError::host(format!("{what}: {}", js_message(&e)));
     let form = FormData::new().map_err(|e| failed("FormData", e))?;
@@ -987,6 +987,13 @@ pub async fn ai_run_form(env: &JsValue, model: &str, fields: &serde_json::Map<St
             other => other.to_string(),
         };
         form.append_with_str(name, &text).map_err(|e| failed("FormData.append", e))?;
+    }
+    // bounded: picture::SOURCES_MAX
+    for (name, bytes) in files {
+        let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes.as_slice()));
+        // typed by a slice of the whole: a Blob's options need a web-sys feature worker leaves out
+        let blob = Blob::new_with_u8_array_sequence(&parts).and_then(|b| b.slice_with_f64_and_f64_and_content_type(0.0, bytes.len() as f64, "image/jpeg")).map_err(|e| failed("new Blob", e))?;
+        form.append_with_blob_and_filename(name, &blob, name).map_err(|e| failed("FormData.append", e))?;
     }
     // a Response frames the form, and says its boundary
     let framed = Response::new_with_opt_form_data(Some(&form)).map_err(|e| failed("new Response(form)", e))?;

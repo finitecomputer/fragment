@@ -201,12 +201,17 @@ pub fn image_input(subject: &str, seed: u32) -> Value {
     json!({ "prompt": prompt(subject), "width": DRAWN_PX, "height": DRAWN_PX, "seed": seed })
 }
 
-/// A drawing's cost: what Workers AI said it was (`cf-ai-neurons`, a
-/// decimal count of neurons), or, when it said nothing readable,
+/// What Workers AI said a drawing cost (its answer's `cf-ai-neurons`, a
+/// decimal count of neurons), in thousandths; `None` when it said nothing
+/// readable.
+pub fn said_milli_neurons(said: Option<&str>) -> Option<u64> {
+    said.and_then(|s| s.trim().parse::<f64>().ok()).filter(|n| n.is_finite() && *n >= 0.0 && *n < 1e9).map(|n| (n * 1000.0).ceil() as u64)
+}
+
+/// A drawing's cost: what Workers AI said it was, else
 /// `DRAWN_MILLI_NEURONS`.
 pub fn neurons(said: Option<&str>) -> Usage {
-    let milli = said.and_then(|s| s.trim().parse::<f64>().ok()).filter(|n| n.is_finite() && *n >= 0.0 && *n < 1e9).map_or(DRAWN_MILLI_NEURONS, |n| (n * 1000.0).ceil() as u64);
-    Usage::Neurons { milli }
+    Usage::Neurons { milli: said_milli_neurons(said).unwrap_or(DRAWN_MILLI_NEURONS) }
 }
 
 /// Why a drawing is not offered.

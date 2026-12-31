@@ -219,7 +219,7 @@ impl FragmentCell {
             console_error!("{}", json!({ "event": "icon.step-failed", "step": step, "n": n, "why": why }));
             Flaw::Failed
         };
-        let (status, bytes, neurons) = crate::models::run_form(&self.env, icon::IMAGE_MODEL, &icon::image_input(subject, seed), owner).await.map_err(|e| failed("draw", &format!("{:?}", e.code)))?;
+        let (status, bytes, neurons) = crate::models::run_form(&self.env, icon::IMAGE_MODEL, &icon::image_input(subject, seed), vec![], owner).await.map_err(|e| failed("draw", &format!("{:?}", e.code)))?;
         if status != 200 {
             return Err(failed("draw", &format!("status {status}")));
         }

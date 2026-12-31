@@ -181,6 +181,7 @@ jobs:
               - templates/inbox/**
               - templates/notes/**
               - templates/slides/**
+              - templates/studio/**
               - templates/todo/**
               - crates/devstack/Cargo.toml
               - crates/e2e/Cargo.toml

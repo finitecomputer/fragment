@@ -300,6 +300,8 @@ pub fn ai(s: &mut Suite, api: &Api) -> Result<()> {
         json!([png, model, steps]),
     );
 
+    // from pictures, and at a shape (ai_pictures.rs)
+    super::ai_pictures::from_pictures(s, api, &owner, &name, &repo, wait)?;
     videos(s, api, &owner, &name, &repo, wait)?;
 
     s.ai.fail_next(&[503]);

@@ -7,6 +7,7 @@ mod agent_ask;
 mod agent_restart;
 mod agent_sharing;
 mod agent_smoke;
+mod ai_pictures;
 mod ai_tools;
 mod app;
 mod awake;
@@ -58,6 +59,7 @@ mod isolation;
 pub(crate) mod jobs;
 mod keys;
 mod stranger;
+mod studio;
 mod levers;
 mod ledger;
 mod limits;
@@ -192,6 +194,7 @@ const LANES: &[Lane] = &[
     doc_for::doc_for,
     slides::slides,
     board::board,
+    studio::studio,
     deliver::push,
     deliver::ai,
     ledger::ledger_lane,
@@ -284,7 +287,7 @@ pub const SHARDS: [&[&str]; 5] = [
         "chat-history", "transcribe", "notes", "public", "files", "ops", "delegation", "secrets", "doc-for", "lockdown", "trial-seats",
     ],
     &[
-        "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
+        "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "studio", "doc", "appfiles", "vault",
         "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "stranger", "offload", "idor", "add-to-phone",
         "public-inbox", "platform-agents", "box-prices", "members-only", "mcp-connect",
     ],

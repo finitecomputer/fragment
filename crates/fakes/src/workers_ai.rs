@@ -46,6 +46,11 @@
 //!   names a square is drawn as a filled square, the tile they refuse;
 //! - its checks, Clef's (below), answered `ICON_CHECKED`, which passes.
 //!
+//! Any other prompt of FLUX.2 [klein]'s (an image step from pictures, or at
+//! a shape: fragment_core::picture) is answered a JPEG, as the real model
+//! answers, made from the prompt and `input_image_0`, each input picture in
+//! base64 here (`drawings`).
+//!
 //! The decision models (the Clef family: `fragment_core::decide::Model`)
 //! take System One's input as their catalog schemas say: `model` their own
 //! selector, `state`, `questions`, and media as base64 `data:` URLs,
@@ -192,6 +197,7 @@ pub const ICON_CHECKED: [(&str, f64); 4] = [("writing", 0.01), ("tile", 0.05), (
 /// may name (the model's catalog entry: fragment_core::icon::IMAGE_MODEL).
 const DRAWN_SIDE_DEFAULT: u32 = 1024;
 const DRAWN_SIDES: std::ops::RangeInclusive<u64> = 256..=1920;
+const DRAWN_SIDE_MIN: u32 = 256;
 
 /// The chat models the platform calls that read images: those Workers AI's
 /// catalog marks "Vision: Yes" (DeepSeek V4.1 Flash, the cheap tier's and
@@ -962,15 +968,35 @@ pub fn icon_drawing(prompt: &str, width: u32, height: u32, seed: u64) -> Vec<u8>
 }
 
 /// The icon model's answer to `input` (`{prompt, width?, height?, seed?}`):
-/// `{"image": <base64>}` of `icon_drawing`, and what it cost.
-fn icon_answer(input: &Value, log_id: &str) -> Response {
+/// `{"image": <base64>}` of `icon_drawing` for an icon's prompt, else of
+/// `drawings::drawn`, and what it cost.
+fn klein_answer(input: &Value, log_id: &str) -> Response {
     let Some(prompt) = input["prompt"].as_str() else { return problem(400, "Type mismatch of '/prompt', 'undefined' not in 'string'") };
     let side = |k: &str| match input.get(k) {
         None | Some(Value::Null) => Some(DRAWN_SIDE_DEFAULT),
         Some(v) => v.as_u64().filter(|n| DRAWN_SIDES.contains(n)).and_then(|n| u32::try_from(n).ok()),
     };
     let (Some(width), Some(height)) = (side("width"), side("height")) else { return problem(400, "width and height are each 256 to 1920") };
-    let image = base64::engine::general_purpose::STANDARD.encode(icon_drawing(prompt, width, height, input["seed"].as_u64().unwrap_or(0)));
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let image = if prompt.contains(fragment_core::icon::OBJECT) {
+        icon_drawing(prompt, width, height, input["seed"].as_u64().unwrap_or(0))
+    } else {
+        // every picture sent is one the model takes; the first is drawn from
+        let mut first = None;
+        for n in 0..fragment_core::picture::SOURCES_MAX {
+            let Some(sent) = input[fragment_core::picture::field(n)].as_str() else { break };
+            let Ok(bytes) = base64.decode(sent) else { return problem(400, "an input image that is no file") };
+            if let Err(why) = crate::drawings::drawn(prompt, DRAWN_SIDE_MIN, DRAWN_SIDE_MIN, Some(&bytes)) {
+                return problem(400, why);
+            }
+            first = first.or(Some(bytes));
+        }
+        match crate::drawings::drawn(prompt, width, height, first.as_deref()) {
+            Ok(jpeg) => jpeg,
+            Err(why) => return problem(400, why),
+        }
+    };
+    let image = base64.encode(image);
     Response::json(200, &json!({ "image": image })).with_header("cf-aig-log-id", log_id).with_header("cf-ai-neurons", DRAWN_NEURONS)
 }
 
@@ -1117,7 +1143,7 @@ fn answer(s: &mut State, req: &Request) -> Response {
         return video_answer(s, &body, &log_id);
     }
     if model == ICON_MODEL {
-        return icon_answer(&body, &log_id);
+        return klein_answer(&body, &log_id);
     }
     if model == TRANSCRIBE_MODEL {
         return transcription_answer(&body, &log_id);
@@ -2132,12 +2158,30 @@ mod tests {
         let neurons = r.headers.iter().find(|(k, _)| k == "cf-ai-neurons").map(|(_, v)| v.as_str());
         assert_eq!(fragment_core::icon::neurons(neurons), fragment_core::price::Usage::Neurons { milli: fragment_core::icon::DRAWN_MILLI_NEURONS });
         let png = |r: Response| base64::engine::general_purpose::STANDARD.decode(serde_json::from_slice::<Value>(&r.body).unwrap()["image"].as_str().unwrap()).unwrap();
-        let wide = draw(&mut s, &json!({ "prompt": "a kite", "width": 768 }));
+        let wide = draw(&mut s, &json!({ "prompt": fragment_core::icon::prompt("a kite"), "width": 768 }));
         assert_eq!(fragment_core::icon::alpha_of(&png(wide)).map(|(w, h, _)| (w, h)), Ok((768, 1024)), "a side not named is the default");
         assert_eq!(draw(&mut s, &json!({ "width": 512, "height": 512 })).status, 400, "no prompt");
         assert_eq!(draw(&mut s, &json!({ "prompt": "a kite", "width": 2048, "height": 512 })).status, 400, "past its catalog's sides");
         assert_eq!(draw(&mut s, &json!({ "prompt": "a kite", "height": "512" })).status, 400);
         assert_eq!(s.calls.iter().filter(|c| c.model == ICON_MODEL).count(), 5, "each call recorded, the refused too");
+    }
+
+    /// Goal: any other prompt of the icons' model is answered a JPEG at the
+    /// size asked, as an image step reads it, drawn from the picture sent;
+    /// one the real model refuses is refused.
+    #[test]
+    fn a_drawing_from_a_picture_is_a_jpeg_made_from_it() {
+        let mut s = State::default();
+        let mut draw = |input: Value| answer(&mut s, &Request::new("POST", &format!("/run/{ICON_MODEL}"), &[], input.to_string().as_bytes()));
+        let sent = |w: u32| base64::engine::general_purpose::STANDARD.encode(crate::drawings::drawn("a red kite", w, 300, None).unwrap());
+        let words = draw(json!({ "prompt": "a red kite", "width": 1184, "height": 880 }));
+        let from = draw(json!({ "prompt": "at dusk", "width": 1184, "height": 880, "input_image_0": sent(400), "input_image_1": sent(300) }));
+        let read = |r: &Response| fragment_core::media::image_of(&r.body).unwrap();
+        assert_eq!((read(&words).width, read(&words).height), (1184, 880));
+        assert_eq!((read(&from).width, read(&from).height), (1184, 880));
+        assert_ne!(read(&words).bytes, read(&from).bytes);
+        assert_eq!(draw(json!({ "prompt": "at dusk", "input_image_0": sent(400), "input_image_1": sent(512) })).status, 400, "one too large");
+        assert_eq!(draw(json!({ "prompt": "at dusk", "input_image_0": "aGk=" })).status, 400, "no picture");
     }
 
     /// Goal: an icon's subject question (its own system message) is

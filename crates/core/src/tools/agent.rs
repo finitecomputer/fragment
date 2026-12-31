@@ -135,11 +135,12 @@ pub fn message_query(private: bool, args: &Map<String, Value>) -> Result<&str, S
 /// catalog (crates/templates `CATALOG`) that works as it lands, with what
 /// it is. `blank` is none of them: it does nothing until its code is
 /// written.
-pub const TEMPLATES: [(&str, &str); 4] = [
+pub const TEMPLATES: [(&str, &str); 5] = [
     ("todo", "a shared to-do list"),
     ("inbox", "items sent to it, by people or a webhook"),
     ("calories", "a food log, each person's own"),
     ("doc", "a page people leave notes on"),
+    ("studio", "pictures made from words, changed and kept together"),
 ];
 
 /// What a server of these tools says to its model first.

@@ -59,7 +59,7 @@ Ten are Fragment platform contracts:
 | git-finite | Fragment repositories, sync, deploys and rollback |
 | brain-finite | The brain template's files, search and wiki contract |
 | google-workspace-finite | Connected Google access through per-agent placeholders; gws, no local OAuth |
-| image-generation-finite | Metered Workers AI images through a fragment job |
+| image-generation-finite | Metered Workers AI images, made and changed in the owner's studio (the `studio` template) |
 | model-council-finite | Independent reviews using the agent's platform routes and connected model providers |
 | chat-attachments-finite | A file sent in a Fragment chat as an attachment (`MEDIA:` in a reply), not by email or a path |
 | slides-finite | The slides template: a deck's build, its notes and presenting live |

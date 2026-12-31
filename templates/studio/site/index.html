@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Studio</title>
+  <link rel="stylesheet" href="./__fragment.css">
+  <link rel="stylesheet" href="./studio.css">
+  <link rel="stylesheet" href="./viewer.css">
+</head>
+<body>
+  <main>
+    <form id="ask" hidden>
+      <textarea id="prompt" rows="2" maxlength="1000" placeholder="Describe a picture" aria-label="Describe a picture"></textarea>
+      <div class="row">
+        <div id="shapes" class="chips" role="radiogroup" aria-label="Shape"></div>
+        <span class="gap"></span>
+        <label class="quiet pill" id="upload"><input type="file" id="file" accept="image/*" multiple aria-label="Upload pictures"><span>Upload</span></label>
+        <button id="create">Create</button>
+      </div>
+    </form>
+    <p id="status" role="status" aria-live="polite"></p>
+    <div id="empty" hidden>
+      <h2 id="empty-title">No pictures yet</h2>
+      <p id="empty-text"></p>
+      <div id="ideas"></div>
+    </div>
+    <ul id="gallery" aria-label="Pictures"></ul>
+    <button id="older" class="quiet" type="button" hidden>Show older pictures</button>
+    <p id="cost" hidden>Each picture costs this studio's owner well under a cent.</p>
+  </main>
+  <dialog id="viewer" aria-label="Picture"></dialog>
+  <script type="module" src="./studio.js"></script>
+</body>
+</html>

@@ -4,7 +4,8 @@
 //! metered on the payer's ledger in the neurons Workers AI prices it at:
 //! its 512×512 tiles and its diffusion steps (`price::Usage::Neurons`). A
 //! step is charged after its call at the image it got, its tiles read from
-//! the JPEG's own header.
+//! the JPEG's own header. One that names pictures to draw from, or a
+//! shape, is FLUX.2 [klein]'s (crate::picture).
 //!
 //! A video (`job.ai.video`) is HappyHorse 1.0 text-to-video, a third-party
 //! model of Cloudflare's catalog called through the same binding and
@@ -118,19 +119,26 @@ pub struct ImageCall {
     pub steps: u32,
 }
 
-/// The call an image step makes, or why it is refused.
-pub fn image_call(step: &AiImage) -> Result<ImageCall, Refusal> {
+/// What every image step names: a prompt of 1 to `PROMPT_MAX_CHARS`, and
+/// a JPEG's path.
+pub fn prompt_and_path(step: &AiImage) -> Result<(), Refusal> {
     let chars = step.prompt.chars().count();
     if chars == 0 || chars > PROMPT_MAX_CHARS {
         return Err(Refusal::Prompt);
     }
-    let steps = step.steps.unwrap_or(STEPS_DEFAULT);
-    if !(1..=STEPS_MAX).contains(&steps) {
-        return Err(Refusal::Steps);
-    }
     let lower = step.path.to_ascii_lowercase();
     if !(lower.ends_with(".jpg") || lower.ends_with(".jpeg")) {
         return Err(Refusal::Path);
+    }
+    Ok(())
+}
+
+/// The call an image step of words alone makes, or why it is refused.
+pub fn image_call(step: &AiImage) -> Result<ImageCall, Refusal> {
+    prompt_and_path(step)?;
+    let steps = step.steps.unwrap_or(STEPS_DEFAULT);
+    if !(1..=STEPS_MAX).contains(&steps) {
+        return Err(Refusal::Steps);
     }
     Ok(ImageCall { input: json!({ "prompt": step.prompt, "steps": steps }), steps })
 }

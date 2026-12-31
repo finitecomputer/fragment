@@ -44,6 +44,13 @@ export class App extends DurableObject {
     return await job.ai.image({ prompt, path, ...rest });
   }
 
+  // a blob its page uploaded, kept as a file; `lose`: the run fails after it
+  async keep({ path, sha256, lose, ...rest }, job) {
+    const kept = await job.files.write(path, { sha256 }, rest);
+    if (lose) throw new Error("kept, then lost");
+    return kept;
+  }
+
   // meatproxy's shape: a prompt, a path and six seconds, the rest as the
   // input names it (a resolution, a ratio, or a key the step refuses)
   async film({ prompt, path, ...rest }, job) {

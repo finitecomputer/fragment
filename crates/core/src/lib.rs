@@ -74,6 +74,7 @@ pub mod connection_signin;
 pub mod org;
 pub mod permit;
 pub mod phone;
+pub mod picture;
 pub mod places;
 pub mod price;
 pub mod private_home;
