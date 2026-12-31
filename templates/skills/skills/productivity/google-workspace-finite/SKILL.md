@@ -261,10 +261,13 @@ ambiguous.
 
 ## Without gwscli
 
-Where `gwscli` is not installed, call the same servers with `fragment
-connection call`, passing the account on every call: `gmailmcp`, `calendarmcp`,
-`drivemcp`, `docsmcp`, `sheetsmcp` and `slidesmcp`, each at
-`.googleapis.com/mcp/v1`, and Contacts at `people.googleapis.com/mcp/v1`.
+A Hermes computer without `gwscli` still runs an older image: a restart
+picks up the newer one (Settings → Computer → Restart computer, your owner's
+to press). Until then, and on any other computer without it, call the same
+servers with `fragment connection call`, passing the account on every call:
+`gmailmcp`, `calendarmcp`, `drivemcp`, `docsmcp`, `sheetsmcp` and
+`slidesmcp`, each at `.googleapis.com/mcp/v1`, and Contacts at
+`people.googleapis.com/mcp/v1`.
 `tools/list` names the tools and their arguments, `tools/call` runs one, and
 the names are `gwscli`'s.
 

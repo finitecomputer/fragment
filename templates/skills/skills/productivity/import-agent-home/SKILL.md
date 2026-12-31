@@ -222,6 +222,9 @@ df -h ~ /tmp
 
 - **No token, `invalid token`, or a 401 or 403:** Google isn't connected. Ask your owner
   to connect it in Settings, and stop until they have.
+- **`gwscli: not found`:** your computer still runs an older image, and a
+  restart picks up the newer one. Ask your owner to restart it (Settings,
+  then Computer, then Restart computer), and go on after that.
 - **Room:** your home needs the zip's `fileSize` free, with room to spare.
   If it doesn't have that, tell your owner, and stop. Step 1 checks the
   rest of what the import needs.

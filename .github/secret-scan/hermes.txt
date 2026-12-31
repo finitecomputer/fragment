@@ -281,34 +281,11 @@ GitHubOauth2 f294d741f57f261ef3113a2b7f9234952b190e443ba71e0218a6bdec4db24c9f /o
 URI eb741ce369faae1c3c53abe163fc742c483e1547488a709534c77cbd9377b6a4 /opt/hermes/tests-js/bundle-inputs.test.mjs
 
 # Programs the image downloads, at pinned releases, or builds from public
-# source: gws (Google's Workspace CLI), cua-driver, simplex-chat, and
-# sandbox-shim (Cloudflare's sandbox SDK): strings in the binary a
-# detector reads as a key, such as a 32-character string beside "box" (as
-# in sandbox, inbox, checkbox).
+# source: cua-driver, simplex-chat, and sandbox-shim (Cloudflare's sandbox
+# SDK): strings in the binary a detector reads as a key, such as a
+# 32-character string beside "box" (as in sandbox, inbox, checkbox).
 ProtocolsIO 501787a260f294916c7b493eb198a8c7a52e75b75183f539a59435c6331c2d32 /opt/fragment/bin/simplex-chat
 ProtocolsIO cbb407c553d4df8347de226ae503d31e44acc0991bc6a031a48cfb1f80745c73 /opt/fragment/bin/simplex-chat
-Box 12fa47bafdaa96c54e5a52373de8e19e4a1dbb25176874ae5664b23b916b6929 /opt/gws/gws
-Box 2d45c6344ff9b27e1ec5f7f1c38d3c4a216d80156a237d9650f3bd6bd2728e3a /opt/gws/gws
-Box 39153fa5cdd8129fb9448bc4711f7189636be9566f33b4cc449ed5e319fdc526 /opt/gws/gws
-Box 4058639beabd8cef4aac6240e146c921be512c5ffbda66bca5448525eb3e1811 /opt/gws/gws
-Box 41b7476d6d0823e3d85fb694cc202d4be7cb512bde82eee927fee113171a1c0e /opt/gws/gws
-Box 55ccd76a8b03544c3530c21ddf156422d81654b94258c0861c036990f3c203fc /opt/gws/gws
-Box 579932a53c088af3cdf83b2be0b5e133211afdbe64e7293e87b4bf4529dfdcf3 /opt/gws/gws
-Box 63c16907b6a24c88c8a4386f89c3e7f777cc020c4fe3bc20b327c82a39b79c33 /opt/gws/gws
-Box 6734d612be650849f508e60cdae5a10ca55251375e7a72a8623d272ce1e02b8f /opt/gws/gws
-Box 8c6f883957be42e76a7c702c16dd3023330f4fccf87713960b3b462542031bae /opt/gws/gws
-Box 903af0109586cdd1e38008d4b5f72569f29401026f8414595d842c1238859757 /opt/gws/gws
-Box 910b2fdb56459d8892b643ab4099b060789e00eece7bcaaf51c912d9c7d96333 /opt/gws/gws
-Box 97bd4ab3fe28203db42b34fbcfeb5200271c65f4b5de4a0691938fc8573dcb9a /opt/gws/gws
-Box b0e57b0a7417dba994adcb7a5f01a8ead3e4f60bb9fb4daa5109de26ccc036e1 /opt/gws/gws
-Box c6fdef95004260c995279c5de7e80863472c4ca0f26ec3c8bccbe82acca424f4 /opt/gws/gws
-Box d2e03d4b9528c26fd444cb328d2741c120bd28707c5d5ffef14d5e4f0c14447e /opt/gws/gws
-Box d71e3f20309f01daac091ecea38776b87bfe0e543f60dff80c5220cd8d3d55ce /opt/gws/gws
-Box dee4d6398e851504f8d9ebab2aff7591c7cb0990500940b0a1b6ce9ede2859bd /opt/gws/gws
-Box e594bbc20f4f78072793afcc88306465eb11b5f39d9df2bd3c5f5ab6d03d2afa /opt/gws/gws
-Box e8215c62191fb17aff2beb49d8cd6114d3f6816e8002ab714cde0cc6ca8667c7 /opt/gws/gws
-Box ecb97e08877e73961c61a7cc0ec60fd4d637f61d71557f55fd388dfff9ab55f6 /opt/gws/gws
-Box f2bd3741788bdde0ae4301724671a79eabef862c26eef560dd51f11d65c3fa91 /opt/gws/gws
 Box 1820e2daff0c8669ba3c2cd97d04b98f5a21a8696f5d49cedbe372cf7104ef30 /usr/local/bin/cua-driver
 Box 1b767d7fb53e0a97359f9e215dab9c320e5f89ffc5e6453139f8e17eb56696a4 /usr/local/bin/cua-driver
 Box 1e9cba73a008ff5adec0b4a628063b6fc3049b740590d4a7e309db2a1d5a6266 /usr/local/bin/cua-driver
