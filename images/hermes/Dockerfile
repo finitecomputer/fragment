@@ -382,7 +382,7 @@ EOF
 # stage2 and the gateway must not copy them into the default profile or an
 # agent's versioned skills/. Google is the exception: its local OAuth flow
 # contradicts our connected-account placeholders; google-workspace-finite
-# teaches the platform's connection and the image's gws instead.
+# teaches the platform's connection and the image's gwscli instead.
 RUN mv /opt/hermes/skills /opt/fragment/bundled-skills \
  && rm -r /opt/fragment/bundled-skills/productivity/google-workspace
 
