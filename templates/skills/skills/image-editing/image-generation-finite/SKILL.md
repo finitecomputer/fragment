@@ -1,62 +1,78 @@
 ---
 name: image-generation-finite
-description: Generate images from a text prompt with Cloudflare's own image model (FLUX.1 [schnell] on Workers AI) through a fragment's AI step, billed to your owner. Use when the human asks you to draw, generate, or illustrate an image. Replaces fal-image-editing on fragment; editing an existing image is not available here.
+description: Make and edit images in your owner's studio, a fragment you both see, with Cloudflare's FLUX models, billed to your owner. Use when the human asks you to draw, generate, illustrate, change or combine images. Replaces fal-image-editing on fragment.
 triggers:
   - generate an image
   - draw a picture
   - make an illustration
+  - edit this photo
 ---
 
 # Image generation
 
-Images come from the platform's image model, FLUX.1 [schnell] on Cloudflare
-Workers AI, through a fragment's AI step (`job.ai.image`): a JPEG written to
-a path in the fragment, billed to your owner. Hermes' own `image_generate`
-tool has no provider configured on this computer: do not use it, and never
-call an image provider directly or look for its keys.
-
-## What is missing
-
-The platform's image step is text to image only. It has no edits of an
-existing image, no reference images, no masks, inpainting or
-outpainting, no model choice and no aspect ratio. When the human asks for
-an edit, say so plainly, and offer one of:
-
-- a new image from a prompt that describes the edited result;
-- an edit you can make with code (crop, resize, composite, text overlay
-  with Pillow).
+Images are made in a **studio**, a fragment of your owner's (the `studio`
+template): you make and change pictures in it by its operations, your owner
+by its page, and both see one gallery. The models are Cloudflare's own
+(FLUX.2 [klein] on Workers AI), through the fragment's AI step, billed to
+your owner. Hermes' own `image_generate` tool has no provider configured on
+this computer: do not use it, and never call an image provider directly or
+look for its keys.
 
 ## Set up once
 
-Each image is a run of the `draw` job in an images fragment of your
-owner's. Make it the first time (it is reused after):
-
 ```sh
-fragment list --json                                  # an images fragment already? reuse it
-mkdir -p ~/apps/images && cp -R ${HERMES_SKILL_DIR}/images-app/. ~/apps/images/
-fragment create images                                  # prints images--<suffix>; the bare label resolves it
-fragment deploy images --dir ~/apps/images
+fragment list --json                                  # a studio already? reuse it
+fragment create studio --template studio              # prints studio--<suffix>; the bare label resolves it
 ```
 
-## Generate
+An `images` fragment from before keeps its pictures: leave it as it is, and
+make new ones in the studio.
+
+## Make one
 
 ```sh
-fragment call images draw --input '{"prompt": "a watercolor of a tomato plant on a sunny balcony, soft morning light", "path": "images/2026-10-03-balcony-tomato.jpg"}'
+fragment call studio create --input '{"prompt": "a watercolor of a tomato plant on a sunny balcony, soft morning light", "shape": "4:3"}'
 # → {"run": 7, "status": "queued"}
-fragment runs images 7                                # wait until it says succeeded (a few seconds)
-mkdir -p ~/images && fragment sync images --dir ~/images --mode pull
+fragment runs studio 7                                # wait until it says succeeded (a few seconds)
+# its output → {"id": 3, "status": "ready", "path": "pictures/3.jpg"}
+mkdir -p ~/studio && fragment sync studio --dir ~/studio --mode pull
 ```
 
-The JPEG is then `~/images/images/2026-10-03-balcony-tomato.jpg`: attach it
-to your reply with `MEDIA:<its absolute path>`, or link the images
-fragment's page (`fragment open images`), which shows every image.
+The JPEG is then `~/studio/pictures/3.jpg`: attach it to your reply with
+`MEDIA:<its absolute path>`, or link the picture in the studio
+(`<the studio's address>/#3`; `fragment open studio` prints the address).
 
-- `path` is `images/<name>.jpg`: name each by date and subject, never
-  reusing one (a new image at an old path replaces it).
-- `steps` is 1 to 8 (4 by default): more is slower and a little finer.
-- A run that fails is held, saying why (`fragment runs images <run>`): a
-  refused prompt, or your owner's credit (`budget_used_up`). Replay it with
-  `fragment replay images <run>` once fixed.
+- `shape` is `1:1` (unless named), `4:3`, `3:4`, `16:9` or `9:16`; a
+  picture is about a megapixel.
+- `status: "failed"` says `why`: a refused prompt, or your owner's credit
+  (`budget_used_up`). Say so; do not try the same words again.
+
+## Change one
+
+```sh
+fragment call studio edit --input '{"id": 3, "prompt": "make it dusk, the lamps lit; keep the plant and the balcony as they are"}'
+```
+
+It draws a new picture (its own `id`; `parent` is the one it came from) and
+keeps the old one. The whole picture is drawn again, so say what to keep.
+To change a file you have, add it first:
+
+```sh
+ffmpeg -y -i photo.png -vf "scale='min(2560,iw)':-2" -q:v 3 ~/photo.jpg    # a JPEG, at most 2560 wide
+fragment blob put studio ~/photo.jpg                                       # → its sha256
+fragment call studio add --input '{"sha256": "…", "width": 1600, "height": 1200}'   # its real size: ffprobe says
+```
+
+## What is missing
+
+- **A spot you name by its pixels:** painting over a spot to change or
+  erase only that is the studio page's. Say in words what to change and
+  where, or ask your owner to paint it.
+- **Outpainting, upscaling, a choice of model:** none. Crop, resize,
+  composite and letter with code (Pillow), then `add` the result with
+  `"parent": <id>`.
+- **Several pictures as one:** the studio changes one at a time. In an app
+  of your own, `job.ai.image` takes 1 to 4 (`fragment guide`, "AI").
 
 ## Prompting guidance
 
@@ -70,11 +86,11 @@ fragment's page (`fragment open images`), which shows every image.
 ## Your own picture
 
 To change your own picture (or another agent's, when your owner asks),
-draw it here, then hand the file to the platform: it is your agent
+draw it in the studio, then hand the file to the platform: it is your agent
 fragment's `avatar.png`, which every page shows you by.
 
 ```sh
-ffmpeg -y -i ~/images/images/2026-10-14-me.jpg -vf scale=512:512 -q:v 3 ~/me.jpg   # at most 256 KiB
+ffmpeg -y -i ~/studio/pictures/3.jpg -vf scale=512:512 -q:v 3 ~/me.jpg   # at most 256 KiB
 fragment agent --picture ~/me.jpg
 ```
 

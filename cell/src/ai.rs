@@ -6,10 +6,9 @@
 //! streams, from the run's principal, as `PUT …/draft` puts one. Typed
 //! decisions are the Clef family on Workers AI (fragment_core::decide),
 //! their media the fragment's own blobs or small and inline, priced in
-//! input tokens only. An image is FLUX.1
-//! [schnell] on Workers AI, on the model route's transport (the AI binding
-//! through the deployment's gateway), priced in neurons by its tiles and
-//! steps (fragment_core::media). A generated image is a file written to
+//! input tokens only. An image is a FLUX model's on Workers AI, priced in
+//! neurons: from words alone, or from the fragment's own pictures
+//! (image.rs). A generated image is a file written to
 //! `main` (a blob when 1 MiB or more), so it syncs to folders like anything
 //! else. A video is HappyHorse 1.0 from Cloudflare's model catalog, on the
 //! same transport (a third party's, which the gateway pays for by Unified
@@ -46,7 +45,7 @@ use fragment_core::decide;
 use fragment_core::media;
 use fragment_core::models::{self as bounds, Answer, Bounded, Stream};
 use fragment_core::price::Usage;
-use fragment_core::steps::{AiText, AiVideo, Step};
+use fragment_core::steps::{AiImage, AiText, AiVideo, Step};
 use fragment_core::{blob, npub};
 use fragment_proto::limits;
 use futures_util::StreamExt;
@@ -60,6 +59,8 @@ use crate::fragment::{FragmentCell, MetaKey};
 use crate::jobs::{permanent, RunRow, StepFail};
 use crate::ledger::{self, LedgerError, MaySpend};
 use crate::ops::JOB_ID_PREFIX;
+
+mod image;
 
 /// A text step's drafts go at most this often: 4 a second.
 const DRAFT_EVERY_MS: i64 = 250;
@@ -163,18 +164,25 @@ impl FragmentCell {
     /// nothing more. One that reported no usage is kept and charged
     /// nothing, said aloud.
     async fn keep(&self, p: &Paying, result: &Value, usage: Option<Usage>, log_id: Option<&str>) -> Result<(), StepFail> {
+        self.keep_beside(p, result, usage, None, log_id).await
+    }
+
+    /// `keep`, with what else the step used beside its call (`(suffix,
+    /// usage)`: the pictures fitted for an image), charged in the same
+    /// transaction by the step's reference and the suffix.
+    async fn keep_beside(&self, p: &Paying, result: &Value, usage: Option<Usage>, beside: Option<(&str, Usage)>, log_id: Option<&str>) -> Result<(), StepFail> {
         let now = crate::js::now_ms();
         let text = usage.as_ref().map(|u| serde_json::to_string(u).expect("a usage serializes"));
-        let charge = match usage {
-            Some(usage) => {
-                let micros = self.cfg.book.price(&usage).map_or(0, |priced| priced.charge);
-                Some((self.outbox_row(&p.reference, usage, now, p.bill.agent.clone()).map_err(retry)?, micros))
-            }
-            None => {
-                console_error!("{}", json!({ "event": "ledger.unknown-usage", "ref": p.reference, "logId": log_id, "why": "the step's call reported no usage: charged nothing" }));
-                None
-            }
-        };
+        if usage.is_none() {
+            console_error!("{}", json!({ "event": "ledger.unknown-usage", "ref": p.reference, "logId": log_id, "why": "the step's call reported no usage: charged nothing" }));
+        }
+        let mut charges = Vec::with_capacity(2);
+        for (suffix, usage) in usage.map(|u| ("", u)).into_iter().chain(beside) {
+            let reference = format!("{}{suffix}", p.reference);
+            let micros = self.cfg.book.price(&usage).map_or(0, |priced| priced.charge);
+            let row = self.outbox_row(&reference, usage, now, p.bill.agent.clone()).map_err(retry)?;
+            charges.push((reference, row, micros));
+        }
         // it moved since the step began (moves.rs): whoever owned it then,
         // who let the step start, pays for it (read in this turn, so no
         // move lands between this and the charge)
@@ -184,15 +192,17 @@ impl FragmentCell {
         // nothing, so a row its ledger took already is never made again
         // for another owner's
         let first = self.rows("SELECT 1 AS n FROM paid WHERE key = ?", vec![p.key.as_str().into()]).map_err(retry)?.is_empty();
-        let charge = charge.filter(|_| first);
-        let (sql, key, reference, run, result) = (self.sql(), p.key.clone(), p.reference.clone(), p.run, result.to_string());
-        let charged = charge.is_some();
+        if !first {
+            charges.clear();
+        }
+        let (sql, key, run, result) = (self.sql(), p.key.clone(), p.run, result.to_string());
+        let charged = !charges.is_empty();
         crate::js::transaction_sync(&self.raw, move || {
             sql.exec(
                 "INSERT INTO paid (key, run, result, usage, settled, at) VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT (key) DO NOTHING",
                 vec![key.as_str().into(), SqlStorageValue::Integer(run), result.into(), text.map_or(SqlStorageValue::Null, SqlStorageValue::from), SqlStorageValue::Integer(now)],
             )?;
-            if let Some((row, micros)) = charge {
+            for (reference, row, micros) in charges {
                 crate::meter::insert_charge(&sql, &reference, row, began_under.as_deref())?;
                 sql.exec(
                     "INSERT INTO charges (ref, run, micros, held, at) VALUES (?, ?, ?, 0, ?) ON CONFLICT (ref) DO NOTHING",
@@ -272,42 +282,7 @@ impl FragmentCell {
         match step {
             Step::AiText(t) => self.step_text(run, index, t, tried).await,
             Step::AiDecide(d) => self.step_decide(run, index, d).await,
-            Step::AiImage(image) => {
-                let call = media::image_call(image).map_err(|why| permanent(why.message()))?;
-                let p = self.paying(run, index)?;
-                if let Some(kept) = self.kept(&p.key)? {
-                    self.reused(&p, &kept);
-                    let sha = kept.result["sha256"].as_str().ok_or_else(|| retry(CellError::host("a kept image names its bytes")))?.to_string();
-                    let mut out = self.store_media(run, index, &image.path, self.kept_bytes(&sha).await?).await?;
-                    out["mediaType"] = kept.result["mediaType"].clone();
-                    return Ok(out);
-                }
-                self.gate(&p).await?;
-                let (status, bytes, log_id) = crate::models::run(&self.env, media::IMAGE_MODEL, &call.input, &p.bill.payer, p.bill.agent.as_deref()).await.map_err(retry)?;
-                if status != 200 {
-                    return Err(model_failure(status, &bytes));
-                }
-                let drawn = match media::image_of(&bytes) {
-                    Ok(drawn) => drawn,
-                    Err(fault) => {
-                        // it answered, and what it drew is unknown: charged nothing, said aloud
-                        self.event("ai.image-refused", &format!("{}: {}; charged nothing", p.reference, fault.message()), json!({ "ref": p.reference, "logId": log_id }));
-                        console_error!("{}", json!({ "event": "ledger.unknown-usage", "ref": p.reference, "logId": log_id, "why": "the image's answer was no image: charged nothing" }));
-                        return Err(permanent(fault.message()));
-                    }
-                };
-                let usage = call.usage(drawn.width, drawn.height);
-                let sha = blob::sha256_hex(&drawn.bytes);
-                // the bytes first, then the note of them: a step tried again finds both
-                self.put_blob_bytes(&sha, drawn.bytes.clone()).await.map_err(retry)?;
-                let kept = json!({ "sha256": sha, "size": drawn.bytes.len(), "mediaType": media::IMAGE_MEDIA_TYPE, "width": drawn.width, "height": drawn.height });
-                self.keep(&p, &kept, Some(usage), log_id.as_deref()).await?;
-                // test fleets: a failure after the paid call (bug 2's), which the retry survives
-                self.test_countdown(MetaKey::TestFailAfterPaid, "the step failed after its paid call").map_err(retry)?;
-                let mut out = self.store_media(run, index, &image.path, drawn.bytes).await?;
-                out["mediaType"] = kept["mediaType"].clone();
-                Ok(out)
-            }
+            Step::AiImage(image) => self.step_image(run, index, image).await,
             Step::AiVideo(video) => self.step_video(run, index, video).await,
             other => unreachable!("only AI steps are performed here, not {}", other.kind()),
         }
@@ -480,7 +455,7 @@ impl FragmentCell {
 
     /// One of this fragment's blobs, its size known and its bytes unread,
     /// or `None` when it is gone.
-    async fn blob(&self, sha: &str) -> Result<Option<crate::js::BlobBody>, StepFail> {
+    pub(crate) async fn blob(&self, sha: &str) -> Result<Option<crate::js::BlobBody>, StepFail> {
         let key = self.blob_key(sha).map_err(retry)?;
         crate::js::blob_get(&self.env, crate::js::BLOBS, &key, None).await.map_err(retry)
     }
@@ -640,7 +615,7 @@ struct Drafting {
 }
 
 /// A blob's bytes, read whole (its caller bounds it).
-async fn read_blob(found: crate::js::BlobBody) -> Result<Vec<u8>, StepFail> {
+pub(crate) async fn read_blob(found: crate::js::BlobBody) -> Result<Vec<u8>, StepFail> {
     let mut resp = Response::from_body(ResponseBody::Stream(found.body)).map_err(|e| retry(e.into()))?;
     resp.bytes().await.map_err(|e| retry(e.into()))
 }

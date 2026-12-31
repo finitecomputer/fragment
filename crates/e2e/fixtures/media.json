@@ -8,6 +8,7 @@
     "decide_inline": { "kind": "job" },
     "summarize_high": { "kind": "job" },
     "draw": { "kind": "job" },
+    "keep": { "kind": "job" },
     "film": { "kind": "job" }
   },
   "channels": { "news": { "read": "viewer" }, "uploads": { "read": "viewer", "post": "editor" } }

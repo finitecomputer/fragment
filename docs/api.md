@@ -1224,7 +1224,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `POST /api/fragments` | a person who is not a guest; an agent for its owner (the owner's, billed to them, its maker an editor) | `{label \| name, visibility?, template?, title?, agent?}` (Names) → `{name, npub, owner, visibility, viewToken, inboxToken, repo, canonical}`. `agent`, one of the maker's own agents (its identity), is an editor from the first moment, in every list row of it, its computer told it joined, as `PUT members/{agent}` adds one after, once its template is installed (a template that fails to land tells it when a retry lands it); anyone else's is 403, and nothing is made; with a connector's template (`telegram`, whose only editor is its owner) it is 400, and nothing is made. A guest is 403 `forbidden` (`Spend::Create`), however asked, and past the overdraft 402 `budget_used_up`; a ledger that does not answer refuses none. `visibility` defaults to `link`, but `members` for a chat, an agent or a session archive (`Visibility::made_from`). The fragment's own key is made in its cell, sealed. With `template` (`blank`, `todo`, `inbox`, `calories`, `doc`; any other is 400 and nothing is made), the template's files are main's first commit (its `fragment.json` stamped with the name, and `title`, a default its face, made with `title`, has already) and live once the create answers; one that fails to land is retried by the alarm (`template.failed`). `agent`, `chat`, `brain`, `skills`, `sessions`, `telegram`, `simplex`, `slack` are blessed (decision 40): no repo until its first file (Names), whose seed makes main's first commit `{"template"}`, and the release serves the rest (Apps; a session archive, which `fragment session import` makes: templates/sessions/README.md). `board`, `notes`, `slides` are the CLI's only. A `title` (1 to `TITLE_MAX_CHARS`) needs a `template` (400): it is the face's from its making (An agent's name and picture). A blessed template's `repo` is `""`: made at its first file (Names); its agent's computer is told it joined once the release's install stands. Its waits, in `Server-Timing` (`<part>;dur=<ms>`): `ledger`, `object` and, an agent's, `agent`; then its object's `identity` (with `agent`), `key`, `repo`, `manifest`, `list`, `seed` (with `template`), `joined` (with `agent` and no `template`: its computer told; a template's seed tells it once it lands) and `alarm` (a blessed template's: `identity` with `agent`, `key`, `manifest`, `install`, `list` and `alarm`) |
+| `POST /api/fragments` | a person who is not a guest; an agent for its owner (the owner's, billed to them, its maker an editor) | `{label \| name, visibility?, template?, title?, agent?}` (Names) → `{name, npub, owner, visibility, viewToken, inboxToken, repo, canonical}`. `agent`, one of the maker's own agents (its identity), is an editor from the first moment, in every list row of it, its computer told it joined, as `PUT members/{agent}` adds one after, once its template is installed (a template that fails to land tells it when a retry lands it); anyone else's is 403, and nothing is made; with a connector's template (`telegram`, whose only editor is its owner) it is 400, and nothing is made. A guest is 403 `forbidden` (`Spend::Create`), however asked, and past the overdraft 402 `budget_used_up`; a ledger that does not answer refuses none. `visibility` defaults to `link`, but `members` for a chat, an agent or a session archive (`Visibility::made_from`). The fragment's own key is made in its cell, sealed. With `template` (`blank`, `todo`, `inbox`, `calories`, `doc`, `studio`; any other is 400 and nothing is made), the template's files are main's first commit (its `fragment.json` stamped with the name, and `title`, a default its face, made with `title`, has already) and live once the create answers; one that fails to land is retried by the alarm (`template.failed`). `agent`, `chat`, `brain`, `skills`, `sessions`, `telegram`, `simplex`, `slack` are blessed (decision 40): no repo until its first file (Names), whose seed makes main's first commit `{"template"}`, and the release serves the rest (Apps; a session archive, which `fragment session import` makes: templates/sessions/README.md). `board`, `notes`, `slides` are the CLI's only. A `title` (1 to `TITLE_MAX_CHARS`) needs a `template` (400): it is the face's from its making (An agent's name and picture). A blessed template's `repo` is `""`: made at its first file (Names); its agent's computer is told it joined once the release's install stands. Its waits, in `Server-Timing` (`<part>;dur=<ms>`): `ledger`, `object` and, an agent's, `agent`; then its object's `identity` (with `agent`), `key`, `repo`, `manifest`, `list`, `seed` (with `template`), `joined` (with `agent` and no `template`: its computer told; a template's seed tells it once it lands) and `alarm` (a blessed template's: `identity` with `agent`, `key`, `manifest`, `install`, `list` and `alarm`) |
 | `GET /api/fragments` | any signer | → `FragmentList` (docs/wire, `fragments.list`): a `ListedFragment` row for each fragment they hold a role on. `limits` (`UploadLimits`), what a message of theirs may carry. An agent's `?for=<id>` lists that identity's, as the agent acts with them, with the agent's own `limits`, and of their listed records those its role there reads (Listed records) |
 | `GET /api/fragments/watch` | any signer; the shell's session with the platform's exact `Origin`; a place's `?ticket=` from that place's page (Places) | a WebSocket of `ListWatchFrame`s (docs/wire, `fragments.watch`). A fragment's page is refused like no one (401). At most `LIST_WATCHERS_MAX` a list (429). Not for `for` |
 | `PUT /api/fragments/{name}/archived` | any signer with a role on it | `SetArchived` → `Archived` (docs/wire): their own view, in their list's row only. It goes when they leave, or the fragment is made again. No role, none, or a bare label 404; a bad body 400. Not for `for` |
@@ -1901,6 +1901,8 @@ at its pin; writes land on `main` as commits the cell makes.
 - In a job, `job.files.read / list / stat / write / remove` are steps;
   `write(path, content, {expect})` and `remove(path, {expect})` compare and
   swap on the blob `sha` (`null`: must not exist), failing with `conflict`.
+  `write(path, {sha256}, {expect})` writes one of the fragment's blobs, of
+  any size, its bytes never the app's: a file a page uploaded.
 - A move of `main` by the cell's own commit carries its writer's depth.
 
 ### Blobs
@@ -2113,10 +2115,17 @@ reason (402 `budget_used_up`). A run answers `costMicros`.
   kept as a rejection (`ai.decide-refused`), charged, and thrown; a retry
   reuses it. No fallback.
 - `job.ai.image({prompt, path, steps?})` → `{path, size, sha256, commit,
-  mediaType}`: a JPEG written to `main` at `path` (ending `.jpg` or
-  `.jpeg`), a blob from 1 MiB. `prompt` 1 to 2048 characters, `steps` 1 to
-  8 (default 4); any other key refused. An answer that is no JPEG is
-  refused and charged nothing (`ai.image-refused`).
+  mediaType, width, height}`: a JPEG written to `main` at `path` (ending
+  `.jpg` or `.jpeg`), a blob from 1 MiB. `prompt` 1 to 2048 characters,
+  `steps` 1 to 8 (default 4); any other key refused. An answer that is no
+  JPEG is refused and charged nothing (`ai.image-refused`).
+- `job.ai.image({prompt, path, images?, aspect_ratio?})`, naming either
+  or both (and so no `steps`): the same, drawn by the model that takes
+  pictures in (`fragment_core::picture`, FLUX.2 [klein]). `images` is 1 to
+  4 of a file's path at `main` or one of the fragment's blobs
+  (`{sha256}`), each at most 16 MiB, made small enough for the model
+  first (Cloudflare Images, a second row on the ledger). `aspect_ratio` is
+  a video's; unnamed, the first picture's own shape. About a megapixel.
 - `job.ai.video({prompt, path, duration?, resolution?, aspect_ratio?})`
   → `{path, size, sha256, commit, mediaType, lengthMs}`: an MP4 written to `main`
   at `path` (ending `.mp4`), a blob from 1 MiB, made by HappyHorse 1.0
@@ -2947,7 +2956,7 @@ fragment, it serves the platform's tools (`fragment_core::tools::agent`,
 the platform's agent's, read-only): `GET /api/fragments`, a fragment's
 `status`, `files` and `file`, `POST reads/{op}`, search and quote; with
 `--write`, `POST ops/{op}` (a mutation or a job) and `POST
-/api/fragments` (from `todo`, `inbox`, `calories` or `doc`) too.
+/api/fragments` (from `todo`, `inbox`, `calories`, `doc` or `studio`) too.
 
 ### Connecting an MCP client (`/mcp`)
 

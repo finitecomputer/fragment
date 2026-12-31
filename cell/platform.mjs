@@ -378,6 +378,8 @@ class Job {
   // Files at `main`, as steps: reads are recorded, writes are one commit
   // each; `{ expect }` names the blob sha the file must have (`stat`'s
   // `sha`), or null for "must not exist", and a mismatch fails the step.
+  // `write(path, { sha256 })`, what `fragment.blob(file)` answers a page, is
+  // that file, uploaded already: of any size, its bytes never this app's.
   get files() {
     const step = (kind, args) => this.#step(kind, args);
     return {
@@ -386,9 +388,11 @@ class Job {
       stat: (path) => (checkPath(path), step("files.stat", { path })),
       write: (path, data, { expect } = {}) => {
         checkPath(path);
+        const expected = expect !== undefined ? { expect } : {};
+        if (typeof data?.sha256 === "string") return step("files.write_blob", { path, sha256: data.sha256, ...expected });
         const c = content(path, data);
         if (contentSize(c) > FILE_WRITE_MAX_BYTES) throw new Error(`a job step writes at most ${FILE_WRITE_MAX_BYTES} bytes`);
-        return step("files.write", { path, ...c, ...(expect !== undefined ? { expect } : {}) });
+        return step("files.write", { path, ...c, ...expected });
       },
       writeBatch: (entries) => {
         if (!Array.isArray(entries) || entries.length === 0) throw new TypeError("job.files.writeBatch(entries): at least one file entry is required");
@@ -413,7 +417,7 @@ class Job {
   }
 
   // Text through the platform's model route (a tier: cheap unless named),
-  // images on Workers AI (FLUX.1 [schnell]) and videos from Cloudflare's
+  // images on Workers AI (FLUX) and videos from Cloudflare's
   // model catalog (HappyHorse 1.0); the owner's ledger pays for each
   // (docs/ledger.md):
   //   ai.text({ model?, prompt | messages, max_tokens?, reasoning_effort?, tools?, tool_choice?, draft?: { channel, turn } })
@@ -423,7 +427,9 @@ class Job {
   //   ai.decide({ model?, input, questions, media? }) → { answers, model, usage }: typed choices,
   //     predicates and scores on the Clef family (clef-flash unless named), about text, JSON and
   //     media: the fragment's blobs ({ sha256, type }, as fragment.blob(file) answers) or small inline ({ data })
-  //   ai.image({ prompt, path, steps? })  → { path, size, sha256, mediaType }: a JPEG on main
+  //   ai.image({ prompt, path, steps? } or { prompt, path, images?, aspect_ratio? })
+  //     → { path, size, sha256, commit, mediaType, width, height }: a JPEG on main, drawn from words, or
+  //     from 1 to 4 pictures (a path at main, or a blob as fragment.blob(file) answers it) and at a shape
   //   ai.video({ prompt, path, duration?, resolution?, aspect_ratio? })
   //     → { path, size, sha256, mediaType, lengthMs }: an MP4 on main (refused where the tiers are private)
   get ai() {

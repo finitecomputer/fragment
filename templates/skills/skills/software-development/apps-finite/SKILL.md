@@ -83,7 +83,8 @@ Templates (`fragment new --list`): `blank` (one page), `todo` (operations,
 a channel, a live page), `inbox` (webhooks in, a job), `notes` (a folder
 of markdown as a live site), `calories` (a channel trigger whose job asks
 a model, then logs), `doc` (a page its readers leave notes on, paragraph
-by paragraph, in the margin; notes any page can add). Start from the closest one and read its files: they are working examples.
+by paragraph, in the margin; notes any page can add), `studio` (pictures
+made and changed by jobs, uploads kept as files, a live gallery). Start from the closest one and read its files: they are working examples.
 
 Check who can change the data before you share a template. Visibility
 controls who can open the app. Each operation's `role` in `fragment.json`

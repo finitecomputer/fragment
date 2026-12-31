@@ -237,6 +237,9 @@ lists their templates:
   desktop, tablet and phone widths, and screenshots; a frame you change
   redraws on every open board. Its README.md, "Making frames (for
   agents)", says how to make one.
+- `studio`: pictures made from words, changed (all of one, or a painted
+  spot) and kept in one gallery; its operations are described, so an
+  agent makes and changes them too.
 - `slides`: a deck made with open-slide (each page a React component),
   presented live: everyone watching follows. Its README.md says how to
   build it (Node 20.19 or later, and npm) before you deploy.
@@ -244,7 +247,7 @@ lists their templates:
 
 `fragment create <name> --template T` makes one on the platform with no
 folder, from the platform's own templates: one of `blank`, `todo`,
-`inbox`, `calories`, `doc` is copied in as its first commit (`board`,
+`inbox`, `calories`, `doc`, `studio` is copied in as its first commit (`board`,
 `notes`, `slides` are `new`'s and `init`'s alone); a blessed one, `agent`, `chat`, `brain`,
 `skills`, `sessions`, `telegram`, `simplex`, `slack`, runs the platform's current release and is named in its
 `fragment.json`. Either way `--title` gives it its own title, over the
@@ -583,9 +586,17 @@ export class App extends DurableObject {
   `x-fragment-role` say who.
 - **AI** (jobs): `job.ai.text({model, prompt | messages, max_tokens,
   reasoning_effort, tools, tool_choice, draft})`, `job.ai.image({prompt,
-  path, steps})`. Text runs on a tier, `model: "cheap"` (the default) or
-  `"medium"`; an image is a JPEG (FLUX.1 [schnell], 1 to 8 `steps`, 4 by
-  default) written to `path` on `main`, which ends in `.jpg` or `.jpeg`.
+  path, steps, aspect_ratio, images})`. Text runs on a tier, `model:
+  "cheap"` (the default) or `"medium"`; an image is a JPEG written to
+  `path` on `main`, which ends in `.jpg` or `.jpeg`. From words alone it
+  is square (FLUX.1 [schnell], 1 to 8 `steps`, 4 by default). With
+  `aspect_ratio` (`1:1`, `4:3`, `3:4`, `16:9`, `9:16`), or `images`, 1 to
+  4 pictures to change or draw from, it is FLUX.2 [klein]'s, about a
+  megapixel, and takes no `steps`: each of `images` a path at `main` or a
+  blob's `{sha256}`, and the prompt says what to change, or what to take
+  from which. It is shaped as its first picture
+  unless `aspect_ratio` says, and answers `{path, commit, width, height}`.
+  Keep a blob as a file with `job.files.write(path, {sha256})`.
   `job.ai.video({prompt, path, duration, resolution, aspect_ratio})` makes
   an MP4 (HappyHorse 1.0: 3 to 15 seconds, 5 by default; `720p` or
   `1080p`) written to `path`, which ends in `.mp4`. You pay for them,
@@ -939,7 +950,7 @@ claude mcp add fragment -- fragment mcp --write     # and change things
 - With `--write`, two tools more: `fragment-call` calls an operation
   that changes a fragment (a mutation or a job; give the same `id` to
   call it again safely), and `fragment-create` makes one from a template
-  (`todo`, `inbox`, `calories`, `doc`). Without it they are no tools.
+  (`todo`, `inbox`, `calories`, `doc`, `studio`). Without it they are no tools.
 - Each answer is words for a model; a refusal is the tool's error, in
   words (`<code>: <message>`).
 
