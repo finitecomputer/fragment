@@ -2814,29 +2814,23 @@ async fn the_hermes_desktop() {
     let rect = browser_shown(&c, &mut again, "after the desktop's restart").await;
     eprintln!("desktop: the browser's window at {rect:?} after the restart; chromium {}", chromium(&c));
 
-    // gws, Google's Workspace CLI: in the image, and run in the agent's
-    // terminal it sends the agent's Google placeholder as its bearer token
-    // (the computer's egress swaps it on Google's hosts). Its Drive API is
-    // pointed at a recorder (a discovery document in its cache) to see it.
-    let version = c.exec_out(&["gws", "--version"]);
-    assert!(version.contains("0.22.5"), "gws is pinned: {version}");
+    // gwscli, Google's Workspace CLI: in the image, and run in the agent's
+    // terminal it takes the agent's Google placeholder as its token and
+    // calls Google's MCP host for Drive. That host is fixed in the binary and
+    // speaks TLS, so a recorder stands as its proxy to see where it goes; the
+    // placeholder it hands over is held by the boot's test of the wrapper.
+    let version = c.exec_out(&["gwscli", "version"]);
+    assert!(version.contains("1.0.24"), "gwscli is pinned: {version}");
     let api = Recorder::start().await;
-    let doc = json!({
-        "name": "drive", "version": "v3", "rootUrl": format!("http://api.fragment.internal:{}/", api.port), "servicePath": "drive/v3/",
-        "resources": { "files": { "methods": { "list": { "id": "drive.files.list", "httpMethod": "GET", "path": "files", "scopes": ["https://www.googleapis.com/auth/drive"] } } } },
-    });
-    let planted = format!("mkdir -p /tmp/gws/cache && printf '%s' '{doc}' > /tmp/gws/cache/drive_v3.json");
-    assert!(c.exec(&["/command/s6-setuidgid", "hermes", "sh", "-c", &planted]));
-    let asked = fake.say(&chat, &person("paul"), json!({ "text": "run: GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/gws gws drive files list" }));
+    let asked = fake.say(&chat, &person("paul"), json!({ "text": format!("run: HTTPS_PROXY=http://api.fragment.internal:{} gwscli drive list_recent_files < /dev/null", api.port) }));
     let turn = fragment_bridge::records::turn_id("juniper--k3x9", &chat, "chat", asked["seq"].as_u64().unwrap());
-    fake.until(240_000, "gws's reply", |w| reply(w, &turn).is_some()).await;
+    fake.until(240_000, "gwscli's reply", |w| reply(w, &turn).is_some()).await;
     let seen = api.seen.lock().unwrap().clone();
-    eprintln!("desktop: gws in the agent's terminal said {:?}; its API saw {seen:?}", fake.with(|w| reply(w, &turn)));
-    assert!(
-        seen.iter().any(|r| r.starts_with("GET /drive/v3/files") && r.to_ascii_lowercase().contains(&format!("authorization: bearer {google}"))),
-        "gws sends the agent's placeholder as its bearer token: {seen:?}; it said {:?}",
-        fake.with(|w| reply(w, &turn))
-    );
+    let said = fake.with(|w| reply(w, &turn));
+    eprintln!("desktop: gwscli in the agent's terminal said {said:?}; its proxy saw {seen:?}");
+    assert!(seen.iter().any(|r| r.starts_with("CONNECT drivemcp.googleapis.com:443 ")), "gwscli calls Google's MCP host: {seen:?}; it said {said:?}");
+    assert!(!seen.iter().any(|r| r.contains("play.googleapis.com")), "gwscli reports no usage: {seen:?}");
+    assert!(format!("{said:?}").contains("GWSCLI_OAUTH_TOKEN"), "gwscli took the agent's placeholder as its token: {said:?}");
 }
 
 /// Goal: the agent's first browser_exec starts regular Chromium on its own

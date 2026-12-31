@@ -216,13 +216,13 @@ your owner's Google connection. Check its size and your room first:
 
 ```sh
 id="<the id from the link>"
-curl -fsS -H "Authorization: Bearer $GOOGLE_OAUTH_ACCESS_TOKEN" "https://www.googleapis.com/drive/v3/files/$id?fields=name,size,md5Checksum&supportsAllDrives=true"
+gwscli drive get_file_metadata --fileId="$id" --excludeContentSnippets | jq '{title, fileSize}'
 df -h ~ /tmp
 ```
 
-- **No token, or a 401 or 403:** Google isn't connected. Ask your owner
+- **No token, `invalid token`, or a 401 or 403:** Google isn't connected. Ask your owner
   to connect it in Settings, and stop until they have.
-- **Room:** your home needs the zip's `size` free, with room to spare.
+- **Room:** your home needs the zip's `fileSize` free, with room to spare.
   If it doesn't have that, tell your owner, and stop. Step 1 checks the
   rest of what the import needs.
 
@@ -230,11 +230,12 @@ Then download it in the background, and wait for it to finish:
 
 ```sh
 id="<the id from the link>"
-curl -fsSL -H "Authorization: Bearer $GOOGLE_OAUTH_ACCESS_TOKEN" -o ~/home-import/home.zip "https://www.googleapis.com/drive/v3/files/$id?alt=media&supportsAllDrives=true"
-md5sum ~/home-import/home.zip
+gwscli drive download_file_content --fileId="$id" --destinationPath="$HOME/home-import/home.zip"
+stat -c %s ~/home-import/home.zip && unzip -tqq ~/home-import/home.zip && echo whole
 ```
 
-The MD5 must be the `md5Checksum` above. If it isn't, download it again.
+The size must be the `fileSize` above, and the zip must test `whole`. If
+either isn't so, download it again.
 Write in `progress.md` where it came from, so a restart can fetch it again.
 
 ### From a move's stage

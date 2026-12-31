@@ -2447,29 +2447,31 @@ mod tests {
         let ready1: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ready_path).expect("ready1")).expect("json");
         assert_eq!(ready1["runtimes"][&a1.fragment], "hermes");
 
-        // Extract the real `/usr/local/bin/gws` wrapper from the Hermes Dockerfile
+        // Extract the real `/usr/local/bin/gwscli` wrapper from the Hermes Dockerfile
         // so we verify existing-shell behavior end-to-end when python3 is available.
         let dockerfile = include_str!("../../Dockerfile");
-        let marker = "COPY --chmod=0755 <<'EOF' /usr/local/bin/gws\n";
-        let start = dockerfile.find(marker).expect("gws marker") + marker.len();
-        let end = start + dockerfile[start..].find("\nEOF\n").expect("gws EOF");
-        let gws_script = dockerfile[start..end].replace("exec /opt/gws/gws \"$@\"", "printf '%s' \"${GOOGLE_WORKSPACE_CLI_TOKEN:-}\"");
-        let gws_path = root.join("gws");
-        std::fs::write(&gws_path, gws_script).expect("gws script");
-        std::fs::set_permissions(&gws_path, std::fs::Permissions::from_mode(0o755)).expect("chmod gws");
+        let marker = "COPY --chmod=0755 <<'EOF' /usr/local/bin/gwscli\n";
+        let start = dockerfile.find(marker).expect("gwscli marker") + marker.len();
+        let end = start + dockerfile[start..].find("\nEOF\n").expect("gwscli EOF");
+        let exec = "exec /opt/gwscli/gwscli \"$@\"";
+        assert!(dockerfile[start..end].ends_with(exec), "the wrapper ends in the real gwscli");
+        let gwscli_script = dockerfile[start..end].replace(exec, "printf '%s' \"${GWSCLI_OAUTH_TOKEN:-}\"");
+        let gwscli_path = root.join("gwscli");
+        std::fs::write(&gwscli_path, gwscli_script).expect("gwscli script");
+        std::fs::set_permissions(&gwscli_path, std::fs::Permissions::from_mode(0o755)).expect("chmod gwscli");
         let has_python = Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success());
-        let run_gws = || {
-            Command::new(&gws_path)
+        let run_gwscli = || {
+            Command::new(&gwscli_path)
                 .env("FRAGMENT_AS_AGENT", &a1.fragment)
                 .env("FRAGMENT_CONNECTIONS_FILE", &conn_path)
                 .env("FRAGMENT_READY_FILE", &ready_path)
                 .env("GOOGLE_ACCOUNT", "Work")
                 .output()
-                .expect("run gws")
+                .expect("run gwscli")
         };
         if has_python {
-            let out = run_gws();
-            assert!(out.status.success(), "initial gws failed: {}", String::from_utf8_lossy(&out.stderr));
+            let out = run_gwscli();
+            assert!(out.status.success(), "initial gwscli failed: {}", String::from_utf8_lossy(&out.stderr));
             assert_eq!(String::from_utf8_lossy(&out.stdout), "fcx_google_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         }
 
@@ -2502,7 +2504,7 @@ mod tests {
 
         // Existing shell with stale FRAGMENT_CONNECTIONS_FILE still readable MUST refuse Work -> A!
         if has_python {
-            let out = run_gws();
+            let out = run_gwscli();
             assert!(!out.status.success(), "existing shell must refuse while catalog refresh is failed");
             assert!(out.stdout.is_empty(), "must never emit stale placeholder A: {}", String::from_utf8_lossy(&out.stdout));
             assert!(String::from_utf8_lossy(&out.stderr).contains("refreshing"), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -2526,8 +2528,8 @@ mod tests {
         assert_eq!(ready_ok["runtimes"][&a2.fragment], "hermes");
 
         if has_python {
-            let out = run_gws();
-            assert!(out.status.success(), "recovered gws failed: {}", String::from_utf8_lossy(&out.stderr));
+            let out = run_gwscli();
+            assert!(out.status.success(), "recovered gwscli failed: {}", String::from_utf8_lossy(&out.stderr));
             assert_eq!(String::from_utf8_lossy(&out.stdout), "fcx_google_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
         }
 

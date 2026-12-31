@@ -487,11 +487,11 @@ mod tests {
         let records_helper = bytes_of(skills, data_file("skills", "skills/research/official-records-finite/alexandria_tools.py").unwrap());
         let people_helper = bytes_of(skills, data_file("skills", "skills/research/people-and-companies-finite/alexandria_tools.py").unwrap());
         assert_eq!(records_helper, people_helper, "official-records-finite and people-and-companies-finite must carry byte-identical alexandria_tools.py");
-        for gone in ["shared-skills-finite", "finite-sites-publishing-finite", "publish-web-apps-finite", "website-building-finite", "finitebrain", "llm-wiki-finite", "fal-image-editing-finite", "ml-paper-writing-finite", "powerpoint-finite"] {
+        for gone in ["shared-skills-finite", "finite-sites-publishing-finite", "publish-web-apps-finite", "website-building-finite", "finitebrain", "llm-wiki-finite", "fal-image-editing-finite", "ml-paper-writing-finite", "powerpoint-finite", "gws-docs", "gws-slides"] {
             assert!(!names.contains(gone), "{gone} is replaced");
         }
-        assert!(names.contains("gws-docs"), "the upstream Docs guide complements connected Google");
-        assert!(names.contains("gws-slides"), "the connected Google Slides service skill");
+        assert!(names.contains("gwscli-docs"), "the Docs guide complements connected Google");
+        assert!(names.contains("gwscli-slides"), "the connected Google Slides service skill");
         assert!(names.contains("import-agent-home"), "an agent's home brought over (FIN-463)");
         assert!(names.contains("disk-space-finite"), "room made on a filling disk, files moved to storage");
         assert!(names.contains("team-rooms"), "what a turn in a door's room is told cites it (FIN-508: images/bridge note.rs `place`)");
