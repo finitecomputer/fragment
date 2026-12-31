@@ -139,10 +139,17 @@ the agent sends.
 ## Where Google data flows and rests
 
 Google is a `connection` row of the deployment's catalog
-(`deploy/example.jsonc`, `providers`, `google`), with hosts
-`gmail.googleapis.com`, `www.googleapis.com`, `people.googleapis.com`,
-`sheets.googleapis.com`, `docs.googleapis.com` and
-`slides.googleapis.com`.
+(`deploy/example.jsonc`, `providers`, `google`; the row is
+`deploy/providers/google.jsonc`), with these hosts:
+
+- Google's MCP servers, which our Hermes image's `gwscli` calls:
+  `gmailmcp.googleapis.com`, `calendarmcp.googleapis.com`,
+  `drivemcp.googleapis.com`, `sheetsmcp.googleapis.com`,
+  `docsmcp.googleapis.com`, `slidesmcp.googleapis.com` and
+  `people.googleapis.com`.
+- Its REST APIs: `gmail.googleapis.com`, `www.googleapis.com`,
+  `sheets.googleapis.com`, `docs.googleapis.com`,
+  `slides.googleapis.com` and `people.googleapis.com`.
 
 ### 1. Connecting
 

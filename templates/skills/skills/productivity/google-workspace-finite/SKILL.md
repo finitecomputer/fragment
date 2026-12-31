@@ -240,7 +240,8 @@ Say so plainly and offer the next best thing. Do not look for another way in.
 - **List every contact.** `search_contacts` finds up to 30 for a name or
   address.
 - **Delete for good, or stop sharing a file.** Trash works; the rest your
-  owner does in Drive.
+  owner does in Drive. A draft you made is theirs to delete in Gmail.
+- **Read a Sheet's formulas.** `get_values` answers what the cells show.
 - **Send from another of their addresses** (an alias).
 
 ## References
