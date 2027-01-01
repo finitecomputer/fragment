@@ -11,10 +11,15 @@
 // `openid` and the two `userinfo` scopes that label the account. While
 // Google reviews an app's sign-in, a deployment says so in its own `note`;
 // several accounts a person (personal and work) are its `accounts_max`.
+// The `*mcp` hosts, and People's own, are Google's MCP servers, which its
+// terms have an agent use from 2027-02-01 and `gwscli` calls: their services
+// are turned on in the client's Cloud project, and the client is marked as
+// one for an AI-powered agent.
 // Its skill is google-workspace-finite, which tells an agent this access
 // (its references/google-workspace-access.json, held to this row's).
 { "name": "google", "kind": "connection", "title": "Google",
-  "hosts": ["gmail.googleapis.com", "www.googleapis.com", "people.googleapis.com", "sheets.googleapis.com", "docs.googleapis.com", "slides.googleapis.com"],
+  "hosts": ["gmail.googleapis.com", "www.googleapis.com", "people.googleapis.com", "sheets.googleapis.com", "docs.googleapis.com", "slides.googleapis.com",
+    "gmailmcp.googleapis.com", "calendarmcp.googleapis.com", "drivemcp.googleapis.com", "sheetsmcp.googleapis.com", "docsmcp.googleapis.com", "slidesmcp.googleapis.com"],
   "placements": [{ "header": "authorization", "format": "Bearer {}" }],
   "connection_oauth": { "authorize": "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=select_account%20consent",
     "exchange": "https://oauth2.googleapis.com/token", "revoke": "https://oauth2.googleapis.com/revoke",

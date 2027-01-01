@@ -230,7 +230,7 @@ pub const CLAUDE_CONNECTIONS_DIR: &str = "fragment-connections";
 
 /// Serializes an agent's multi-account connection credentials into the JSON
 /// file `FRAGMENT_CONNECTIONS_FILE` points to, read by `fragment connection
-/// accounts`, `fragment connection call --account`, and `GOOGLE_ACCOUNT=... gws`.
+/// accounts`, `fragment connection call --account`, and `GOOGLE_ACCOUNT=... gwscli`.
 /// Holds placeholders only (never real credentials).
 pub fn connections_json(agent: &Agent) -> String {
     let mut providers: std::collections::BTreeMap<String, Vec<serde_json::Value>> = std::collections::BTreeMap::new();

@@ -1482,10 +1482,13 @@ addresses and quirks; the command is the same for all of them:
 ```
 fragment connection accounts google
 fragment connection call linear POST https://api.linear.app/graphql --query 'query { viewer { name } }'
-fragment connection call google GET https://www.googleapis.com/drive/v3/files --param 'q=name contains "plan"' --param pageSize=10 --account Work
+fragment connection call hubspot GET https://api.hubapi.com/crm/v3/objects/contacts --param limit=10 --param 'properties=email,firstname' --account Work
 fragment connection call hubspot POST https://api.hubapi.com/crm/v3/objects/contacts --body '{"properties": {"email": "ada@example.com"}}'
 fragment connection call dropbox POST https://content.dropboxapi.com/2/files/download --header 'Dropbox-API-Arg: {"path": "/plan.pdf"}' --out plan.pdf
 ```
+
+Google's terms have agents use its MCP servers, not its REST APIs: its
+skill says how to call them.
 
 When an owner connects several accounts for one provider (such as Google),
 `fragment connection accounts <provider>` lists the accounts this agent may

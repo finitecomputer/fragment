@@ -239,10 +239,14 @@ How an agent's request gets a token:
    another agent's.
 2. The computer's container has its outbound traffic to each catalog
    host intercepted, on HTTP and HTTPS (`cell/intercepts.mjs:28`,
-   `swapped`). For Google these are only `gmail.googleapis.com`,
-   `www.googleapis.com`, `people.googleapis.com`,
-   `sheets.googleapis.com`, `docs.googleapis.com` and
-   `slides.googleapis.com`. Catalog hosts must be exact names; a glob
+   `swapped`). For Google these are only its REST APIs'
+   (`gmail.googleapis.com`, `www.googleapis.com`,
+   `people.googleapis.com`, `sheets.googleapis.com`,
+   `docs.googleapis.com` and `slides.googleapis.com`) and its MCP
+   servers' (`gmailmcp.googleapis.com`, `calendarmcp.googleapis.com`,
+   `drivemcp.googleapis.com`, `sheetsmcp.googleapis.com`,
+   `docsmcp.googleapis.com`, `slidesmcp.googleapis.com`, and People's
+   own). Catalog hosts must be exact names; a glob
    such as `*.googleapis.com` is refused at load
    (`crates/core/src/catalog.rs`, test at `catalog.rs:1083`).
 3. The cell (`computer.rs:4808`, `egress_swap`) takes the host from the

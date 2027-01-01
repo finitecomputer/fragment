@@ -58,7 +58,10 @@ projects in Google Cloud.
    named **Fragment**.
 2. Turn on the APIs your agents use. In **APIs & Services → Library**,
    enable each of: **Gmail API**, **Google Calendar API**, **Google Drive
-   API**, **Google Docs API**, **Google Sheets API** and **People API**.
+   API**, **Google Docs API**, **Google Sheets API**, **Google Slides
+   API** and **People API**. Then enable the services Google has agents
+   call: **Gmail MCP API**, **Calendar MCP API**, **Drive MCP API**,
+   **Docs MCP API**, **Sheets MCP API** and **Slides MCP API**.
 3. Set up the consent screen. Open **Google Auth Platform** (in older
    consoles, **OAuth consent screen**) and choose **Get started**:
    - App name: **Fragment**, and a support email of yours.
@@ -93,8 +96,16 @@ projects in Google Cloud.
    - Name: **Fragment**.
    - Authorized redirect URIs: add
      `https://chat.<your domain>/api/connections/google/callback`.
+   - Select **Use this client for an AI-powered agent**. Without it,
+     Google refuses every call your agents make.
 
    Choose **Create**. Copy the **Client ID** and the **Client secret**.
+6. Decide about mail and files from outside your organisation. Google
+   asks the person before an agent reads them, so an agent working on a
+   schedule, with nobody there to answer, can't. To allow it for everyone,
+   a Workspace admin opens the Admin console: **AI and agents → Agent
+   access controls → User review for external agents → External data
+   access**, and chooses **Allow**.
 
 ## Salesforce
 
@@ -243,6 +254,11 @@ something there, such as "list my five newest emails".
 - **Google says access is blocked because the app is restricted to users
   in its organisation.** The person signed in with an account outside your
   Workspace. An Internal app takes your organisation's accounts only.
+- **Settings says Google is connected, but agents say an API is disabled
+  or the connection isn't accepted.** The Google app was made for an
+  older release. Enable the MCP services in [Google](#google) step 2, and
+  select **Use this client for an AI-powered agent** on the client (step
+  5). Nothing changes on the box.
 - **Salesforce says the user isn't approved.** Check the app's
   **Permitted users** policy, and the person's profile or permission sets.
 - **Slack asks for an admin's approval.** Approve Fragment in your

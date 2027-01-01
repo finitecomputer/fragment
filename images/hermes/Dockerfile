@@ -122,8 +122,10 @@ RUN --mount=type=cache,id=cli-registry,target=/usr/local/cargo/registry \
 # - simplex-chat v7.0.3: Ubuntu 24.04's x86_64 build; Ubuntu 22.04's for
 #   aarch64, the only Linux arm64 build the release has.
 # - cua-driver-rs 0.28.3: its Linux binary tarball.
-# - gws 0.22.5: musl's x86_64 build; glibc's for aarch64, the only Linux
-#   arm64 build the release has (the base is Debian's).
+# - gwscli 1.0.24: Google's static Linux builds. Google serves only its
+#   newest at these addresses, with no version in them, so a build here
+#   fails on the hash the day it publishes another: move both hashes and
+#   the version below together.
 # - fpac v0.1.4, a computer's disk's daemon (docs/computers.md, "A disk"):
 #   its x86_64 static build, named by its own SHA-256 (FPAC's
 #   docs/release.md). The release has no arm64 build: there, a stand-in
@@ -133,13 +135,13 @@ RUN --mount=type=cache,id=cli-registry,target=/usr/local/cargo/registry \
 FROM alpine:3.20 AS downloads-amd64
 ADD --checksum=sha256:895fb14cfaa662d1c0947f2f871141fc89680fe3e70bff64c366cbe9e59aa4f0 https://github.com/simplex-chat/simplex-chat/releases/download/v7.0.3/simplex-chat-ubuntu-24_04-x86_64 /simplex-chat
 ADD --checksum=sha256:51de56e37e1e57cca613cff06e22a3c64bf8285ed97e518660f3d1cb2a4e6fcf https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.28.3/cua-driver-rs-0.28.3-linux-x86_64-binary.tar.gz /cua-driver.tgz
-ADD --checksum=sha256:4db473dde4b1ab872e4ff35d769b0d4af1f1a6441a605e79d5cf8ada9c87e920 https://github.com/googleworkspace/cli/releases/download/v0.22.5/google-workspace-cli-x86_64-unknown-linux-musl.tar.gz /gws.tgz
+ADD --checksum=sha256:0df5230489498a73983fde3f1671068e801bee21ef93fc64dc6e186c902f0150 https://dl.google.com/workspace-cli/linux/gwscli /gwscli
 ADD --checksum=sha256:ab2632398d0823c000b606bb9e1af6bb92bb5c348040466a2a591b82595e4c56 https://github.com/finitecomputer/fpac/releases/download/v0.1.4/fpac-ab2632398d0823c000b606bb9e1af6bb92bb5c348040466a2a591b82595e4c56 /fpac
 ADD --checksum=sha256:382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-x64.tar.xz /node.tar.xz
 FROM alpine:3.20 AS downloads-arm64
 ADD --checksum=sha256:91f332edc813cab78a848da7ba75ed91bcb8d09abf1fc92eca74330dc29ec970 https://github.com/simplex-chat/simplex-chat/releases/download/v7.0.3/simplex-chat-ubuntu-22_04-aarch64 /simplex-chat
 ADD --checksum=sha256:392cc554eb916b37d585c2ee2e8090cb1efe8d34b1657df77afd2e7a67d0f83b https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.28.3/cua-driver-rs-0.28.3-linux-arm64-binary.tar.gz /cua-driver.tgz
-ADD --checksum=sha256:94490295d9580e1e88574e715a0a162991747d12d62f8c7b8dcc8268b6c1cea0 https://github.com/googleworkspace/cli/releases/download/v0.22.5/google-workspace-cli-aarch64-unknown-linux-gnu.tar.gz /gws.tgz
+ADD --checksum=sha256:ef4d2565c8be64e18ac7d05601d96ace12075df281acf6a55e55b48e5489fbce https://dl.google.com/workspace-cli/linux_arm64/gwscli /gwscli
 RUN printf '#!/bin/sh\necho "fpac: v0.1.4 has no arm64 build" >&2\nexit 1\n' > /fpac
 ADD --checksum=sha256:47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420 https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-arm64.tar.xz /node.tar.xz
 FROM downloads-${TARGETARCH} AS downloads
@@ -195,21 +197,23 @@ RUN test "$(/usr/local/bin/sandbox-shim 2>&1)" = 'sandbox-shim: missing command'
 COPY --from=downloads /cua-driver.tgz /tmp/cua-driver.tgz
 RUN tar -C /usr/local/bin -xzf /tmp/cua-driver.tgz cua-driver && rm /tmp/cua-driver.tgz \
  && CUA_DRIVER_RS_TELEMETRY_ENABLED=false CUA_DRIVER_RS_UPDATE_CHECK=false /usr/local/bin/cua-driver --version | grep -qx 'cua-driver 0\.28\.3'
-# gws, Google's Workspace CLI (github.com/googleworkspace/cli), pinned. Its
+# gwscli, Google's own Workspace CLI
+# (developers.google.com/workspace/guides/workspace-cli), pinned. It calls
+# Google's MCP hosts, never its REST APIs, and reads its commands from them
+# as it runs, so the pin holds the binary and not what it offers. Its
 # wrapper hands it the agent's Google connection: the placeholder in
-# GOOGLE_OAUTH_ACCESS_TOKEN as its access token (GOOGLE_WORKSPACE_CLI_TOKEN),
-# which the computer's egress swaps for the real token on Google's hosts
-# (`downloads`).
-COPY --from=downloads /gws.tgz /tmp/gws.tgz
-RUN mkdir -p /opt/gws && tar -C /opt/gws -xzf /tmp/gws.tgz ./gws && rm /tmp/gws.tgz
-COPY --chmod=0755 <<'EOF' /usr/local/bin/gws
+# GOOGLE_OAUTH_ACCESS_TOKEN as its access token (GWSCLI_OAUTH_TOKEN), which
+# the computer's egress swaps for the real token on Google's hosts
+# (`downloads`). Its usage reports to Google are off.
+COPY --from=downloads --chmod=0755 /gwscli /opt/gwscli/gwscli
+COPY --chmod=0755 <<'EOF' /usr/local/bin/gwscli
 #!/bin/sh
-# gws with the agent's Google connection (images/hermes/Dockerfile).
+# gwscli with the agent's Google connection (images/hermes/Dockerfile).
 # Set GOOGLE_ACCOUNT=<email|nickname|id> to target a specific account when
 # the agent has several connected Google accounts (`FRAGMENT_CONNECTIONS_FILE`).
 if [ -n "${GOOGLE_ACCOUNT+x}" ]; then
-  if [ -n "${GOOGLE_WORKSPACE_CLI_TOKEN:-}" ]; then
-    echo "cannot set both GOOGLE_ACCOUNT and GOOGLE_WORKSPACE_CLI_TOKEN; unset one" >&2
+  if [ -n "${GWSCLI_OAUTH_TOKEN:-}" ]; then
+    echo "cannot set both GOOGLE_ACCOUNT and GWSCLI_OAUTH_TOKEN; unset one" >&2
     exit 2
   fi
   token="$(python3 -c '
@@ -266,13 +270,14 @@ else:
     print(f"GOOGLE_ACCOUNT={sel!r} matched no allowed Google account (available: {avail})", file=sys.stderr)
     sys.exit(2)
 ')" || exit 2
-  export GOOGLE_WORKSPACE_CLI_TOKEN="$token"
-elif [ -z "${GOOGLE_WORKSPACE_CLI_TOKEN:-}" ] && [ -n "${GOOGLE_OAUTH_ACCESS_TOKEN:-}" ]; then
-  export GOOGLE_WORKSPACE_CLI_TOKEN="$GOOGLE_OAUTH_ACCESS_TOKEN"
+  export GWSCLI_OAUTH_TOKEN="$token"
+elif [ -z "${GWSCLI_OAUTH_TOKEN:-}" ] && [ -n "${GOOGLE_OAUTH_ACCESS_TOKEN:-}" ]; then
+  export GWSCLI_OAUTH_TOKEN="$GOOGLE_OAUTH_ACCESS_TOKEN"
 fi
-exec /opt/gws/gws "$@"
+export GWSCLI_TELEMETRY_ENABLED=0
+exec /opt/gwscli/gwscli "$@"
 EOF
-RUN /usr/local/bin/gws --version | grep -q '0\.22\.5'
+RUN /usr/local/bin/gwscli version | grep -qF 'gwscli version 1.0.24.1047115588'
 
 # Root for the session (Paul, 2026-10-05: "hermes needs to be able to
 # install binaries (not persisted)"). Hermes stays its unprivileged user, as
@@ -377,7 +382,7 @@ EOF
 # stage2 and the gateway must not copy them into the default profile or an
 # agent's versioned skills/. Google is the exception: its local OAuth flow
 # contradicts our connected-account placeholders; google-workspace-finite
-# teaches the platform's connection and the image's gws instead.
+# teaches the platform's connection and the image's gwscli instead.
 RUN mv /opt/hermes/skills /opt/fragment/bundled-skills \
  && rm -r /opt/fragment/bundled-skills/productivity/google-workspace
 

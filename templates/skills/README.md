@@ -58,7 +58,7 @@ Ten are Fragment platform contracts:
 | apps-finite | Fragment publishing, operations, channels and sharing |
 | git-finite | Fragment repositories, sync, deploys and rollback |
 | brain-finite | The brain template's files, search and wiki contract |
-| google-workspace-finite | Connected Google access through per-agent placeholders; gws, no local OAuth |
+| google-workspace-finite | Connected Google access through per-agent placeholders; gwscli, no local OAuth |
 | image-generation-finite | Metered Workers AI images through a fragment job |
 | model-council-finite | Independent reviews using the agent's platform routes and connected model providers |
 | chat-attachments-finite | A file sent in a Fragment chat as an attachment (`MEDIA:` in a reply), not by email or a path |
@@ -102,17 +102,14 @@ platform's own paths and habits are a profile beside it,
 `profiles/<layout>.md` and `profiles/<layout>.layout.json`, removed with
 that platform's move.
 
-`gws-docs` is Google Workspace CLI's Docs command guide,
-pinned to v0.22.5 like the image's CLI (source and Apache-2.0 license in
-the skill). It covers Docs method and schema discovery;
-`google-workspace-finite` owns connected-account authentication. Its two
-upstream sibling-skill links are adapted to the existing connection
-skill and CLI help, so it needs no local OAuth setup or additional skills.
-
-`gws-slides` complements the shared Google connection with Slides guidance
-from Google Workspace CLI v0.22.5, adapted to `google-workspace-finite`
-authentication. The deployment allows `slides.googleapis.com` and enables
-the Slides API on its OAuth client's Cloud project.
+`gwscli-docs` and `gwscli-slides` are our guides to the Docs and Slides
+commands of `gwscli`, Google's own Workspace CLI, which the image pins:
+reading every tab, editing only what was asked, one slide at a time.
+`google-workspace-finite` owns the connected account, approvals and what
+the CLI cannot do. `gwscli` calls Google's MCP hosts alone, so a deployment
+allows those on its Google row, turns on their services in its OAuth
+client's Cloud project, and marks that client as one for an AI-powered
+agent.
 
 Our Hermes image exposes its own pinned bundled skills to every profile,
 read-only, with the agent's own skills and managed overrides winning by
@@ -127,7 +124,7 @@ all profiles merely because the image contains them.
 Google is the exception: Hermes' `google-workspace` teaches local OAuth
 and token files, so the image omits it in favor of the managed connected
 account skill. `GOOGLE_OAUTH_ACCESS_TOKEN` is the connection's placeholder;
-the image's `gws` wrapper maps it to `GOOGLE_WORKSPACE_CLI_TOKEN`.
+the image's `gwscli` wrapper maps it to `GWSCLI_OAUTH_TOKEN`.
 
 The model-council helper groups routes by model ID. It uses the current
 agent's platform access and the computer's placeholders for connected
